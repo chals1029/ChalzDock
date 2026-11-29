@@ -88,36 +88,48 @@ impl AppConfig {
         base.join("ChalzDock").join("config.json")
     }
 
-    pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
+    pub fn load_with_first_run() -> (Self, bool) {
+        let primary = Self::config_path();
+        let legacy = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|b| b.join("SmokedDock").join("config.json"));
+        Self::load_from_paths(&primary, legacy.as_deref())
+    }
+
+    fn load_from_paths(
+        primary: &std::path::Path,
+        legacy: Option<&std::path::Path>,
+    ) -> (Self, bool) {
+        if let Ok(raw) = fs::read_to_string(primary) {
             if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
-                return parsed.clamped();
+                return (parsed.clamped(), false);
             }
         }
         // Seamless one-time migration from earlier SmokedDock config if present
-        if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            let legacy = base.join("SmokedDock").join("config.json");
-            if let Ok(raw) = fs::read_to_string(&legacy) {
+        if let Some(legacy_path) = legacy {
+            if let Ok(raw) = fs::read_to_string(legacy_path) {
                 if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
                     let config = parsed.clamped();
-                    config.save();
-                    return config;
+                    config.save_to(primary);
+                    return (config, false);
                 }
             }
         }
         let cfg = Self::default();
-        cfg.save();
-        cfg
+        cfg.save_to(primary);
+        (cfg, true)
     }
 
     pub fn save(&self) {
-        let path = Self::config_path();
+        self.save_to(&Self::config_path());
+    }
+
+    fn save_to(&self, path: &std::path::Path) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(&path, json);
+            let _ = fs::write(path, json);
         }
     }
 }
@@ -191,6 +203,25 @@ mod tests {
                 "input {input}"
             );
         }
+    }
+
+    #[test]
+    fn load_from_paths_flags_first_run_once_and_persists_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "chalzdock_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let primary = dir.join("config.json");
+
+        let (_cfg1, first_run_1) = AppConfig::load_from_paths(&primary, None);
+        assert!(first_run_1);
+        assert!(primary.is_file());
+
+        let (_cfg2, first_run_2) = AppConfig::load_from_paths(&primary, None);
+        assert!(!first_run_2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {

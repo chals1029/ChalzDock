@@ -1604,18 +1604,17 @@ fn main() {
         let open_settings_msg = RegisterWindowMessageW(w!("ChalzDock_OpenSettings"));
         OPEN_SETTINGS_MSG.store(open_settings_msg, Ordering::Relaxed);
 
-        // Enforce single instance
+        // Enforce single instance; re-launching opens Settings on the running instance
         let _mutex = CreateMutexW(None, false, w!("Global\\ChalzDock_SingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if open_settings_on_start {
-                wake_existing_settings(open_settings_msg);
-            }
+            wake_existing_settings(open_settings_msg);
             return;
         }
     }
 
     std::thread::spawn(ensure_settings_shortcut);
-    let mut cfg = AppConfig::load();
+    let (mut cfg, is_first_run) = AppConfig::load_with_first_run();
+    let open_settings_on_start = open_settings_on_start || is_first_run;
     let mut taskbar_guard = NativeTaskbarGuard::acquire(cfg.smart_auto_hide);
 
     let gfx = match GfxContext::new() {
