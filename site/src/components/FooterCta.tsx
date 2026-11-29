@@ -41,6 +41,28 @@ export function FooterCta() {
                 Beta · 2.17 MB
               </span>
             </a>
+
+            <p className="mt-4 text-xs text-zinc-500">
+              Free code signing provided by{' '}
+              <a
+                href="https://signpath.io/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-zinc-400 underline decoration-white/20 underline-offset-2 transition-colors hover:text-zinc-200"
+              >
+                SignPath.io
+              </a>
+              , certificate by{' '}
+              <a
+                href="https://signpath.org/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-zinc-400 underline decoration-white/20 underline-offset-2 transition-colors hover:text-zinc-200"
+              >
+                SignPath Foundation
+              </a>
+              .
+            </p>
           </div>
         </div>
 
@@ -60,6 +82,15 @@ export function FooterCta() {
               className="transition-colors duration-150 hover:text-zinc-100"
             >
               GitHub
+            </a>
+            <span aria-hidden="true" className="text-zinc-600">·</span>
+            <a
+              href="https://github.com/chals1029/ChalzDock/blob/main/PRIVACY.md"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="transition-colors duration-150 hover:text-zinc-100"
+            >
+              Privacy
             </a>
             <span aria-hidden="true" className="text-zinc-600">·</span>
             <a
