@@ -1,0 +1,2809 @@
+use crate::config::AppConfig;
+use crate::gfx::dcomp::{
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+};
+use crate::shell::scanner::{ScanCategory, ScannedApp, MAX_SCAN_RESULTS};
+use std::collections::{HashMap, HashSet};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+
+pub const SETTINGS_W: u32 = 660;
+pub const SETTINGS_H: u32 = 476;
+
+const HEADER_H: f32 = 52.0;
+
+// Left navigation sidebar geometry (x: 0..188)
+const SIDEBAR_W: f32 = 188.0;
+const NAV_X: f32 = 12.0;
+const NAV_W: f32 = 164.0;
+const NAV_START_Y: f32 = 66.0;
+const NAV_ITEM_H: f32 = 40.0;
+const NAV_ITEM_GAP: f32 = 6.0;
+const SIDEBAR_FOOTER_Y: f32 = 426.0;
+const SIDEBAR_FOOTER_H: f32 = 32.0;
+const SIDEBAR_FOOTER_GAP: f32 = 6.0;
+
+// Right content pane geometry (x: 212..638)
+const CONTENT_X: f32 = 212.0;
+const CONTENT_W: f32 = 426.0;
+const PREVIEW_Y: f32 = 60.0;
+const PREVIEW_H: f32 = 76.0;
+const SECTION_LABEL_H: f32 = 14.0;
+const LABEL_TO_CARD_GAP: f32 = 6.0;
+const GROUP_GAP: f32 = 14.0;
+const ROW_H: f32 = 40.0;
+
+const CLOSE_BTN_X: f32 = 618.0;
+const CLOSE_BTN_Y: f32 = 14.0;
+const CLOSE_BTN_SIZE: f32 = 26.0;
+
+// Surfaces & hairlines (clear smoked glass matching System Monitor & Dock)
+const PANE_DIVIDER: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 0.10);
+const OUTER_SPECULAR: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 0.14);
+
+const CARD_RADIUS: f32 = 12.0;
+const CARD_FILL: (f32, f32, f32, f32) = (0.045, 0.048, 0.058, 0.40);
+const CARD_BORDER: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 0.12);
+const ROW_DIVIDER: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 0.055);
+const STAGE_FILL: (f32, f32, f32, f32) = (0.03, 0.035, 0.045, 0.52);
+
+// Monochrome obsidian + brushed platinum palette
+const TEXT_HERO: (f32, f32, f32, f32) = (0.969, 0.973, 0.980, 1.0); // #F7F8FA
+const TEXT_BRAND: (f32, f32, f32, f32) = (0.957, 0.957, 0.965, 1.0); // #F4F4F6
+const TEXT_PRIMARY: (f32, f32, f32, f32) = (0.925, 0.933, 0.949, 1.0); // #ECEEF2
+const TEXT_HOVER: (f32, f32, f32, f32) = (0.863, 0.875, 0.902, 1.0); // #DCDFE6
+const TEXT_VALUE: (f32, f32, f32, f32) = (0.894, 0.894, 0.906, 1.0); // #E4E4E7
+const TEXT_MUTED: (f32, f32, f32, f32) = (0.84, 0.87, 0.93, 0.92);
+const TEXT_SECTION: (f32, f32, f32, f32) = (0.72, 0.76, 0.84, 0.92);
+const ICON_GLYPH: (f32, f32, f32, f32) = (0.659, 0.675, 0.722, 1.0); // #A8ACB8
+
+const PLATINUM_FILL: (f32, f32, f32, f32) = (0.90, 0.91, 0.94, 0.96);
+const PLATINUM_HOVER: (f32, f32, f32, f32) = (0.96, 0.97, 0.99, 1.0);
+const OBSIDIAN_INK: (f32, f32, f32, f32) = (0.08, 0.09, 0.11, 1.0);
+const RECESSED_TRACK: (f32, f32, f32, f32) = (0.03, 0.035, 0.05, 0.82);
+
+// Slider horizontal layout inside card (CONTENT_X..CONTENT_X + CONTENT_W)
+const SLIDER_TRACK_X: f32 = CONTENT_X + 162.0; // 374.0
+const SLIDER_TRACK_W: f32 = 186.0; // 374.0..560.0
+const SLIDER_TRACK_H: f32 = 4.5;
+const VALUE_PILL_W: f32 = 50.0;
+const VALUE_PILL_H: f32 = 22.0;
+
+// Auto-Scan tab layout geometry (fits strictly within y: 56..456 <= 464.0)
+const SCAN_CAT_LABEL_Y: f32 = 56.0;
+const SCAN_CHIP_Y: f32 = 74.0;
+const SCAN_CHIP_H: f32 = 30.0;
+const SCAN_CHIP_GAP: f32 = 6.0;
+const SCAN_ACTION_Y: f32 = 148.0;
+const SCAN_ACTION_H: f32 = 32.0;
+const SCAN_BTN_W: f32 = 126.0;
+const SCAN_QUICK_PIN_W: f32 = 138.0;
+const SCAN_UNDO_SIZE: f32 = 32.0;
+const SCAN_MATCH_LABEL_Y: f32 = 190.0;
+const SCAN_CARD_Y: f32 = 208.0;
+const SCAN_CARD_H: f32 = 180.0;
+const SCAN_GRID_ROWS: usize = 5;
+const SCAN_GRID_COLS: usize = 2;
+const SCAN_CELL_H: f32 = 36.0;
+const SCAN_APPLY_Y: f32 = 398.0;
+const SCAN_APPLY_H: f32 = 34.0;
+const SCAN_MERGE_W: f32 = 142.0;
+const SCAN_REPLACE_W: f32 = 124.0;
+const SCAN_STATUS_Y: f32 = 438.0;
+const SCAN_STATUS_H: f32 = 18.0;
+const TEXT_CHIP_IDLE: (f32, f32, f32, f32) = (0.706, 0.722, 0.769, 1.0); // #B4B8C4
+const TEXT_STATUS_NOTE: (f32, f32, f32, f32) = (0.588, 0.604, 0.659, 1.0); // #969AA8
+const TEXT_CAT_TAG: (f32, f32, f32, f32) = (0.518, 0.533, 0.588, 1.0); // #848896
+
+pub struct ScanUiState<'a> {
+    pub version: u64,
+    pub scanning: bool,
+    pub results: &'a [ScannedApp],
+    pub checked_ids: &'a HashSet<String>,
+    pub can_undo: bool,
+    pub status_note: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsAction {
+    Close,
+    SetDockHeight(f32),
+    SetDockRadius(f32),
+    SetDockBottomGap(f32),
+    SetDockOpacity(f32),
+    ToggleMagnification,
+    SetMagnificationScale(f32),
+    ToggleSmartAutoHide,
+    ToggleAcrylic,
+    ToggleIslandEnabled,
+    ToggleIslandHideFullscreen,
+    ToggleIslandNotifications,
+    ToggleSuppressNativeToasts,
+    SetIslandScale(f32),
+    SetIslandOpacity(f32),
+    ToggleStartWithWindows,
+    ToggleAiBlur,
+    TriggerAutoScan {
+        categories: Vec<ScanCategory>,
+        quick_pin: bool,
+    },
+    ToggleScanApp(String),
+    ApplyScannedApps {
+        ids: Vec<String>,
+        replace: bool,
+    },
+    UndoAutoScan,
+    ResetDefaults,
+    ExitChalzDock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Dock,
+    Island,
+    Surface,
+    Scan,
+    General,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 5] = [
+        Self::Dock,
+        Self::Island,
+        Self::Surface,
+        Self::Scan,
+        Self::General,
+    ];
+
+    fn nav_label(self) -> &'static str {
+        match self {
+            Self::Dock => "Dock",
+            Self::Island => "Island",
+            Self::Surface => "Surface",
+            Self::Scan => "Scan",
+            Self::General => "General",
+        }
+    }
+
+    fn header_title(self) -> &'static str {
+        match self {
+            Self::Dock => "Dock",
+            Self::Island => "Dynamic Island",
+            Self::Surface => "Surface",
+            Self::Scan => "Auto-Scan",
+            Self::General => "General",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliderKind {
+    DockHeight,
+    DockRadius,
+    DockBottomGap,
+    DockOpacity,
+    MagnificationScale,
+    IslandScale,
+    IslandOpacity,
+}
+
+impl SliderKind {
+    fn range(self) -> (f32, f32) {
+        match self {
+            Self::DockHeight => (38.0, 64.0),
+            Self::DockRadius => (6.0, 22.0),
+            Self::DockBottomGap => (0.0, 24.0),
+            Self::DockOpacity => (0.35, 0.95),
+            Self::MagnificationScale => (1.10, 1.80),
+            Self::IslandScale => (0.80, 1.25),
+            Self::IslandOpacity => (0.45, 0.95),
+        }
+    }
+
+    fn value_to_frac(self, value: f32) -> f32 {
+        let (min, max) = self.range();
+        if (max - min).abs() <= f32::EPSILON {
+            return 0.0;
+        }
+        ((value - min) / (max - min)).clamp(0.0, 1.0)
+    }
+
+    fn frac_to_value(self, frac: f32) -> f32 {
+        let (min, max) = self.range();
+        let raw = min + frac.clamp(0.0, 1.0) * (max - min);
+        match self {
+            Self::DockHeight | Self::DockRadius | Self::DockBottomGap => raw.round(),
+            Self::DockOpacity
+            | Self::IslandOpacity
+            | Self::MagnificationScale
+            | Self::IslandScale => (raw * 100.0).round() / 100.0,
+        }
+    }
+
+    fn action(self, value: f32) -> SettingsAction {
+        match self {
+            Self::DockHeight => SettingsAction::SetDockHeight(value),
+            Self::DockRadius => SettingsAction::SetDockRadius(value),
+            Self::DockBottomGap => SettingsAction::SetDockBottomGap(value),
+            Self::DockOpacity => SettingsAction::SetDockOpacity(value),
+            Self::MagnificationScale => SettingsAction::SetMagnificationScale(value),
+            Self::IslandScale => SettingsAction::SetIslandScale(value),
+            Self::IslandOpacity => SettingsAction::SetIslandOpacity(value),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SliderHit {
+    kind: SliderKind,
+    track: D2D_RECT_F,
+    hit: D2D_RECT_F,
+}
+
+#[derive(Debug, Clone)]
+enum HitTarget {
+    Tab(SettingsTab),
+    Action(SettingsAction),
+    ToggleScanCategory(ScanCategory),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RowIcon {
+    Height,
+    Radius,
+    Gap,
+    Opacity,
+    Magnify,
+    Zoom,
+    AutoHide,
+    Acrylic,
+    ShowIsland,
+    HideFullscreen,
+    Notifications,
+    SuppressToasts,
+    IslandSize,
+    Presets,
+    Startup,
+    AiBlur,
+    Radar,
+    QuickPin,
+    Undo,
+    Reset,
+    Quit,
+}
+
+pub fn is_header_drag_point(lx: f32, ly: f32) -> bool {
+    (0.0..HEADER_H).contains(&ly) && !point_in_rect(lx, ly, close_button_rect())
+}
+
+pub struct SettingsWindowView {
+    pub surface: CompositionSurface,
+    pub w: f32,
+    pub h: f32,
+    tab: SettingsTab,
+    icon_dock: Option<ID2D1Bitmap1>,
+    icon_island: Option<ID2D1Bitmap1>,
+    icon_surface: Option<ID2D1Bitmap1>,
+    icon_scan: Option<ID2D1Bitmap1>,
+    icon_general: Option<ID2D1Bitmap1>,
+    selected_categories: Vec<ScanCategory>,
+    scan_icon_bitmaps: HashMap<String, ID2D1Bitmap1>,
+    cached_scan_version: u64,
+    mouse_pos: Option<(f32, f32)>,
+    dragging_slider: Option<SliderKind>,
+    hits: Vec<(D2D_RECT_F, HitTarget)>,
+    sliders: Vec<SliderHit>,
+    fmt_brand: IDWriteTextFormat,
+    fmt_header: IDWriteTextFormat,
+    fmt_tab: IDWriteTextFormat,
+    fmt_tab_active: IDWriteTextFormat,
+    fmt_section: IDWriteTextFormat,
+    fmt_label: IDWriteTextFormat,
+    fmt_meta: IDWriteTextFormat,
+    fmt_value: IDWriteTextFormat,
+    fmt_chip: IDWriteTextFormat,
+    fmt_btn: IDWriteTextFormat,
+    fmt_btn_left: IDWriteTextFormat,
+    fmt_center_muted: IDWriteTextFormat,
+    fmt_monogram: IDWriteTextFormat,
+    fmt_cat_tag: IDWriteTextFormat,
+    fmt_stage_tag: IDWriteTextFormat,
+}
+
+impl SettingsWindowView {
+    pub fn new(
+        gfx: &GfxContext,
+        hwnd: HWND,
+        dpi_scale: f32,
+        acrylic: bool,
+    ) -> windows::core::Result<Self> {
+        let pw = (SETTINGS_W as f32 * dpi_scale).round() as u32;
+        let ph = (SETTINGS_H as f32 * dpi_scale).round() as u32;
+        let surface = CompositionSurface::new(gfx, hwnd, pw, ph, dpi_scale)?;
+
+        if acrylic {
+            apply_dwm_acrylic(hwnd, true);
+        }
+
+        let icon_dock = gfx
+            .load_bitmap_from_bytes(
+                &surface.dc,
+                include_bytes!("../../assets/chalzdock-icon-dock.png"),
+            )
+            .ok();
+        let icon_island = gfx
+            .load_bitmap_from_bytes(
+                &surface.dc,
+                include_bytes!("../../assets/chalzdock-icon-island.png"),
+            )
+            .ok();
+        let icon_surface = gfx
+            .load_bitmap_from_bytes(
+                &surface.dc,
+                include_bytes!("../../assets/chalzdock-icon-appearance.png"),
+            )
+            .ok();
+        let icon_scan = gfx
+            .load_bitmap_from_bytes(
+                &surface.dc,
+                include_bytes!("../../assets/chalzdock-icon-scan.png"),
+            )
+            .ok();
+        let icon_general = gfx
+            .load_bitmap_from_bytes(
+                &surface.dc,
+                include_bytes!("../../assets/chalzdock-settings-icon.png"),
+            )
+            .ok();
+
+        Ok(Self {
+            surface,
+            w: SETTINGS_W as f32,
+            h: SETTINGS_H as f32,
+            tab: SettingsTab::Dock,
+            icon_dock,
+            icon_island,
+            icon_surface,
+            icon_scan,
+            icon_general,
+            selected_categories: vec![ScanCategory::Ai, ScanCategory::Dev],
+            scan_icon_bitmaps: HashMap::new(),
+            cached_scan_version: u64::MAX,
+            mouse_pos: None,
+            dragging_slider: None,
+            hits: Vec::new(),
+            sliders: Vec::new(),
+            fmt_brand: gfx.create_text_format(14.5, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_header: gfx.create_text_format(16.5, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_tab: gfx.create_text_format(13.0, FontWeight::Normal, TextAlign::Left, false)?,
+            fmt_tab_active: gfx.create_text_format(
+                13.0,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_section: gfx.create_text_format(
+                10.5,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_label: gfx.create_text_format(13.0, FontWeight::Normal, TextAlign::Left, false)?,
+            fmt_meta: gfx.create_text_format(12.0, FontWeight::Normal, TextAlign::Left, false)?,
+            fmt_value: gfx.create_text_format(
+                11.5,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
+            fmt_chip: gfx.create_text_format(
+                11.5,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
+            fmt_btn: gfx.create_text_format(12.0, FontWeight::SemiBold, TextAlign::Center, false)?,
+            fmt_btn_left: gfx.create_text_format(
+                12.0,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_center_muted: gfx.create_text_format(
+                12.5,
+                FontWeight::Normal,
+                TextAlign::Center,
+                false,
+            )?,
+            fmt_monogram: gfx.create_text_format(
+                10.0,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
+            fmt_cat_tag: gfx.create_text_format(
+                9.5,
+                FontWeight::SemiBold,
+                TextAlign::Right,
+                false,
+            )?,
+            fmt_stage_tag: gfx.create_text_format(
+                10.5,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
+        })
+    }
+
+    pub fn resize_scale(&mut self, scale: f32) -> windows::core::Result<()> {
+        let pw = (SETTINGS_W as f32 * scale).round().max(1.0) as u32;
+        let ph = (SETTINGS_H as f32 * scale).round().max(1.0) as u32;
+        self.surface.resize(pw, ph, scale)
+    }
+
+    pub fn is_header_drag(&self, lx: f32, ly: f32) -> bool {
+        is_header_drag_point(lx, ly)
+    }
+
+    pub fn on_mouse_move(&mut self, lx: f32, ly: f32) -> Option<SettingsAction> {
+        self.mouse_pos = Some((lx, ly));
+        if let Some(kind) = self.dragging_slider {
+            if let Some(sl) = self.sliders.iter().find(|s| s.kind == kind) {
+                let frac = slider_x_to_frac(lx, sl.track);
+                return Some(kind.action(kind.frac_to_value(frac)));
+            }
+        }
+        None
+    }
+
+    pub fn on_mouse_down(&mut self, lx: f32, ly: f32) -> Option<SettingsAction> {
+        self.mouse_pos = Some((lx, ly));
+        for sl in &self.sliders {
+            if point_in_rect(lx, ly, sl.hit) {
+                self.dragging_slider = Some(sl.kind);
+                let frac = slider_x_to_frac(lx, sl.track);
+                return Some(sl.kind.action(sl.kind.frac_to_value(frac)));
+            }
+        }
+        let hit_target = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| point_in_rect(lx, ly, *rect))
+            .map(|(_, target)| target.clone());
+        if let Some(target) = hit_target {
+            match target {
+                HitTarget::Tab(tab) => {
+                    self.tab = tab;
+                    return None;
+                }
+                HitTarget::Action(action) => return Some(action),
+                HitTarget::ToggleScanCategory(cat) => {
+                    if let Some(pos) = self.selected_categories.iter().position(|c| *c == cat) {
+                        self.selected_categories.remove(pos);
+                    } else {
+                        self.selected_categories.push(cat);
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    pub fn on_mouse_up(&mut self) {
+        self.dragging_slider = None;
+    }
+
+    pub fn on_mouse_leave(&mut self) {
+        self.mouse_pos = None;
+        self.dragging_slider = None;
+    }
+
+    pub fn render(
+        &mut self,
+        gfx: &GfxContext,
+        cfg: &AppConfig,
+        startup_enabled: bool,
+        ai_blur_enabled: bool,
+        scan: &ScanUiState<'_>,
+    ) {
+        if scan.version != self.cached_scan_version {
+            self.scan_icon_bitmaps.clear();
+            for app in scan.results.iter().take(MAX_SCAN_RESULTS) {
+                if let Some(icon) = &app.icon {
+                    let expected = (icon.width as usize)
+                        .saturating_mul(icon.height as usize)
+                        .saturating_mul(4);
+                    if icon.width > 0 && icon.height > 0 && icon.bgra.len() >= expected {
+                        if let Ok(bmp) = gfx.load_bitmap_from_bgra(
+                            &self.surface.dc,
+                            icon.width,
+                            icon.height,
+                            &icon.bgra,
+                        ) {
+                            self.scan_icon_bitmaps.insert(app.id.clone(), bmp);
+                        }
+                    }
+                }
+            }
+            self.cached_scan_version = scan.version;
+        }
+
+        self.hits.clear();
+        self.sliders.clear();
+        self.surface.begin_draw();
+
+        self.draw_glass_shell(cfg);
+        self.draw_sidebar();
+        self.draw_content_header();
+
+        match self.tab {
+            SettingsTab::Dock => self.draw_dock_tab(cfg),
+            SettingsTab::Island => self.draw_island_tab(cfg),
+            SettingsTab::Surface => self.draw_surface_tab(cfg),
+            SettingsTab::Scan => self.draw_scan_tab(scan),
+            SettingsTab::General => self.draw_general_tab(startup_enabled, ai_blur_enabled),
+        }
+
+        self.surface.end_draw();
+    }
+
+    fn tab_icon(&self, tab: SettingsTab) -> Option<&ID2D1Bitmap1> {
+        match tab {
+            SettingsTab::Dock => self.icon_dock.as_ref(),
+            SettingsTab::Island => self.icon_island.as_ref(),
+            SettingsTab::Surface => self.icon_surface.as_ref(),
+            SettingsTab::Scan => self.icon_scan.as_ref(),
+            SettingsTab::General => self.icon_general.as_ref(),
+        }
+    }
+
+    fn draw_glass_shell(&self, cfg: &AppConfig) {
+        let alpha = if cfg.acrylic_backdrop {
+            0.22
+        } else {
+            cfg.dock_opacity.clamp(0.42, 0.90)
+        };
+        let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
+
+        let full = rect_f(0.0, 0.0, self.w, self.h);
+        let clipped = self.surface.push_rounded_clip(full, radius);
+
+        // Two distinct neutral smoked glass layers separated by a crisp full-height 1px hairline.
+        let sidebar_glass = (0.038, 0.042, 0.050, (alpha * 1.15).clamp(0.46, 0.92));
+        let canvas_glass = (0.055, 0.058, 0.064, alpha);
+        self.surface
+            .fill_rounded_rect(rect_f(0.0, 0.0, SIDEBAR_W, self.h), 0.0, sidebar_glass);
+        self.surface.fill_rounded_rect(
+            rect_f(SIDEBAR_W, 0.0, self.w - SIDEBAR_W, self.h),
+            0.0,
+            canvas_glass,
+        );
+
+        // Whisper-soft top bevel specular highlight across the glass rim
+        self.surface
+            .draw_line(0.0, 0.5, self.w, 0.5, 1.0, (1.0, 1.0, 1.0, 0.055));
+
+        // Full-height structural 1px divider between sidebar and content canvas
+        self.surface
+            .draw_line(SIDEBAR_W, 0.0, SIDEBAR_W, self.h, 1.0, PANE_DIVIDER);
+
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+
+        // Crisp 1px specular silver-white glass rim around the rounded window
+        self.surface.stroke_rounded_rect(
+            rect_f(0.5, 0.5, self.w - 1.0, self.h - 1.0),
+            radius - 0.5,
+            1.0,
+            OUTER_SPECULAR,
+        );
+    }
+
+    fn draw_sidebar(&mut self) {
+        // Brand header (y: 14..52, draggable)
+        if let Some(bmp) = &self.icon_general {
+            self.surface
+                .draw_bitmap(bmp, rect_f(16.0, 15.0, 24.0, 24.0), 1.0);
+        }
+        self.surface.draw_text(
+            "ChalzDock",
+            &self.fmt_brand,
+            rect_f(48.0, 14.0, 128.0, 26.0),
+            TEXT_BRAND,
+        );
+
+        // 5 navigation tabs (no one-sided accent bars; raised frosted zinc pill when active)
+        for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
+            let y = NAV_START_Y + idx as f32 * (NAV_ITEM_H + NAV_ITEM_GAP);
+            let r = rect_f(NAV_X, y, NAV_W, NAV_ITEM_H);
+            let active = self.tab == tab;
+            let hovered = self.is_hovered(r);
+
+            if active {
+                self.surface
+                    .fill_rounded_rect(r, 10.0, (0.20, 0.21, 0.25, 0.86));
+                self.surface.stroke_rounded_rect(
+                    rect_f(r.left + 0.5, r.top + 0.5, NAV_W - 1.0, NAV_ITEM_H - 1.0),
+                    9.5,
+                    1.0,
+                    (1.0, 1.0, 1.0, 0.13),
+                );
+            } else if hovered {
+                self.surface
+                    .fill_rounded_rect(r, 10.0, (1.0, 1.0, 1.0, 0.055));
+            }
+
+            let icon_opacity = if active {
+                1.0
+            } else if hovered {
+                0.95
+            } else {
+                0.85
+            };
+            if let Some(bmp) = self.tab_icon(tab) {
+                self.surface
+                    .draw_bitmap(bmp, rect_f(20.0, y + 7.0, 26.0, 26.0), icon_opacity);
+            }
+
+            let (fg, fmt) = if active {
+                (TEXT_HERO, &self.fmt_tab_active)
+            } else if hovered {
+                (TEXT_HOVER, &self.fmt_tab)
+            } else {
+                (TEXT_MUTED, &self.fmt_tab)
+            };
+            self.surface
+                .draw_text(tab.nav_label(), fmt, rect_f(54.0, y, 114.0, NAV_ITEM_H), fg);
+
+            self.hits.push((r, HitTarget::Tab(tab)));
+        }
+
+        // Quiet bottom sidebar footer divider + compact Reset / Quit pills
+        self.surface.draw_line(
+            16.0,
+            SIDEBAR_FOOTER_Y - 12.0,
+            SIDEBAR_W - 16.0,
+            SIDEBAR_FOOTER_Y - 12.0,
+            1.0,
+            (1.0, 1.0, 1.0, 0.06),
+        );
+
+        let btn_w = (NAV_W - SIDEBAR_FOOTER_GAP) * 0.5;
+        let reset_r = rect_f(NAV_X, SIDEBAR_FOOTER_Y, btn_w, SIDEBAR_FOOTER_H);
+        let quit_r = rect_f(
+            NAV_X + btn_w + SIDEBAR_FOOTER_GAP,
+            SIDEBAR_FOOTER_Y,
+            btn_w,
+            SIDEBAR_FOOTER_H,
+        );
+        self.draw_sidebar_footer_btn(reset_r, RowIcon::Reset, false, SettingsAction::ResetDefaults);
+        self.draw_sidebar_footer_btn(quit_r, RowIcon::Quit, true, SettingsAction::ExitChalzDock);
+    }
+
+    fn draw_sidebar_footer_btn(
+        &mut self,
+        rect: D2D_RECT_F,
+        icon: RowIcon,
+        danger: bool,
+        action: SettingsAction,
+    ) {
+        let hovered = self.is_hovered(rect);
+        let (fill, border, fg) = if danger && hovered {
+            (
+                (0.86, 0.22, 0.28, 0.22),
+                (0.95, 0.42, 0.48, 0.42),
+                (0.99, 0.85, 0.87, 1.0),
+            )
+        } else if hovered {
+            (
+                (1.0, 1.0, 1.0, 0.10),
+                (1.0, 1.0, 1.0, 0.16),
+                TEXT_HERO,
+            )
+        } else {
+            (
+                (1.0, 1.0, 1.0, 0.045),
+                (1.0, 1.0, 1.0, 0.08),
+                TEXT_MUTED,
+            )
+        };
+
+        self.surface.fill_rounded_rect(rect, 9.0, fill);
+        self.surface.stroke_rounded_rect(
+            rect_f(
+                rect.left + 0.5,
+                rect.top + 0.5,
+                rect.right - rect.left - 1.0,
+                rect.bottom - rect.top - 1.0,
+            ),
+            8.5,
+            1.0,
+            border,
+        );
+        let ix = (rect.left + rect.right) * 0.5 - 7.5;
+        let iy = (rect.top + rect.bottom) * 0.5 - 7.5;
+        self.draw_row_icon(icon, ix, iy, fg);
+        self.hits.push((rect, HitTarget::Action(action)));
+    }
+
+    fn draw_content_header(&mut self) {
+        if let Some(bmp) = self.tab_icon(self.tab) {
+            self.surface
+                .draw_bitmap(bmp, rect_f(CONTENT_X, 13.0, 26.0, 26.0), 1.0);
+        }
+        self.surface.draw_text(
+            self.tab.header_title(),
+            &self.fmt_header,
+            rect_f(CONTENT_X + 35.0, 12.0, 320.0, 28.0),
+            TEXT_HERO,
+        );
+
+        // Refined circular close button (26x26 at x: 618, y: 14)
+        let close_r = close_button_rect();
+        let close_hov = self.is_hovered(close_r);
+        let cx = close_r.left + CLOSE_BTN_SIZE * 0.5;
+        let cy = close_r.top + CLOSE_BTN_SIZE * 0.5;
+        let radius = CLOSE_BTN_SIZE * 0.5;
+
+        self.surface.fill_ellipse(
+            cx,
+            cy,
+            radius,
+            radius,
+            if close_hov {
+                (1.0, 1.0, 1.0, 0.13)
+            } else {
+                (1.0, 1.0, 1.0, 0.05)
+            },
+        );
+        self.surface.stroke_ellipse(
+            cx,
+            cy,
+            radius - 0.5,
+            radius - 0.5,
+            1.0,
+            if close_hov {
+                (1.0, 1.0, 1.0, 0.22)
+            } else {
+                (1.0, 1.0, 1.0, 0.09)
+            },
+        );
+
+        let x_col = if close_hov { TEXT_HERO } else { TEXT_MUTED };
+        self.surface
+            .draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, 1.45, x_col);
+        self.surface
+            .draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, 1.45, x_col);
+
+        self.hits
+            .push((close_r, HitTarget::Action(SettingsAction::Close)));
+    }
+
+    // -------------------------------------------------------------------------
+    // Live Miniature Preview Stages (y: 60..136)
+    // -------------------------------------------------------------------------
+
+    fn draw_preview_stage_shell(&self, glow_y: f32) -> (D2D_RECT_F, bool) {
+        let stage = rect_f(CONTENT_X, PREVIEW_Y, CONTENT_W, PREVIEW_H);
+        let clipped = self.surface.push_rounded_clip(stage, CARD_RADIUS);
+
+        self.surface.fill_rounded_rect(stage, 0.0, STAGE_FILL);
+
+        // Subtle monochrome studio horizon glow
+        let cx = stage.left + CONTENT_W * 0.5;
+        self.surface
+            .fill_ellipse(cx, glow_y, 150.0, 34.0, (0.62, 0.67, 0.78, 0.055));
+        self.surface
+            .fill_ellipse(cx, glow_y, 82.0, 18.0, (0.85, 0.88, 0.94, 0.04));
+
+        (stage, clipped)
+    }
+
+    fn finish_preview_stage_shell(&self, stage: D2D_RECT_F, clipped: bool) {
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.surface.stroke_rounded_rect(
+            rect_f(
+                stage.left + 0.5,
+                stage.top + 0.5,
+                CONTENT_W - 1.0,
+                PREVIEW_H - 1.0,
+            ),
+            CARD_RADIUS - 0.5,
+            1.0,
+            CARD_BORDER,
+        );
+    }
+
+    fn draw_stage_badge(&self, stage: D2D_RECT_F, text: &str, w: f32) {
+        let r = rect_f(stage.right - w - 10.0, stage.top + 8.0, w, 18.0);
+        self.surface
+            .fill_rounded_rect(r, 6.0, (1.0, 1.0, 1.0, 0.065));
+        self.surface
+            .stroke_rounded_rect(r, 6.0, 0.8, (1.0, 1.0, 1.0, 0.09));
+        self.surface
+            .draw_text(text, &self.fmt_stage_tag, r, TEXT_MUTED);
+    }
+
+    fn draw_dock_preview(&self, cfg: &AppConfig) {
+        let (stage, clipped) = self.draw_preview_stage_shell(PREVIEW_Y + PREVIEW_H - 10.0);
+
+        // Subtle miniature desktop baseline
+        self.surface.draw_line(
+            stage.left + 26.0,
+            stage.bottom - 2.5,
+            stage.right - 26.0,
+            stage.bottom - 2.5,
+            1.0,
+            (1.0, 1.0, 1.0, 0.065),
+        );
+
+        let h_frac = SliderKind::DockHeight.value_to_frac(cfg.dock_height);
+        let r_frac = SliderKind::DockRadius.value_to_frac(cfg.dock_corner_radius);
+        let g_frac = SliderKind::DockBottomGap.value_to_frac(cfg.dock_bottom_gap);
+        let mag_frac = SliderKind::MagnificationScale.value_to_frac(cfg.magnification_max_scale);
+
+        let mini_h = 17.0 + h_frac * 11.0; // 17..28px
+        let mini_gap = 3.0 + g_frac * 13.0; // 3..16px
+        let mini_r = (3.5 + r_frac * 8.5).min(mini_h * 0.5);
+        let mini_w = 172.0 + h_frac * 26.0;
+
+        let dock_x = stage.left + (CONTENT_W - mini_w) * 0.5;
+        let dock_y = (stage.bottom - 3.0 - mini_gap - mini_h).max(stage.top + 16.0);
+        let dock_r = rect_f(dock_x, dock_y, mini_w, mini_h);
+
+        // Grounded soft shadow beneath floating dock
+        self.surface.fill_rounded_rect(
+            rect_f(dock_x + 4.0, dock_y + 3.5, mini_w - 8.0, mini_h),
+            mini_r,
+            (0.0, 0.0, 0.0, 0.36),
+        );
+
+        // Translucent floating dock pill responding live to dock_opacity
+        let pill_alpha = (0.20 + cfg.dock_opacity * 0.72).clamp(0.24, 0.94);
+        self.surface
+            .fill_rounded_rect(dock_r, mini_r, (0.11, 0.118, 0.140, pill_alpha));
+        self.surface.stroke_rounded_rect(
+            rect_f(dock_x + 0.5, dock_y + 0.5, mini_w - 1.0, mini_h - 1.0),
+            (mini_r - 0.5).max(1.0),
+            1.0,
+            (1.0, 1.0, 1.0, 0.14 + cfg.dock_opacity * 0.12),
+        );
+
+        // 7 monochrome miniature app icons with live Gaussian-like magnification wave
+        let icon_count = 7usize;
+        let base_tile = (mini_h - 6.0).clamp(10.0, 19.0);
+        let spacing = (mini_w - 20.0) / icon_count as f32;
+        let start_cx = dock_x + 10.0 + spacing * 0.5;
+        let baseline_y = dock_y + mini_h - 3.5;
+
+        let tones: [(f32, f32, f32, f32); 7] = [
+            (0.42, 0.44, 0.50, 0.92),
+            (0.56, 0.58, 0.64, 0.94),
+            (0.70, 0.72, 0.78, 0.96),
+            (0.92, 0.93, 0.96, 0.98),
+            (0.70, 0.72, 0.78, 0.96),
+            (0.56, 0.58, 0.64, 0.94),
+            (0.42, 0.44, 0.50, 0.92),
+        ];
+
+        for (i, tone) in tones.into_iter().enumerate() {
+            let dist = (i as f32 - 3.0).abs();
+            let scale = if cfg.magnification_enabled {
+                let boost = 0.16 + mag_frac * 0.36;
+                if dist < 0.5 {
+                    1.0 + boost
+                } else if dist < 1.5 {
+                    1.0 + boost * 0.50
+                } else if dist < 2.5 {
+                    1.0 + boost * 0.16
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+
+            let sz = (base_tile * scale).min(30.0);
+            let cx = start_cx + i as f32 * spacing;
+            let lift = if cfg.magnification_enabled && dist < 2.5 {
+                (sz - base_tile) * 0.65
+            } else {
+                0.0
+            };
+            let tile_r = rect_f(cx - sz * 0.5, baseline_y - sz - lift, sz, sz);
+            let tr = (sz * 0.26).clamp(2.2, 6.0);
+            self.surface.fill_rounded_rect(tile_r, tr, tone);
+
+            // Subtle running-app platinum dot beneath center icon
+            if i == 3 {
+                self.surface
+                    .fill_ellipse(cx, dock_y + mini_h - 1.6, 1.35, 1.35, PLATINUM_FILL);
+            }
+        }
+
+        if cfg.smart_auto_hide {
+            self.draw_stage_badge(stage, "Auto-Hide", 64.0);
+        }
+
+        self.finish_preview_stage_shell(stage, clipped);
+    }
+
+    fn draw_island_preview(&self, cfg: &AppConfig) {
+        let (stage, clipped) = self.draw_preview_stage_shell(PREVIEW_Y + 18.0);
+
+        // Subtle top bezel edge hint
+        self.surface.draw_line(
+            stage.left + 40.0,
+            stage.top + 1.5,
+            stage.right - 40.0,
+            stage.top + 1.5,
+            1.0,
+            (1.0, 1.0, 1.0, 0.08),
+        );
+
+        let mini_w = (156.0 * cfg.dynamic_island_scale).clamp(120.0, 204.0);
+        let mini_h = (25.0 * cfg.dynamic_island_scale).clamp(20.0, 32.0);
+        let pill_x = stage.left + (CONTENT_W - mini_w) * 0.5;
+        let pill_y = stage.top + 12.0;
+        let pill_r = rect_f(pill_x, pill_y, mini_w, mini_h);
+        let radius = mini_h * 0.5;
+
+        if cfg.dynamic_island_enabled {
+            let alpha = cfg.dynamic_island_opacity.clamp(0.45, 0.95);
+            self.surface.fill_rounded_rect(
+                rect_f(pill_x + 3.0, pill_y + 3.0, mini_w - 6.0, mini_h),
+                radius,
+                (0.0, 0.0, 0.0, 0.38),
+            );
+            self.surface
+                .fill_rounded_rect(pill_r, radius, (0.04, 0.045, 0.055, alpha));
+            self.surface.stroke_rounded_rect(
+                rect_f(pill_x + 0.5, pill_y + 0.5, mini_w - 1.0, mini_h - 1.0),
+                (radius - 0.5).max(1.0),
+                1.0,
+                (1.0, 1.0, 1.0, 0.16 + alpha * 0.08),
+            );
+
+            // Miniature Dynamic Island interior: left artwork circle + center waveform + right status dot
+            let cy = pill_y + mini_h * 0.5;
+            let orb_r = (mini_h * 0.25).clamp(4.0, 6.5);
+            self.surface.fill_ellipse(
+                pill_x + radius * 0.95,
+                cy,
+                orb_r,
+                orb_r,
+                (0.84, 0.86, 0.90, 0.92),
+            );
+
+            // Crisp monochrome waveform bars
+            let bar_heights = [0.30_f32, 0.52, 0.38, 0.58, 0.28];
+            let bar_w = 2.4;
+            let bar_gap = 3.2;
+            let total_bw = bar_heights.len() as f32 * bar_w
+                + (bar_heights.len() - 1) as f32 * bar_gap;
+            let bx0 = pill_x + mini_w * 0.5 - total_bw * 0.5;
+            for (idx, h_ratio) in bar_heights.into_iter().enumerate() {
+                let bh = (mini_h * h_ratio).max(4.0);
+                let bx = bx0 + idx as f32 * (bar_w + bar_gap);
+                self.surface.fill_rounded_rect(
+                    rect_f(bx, cy - bh * 0.5, bar_w, bh),
+                    1.2,
+                    (0.86, 0.88, 0.92, if idx % 2 == 1 { 0.90 } else { 0.55 }),
+                );
+            }
+
+            // Quiet right telemetry indicator dot
+            self.surface.fill_ellipse(
+                pill_x + mini_w - radius * 0.85,
+                cy,
+                2.5,
+                2.5,
+                (0.70, 0.73, 0.80, 0.85),
+            );
+
+            let status_text = if cfg.dynamic_island_hide_in_fullscreen {
+                format!(
+                    "{:.0}%  ·  Hides in Fullscreen",
+                    (cfg.dynamic_island_scale * 100.0).round()
+                )
+            } else {
+                format!(
+                    "{:.0}%  ·  Always Visible",
+                    (cfg.dynamic_island_scale * 100.0).round()
+                )
+            };
+            self.surface.draw_text(
+                &status_text,
+                &self.fmt_stage_tag,
+                rect_f(stage.left + 12.0, stage.bottom - 22.0, CONTENT_W - 24.0, 16.0),
+                TEXT_SECTION,
+            );
+        } else {
+            // Dimmed ghosted pill + "Hidden" badge when Dynamic Island is off
+            self.surface
+                .fill_rounded_rect(pill_r, radius, (1.0, 1.0, 1.0, 0.03));
+            self.surface.stroke_rounded_rect(
+                rect_f(pill_x + 0.5, pill_y + 0.5, mini_w - 1.0, mini_h - 1.0),
+                (radius - 0.5).max(1.0),
+                1.0,
+                (1.0, 1.0, 1.0, 0.14),
+            );
+            let badge_r = rect_f(
+                stage.left + (CONTENT_W - 64.0) * 0.5,
+                stage.bottom - 24.0,
+                64.0,
+                18.0,
+            );
+            self.surface
+                .fill_rounded_rect(badge_r, 6.0, (1.0, 1.0, 1.0, 0.06));
+            self.surface
+                .draw_text("Hidden", &self.fmt_stage_tag, badge_r, TEXT_MUTED);
+        }
+
+        self.finish_preview_stage_shell(stage, clipped);
+    }
+
+    fn draw_surface_preview(&self, cfg: &AppConfig) {
+        let (stage, clipped) = self.draw_preview_stage_shell(PREVIEW_Y + PREVIEW_H * 0.5);
+
+        // Abstract frosted studio backdrop shapes behind the miniature pills so opacity & Acrylic read immediately
+        let sheen_alpha = if cfg.acrylic_backdrop { 0.11 } else { 0.055 };
+        self.surface.fill_ellipse(
+            stage.left + CONTENT_W * 0.32,
+            stage.top + 38.0,
+            92.0,
+            42.0,
+            (0.76, 0.80, 0.88, sheen_alpha),
+        );
+        self.surface.fill_ellipse(
+            stage.left + CONTENT_W * 0.68,
+            stage.top + 42.0,
+            88.0,
+            38.0,
+            (0.54, 0.58, 0.68, sheen_alpha * 1.15),
+        );
+        if cfg.acrylic_backdrop {
+            // Soft diffused frost veil across the stage when Acrylic is active
+            self.surface
+                .fill_rounded_rect(stage, 0.0, (0.88, 0.90, 0.96, 0.045));
+        }
+
+        // Top miniature Island pill reflecting cfg.dynamic_island_opacity
+        let isl_w = 136.0;
+        let isl_h = 19.0;
+        let isl_x = stage.left + (CONTENT_W - isl_w) * 0.5;
+        let isl_y = stage.top + 10.0;
+        let isl_alpha = cfg.dynamic_island_opacity.clamp(0.45, 0.95);
+        self.surface.fill_rounded_rect(
+            rect_f(isl_x, isl_y, isl_w, isl_h),
+            isl_h * 0.5,
+            (0.05, 0.055, 0.07, isl_alpha),
+        );
+        self.surface.stroke_rounded_rect(
+            rect_f(isl_x + 0.5, isl_y + 0.5, isl_w - 1.0, isl_h - 1.0),
+            isl_h * 0.5 - 0.5,
+            1.0,
+            (
+                1.0,
+                1.0,
+                1.0,
+                if cfg.acrylic_backdrop { 0.24 } else { 0.15 },
+            ),
+        );
+        self.surface.fill_ellipse(
+            isl_x + 12.0,
+            isl_y + isl_h * 0.5,
+            3.6,
+            3.6,
+            (0.84, 0.86, 0.91, 0.88),
+        );
+        self.surface.fill_rounded_rect(
+            rect_f(isl_x + 22.0, isl_y + 7.5, 42.0, 4.0),
+            2.0,
+            (0.80, 0.83, 0.89, 0.50),
+        );
+
+        // Bottom miniature floating Dock pill reflecting cfg.dock_opacity
+        let dk_w = 196.0;
+        let dk_h = 22.0;
+        let dk_x = stage.left + (CONTENT_W - dk_w) * 0.5;
+        let dk_y = stage.bottom - dk_h - 9.0;
+        let dk_alpha = (0.18 + cfg.dock_opacity * 0.74).clamp(0.24, 0.94);
+        self.surface.fill_rounded_rect(
+            rect_f(dk_x, dk_y, dk_w, dk_h),
+            8.5,
+            (0.08, 0.085, 0.105, dk_alpha),
+        );
+        self.surface.stroke_rounded_rect(
+            rect_f(dk_x + 0.5, dk_y + 0.5, dk_w - 1.0, dk_h - 1.0),
+            8.0,
+            1.0,
+            (
+                1.0,
+                1.0,
+                1.0,
+                if cfg.acrylic_backdrop { 0.26 } else { 0.16 },
+            ),
+        );
+
+        // 5 calm monochrome dock tiles inside the miniature glass dock
+        let tile_sz = 12.0;
+        let tile_gap = 12.0;
+        let tiles_total = 5.0 * tile_sz + 4.0 * tile_gap;
+        let tx0 = dk_x + (dk_w - tiles_total) * 0.5;
+        let ty = dk_y + (dk_h - tile_sz) * 0.5;
+        for i in 0..5 {
+            let shade = 0.52 + (2.0 - (i as f32 - 2.0).abs()) * 0.16;
+            self.surface.fill_rounded_rect(
+                rect_f(tx0 + i as f32 * (tile_sz + tile_gap), ty, tile_sz, tile_sz),
+                3.2,
+                (shade, shade + 0.01, shade + 0.03, 0.88),
+            );
+        }
+
+        self.draw_stage_badge(
+            stage,
+            if cfg.acrylic_backdrop {
+                "Acrylic"
+            } else {
+                "Smoked"
+            },
+            54.0,
+        );
+
+        self.finish_preview_stage_shell(stage, clipped);
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab Content Pages
+    // -------------------------------------------------------------------------
+
+    fn draw_dock_tab(&mut self, cfg: &AppConfig) {
+        self.draw_dock_preview(cfg);
+
+        // DIMENSIONS card (y: 170..290, 3 x 40px)
+        let dim_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
+        self.draw_section_label("DIMENSIONS", dim_label_y);
+        let dim_card_y = dim_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
+        self.draw_card(rect_f(CONTENT_X, dim_card_y, CONTENT_W, 3.0 * ROW_H));
+
+        let dim_rows = [
+            (
+                RowIcon::Height,
+                "Height",
+                SliderKind::DockHeight,
+                cfg.dock_height,
+                format!("{:.0} px", cfg.dock_height.round()),
+            ),
+            (
+                RowIcon::Radius,
+                "Radius",
+                SliderKind::DockRadius,
+                cfg.dock_corner_radius,
+                format!("{:.0} px", cfg.dock_corner_radius.round()),
+            ),
+            (
+                RowIcon::Gap,
+                "Gap",
+                SliderKind::DockBottomGap,
+                cfg.dock_bottom_gap,
+                format!("{:.0} px", cfg.dock_bottom_gap.round()),
+            ),
+        ];
+        for (i, (icon, label, kind, val, val_text)) in dim_rows.into_iter().enumerate() {
+            let ry = dim_card_y + i as f32 * ROW_H;
+            if i > 0 {
+                self.draw_row_divider(ry);
+            }
+            self.draw_slider_row(ry, ROW_H, icon, label, kind, val, &val_text, true, 1.0);
+        }
+
+        // BEHAVIOR card (y: 324..444, 3 x 40px)
+        let beh_label_y = dim_card_y + 3.0 * ROW_H + GROUP_GAP; // 304.0
+        self.draw_section_label("BEHAVIOR", beh_label_y);
+        let beh_card_y = beh_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 324.0
+        self.draw_card(rect_f(CONTENT_X, beh_card_y, CONTENT_W, 3.0 * ROW_H));
+
+        self.draw_toggle_row(
+            beh_card_y,
+            ROW_H,
+            RowIcon::Magnify,
+            "Magnify",
+            cfg.magnification_enabled,
+            SettingsAction::ToggleMagnification,
+        );
+        self.draw_row_divider(beh_card_y + ROW_H);
+        let zoom_alpha = if cfg.magnification_enabled { 1.0 } else { 0.36 };
+        self.draw_slider_row(
+            beh_card_y + ROW_H,
+            ROW_H,
+            RowIcon::Zoom,
+            "Zoom",
+            SliderKind::MagnificationScale,
+            cfg.magnification_max_scale,
+            &format!("{:.2}×", cfg.magnification_max_scale),
+            cfg.magnification_enabled,
+            zoom_alpha,
+        );
+        self.draw_row_divider(beh_card_y + 2.0 * ROW_H);
+        self.draw_toggle_row(
+            beh_card_y + 2.0 * ROW_H,
+            ROW_H,
+            RowIcon::AutoHide,
+            "Auto-Hide",
+            cfg.smart_auto_hide,
+            SettingsAction::ToggleSmartAutoHide,
+        );
+    }
+
+    fn draw_island_tab(&mut self, cfg: &AppConfig) {
+        self.draw_island_preview(cfg);
+
+        let island_row_h = 38.0;
+        let preset_row_h = 42.0;
+
+        // BEHAVIOR card (y: 170..322, 4 x 38px)
+        let behavior_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
+        self.draw_section_label("BEHAVIOR", behavior_label_y);
+        let behavior_card_y = behavior_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
+        self.draw_card(rect_f(
+            CONTENT_X,
+            behavior_card_y,
+            CONTENT_W,
+            4.0 * island_row_h,
+        ));
+
+        self.draw_toggle_row(
+            behavior_card_y,
+            island_row_h,
+            RowIcon::ShowIsland,
+            "Show Island",
+            cfg.dynamic_island_enabled,
+            SettingsAction::ToggleIslandEnabled,
+        );
+        self.draw_row_divider(behavior_card_y + island_row_h);
+        self.draw_toggle_row(
+            behavior_card_y + island_row_h,
+            island_row_h,
+            RowIcon::HideFullscreen,
+            "Hide Fullscreen",
+            cfg.dynamic_island_hide_in_fullscreen,
+            SettingsAction::ToggleIslandHideFullscreen,
+        );
+        self.draw_row_divider(behavior_card_y + 2.0 * island_row_h);
+        self.draw_toggle_row(
+            behavior_card_y + 2.0 * island_row_h,
+            island_row_h,
+            RowIcon::Notifications,
+            "Notifications",
+            cfg.island_notifications_enabled,
+            SettingsAction::ToggleIslandNotifications,
+        );
+        self.draw_row_divider(behavior_card_y + 3.0 * island_row_h);
+        let suppress_interactive =
+            cfg.dynamic_island_enabled && cfg.island_notifications_enabled;
+        self.draw_toggle_row_state(
+            behavior_card_y + 3.0 * island_row_h,
+            island_row_h,
+            RowIcon::SuppressToasts,
+            "Hide Win Toasts",
+            cfg.island_suppress_native_toasts,
+            suppress_interactive,
+            SettingsAction::ToggleSuppressNativeToasts,
+        );
+
+        // SIZE card (y: 356..436, Size slider 38px + Presets segmented row 42px)
+        let size_label_y = behavior_card_y + 4.0 * island_row_h + GROUP_GAP; // 336.0
+        self.draw_section_label("SIZE", size_label_y);
+        let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 356.0
+        self.draw_card(rect_f(
+            CONTENT_X,
+            size_card_y,
+            CONTENT_W,
+            island_row_h + preset_row_h,
+        ));
+
+        let interactive = cfg.dynamic_island_enabled;
+        let dim = if interactive { 1.0 } else { 0.38 };
+
+        self.draw_slider_row(
+            size_card_y,
+            island_row_h,
+            RowIcon::IslandSize,
+            "Size",
+            SliderKind::IslandScale,
+            cfg.dynamic_island_scale,
+            &format!("{:.0}%", (cfg.dynamic_island_scale * 100.0).round()),
+            interactive,
+            dim,
+        );
+        self.draw_row_divider(size_card_y + island_row_h);
+
+        // Monochrome platinum segmented preset control inside recessed obsidian trough
+        let py = size_card_y + island_row_h;
+        let cy = py + preset_row_h * 0.5;
+        self.draw_row_icon(
+            RowIcon::Presets,
+            CONTENT_X + 14.0,
+            cy - 7.5,
+            scale_alpha(ICON_GLYPH, dim),
+        );
+        self.surface.draw_text(
+            "Presets",
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, py, 110.0, preset_row_h),
+            scale_alpha(TEXT_PRIMARY, dim),
+        );
+
+        let trough_w = 210.0;
+        let trough_h = 28.0;
+        let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
+        let trough_y = cy - trough_h * 0.5;
+        let trough = rect_f(trough_x, trough_y, trough_w, trough_h);
+        self.surface.fill_rounded_rect(
+            trough,
+            8.0,
+            scale_alpha(RECESSED_TRACK, if interactive { 1.0 } else { 0.65 }),
+        );
+        self.surface.stroke_rounded_rect(
+            rect_f(trough_x + 0.5, trough_y + 0.5, trough_w - 1.0, trough_h - 1.0),
+            7.5,
+            1.0,
+            (1.0, 1.0, 1.0, 0.10 * dim),
+        );
+
+        let pad = 3.0;
+        let seg_gap = 2.0;
+        let seg_w = (trough_w - pad * 2.0 - seg_gap * 2.0) / 3.0;
+        let seg_h = trough_h - pad * 2.0;
+        let presets = [("S 85%", 0.85_f32), ("M 100%", 1.00_f32), ("L 115%", 1.15_f32)];
+        for (idx, (label, scale)) in presets.into_iter().enumerate() {
+            let sr = rect_f(
+                trough_x + pad + idx as f32 * (seg_w + seg_gap),
+                trough_y + pad,
+                seg_w,
+                seg_h,
+            );
+            let selected = (cfg.dynamic_island_scale - scale).abs() < 0.015;
+            let hovered = interactive && self.is_hovered(sr);
+
+            if selected {
+                self.surface
+                    .fill_rounded_rect(sr, 5.5, scale_alpha(PLATINUM_FILL, dim));
+            } else if hovered {
+                self.surface
+                    .fill_rounded_rect(sr, 5.5, (1.0, 1.0, 1.0, 0.08 * dim));
+            }
+
+            let fg = if selected {
+                scale_alpha(OBSIDIAN_INK, dim)
+            } else if hovered {
+                scale_alpha(TEXT_HERO, dim)
+            } else {
+                scale_alpha(TEXT_MUTED, dim)
+            };
+            self.surface.draw_text(label, &self.fmt_chip, sr, fg);
+            if interactive {
+                self.hits
+                    .push((sr, HitTarget::Action(SettingsAction::SetIslandScale(scale))));
+            }
+        }
+    }
+
+    fn draw_surface_tab(&mut self, cfg: &AppConfig) {
+        self.draw_surface_preview(cfg);
+
+        // TRANSLUCENCY card (y: 170..250, 2 x 40px)
+        let tr_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
+        self.draw_section_label("TRANSLUCENCY", tr_label_y);
+        let tr_card_y = tr_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
+        self.draw_card(rect_f(CONTENT_X, tr_card_y, CONTENT_W, 2.0 * ROW_H));
+
+        self.draw_slider_row(
+            tr_card_y,
+            ROW_H,
+            RowIcon::Opacity,
+            "Dock Opacity",
+            SliderKind::DockOpacity,
+            cfg.dock_opacity,
+            &format!("{:.0}%", (cfg.dock_opacity * 100.0).round()),
+            true,
+            1.0,
+        );
+        self.draw_row_divider(tr_card_y + ROW_H);
+        self.draw_slider_row(
+            tr_card_y + ROW_H,
+            ROW_H,
+            RowIcon::Opacity,
+            "Island Opacity",
+            SliderKind::IslandOpacity,
+            cfg.dynamic_island_opacity,
+            &format!("{:.0}%", (cfg.dynamic_island_opacity * 100.0).round()),
+            true,
+            1.0,
+        );
+
+        // MATERIAL card (y: 284..324, 1 x 40px)
+        let mat_label_y = tr_card_y + 2.0 * ROW_H + GROUP_GAP; // 264.0
+        self.draw_section_label("MATERIAL", mat_label_y);
+        let mat_card_y = mat_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 284.0
+        self.draw_card(rect_f(CONTENT_X, mat_card_y, CONTENT_W, ROW_H));
+
+        self.draw_toggle_row(
+            mat_card_y,
+            ROW_H,
+            RowIcon::Acrylic,
+            "Acrylic Popups",
+            cfg.acrylic_backdrop,
+            SettingsAction::ToggleAcrylic,
+        );
+    }
+
+    fn draw_scan_tab(&mut self, scan: &ScanUiState<'_>) {
+        // Section 1: CATEGORIES (y: 56..140)
+        self.draw_section_label("CATEGORIES", SCAN_CAT_LABEL_Y);
+
+        let chip_w = (CONTENT_W - 2.0 * SCAN_CHIP_GAP) / 3.0; // 138.0
+        for (idx, cat) in ScanCategory::ALL.into_iter().enumerate() {
+            let row = idx / 3;
+            let col = idx % 3;
+            let cx = CONTENT_X + col as f32 * (chip_w + SCAN_CHIP_GAP);
+            let cy = SCAN_CHIP_Y + row as f32 * (SCAN_CHIP_H + SCAN_CHIP_GAP);
+            let chip_r = rect_f(cx, cy, chip_w, SCAN_CHIP_H);
+
+            let selected = self.selected_categories.contains(&cat);
+            let hovered = self.is_hovered(chip_r);
+
+            if selected {
+                let fill = if hovered { PLATINUM_HOVER } else { PLATINUM_FILL };
+                self.surface.fill_rounded_rect(chip_r, 8.5, fill);
+                self.surface.stroke_rounded_rect(
+                    rect_f(cx + 0.5, cy + 0.5, chip_w - 1.0, SCAN_CHIP_H - 1.0),
+                    8.0,
+                    1.0,
+                    (1.0, 1.0, 1.0, 0.32),
+                );
+                self.surface
+                    .draw_text(cat.label(), &self.fmt_chip, chip_r, OBSIDIAN_INK);
+            } else {
+                let fill = if hovered {
+                    (0.11, 0.115, 0.14, 0.80)
+                } else {
+                    (0.06, 0.065, 0.08, 0.72)
+                };
+                let rim = if hovered {
+                    (1.0, 1.0, 1.0, 0.18)
+                } else {
+                    (1.0, 1.0, 1.0, 0.10)
+                };
+                let fg = if hovered { TEXT_HERO } else { TEXT_CHIP_IDLE };
+                self.surface.fill_rounded_rect(chip_r, 8.5, fill);
+                self.surface.stroke_rounded_rect(
+                    rect_f(cx + 0.5, cy + 0.5, chip_w - 1.0, SCAN_CHIP_H - 1.0),
+                    8.0,
+                    1.0,
+                    rim,
+                );
+                self.surface
+                    .draw_text(cat.label(), &self.fmt_chip, chip_r, fg);
+            }
+
+            self.hits.push((chip_r, HitTarget::ToggleScanCategory(cat)));
+        }
+
+        // Action Bar (y: 148..180, height 32px)
+        let ordered_categories: Vec<ScanCategory> = ScanCategory::ALL
+            .into_iter()
+            .filter(|c| self.selected_categories.contains(c))
+            .collect();
+        let can_scan = !ordered_categories.is_empty() && !scan.scanning;
+        let scan_dim = if can_scan { 1.0 } else { 0.38 };
+
+        // Left: "Scan" secondary raised zinc glass pill (126x32)
+        let scan_r = rect_f(CONTENT_X, SCAN_ACTION_Y, SCAN_BTN_W, SCAN_ACTION_H);
+        let scan_hov = can_scan && self.is_hovered(scan_r);
+        self.surface.fill_rounded_rect(
+            scan_r,
+            9.0,
+            scale_alpha(
+                if scan_hov {
+                    (1.0, 1.0, 1.0, 0.12)
+                } else {
+                    (1.0, 1.0, 1.0, 0.065)
+                },
+                scan_dim,
+            ),
+        );
+        self.surface.stroke_rounded_rect(
+            rect_f(
+                scan_r.left + 0.5,
+                scan_r.top + 0.5,
+                SCAN_BTN_W - 1.0,
+                SCAN_ACTION_H - 1.0,
+            ),
+            8.5,
+            1.0,
+            scale_alpha(
+                if scan_hov {
+                    (1.0, 1.0, 1.0, 0.20)
+                } else {
+                    (1.0, 1.0, 1.0, 0.11)
+                },
+                scan_dim,
+            ),
+        );
+        let scan_fg = scale_alpha(if scan_hov { TEXT_HERO } else { TEXT_PRIMARY }, scan_dim);
+        self.draw_row_icon(
+            RowIcon::Radar,
+            scan_r.left + 35.0,
+            scan_r.top + (SCAN_ACTION_H - 15.0) * 0.5,
+            scan_fg,
+        );
+        self.surface.draw_text(
+            "Scan",
+            &self.fmt_btn_left,
+            rect_f(scan_r.left + 56.0, scan_r.top, 60.0, SCAN_ACTION_H),
+            scan_fg,
+        );
+        if can_scan {
+            self.hits.push((
+                scan_r,
+                HitTarget::Action(SettingsAction::TriggerAutoScan {
+                    categories: ordered_categories.clone(),
+                    quick_pin: false,
+                }),
+            ));
+        }
+
+        // Middle: "Quick Pin" primary brushed-platinum pill (138x32)
+        let quick_r = rect_f(
+            CONTENT_X + SCAN_BTN_W + 8.0,
+            SCAN_ACTION_Y,
+            SCAN_QUICK_PIN_W,
+            SCAN_ACTION_H,
+        );
+        let quick_hov = can_scan && self.is_hovered(quick_r);
+        self.surface.fill_rounded_rect(
+            quick_r,
+            9.0,
+            scale_alpha(
+                if quick_hov {
+                    PLATINUM_HOVER
+                } else {
+                    PLATINUM_FILL
+                },
+                scan_dim,
+            ),
+        );
+        let quick_fg = scale_alpha(OBSIDIAN_INK, scan_dim);
+        self.draw_row_icon(
+            RowIcon::QuickPin,
+            quick_r.left + 26.0,
+            quick_r.top + (SCAN_ACTION_H - 15.0) * 0.5,
+            quick_fg,
+        );
+        self.surface.draw_text(
+            "Quick Pin",
+            &self.fmt_btn_left,
+            rect_f(quick_r.left + 46.0, quick_r.top, 82.0, SCAN_ACTION_H),
+            quick_fg,
+        );
+        if can_scan {
+            self.hits.push((
+                quick_r,
+                HitTarget::Action(SettingsAction::TriggerAutoScan {
+                    categories: ordered_categories,
+                    quick_pin: true,
+                }),
+            ));
+        }
+
+        // Right: ICON-ONLY Undo button (32x32, zero text per DESIGN.md / AGENTS.md Rule #2)
+        let undo_r = rect_f(
+            CONTENT_X + CONTENT_W - SCAN_UNDO_SIZE,
+            SCAN_ACTION_Y,
+            SCAN_UNDO_SIZE,
+            SCAN_UNDO_SIZE,
+        );
+        let undo_enabled = scan.can_undo && !scan.scanning;
+        let undo_hov = undo_enabled && self.is_hovered(undo_r);
+        let (undo_fill, undo_border, undo_fg) = if !undo_enabled {
+            (
+                (1.0, 1.0, 1.0, 0.03),
+                (1.0, 1.0, 1.0, 0.06),
+                scale_alpha(TEXT_MUTED, 0.36),
+            )
+        } else if undo_hov {
+            (
+                (1.0, 1.0, 1.0, 0.13),
+                (1.0, 1.0, 1.0, 0.22),
+                TEXT_HERO,
+            )
+        } else {
+            (
+                (1.0, 1.0, 1.0, 0.065),
+                (1.0, 1.0, 1.0, 0.11),
+                TEXT_PRIMARY,
+            )
+        };
+        self.surface.fill_rounded_rect(undo_r, 9.0, undo_fill);
+        self.surface.stroke_rounded_rect(
+            rect_f(
+                undo_r.left + 0.5,
+                undo_r.top + 0.5,
+                SCAN_UNDO_SIZE - 1.0,
+                SCAN_UNDO_SIZE - 1.0,
+            ),
+            8.5,
+            1.0,
+            undo_border,
+        );
+        self.draw_row_icon(
+            RowIcon::Undo,
+            undo_r.left + (SCAN_UNDO_SIZE - 15.0) * 0.5,
+            undo_r.top + (SCAN_UNDO_SIZE - 15.0) * 0.5,
+            undo_fg,
+        );
+        if undo_enabled {
+            self.hits
+                .push((undo_r, HitTarget::Action(SettingsAction::UndoAutoScan)));
+        }
+
+        // Section 2: MATCHES (y: 190..388)
+        let visible = &scan.results[..scan.results.len().min(MAX_SCAN_RESULTS)];
+        if visible.is_empty() {
+            self.draw_section_label("MATCHES", SCAN_MATCH_LABEL_Y);
+        } else {
+            let heading = format!("MATCHES · {} / {}", visible.len(), MAX_SCAN_RESULTS);
+            self.draw_section_label(&heading, SCAN_MATCH_LABEL_Y);
+        }
+
+        let card_r = rect_f(CONTENT_X, SCAN_CARD_Y, CONTENT_W, SCAN_CARD_H);
+        self.draw_card(card_r);
+
+        if scan.scanning {
+            let cx = CONTENT_X + CONTENT_W * 0.5;
+            let cy = SCAN_CARD_Y + SCAN_CARD_H * 0.5;
+            self.draw_row_icon(
+                RowIcon::Radar,
+                cx - 7.5,
+                cy - 22.0,
+                scale_alpha(ICON_GLYPH, 0.85),
+            );
+            self.surface.draw_text(
+                "Scanning installed apps…",
+                &self.fmt_center_muted,
+                rect_f(CONTENT_X + 16.0, cy + 2.0, CONTENT_W - 32.0, 22.0),
+                TEXT_MUTED,
+            );
+        } else if visible.is_empty() {
+            let cx = CONTENT_X + CONTENT_W * 0.5;
+            let cy = SCAN_CARD_Y + SCAN_CARD_H * 0.5;
+            self.draw_row_icon(
+                RowIcon::Radar,
+                cx - 7.5,
+                cy - 22.0,
+                scale_alpha(ICON_GLYPH, 0.55),
+            );
+            let empty_msg = scan
+                .status_note
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Pick categories to scan (max 10)");
+            self.surface.draw_text(
+                empty_msg,
+                &self.fmt_center_muted,
+                rect_f(CONTENT_X + 16.0, cy + 2.0, CONTENT_W - 32.0, 22.0),
+                TEXT_MUTED,
+            );
+        } else {
+            let col_w = CONTENT_W / SCAN_GRID_COLS as f32; // 213.0
+
+            // Subtle interior column & row hairlines inside the 2x5 matches grid
+            self.surface.draw_line(
+                CONTENT_X + col_w,
+                SCAN_CARD_Y + 8.0,
+                CONTENT_X + col_w,
+                SCAN_CARD_Y + SCAN_CARD_H - 8.0,
+                1.0,
+                ROW_DIVIDER,
+            );
+            let rows_used = visible.len().div_ceil(SCAN_GRID_COLS).min(SCAN_GRID_ROWS);
+            for row in 1..rows_used {
+                let ry = SCAN_CARD_Y + row as f32 * SCAN_CELL_H;
+                self.surface.draw_line(
+                    CONTENT_X + 10.0,
+                    ry,
+                    CONTENT_X + CONTENT_W - 10.0,
+                    ry,
+                    1.0,
+                    ROW_DIVIDER,
+                );
+            }
+
+            for (idx, app) in visible.iter().enumerate() {
+                let row = idx / SCAN_GRID_COLS;
+                let col = idx % SCAN_GRID_COLS;
+                let cell_x = CONTENT_X + col as f32 * col_w;
+                let cell_y = SCAN_CARD_Y + row as f32 * SCAN_CELL_H;
+                let cell_cy = cell_y + SCAN_CELL_H * 0.5;
+                let cell_r = rect_f(cell_x + 3.0, cell_y + 3.0, col_w - 6.0, SCAN_CELL_H - 6.0);
+
+                let checked = scan.checked_ids.contains(&app.id);
+                let hovered = self.is_hovered(cell_r);
+                if hovered {
+                    self.surface
+                        .fill_rounded_rect(cell_r, 8.0, (1.0, 1.0, 1.0, 0.05));
+                }
+
+                // Tactile 15x15 rounded checkbox (+10px)
+                let cb_x = cell_x + 10.0;
+                let cb_y = cell_cy - 7.5;
+                let cb_r = rect_f(cb_x, cb_y, 15.0, 15.0);
+                if checked {
+                    self.surface.fill_rounded_rect(
+                        cb_r,
+                        4.0,
+                        if hovered { PLATINUM_HOVER } else { PLATINUM_FILL },
+                    );
+                    self.surface.draw_line(
+                        cb_x + 3.5,
+                        cb_y + 7.7,
+                        cb_x + 6.4,
+                        cb_y + 10.6,
+                        1.55,
+                        OBSIDIAN_INK,
+                    );
+                    self.surface.draw_line(
+                        cb_x + 6.4,
+                        cb_y + 10.6,
+                        cb_x + 11.6,
+                        cb_y + 4.6,
+                        1.55,
+                        OBSIDIAN_INK,
+                    );
+                } else {
+                    self.surface
+                        .fill_rounded_rect(cb_r, 4.0, (0.03, 0.035, 0.05, 0.84));
+                    self.surface.stroke_rounded_rect(
+                        rect_f(cb_x + 0.5, cb_y + 0.5, 14.0, 14.0),
+                        3.5,
+                        1.1,
+                        (0.85, 0.88, 0.94, if hovered { 0.52 } else { 0.34 }),
+                    );
+                }
+
+                // 18x18 app icon (+31px) or clean monogram fallback tile
+                let icon_r = rect_f(cell_x + 31.0, cell_cy - 9.0, 18.0, 18.0);
+                if let Some(bmp) = self.scan_icon_bitmaps.get(&app.id) {
+                    self.surface.draw_bitmap_rounded(
+                        bmp,
+                        icon_r,
+                        4.0,
+                        if checked { 1.0 } else { 0.55 },
+                    );
+                } else {
+                    self.surface.fill_rounded_rect(
+                        icon_r,
+                        4.5,
+                        (1.0, 1.0, 1.0, if checked { 0.095 } else { 0.045 }),
+                    );
+                    self.surface.stroke_rounded_rect(
+                        rect_f(icon_r.left + 0.5, icon_r.top + 0.5, 17.0, 17.0),
+                        4.0,
+                        0.8,
+                        (1.0, 1.0, 1.0, if checked { 0.14 } else { 0.08 }),
+                    );
+                    let mono: String = app
+                        .name
+                        .trim()
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_else(|| "?".to_string());
+                    self.surface.draw_text(
+                        &mono,
+                        &self.fmt_monogram,
+                        icon_r,
+                        if checked { TEXT_VALUE } else { TEXT_SECTION },
+                    );
+                }
+
+                // Right-aligned compact category tag (with clean separation from optional 4px pinned dot)
+                let tag_w = 30.0;
+                let tag_right = if app.already_pinned {
+                    cell_x + col_w - 17.0
+                } else {
+                    cell_x + col_w - 10.0
+                };
+                let tag_x = tag_right - tag_w;
+                self.surface.draw_text(
+                    scan_category_short_tag(app.category),
+                    &self.fmt_cat_tag,
+                    rect_f(tag_x, cell_y, tag_w, SCAN_CELL_H),
+                    scale_alpha(TEXT_CAT_TAG, if checked { 1.0 } else { 0.55 }),
+                );
+
+                // Single-line ellipsized app name (+55px, trimmed before tag so they never overlap)
+                let name_r = rect_f(
+                    cell_x + 55.0,
+                    cell_y,
+                    (tag_x - 5.0 - (cell_x + 55.0)).max(40.0),
+                    SCAN_CELL_H,
+                );
+                self.surface.draw_text(
+                    &app.name,
+                    &self.fmt_meta,
+                    name_r,
+                    if checked { TEXT_PRIMARY } else { TEXT_SECTION },
+                );
+
+                // Quiet 4px platinum dot when already pinned (-10px from right edge)
+                if app.already_pinned {
+                    self.surface.fill_ellipse(
+                        cell_x + col_w - 10.0,
+                        cell_cy,
+                        2.0,
+                        2.0,
+                        (0.88, 0.90, 0.94, if checked { 0.72 } else { 0.34 }),
+                    );
+                }
+
+                self.hits.push((
+                    cell_r,
+                    HitTarget::Action(SettingsAction::ToggleScanApp(app.id.clone())),
+                ));
+            }
+        }
+
+        // Bottom Apply Bar (y: 398..432) + Quiet Status Line (y: 438..456)
+        if !visible.is_empty() {
+            let checked_ids: Vec<String> = visible
+                .iter()
+                .filter(|app| scan.checked_ids.contains(&app.id))
+                .map(|app| app.id.clone())
+                .collect();
+            let checked_count = checked_ids.len();
+            let apply_enabled = checked_count > 0 && !scan.scanning;
+            let apply_dim = if apply_enabled { 1.0 } else { 0.38 };
+
+            // Left: Merge (N) primary brushed-platinum pill (142x34)
+            let merge_r = rect_f(CONTENT_X, SCAN_APPLY_Y, SCAN_MERGE_W, SCAN_APPLY_H);
+            let merge_hov = apply_enabled && self.is_hovered(merge_r);
+            self.surface.fill_rounded_rect(
+                merge_r,
+                9.0,
+                scale_alpha(
+                    if merge_hov {
+                        PLATINUM_HOVER
+                    } else {
+                        PLATINUM_FILL
+                    },
+                    apply_dim,
+                ),
+            );
+            let merge_label = format!("Merge ({})", checked_count);
+            self.surface.draw_text(
+                &merge_label,
+                &self.fmt_btn,
+                merge_r,
+                scale_alpha(OBSIDIAN_INK, apply_dim),
+            );
+            if apply_enabled {
+                self.hits.push((
+                    merge_r,
+                    HitTarget::Action(SettingsAction::ApplyScannedApps {
+                        ids: checked_ids.clone(),
+                        replace: false,
+                    }),
+                ));
+            }
+
+            // Next: Replace secondary raised-glass pill (124x34)
+            let replace_r = rect_f(
+                CONTENT_X + SCAN_MERGE_W + 8.0,
+                SCAN_APPLY_Y,
+                SCAN_REPLACE_W,
+                SCAN_APPLY_H,
+            );
+            let replace_hov = apply_enabled && self.is_hovered(replace_r);
+            self.surface.fill_rounded_rect(
+                replace_r,
+                9.0,
+                scale_alpha(
+                    if replace_hov {
+                        (1.0, 1.0, 1.0, 0.12)
+                    } else {
+                        (1.0, 1.0, 1.0, 0.065)
+                    },
+                    apply_dim,
+                ),
+            );
+            self.surface.stroke_rounded_rect(
+                rect_f(
+                    replace_r.left + 0.5,
+                    replace_r.top + 0.5,
+                    SCAN_REPLACE_W - 1.0,
+                    SCAN_APPLY_H - 1.0,
+                ),
+                8.5,
+                1.0,
+                scale_alpha(
+                    if replace_hov {
+                        (1.0, 1.0, 1.0, 0.20)
+                    } else {
+                        (1.0, 1.0, 1.0, 0.11)
+                    },
+                    apply_dim,
+                ),
+            );
+            self.surface.draw_text(
+                "Replace",
+                &self.fmt_btn,
+                replace_r,
+                scale_alpha(if replace_hov { TEXT_HERO } else { TEXT_PRIMARY }, apply_dim),
+            );
+            if apply_enabled {
+                self.hits.push((
+                    replace_r,
+                    HitTarget::Action(SettingsAction::ApplyScannedApps {
+                        ids: checked_ids,
+                        replace: true,
+                    }),
+                ));
+            }
+
+            if let Some(note) = scan.status_note.filter(|s| !s.trim().is_empty()) {
+                self.surface.draw_text(
+                    note,
+                    &self.fmt_meta,
+                    rect_f(CONTENT_X + 2.0, SCAN_STATUS_Y, CONTENT_W - 4.0, SCAN_STATUS_H),
+                    TEXT_STATUS_NOTE,
+                );
+            }
+        }
+    }
+
+    fn draw_general_tab(&mut self, startup_enabled: bool, ai_blur_enabled: bool) {
+        // Brand summary card (y: 60..124, h = 64px)
+        let brand_card_h = 64.0;
+        let brand_card = rect_f(CONTENT_X, PREVIEW_Y, CONTENT_W, brand_card_h);
+        self.draw_card(brand_card);
+
+        if let Some(bmp) = &self.icon_general {
+            self.surface.draw_bitmap(
+                bmp,
+                rect_f(CONTENT_X + 14.0, PREVIEW_Y + 11.0, 42.0, 42.0),
+                1.0,
+            );
+        }
+        self.surface.draw_text(
+            "ChalzDock",
+            &self.fmt_brand,
+            rect_f(CONTENT_X + 68.0, PREVIEW_Y + 12.0, 260.0, 20.0),
+            TEXT_HERO,
+        );
+        self.surface.draw_text(
+            "Native Desktop Dock & Dynamic Island",
+            &self.fmt_meta,
+            rect_f(CONTENT_X + 68.0, PREVIEW_Y + 34.0, 286.0, 18.0),
+            TEXT_MUTED,
+        );
+
+        // True crate version badge from Cargo.toml
+        let ver_badge = rect_f(
+            CONTENT_X + CONTENT_W - 62.0,
+            PREVIEW_Y + 21.0,
+            48.0,
+            22.0,
+        );
+        self.surface
+            .fill_rounded_rect(ver_badge, 6.0, (1.0, 1.0, 1.0, 0.065));
+        self.surface
+            .stroke_rounded_rect(ver_badge, 6.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+        self.surface.draw_text(
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            &self.fmt_stage_tag,
+            ver_badge,
+            TEXT_MUTED,
+        );
+
+        // SYSTEM card (y: 158..238, 2 x 40px)
+        let sys_label_y = PREVIEW_Y + brand_card_h + GROUP_GAP; // 138.0
+        self.draw_section_label("SYSTEM", sys_label_y);
+        let sys_card_y = sys_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 158.0
+        self.draw_card(rect_f(CONTENT_X, sys_card_y, CONTENT_W, 2.0 * ROW_H));
+
+        self.draw_toggle_row(
+            sys_card_y,
+            ROW_H,
+            RowIcon::Startup,
+            "Start with Windows",
+            startup_enabled,
+            SettingsAction::ToggleStartWithWindows,
+        );
+        self.draw_row_divider(sys_card_y + ROW_H);
+        self.draw_toggle_row(
+            sys_card_y + ROW_H,
+            ROW_H,
+            RowIcon::AiBlur,
+            "Blur AI Emails",
+            ai_blur_enabled,
+            SettingsAction::ToggleAiBlur,
+        );
+
+        // MAINTENANCE card (y: 272..352, 2 x 40px)
+        let maint_label_y = sys_card_y + 2.0 * ROW_H + GROUP_GAP; // 252.0
+        self.draw_section_label("MAINTENANCE", maint_label_y);
+        let maint_card_y = maint_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 272.0
+        self.draw_card(rect_f(CONTENT_X, maint_card_y, CONTENT_W, 2.0 * ROW_H));
+
+        self.draw_action_row(
+            maint_card_y,
+            ROW_H,
+            RowIcon::Reset,
+            "Reset Defaults",
+            "Reset",
+            false,
+            SettingsAction::ResetDefaults,
+        );
+        self.draw_row_divider(maint_card_y + ROW_H);
+        self.draw_action_row(
+            maint_card_y + ROW_H,
+            ROW_H,
+            RowIcon::Quit,
+            "Quit ChalzDock",
+            "Quit",
+            true,
+            SettingsAction::ExitChalzDock,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Reusable Precision Controls
+    // -------------------------------------------------------------------------
+
+    fn draw_section_label(&self, title: &str, y: f32) {
+        self.surface.draw_text(
+            title,
+            &self.fmt_section,
+            rect_f(CONTENT_X + 4.0, y, CONTENT_W - 8.0, SECTION_LABEL_H),
+            TEXT_SECTION,
+        );
+    }
+
+    fn draw_card(&self, rect: D2D_RECT_F) {
+        self.surface
+            .fill_rounded_rect(rect, CARD_RADIUS, CARD_FILL);
+        self.surface.stroke_rounded_rect(
+            rect_f(
+                rect.left + 0.5,
+                rect.top + 0.5,
+                rect.right - rect.left - 1.0,
+                rect.bottom - rect.top - 1.0,
+            ),
+            CARD_RADIUS - 0.5,
+            1.0,
+            CARD_BORDER,
+        );
+    }
+
+    fn draw_row_divider(&self, y: f32) {
+        self.surface.draw_line(
+            CONTENT_X + 14.0,
+            y,
+            CONTENT_X + CONTENT_W - 14.0,
+            y,
+            1.0,
+            ROW_DIVIDER,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slider_row(
+        &mut self,
+        y: f32,
+        h: f32,
+        icon: RowIcon,
+        label: &str,
+        kind: SliderKind,
+        value: f32,
+        value_text: &str,
+        enabled: bool,
+        alpha_mul: f32,
+    ) {
+        let cy = y + h * 0.5;
+        let fg = scale_alpha(TEXT_PRIMARY, alpha_mul);
+        let icon_col = scale_alpha(ICON_GLYPH, alpha_mul);
+        self.draw_row_icon(icon, CONTENT_X + 14.0, cy - 7.5, icon_col);
+        self.surface.draw_text(
+            label,
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, y, 120.0, h),
+            fg,
+        );
+
+        let track = rect_f(
+            SLIDER_TRACK_X,
+            cy - SLIDER_TRACK_H * 0.5,
+            SLIDER_TRACK_W,
+            SLIDER_TRACK_H,
+        );
+        let hit = rect_f(
+            track.left - 8.0,
+            cy - 14.0,
+            SLIDER_TRACK_W + 16.0,
+            28.0,
+        );
+        let frac = kind.value_to_frac(value);
+        let active_drag = self.dragging_slider == Some(kind);
+        let hovered = enabled && (active_drag || self.is_hovered(hit));
+
+        // Slim 4.5px recessed obsidian track with subtle rim
+        let track_r = SLIDER_TRACK_H * 0.5;
+        self.surface.fill_rounded_rect(
+            track,
+            track_r,
+            scale_alpha(RECESSED_TRACK, if enabled { 1.0 } else { 0.65 }),
+        );
+        self.surface.stroke_rounded_rect(
+            track,
+            track_r,
+            1.0,
+            (1.0, 1.0, 1.0, if enabled { 0.16 } else { 0.08 }),
+        );
+
+        // Luminous brushed-platinum active fill
+        let fill_w = (frac * SLIDER_TRACK_W).clamp(0.0, SLIDER_TRACK_W);
+        if fill_w > 0.5 {
+            let fill_col = if hovered {
+                scale_alpha(PLATINUM_HOVER, alpha_mul)
+            } else {
+                scale_alpha(PLATINUM_FILL, alpha_mul)
+            };
+            self.surface.fill_rounded_rect(
+                rect_f(track.left, track.top, fill_w.max(SLIDER_TRACK_H), SLIDER_TRACK_H),
+                track_r,
+                fill_col,
+            );
+        }
+
+        // Tactile 13px circular pure-white thumb with crisp dark contrast ring
+        let knob_cx = track.left + frac * SLIDER_TRACK_W;
+        let knob_r = if active_drag { 7.0 } else { 6.5 };
+        self.surface.fill_ellipse(
+            knob_cx,
+            cy,
+            knob_r + 1.1,
+            knob_r + 1.1,
+            (0.05, 0.06, 0.08, 0.55 * alpha_mul),
+        );
+        self.surface.fill_ellipse(
+            knob_cx,
+            cy,
+            knob_r,
+            knob_r,
+            (1.0, 1.0, 1.0, 0.98 * alpha_mul),
+        );
+
+        // Right-aligned tabular value badge pill (50x22px)
+        let pill_r = rect_f(
+            CONTENT_X + CONTENT_W - 14.0 - VALUE_PILL_W,
+            cy - VALUE_PILL_H * 0.5,
+            VALUE_PILL_W,
+            VALUE_PILL_H,
+        );
+        self.surface.fill_rounded_rect(
+            pill_r,
+            6.0,
+            (
+                1.0,
+                1.0,
+                1.0,
+                if active_drag { 0.12 } else { 0.075 } * alpha_mul,
+            ),
+        );
+        self.surface
+            .stroke_rounded_rect(pill_r, 6.0, 0.8, (1.0, 1.0, 1.0, 0.08 * alpha_mul));
+        self.surface.draw_text(
+            value_text,
+            &self.fmt_value,
+            pill_r,
+            scale_alpha(TEXT_VALUE, alpha_mul),
+        );
+
+        if enabled {
+            self.sliders.push(SliderHit { kind, track, hit });
+        }
+    }
+
+    fn draw_toggle_row(
+        &mut self,
+        y: f32,
+        h: f32,
+        icon: RowIcon,
+        label: &str,
+        on: bool,
+        action: SettingsAction,
+    ) {
+        self.draw_toggle_row_state(y, h, icon, label, on, true, action);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_toggle_row_state(
+        &mut self,
+        y: f32,
+        h: f32,
+        icon: RowIcon,
+        label: &str,
+        on: bool,
+        enabled: bool,
+        action: SettingsAction,
+    ) {
+        let dim = if enabled { 1.0 } else { 0.38 };
+        let row_r = rect_f(CONTENT_X + 3.0, y + 3.0, CONTENT_W - 6.0, h - 6.0);
+        if enabled && self.is_hovered(row_r) {
+            self.surface
+                .fill_rounded_rect(row_r, 8.5, (1.0, 1.0, 1.0, 0.045));
+        }
+
+        let cy = y + h * 0.5;
+        self.draw_row_icon(icon, CONTENT_X + 14.0, cy - 7.5, scale_alpha(ICON_GLYPH, dim));
+        self.surface.draw_text(
+            label,
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, y, 250.0, h),
+            scale_alpha(TEXT_PRIMARY, dim),
+        );
+
+        self.draw_pill_switch(CONTENT_X + CONTENT_W - 14.0 - 36.0, cy - 10.0, on, dim);
+        if enabled {
+            self.hits.push((row_r, HitTarget::Action(action)));
+        }
+    }
+
+    fn draw_pill_switch(&self, x: f32, y: f32, on: bool, dim: f32) {
+        let pill = rect_f(x, y, 36.0, 20.0);
+        if on {
+            self.surface
+                .fill_rounded_rect(pill, 10.0, scale_alpha(PLATINUM_FILL, dim));
+            self.surface.fill_ellipse(
+                x + 26.0,
+                y + 10.0,
+                7.2,
+                7.2,
+                scale_alpha(OBSIDIAN_INK, dim),
+            );
+        } else {
+            self.surface.fill_rounded_rect(
+                pill,
+                10.0,
+                scale_alpha((0.04, 0.05, 0.07, 0.78), dim),
+            );
+            self.surface.stroke_rounded_rect(
+                pill,
+                10.0,
+                1.2,
+                scale_alpha((0.85, 0.88, 0.94, 0.34), dim),
+            );
+            self.surface.fill_ellipse(
+                x + 10.0,
+                y + 10.0,
+                7.0,
+                7.0,
+                scale_alpha((0.68, 0.71, 0.78, 0.95), dim),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_action_row(
+        &mut self,
+        y: f32,
+        h: f32,
+        icon: RowIcon,
+        label: &str,
+        chip_label: &str,
+        danger: bool,
+        action: SettingsAction,
+    ) {
+        let row_r = rect_f(CONTENT_X + 3.0, y + 3.0, CONTENT_W - 6.0, h - 6.0);
+        let hovered = self.is_hovered(row_r);
+
+        if hovered {
+            self.surface.fill_rounded_rect(
+                row_r,
+                8.5,
+                if danger {
+                    (0.86, 0.22, 0.28, 0.14)
+                } else {
+                    (1.0, 1.0, 1.0, 0.05)
+                },
+            );
+        }
+
+        let cy = y + h * 0.5;
+        let icon_col = if danger && hovered {
+            (0.98, 0.64, 0.68, 1.0)
+        } else {
+            ICON_GLYPH
+        };
+        let label_col = if danger && hovered {
+            (0.99, 0.86, 0.88, 1.0)
+        } else {
+            TEXT_PRIMARY
+        };
+
+        self.draw_row_icon(icon, CONTENT_X + 14.0, cy - 7.5, icon_col);
+        self.surface.draw_text(
+            label,
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, y, 240.0, h),
+            label_col,
+        );
+
+        // Quiet right-aligned icon-only affordance pill (32x24)
+        let chip_w = 32.0;
+        let chip_h = 24.0;
+        let chip_r = rect_f(
+            CONTENT_X + CONTENT_W - 14.0 - chip_w,
+            cy - chip_h * 0.5,
+            chip_w,
+            chip_h,
+        );
+        let (chip_fill, chip_border, chip_fg) = if danger && hovered {
+            (
+                (0.88, 0.24, 0.30, 0.26),
+                (0.96, 0.44, 0.50, 0.48),
+                (1.0, 0.88, 0.90, 1.0),
+            )
+        } else if hovered {
+            (
+                (1.0, 1.0, 1.0, 0.12),
+                (1.0, 1.0, 1.0, 0.18),
+                TEXT_HERO,
+            )
+        } else {
+            (
+                (1.0, 1.0, 1.0, 0.06),
+                (1.0, 1.0, 1.0, 0.10),
+                TEXT_MUTED,
+            )
+        };
+        let _ = chip_label;
+        self.surface.fill_rounded_rect(chip_r, 6.5, chip_fill);
+        self.surface
+            .stroke_rounded_rect(chip_r, 6.5, 0.9, chip_border);
+        let cix = (chip_r.left + chip_r.right) * 0.5 - 7.5;
+        let ciy = (chip_r.top + chip_r.bottom) * 0.5 - 7.5;
+        self.draw_row_icon(icon, cix, ciy, chip_fg);
+
+        self.hits.push((row_r, HitTarget::Action(action)));
+    }
+
+    fn is_hovered(&self, rect: D2D_RECT_F) -> bool {
+        self.mouse_pos
+            .map(|(mx, my)| point_in_rect(mx, my, rect))
+            .unwrap_or(false)
+    }
+
+    // -------------------------------------------------------------------------
+    // Crisp Single-Weight Monochrome Row Glyphs (15x15)
+    // -------------------------------------------------------------------------
+
+    fn draw_row_icon(&self, icon: RowIcon, x: f32, y: f32, col: (f32, f32, f32, f32)) {
+        match icon {
+            RowIcon::Height => {
+                self.surface
+                    .draw_line(x + 7.5, y + 1.8, x + 7.5, y + 13.2, 1.35, col);
+                self.surface
+                    .draw_line(x + 4.7, y + 4.3, x + 7.5, y + 1.8, 1.35, col);
+                self.surface
+                    .draw_line(x + 10.3, y + 4.3, x + 7.5, y + 1.8, 1.35, col);
+                self.surface
+                    .draw_line(x + 4.7, y + 10.7, x + 7.5, y + 13.2, 1.35, col);
+                self.surface
+                    .draw_line(x + 10.3, y + 10.7, x + 7.5, y + 13.2, 1.35, col);
+            }
+            RowIcon::Radius => {
+                self.surface
+                    .draw_arc(x + 10.5, y + 10.5, 7.0, 180.0, 90.0, 1.4, col);
+                self.surface
+                    .draw_line(x + 3.5, y + 10.5, x + 3.5, y + 13.2, 1.4, col);
+                self.surface
+                    .draw_line(x + 10.5, y + 3.5, x + 13.2, y + 3.5, 1.4, col);
+            }
+            RowIcon::Gap => {
+                self.surface
+                    .draw_line(x + 1.8, y + 12.8, x + 13.2, y + 12.8, 1.35, col);
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 2.8, y + 2.8, 9.4, 5.6),
+                    2.0,
+                    1.3,
+                    col,
+                );
+            }
+            RowIcon::Opacity => {
+                self.surface
+                    .stroke_ellipse(x + 7.5, y + 7.5, 5.2, 5.2, 1.35, col);
+                self.surface
+                    .draw_arc(x + 7.5, y + 7.5, 3.1, -90.0, 180.0, 2.0, col);
+            }
+            RowIcon::Magnify => {
+                self.surface
+                    .stroke_ellipse(x + 6.5, y + 6.5, 4.3, 4.3, 1.35, col);
+                self.surface
+                    .draw_line(x + 9.7, y + 9.7, x + 13.2, y + 13.2, 1.5, col);
+            }
+            RowIcon::Zoom => {
+                self.surface
+                    .stroke_ellipse(x + 6.5, y + 6.5, 4.3, 4.3, 1.35, col);
+                self.surface
+                    .draw_line(x + 4.8, y + 6.5, x + 8.2, y + 6.5, 1.25, col);
+                self.surface
+                    .draw_line(x + 6.5, y + 4.8, x + 6.5, y + 8.2, 1.25, col);
+                self.surface
+                    .draw_line(x + 9.7, y + 9.7, x + 13.2, y + 13.2, 1.5, col);
+            }
+            RowIcon::AutoHide => {
+                self.surface
+                    .draw_line(x + 1.8, y + 12.8, x + 13.2, y + 12.8, 1.4, col);
+                self.surface
+                    .draw_line(x + 7.5, y + 2.2, x + 7.5, y + 9.8, 1.35, col);
+                self.surface
+                    .draw_line(x + 4.7, y + 7.0, x + 7.5, y + 9.8, 1.35, col);
+                self.surface
+                    .draw_line(x + 10.3, y + 7.0, x + 7.5, y + 9.8, 1.35, col);
+            }
+            RowIcon::Acrylic => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.8, y + 2.2, 8.0, 8.0),
+                    2.0,
+                    1.3,
+                    col,
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(x + 5.2, y + 5.5, 8.0, 8.0),
+                    2.0,
+                    (col.0, col.1, col.2, col.3 * 0.22),
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 5.2, y + 5.5, 8.0, 8.0),
+                    2.0,
+                    1.3,
+                    col,
+                );
+            }
+            RowIcon::ShowIsland => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.5, y + 4.6, 12.0, 5.8),
+                    2.9,
+                    1.35,
+                    col,
+                );
+                self.surface.fill_ellipse(x + 10.4, y + 7.5, 1.25, 1.25, col);
+            }
+            RowIcon::HideFullscreen => {
+                self.surface
+                    .draw_line(x + 2.2, y + 5.2, x + 2.2, y + 2.2, 1.35, col);
+                self.surface
+                    .draw_line(x + 2.2, y + 2.2, x + 5.2, y + 2.2, 1.35, col);
+                self.surface
+                    .draw_line(x + 9.8, y + 2.2, x + 12.8, y + 2.2, 1.35, col);
+                self.surface
+                    .draw_line(x + 12.8, y + 2.2, x + 12.8, y + 5.2, 1.35, col);
+                self.surface
+                    .draw_line(x + 2.2, y + 9.8, x + 2.2, y + 12.8, 1.35, col);
+                self.surface
+                    .draw_line(x + 2.2, y + 12.8, x + 5.2, y + 12.8, 1.35, col);
+                self.surface
+                    .draw_line(x + 9.8, y + 12.8, x + 12.8, y + 12.8, 1.35, col);
+                self.surface
+                    .draw_line(x + 12.8, y + 12.8, x + 12.8, y + 9.8, 1.35, col);
+            }
+            RowIcon::Notifications => {
+                self.surface
+                    .draw_line(x + 7.5, y + 1.8, x + 7.5, y + 2.7, 1.35, col);
+                self.surface
+                    .draw_arc(x + 7.5, y + 6.2, 3.5, 180.0, 180.0, 1.35, col);
+                self.surface
+                    .draw_line(x + 4.0, y + 6.2, x + 3.0, y + 10.6, 1.35, col);
+                self.surface
+                    .draw_line(x + 11.0, y + 6.2, x + 12.0, y + 10.6, 1.35, col);
+                self.surface
+                    .draw_line(x + 2.2, y + 10.6, x + 12.8, y + 10.6, 1.35, col);
+                self.surface
+                    .draw_arc(x + 7.5, y + 10.8, 1.5, 0.0, 180.0, 1.35, col);
+            }
+            RowIcon::SuppressToasts => {
+                self.surface
+                    .draw_arc(x + 7.5, y + 6.2, 3.5, 180.0, 180.0, 1.3, col);
+                self.surface
+                    .draw_line(x + 4.0, y + 6.2, x + 3.0, y + 10.6, 1.3, col);
+                self.surface
+                    .draw_line(x + 11.0, y + 6.2, x + 12.0, y + 10.6, 1.3, col);
+                self.surface
+                    .draw_line(x + 2.2, y + 10.6, x + 12.8, y + 10.6, 1.3, col);
+                self.surface
+                    .draw_arc(x + 7.5, y + 10.8, 1.5, 0.0, 180.0, 1.3, col);
+                self.surface
+                    .draw_line(x + 2.4, y + 12.6, x + 12.6, y + 2.4, 1.45, col);
+            }
+            RowIcon::IslandSize => {
+                self.surface
+                    .draw_line(x + 2.8, y + 12.2, x + 12.2, y + 2.8, 1.35, col);
+                self.surface
+                    .draw_line(x + 8.6, y + 2.8, x + 12.2, y + 2.8, 1.35, col);
+                self.surface
+                    .draw_line(x + 12.2, y + 2.8, x + 12.2, y + 6.4, 1.35, col);
+                self.surface
+                    .draw_line(x + 2.8, y + 8.6, x + 2.8, y + 12.2, 1.35, col);
+                self.surface
+                    .draw_line(x + 2.8, y + 12.2, x + 6.4, y + 12.2, 1.35, col);
+            }
+            RowIcon::Presets => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.5, y + 4.5, 12.0, 6.0),
+                    2.5,
+                    1.3,
+                    col,
+                );
+                self.surface
+                    .draw_line(x + 5.5, y + 4.5, x + 5.5, y + 10.5, 1.2, col);
+                self.surface
+                    .draw_line(x + 9.5, y + 4.5, x + 9.5, y + 10.5, 1.2, col);
+            }
+            RowIcon::Startup => {
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 2.0, y + 2.0, 4.8, 4.8), 1.0, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 8.2, y + 2.0, 4.8, 4.8), 1.0, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 2.0, y + 8.2, 4.8, 4.8), 1.0, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 8.2, y + 8.2, 4.8, 4.8), 1.0, col);
+            }
+            RowIcon::AiBlur => {
+                self.surface
+                    .stroke_ellipse(x + 7.5, y + 7.5, 5.4, 3.4, 1.3, col);
+                self.surface.fill_ellipse(x + 7.5, y + 7.5, 1.6, 1.6, col);
+                self.surface
+                    .draw_line(x + 2.8, y + 12.2, x + 12.2, y + 2.8, 1.4, col);
+            }
+            RowIcon::Radar => {
+                self.surface
+                    .stroke_ellipse(x + 7.5, y + 7.5, 5.3, 5.3, 1.3, col);
+                self.surface.stroke_ellipse(
+                    x + 7.5,
+                    y + 7.5,
+                    2.6,
+                    2.6,
+                    1.1,
+                    scale_alpha(col, 0.72),
+                );
+                self.surface
+                    .draw_line(x + 7.5, y + 7.5, x + 11.3, y + 3.7, 1.35, col);
+                self.surface.fill_ellipse(x + 7.5, y + 7.5, 1.15, 1.15, col);
+            }
+            RowIcon::QuickPin => {
+                self.surface.fill_triangle(
+                    (x + 8.9, y + 1.6),
+                    (x + 3.6, y + 8.2),
+                    (x + 8.1, y + 8.2),
+                    col,
+                );
+                self.surface.fill_triangle(
+                    (x + 6.1, y + 13.4),
+                    (x + 11.4, y + 6.8),
+                    (x + 6.9, y + 6.8),
+                    col,
+                );
+            }
+            RowIcon::Undo => {
+                self.surface
+                    .draw_arc(x + 7.5, y + 7.5, 4.8, 145.0, -290.0, 1.35, col);
+                self.surface
+                    .draw_line(x + 3.3, y + 4.9, x + 3.5, y + 1.9, 1.35, col);
+                self.surface
+                    .draw_line(x + 3.3, y + 4.9, x + 6.4, y + 5.3, 1.35, col);
+            }
+            RowIcon::Reset => {
+                self.surface
+                    .draw_arc(x + 7.5, y + 7.5, 4.9, -30.0, 290.0, 1.35, col);
+                self.surface
+                    .draw_line(x + 9.8, y + 2.0, x + 12.2, y + 4.7, 1.35, col);
+                self.surface
+                    .draw_line(x + 12.2, y + 4.7, x + 9.0, y + 5.5, 1.35, col);
+            }
+            RowIcon::Quit => {
+                self.surface
+                    .draw_arc(x + 7.5, y + 8.0, 4.9, -55.0, 290.0, 1.35, col);
+                self.surface
+                    .draw_line(x + 7.5, y + 1.8, x + 7.5, y + 7.0, 1.45, col);
+            }
+        }
+    }
+}
+
+fn scan_category_short_tag(category: ScanCategory) -> &'static str {
+    match category {
+        ScanCategory::Ai => "AI",
+        ScanCategory::Education => "Edu",
+        ScanCategory::Dev => "Dev",
+        ScanCategory::Creative => "Art",
+        ScanCategory::Comms => "Chat",
+        ScanCategory::Gaming => "Game",
+    }
+}
+
+fn close_button_rect() -> D2D_RECT_F {
+    rect_f(CLOSE_BTN_X, CLOSE_BTN_Y, CLOSE_BTN_SIZE, CLOSE_BTN_SIZE)
+}
+
+fn slider_x_to_frac(lx: f32, track: D2D_RECT_F) -> f32 {
+    let w = track.right - track.left;
+    if w <= f32::EPSILON {
+        return 0.0;
+    }
+    ((lx - track.left) / w).clamp(0.0, 1.0)
+}
+
+fn scale_alpha(rgba: (f32, f32, f32, f32), mul: f32) -> (f32, f32, f32, f32) {
+    (rgba.0, rgba.1, rgba.2, (rgba.3 * mul).clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_x_to_frac_and_value_clamping() {
+        let track = rect_f(SLIDER_TRACK_X, 180.0, SLIDER_TRACK_W, SLIDER_TRACK_H);
+
+        assert_eq!(slider_x_to_frac(SLIDER_TRACK_X - 50.0, track), 0.0);
+        assert_eq!(slider_x_to_frac(SLIDER_TRACK_X, track), 0.0);
+        assert_eq!(slider_x_to_frac(SLIDER_TRACK_X + SLIDER_TRACK_W, track), 1.0);
+        assert_eq!(
+            slider_x_to_frac(SLIDER_TRACK_X + SLIDER_TRACK_W + 40.0, track),
+            1.0
+        );
+
+        // Dock Height (38..=64)
+        assert_eq!(SliderKind::DockHeight.value_to_frac(30.0), 0.0);
+        assert_eq!(SliderKind::DockHeight.value_to_frac(64.0), 1.0);
+        assert_eq!(SliderKind::DockHeight.frac_to_value(0.0), 38.0);
+        assert_eq!(SliderKind::DockHeight.frac_to_value(1.0), 64.0);
+
+        // Dock Radius (6..=22)
+        assert_eq!(SliderKind::DockRadius.value_to_frac(0.0), 0.0);
+        assert_eq!(SliderKind::DockRadius.value_to_frac(40.0), 1.0);
+        assert_eq!(SliderKind::DockRadius.frac_to_value(0.0), 6.0);
+        assert_eq!(SliderKind::DockRadius.frac_to_value(1.0), 22.0);
+
+        // Dock Gap (0..=24)
+        assert_eq!(SliderKind::DockBottomGap.value_to_frac(-4.0), 0.0);
+        assert_eq!(SliderKind::DockBottomGap.value_to_frac(32.0), 1.0);
+        assert_eq!(SliderKind::DockBottomGap.frac_to_value(0.0), 0.0);
+        assert_eq!(SliderKind::DockBottomGap.frac_to_value(1.0), 24.0);
+
+        // Island Size (0.80..=1.25)
+        assert_eq!(SliderKind::IslandScale.value_to_frac(0.50), 0.0);
+        assert_eq!(SliderKind::IslandScale.value_to_frac(1.50), 1.0);
+        assert_eq!(SliderKind::IslandScale.frac_to_value(0.0), 0.80);
+        assert_eq!(SliderKind::IslandScale.frac_to_value(1.0), 1.25);
+
+        // Dock Opacity (0.35..=0.95)
+        assert_eq!(SliderKind::DockOpacity.value_to_frac(0.10), 0.0);
+        assert_eq!(SliderKind::DockOpacity.value_to_frac(1.00), 1.0);
+        assert_eq!(SliderKind::DockOpacity.frac_to_value(0.0), 0.35);
+        assert_eq!(SliderKind::DockOpacity.frac_to_value(1.0), 0.95);
+
+        // Island Opacity (0.45..=0.95)
+        assert_eq!(SliderKind::IslandOpacity.value_to_frac(0.20), 0.0);
+        assert_eq!(SliderKind::IslandOpacity.value_to_frac(1.20), 1.0);
+        assert_eq!(SliderKind::IslandOpacity.frac_to_value(0.0), 0.45);
+        assert_eq!(SliderKind::IslandOpacity.frac_to_value(1.0), 0.95);
+
+        // Magnification Scale (1.10..=1.80)
+        assert_eq!(SliderKind::MagnificationScale.value_to_frac(0.90), 0.0);
+        assert_eq!(SliderKind::MagnificationScale.value_to_frac(2.20), 1.0);
+        assert_eq!(SliderKind::MagnificationScale.frac_to_value(0.0), 1.10);
+        assert_eq!(SliderKind::MagnificationScale.frac_to_value(1.0), 1.80);
+    }
+
+    #[test]
+    fn header_drag_zone_excludes_close_button_and_body() {
+        assert!(is_header_drag_point(40.0, 20.0));
+        assert!(is_header_drag_point(300.0, 24.0));
+        assert!(is_header_drag_point(600.0, 51.0));
+        // Close button (618..644, 14..40) must NOT trigger window drag
+        assert!(!is_header_drag_point(631.0, 27.0));
+        assert!(!is_header_drag_point(618.0, 14.0));
+        assert!(!is_header_drag_point(644.0, 40.0));
+        // Below top header bar
+        assert!(!is_header_drag_point(300.0, 52.0));
+        assert!(!is_header_drag_point(100.0, 120.0));
+    }
+
+    #[test]
+    fn all_tab_layout_bounds_fit_within_window() {
+        let max_bottom = SETTINGS_H as f32 - 12.0; // 464.0
+        assert!(max_bottom <= 464.0);
+
+        let group_header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
+
+        // Dock tab: Preview (60..136) + DIMENSIONS (3x40) + BEHAVIOR (3x40)
+        let dock_card1_bottom = PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 3.0 * ROW_H;
+        let dock_card2_bottom = dock_card1_bottom + GROUP_GAP + group_header_span + 3.0 * ROW_H;
+        assert!(dock_card2_bottom <= 462.0);
+        assert!(dock_card2_bottom <= max_bottom);
+
+        // Island tab: Preview (60..136) + BEHAVIOR (4x38) + SIZE (38 + 42)
+        let island_row_h = 38.0;
+        let island_card1_bottom =
+            PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 4.0 * island_row_h;
+        let island_card2_bottom =
+            island_card1_bottom + GROUP_GAP + group_header_span + island_row_h + 42.0;
+        assert!(island_card2_bottom <= 462.0);
+        assert!(island_card2_bottom <= max_bottom);
+
+        // Surface tab: Preview (60..136) + TRANSLUCENCY (2x40) + MATERIAL (1x40)
+        let surface_card1_bottom =
+            PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 2.0 * ROW_H;
+        let surface_card2_bottom = surface_card1_bottom + GROUP_GAP + group_header_span + ROW_H;
+        assert!(surface_card2_bottom <= 462.0);
+        assert!(surface_card2_bottom <= max_bottom);
+
+        // Scan tab: CATEGORIES (56..140) + Action bar (148..180) + MATCHES (190..388) + Apply (398..432) + Status (438..456)
+        let scan_chips_bottom = SCAN_CHIP_Y + 2.0 * SCAN_CHIP_H + SCAN_CHIP_GAP;
+        let scan_action_bottom = SCAN_ACTION_Y + SCAN_ACTION_H;
+        let scan_card_bottom = SCAN_CARD_Y + SCAN_CARD_H;
+        let scan_apply_bottom = SCAN_APPLY_Y + SCAN_APPLY_H;
+        let scan_status_bottom = SCAN_STATUS_Y + SCAN_STATUS_H;
+        assert!(SCAN_CAT_LABEL_Y + SECTION_LABEL_H < SCAN_CHIP_Y);
+        assert!(scan_chips_bottom < SCAN_ACTION_Y);
+        assert!(scan_action_bottom < SCAN_MATCH_LABEL_Y);
+        assert!(SCAN_MATCH_LABEL_Y + SECTION_LABEL_H < SCAN_CARD_Y);
+        assert_eq!(SCAN_GRID_ROWS as f32 * SCAN_CELL_H, SCAN_CARD_H);
+        assert_eq!(SCAN_GRID_ROWS * SCAN_GRID_COLS, MAX_SCAN_RESULTS);
+        assert!(scan_card_bottom < SCAN_APPLY_Y);
+        assert!(scan_apply_bottom < SCAN_STATUS_Y);
+        assert!(scan_status_bottom <= 462.0);
+        assert!(scan_status_bottom <= max_bottom);
+        assert!(SCAN_BTN_W + 8.0 + SCAN_QUICK_PIN_W + 8.0 + SCAN_UNDO_SIZE <= CONTENT_W);
+        assert!(SCAN_MERGE_W + 8.0 + SCAN_REPLACE_W <= CONTENT_W);
+
+        // General tab: Brand card (60..124) + SYSTEM (2x40) + MAINTENANCE (2x40)
+        let general_brand_bottom = PREVIEW_Y + 64.0;
+        let general_card1_bottom =
+            general_brand_bottom + GROUP_GAP + group_header_span + 2.0 * ROW_H;
+        let general_card2_bottom =
+            general_card1_bottom + GROUP_GAP + group_header_span + 2.0 * ROW_H;
+        assert!(general_card2_bottom <= 462.0);
+        assert!(general_card2_bottom <= max_bottom);
+
+        // Left sidebar: 5 nav tabs + bottom footer buttons
+        assert_eq!(SettingsTab::ALL.len(), 5);
+        let nav_bottom = NAV_START_Y
+            + (SettingsTab::ALL.len() as f32 - 1.0) * (NAV_ITEM_H + NAV_ITEM_GAP)
+            + NAV_ITEM_H;
+        let footer_bottom = SIDEBAR_FOOTER_Y + SIDEBAR_FOOTER_H;
+        assert!(nav_bottom <= SIDEBAR_FOOTER_Y - 12.0);
+        assert!(footer_bottom <= 462.0);
+        assert!(footer_bottom <= max_bottom);
+
+        // Right content pane fits inside SETTINGS_W
+        let content_right = CONTENT_X + CONTENT_W;
+        let slider_right = SLIDER_TRACK_X + SLIDER_TRACK_W;
+        let value_pill_left = content_right - 14.0 - VALUE_PILL_W;
+        assert!(content_right <= SETTINGS_W as f32 - 16.0);
+        assert!(slider_right + 10.0 < value_pill_left);
+    }
+}

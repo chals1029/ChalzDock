@@ -1,0 +1,303 @@
+import { useMemo, useRef, useState } from 'react';
+import {
+  motion,
+  useReducedMotion,
+  useScroll,
+  useSpring,
+  useTransform,
+} from 'motion/react';
+import {
+  Activity,
+  Calendar,
+  Download,
+  HardDrive,
+  Layers,
+  LayoutGrid,
+  Monitor,
+  Music,
+  Pause,
+  Play,
+  RotateCcw,
+  Sparkles,
+} from 'lucide-react';
+import {
+  HERO_VIDEO_CHAPTERS,
+  type HeroChapterIconId,
+} from '../data/stageData';
+
+const CHAPTER_ICONS: Record<HeroChapterIconId, typeof Monitor> = {
+  monitor: Monitor,
+  music: Music,
+  sparkles: Sparkles,
+  layers: Layers,
+  activity: Activity,
+  harddrive: HardDrive,
+  layoutgrid: LayoutGrid,
+  calendar: Calendar,
+};
+
+const EASE_OUT = [0.23, 1, 0.32, 1] as const;
+
+export function HeroDesktopStage() {
+  const prefersReduced = useReducedMotion() ?? false;
+
+  const stageWrapperRef = useRef<HTMLDivElement>(null);
+  const { scrollYProgress } = useScroll({
+    target: stageWrapperRef,
+    offset: ['start end', 'center center'],
+  });
+
+  const rawRotateX = useTransform(scrollYProgress, [0, 1], [6, 0]);
+  const rawScale = useTransform(scrollYProgress, [0, 1], [0.97, 1]);
+  const smoothRotateX = useSpring(rawRotateX, { stiffness: 160, damping: 24 });
+  const smoothScale = useSpring(rawScale, { stiffness: 160, damping: 24 });
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(20.67);
+
+  const showStaticFallback = prefersReduced || videoFailed;
+
+  const activeChapter = useMemo(() => {
+    let current = HERO_VIDEO_CHAPTERS[0];
+    for (const chapter of HERO_VIDEO_CHAPTERS) {
+      if (currentTime + 0.05 >= chapter.time) {
+        current = chapter;
+      }
+    }
+    return current;
+  }, [currentTime]);
+
+  const progress = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
+
+  const togglePlay = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) {
+      video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  };
+
+  const handleRestart = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.currentTime = 0;
+    setCurrentTime(0);
+  };
+
+  const handleSeekChapter = (time: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.currentTime = time;
+    setCurrentTime(time);
+  };
+
+  return (
+    <section
+      id="top"
+      className="relative mx-auto max-w-6xl px-4 pb-16 pt-28 sm:px-6 sm:pt-32"
+    >
+      {/* Above-the-fold open canvas */}
+      <div className="mx-auto max-w-3xl text-center">
+        <motion.div
+          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.42, ease: EASE_OUT }}
+          className="mb-5 flex justify-center"
+        >
+          <motion.img
+            src="/brand/logo.png"
+            alt="ChalzDock emblem"
+            width={64}
+            height={64}
+            whileHover={prefersReduced ? undefined : { rotate: -5, scale: 1.05 }}
+            transition={{ type: 'spring', stiffness: 360, damping: 22 }}
+            className="h-16 w-16 rounded-[18px] object-cover shadow-[0_14px_34px_rgba(0,0,0,0.65)]"
+          />
+        </motion.div>
+
+        <motion.h1
+          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.45, delay: prefersReduced ? 0 : 0.04, ease: EASE_OUT }}
+          className="text-balance font-bold leading-[0.98] tracking-[-0.035em] text-[#F5F7FB]"
+          style={{ fontSize: 'clamp(2.6rem, 6vw, 5.1rem)' }}
+        >
+          Native Dock and Dynamic Island for Windows.
+        </motion.h1>
+
+        <motion.p
+          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.08, ease: EASE_OUT }}
+          className="mx-auto mt-5 max-w-xl text-[15px] leading-relaxed text-[#9EA3B0] sm:text-[16px]"
+        >
+          Pure Rust on Direct2D and DirectComposition. Single 2.17 MB executable with zero Chromium bloat.
+        </motion.p>
+
+        {/* Clean, unobstructed platinum CTA pill */}
+        <motion.div
+          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.12, ease: EASE_OUT }}
+          className="mt-8 flex justify-center"
+        >
+          <a
+            href="/ChalzDock.exe"
+            download="ChalzDock.exe"
+            className="inline-flex items-center gap-2.5 rounded-full bg-[#E4E4E7] px-6 py-3 text-sm font-semibold text-[#08090B] shadow-[0_10px_30px_rgba(228,228,231,0.14)] transition-[background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:transition-[background-color,transform] motion-safe:active:scale-[0.97]"
+          >
+            <Download className="h-4 w-4 stroke-[2.3]" />
+            <span>Download ChalzDock.exe · 2.17 MB</span>
+          </a>
+        </motion.div>
+      </div>
+
+      {/* Scroll-Linked 3D Real ChalzDock Desktop Video Stage */}
+      <div
+        id="stage"
+        ref={stageWrapperRef}
+        className="relative mx-auto mt-14 max-w-5xl scroll-mt-24"
+        style={{ perspective: '1200px' }}
+      >
+        <motion.div
+          style={
+            prefersReduced
+              ? undefined
+              : {
+                  rotateX: smoothRotateX,
+                  scale: smoothScale,
+                  transformStyle: 'preserve-3d',
+                }
+          }
+          className="relative aspect-video w-full overflow-hidden rounded-[20px] border border-white/[0.12] bg-[#0B0D12] shadow-[0_32px_90px_rgba(0,0,0,0.75)] sm:rounded-[24px]"
+        >
+          {showStaticFallback ? (
+            <img
+              src="/screens/desktop_hero.jpg"
+              alt="ChalzDock running live on Windows desktop"
+              width={1366}
+              height={768}
+              className="block h-full w-full select-none object-cover"
+            />
+          ) : (
+            <>
+              <video
+                ref={videoRef}
+                src="/media/hero-demo.mp4"
+                poster="/screens/desktop_hero.jpg"
+                autoPlay
+                muted
+                loop
+                playsInline
+                preload="auto"
+                onClick={togglePlay}
+                onPlay={() => setIsPlaying(true)}
+                onPlaying={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onLoadedData={(e) => {
+                  setIsPlaying(!e.currentTarget.paused);
+                }}
+                onError={() => {
+                  setVideoFailed(true);
+                  setIsPlaying(false);
+                }}
+                onLoadedMetadata={(e) => {
+                  const vid = e.currentTarget;
+                  if (Number.isFinite(vid.duration) && vid.duration > 0) {
+                    setDuration(vid.duration);
+                  }
+                }}
+                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                aria-label="ChalzDock interactive Windows desktop tour"
+                className="block h-full w-full cursor-pointer select-none object-cover"
+              />
+
+              {/* Subtle 2px silver progress rail at bottom inner edge of bezel */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-white/10"
+              >
+                <div
+                  style={{
+                    transform: `scaleX(${progress})`,
+                    transformOrigin: '0% 50%',
+                  }}
+                  className="h-full w-full bg-[#E4E4E7]/85 transition-transform duration-150 ease-linear"
+                />
+              </div>
+            </>
+          )}
+        </motion.div>
+
+        {/* Below the stage: Icon-Only Playback & Chapter Scrubber Pill + Quiet Caption */}
+        <div className="mt-5 flex flex-col items-center gap-2.5">
+          {!showStaticFallback && (
+            <div
+              role="group"
+              aria-label="Video playback and chapter scrubber"
+              className="glass-smoked inline-flex max-w-full flex-wrap items-center justify-center gap-0.5 rounded-full px-2 py-1.5 sm:gap-1"
+            >
+              <button
+                type="button"
+                onClick={togglePlay}
+                aria-label={isPlaying ? 'Pause video' : 'Play video'}
+                title={isPlaying ? 'Pause' : 'Play'}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#E4E4E7] transition-colors duration-150 hover:bg-white/10 hover:text-white motion-safe:active:scale-95 sm:h-8 sm:w-8"
+              >
+                {isPlaying ? <Pause className="h-3.5 w-3.5 sm:h-4 sm:w-4" /> : <Play className="h-3.5 w-3.5 sm:h-4 sm:w-4" />}
+                <span className="sr-only">{isPlaying ? 'Pause video' : 'Play video'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRestart}
+                aria-label="Restart video"
+                title="Restart"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#9EA3B0] transition-colors duration-150 hover:bg-white/10 hover:text-[#F5F7FB] motion-safe:active:scale-95 sm:h-8 sm:w-8"
+              >
+                <RotateCcw className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                <span className="sr-only">Restart video</span>
+              </button>
+
+              <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-white/12 sm:mx-1" />
+
+              {HERO_VIDEO_CHAPTERS.map((chapter) => {
+                const Icon = CHAPTER_ICONS[chapter.icon];
+                const active = activeChapter.id === chapter.id;
+                return (
+                  <button
+                    key={chapter.id}
+                    type="button"
+                    onClick={() => handleSeekChapter(chapter.time)}
+                    aria-label={chapter.label}
+                    aria-current={active ? 'step' : undefined}
+                    title={chapter.label}
+                    className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors duration-150 motion-safe:active:scale-95 sm:h-8 sm:w-8 ${
+                      active
+                        ? 'bg-[#E4E4E7] text-[#08090B]'
+                        : 'text-[#9EA3B0] hover:bg-white/10 hover:text-[#F5F7FB]'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                    <span className="sr-only">{chapter.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <span className="font-mono-tabular text-[11px] text-[#9EA3B0]">
+            {showStaticFallback
+              ? 'Live Windows 11 capture · Native Direct2D & DirectComposition'
+              : `Live Windows 11 capture · ${activeChapter.label}`}
+          </span>
+        </div>
+      </div>
+    </section>
+  );
+}

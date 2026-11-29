@@ -1,0 +1,287 @@
+import { useRef, useState } from 'react';
+import { motion, useInView, useReducedMotion } from 'motion/react';
+import { Check, Cpu, Gauge, Layers, Package, RotateCcw, X, Zap } from 'lucide-react';
+import {
+  ARCH_SPEC_ROWS_ACTIVE,
+  ARCH_SPEC_ROWS_IDLE,
+  BENCHMARKS_ACTIVE,
+  BENCHMARKS_IDLE,
+} from '../data/dockData';
+import {
+  RACE_ELECTRON_TRANSITION,
+  RACE_WPF_TRANSITION,
+  REDUCED_INSTANT,
+  SPRING_MASCOT,
+  SPRING_RACE,
+} from '../lib/motionTokens';
+
+const VERIFICATION_ITEMS = [
+  { icon: Cpu, label: 'Zero Chromium or WebView2', ok: true },
+  { icon: Layers, label: '10s LazyPopup Swapchain Reap', ok: true },
+  { icon: Zap, label: 'Fullscreen Game Auto-Pause', ok: true },
+  { icon: X, label: 'Telemetry or Cloud Bloat', ok: false },
+] as const;
+
+export function OptimizationCompare() {
+  const [mode, setMode] = useState<'idle' | 'active'>('idle');
+  const [raceRun, setRaceRun] = useState(0);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const isInView = useInView(sectionRef, { once: true, amount: 0.15 });
+  const reduceMotion = useReducedMotion();
+
+  const rows = mode === 'idle' ? BENCHMARKS_IDLE : BENCHMARKS_ACTIVE;
+  const specRows = mode === 'idle' ? ARCH_SPEC_ROWS_IDLE : ARCH_SPEC_ROWS_ACTIVE;
+  const activeRun = Boolean(reduceMotion) || isInView || raceRun > 0;
+
+  return (
+    <section
+      ref={sectionRef}
+      id="performance"
+      className="border-t border-white/[0.07] py-20 sm:py-24"
+    >
+      <div className="mx-auto max-w-5xl px-4">
+        {/* Header */}
+        <div className="mb-12 flex flex-col items-start justify-between gap-5 sm:flex-row sm:items-end">
+          <div className="flex items-center gap-4">
+            <motion.img
+              src="/brand/scan.png"
+              alt="ChalzDock Scan Mascot"
+              width={48}
+              height={48}
+              whileHover={reduceMotion ? undefined : { rotate: 6, scale: 1.05 }}
+              transition={SPRING_MASCOT}
+              className="h-12 w-12 shrink-0 rounded-[13px] shadow-[0_10px_28px_rgba(0,0,0,0.6)]"
+            />
+            <div>
+              <h2 className="text-2xl font-bold tracking-[-0.03em] text-zinc-100 sm:text-4xl">
+                Native Rust speed. Light private RAM.
+              </h2>
+              <p className="mt-1.5 text-sm text-zinc-400">
+                Local Win11 sample (PrivateMemorySize64) vs illustrative architecture tiers.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div
+              role="group"
+              aria-label="Benchmark state"
+              className="inline-flex rounded-full border border-white/10 bg-[#101216] p-1"
+            >
+              {(['idle', 'active'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => {
+                    setMode(m);
+                    setRaceRun((c) => c + 1);
+                  }}
+                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors duration-150 ${
+                    mode === m
+                      ? 'bg-[#E4E4E7] text-[#08090B]'
+                      : 'text-zinc-400 hover:text-zinc-100'
+                  }`}
+                >
+                  {m === 'idle' ? 'Cold Idle' : 'Popups Active'}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setRaceRun((c) => c + 1)}
+              aria-label="Replay race"
+              title="Replay race"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/10 bg-[#101216] text-zinc-300 transition-colors duration-150 hover:border-white/20 hover:text-white motion-safe:active:scale-95"
+            >
+              <RotateCcw className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Open-Canvas GPU scaleX Race Lanes */}
+        <div className="divide-y divide-white/[0.07]">
+          {rows.map((row) => (
+            <div key={row.label} className="py-7 first:pt-2 last:pb-2">
+              <div className="mb-4 flex items-baseline justify-between gap-3">
+                <h3 className="text-sm font-semibold tracking-[-0.01em] text-zinc-100">
+                  {row.label}
+                </h3>
+                <span className="font-mono-tabular text-[11px] text-zinc-400">
+                  Lower = lighter
+                </span>
+              </div>
+
+              <div className="space-y-4">
+                {/* ChalzDock Lane */}
+                <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 sm:grid-cols-[165px_1fr_210px]">
+                  <span className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-[#E4E4E7]" />
+                    ChalzDock (Rust)
+                  </span>
+
+                  <div className="col-span-2 order-3 relative mt-6 h-2.5 w-full rounded-full bg-white/[0.05] sm:col-span-1 sm:order-2 sm:mt-0">
+                    <motion.div
+                      key={`chalz-${raceRun}-${mode}-${row.label}`}
+                      style={{ originX: 0 }}
+                      initial={reduceMotion ? false : { scaleX: 0 }}
+                      animate={{ scaleX: activeRun ? row.chalzPct / 100 : 0 }}
+                      transition={reduceMotion ? REDUCED_INSTANT : SPRING_RACE}
+                      className="h-full w-full rounded-full bg-[#E4E4E7] shadow-[0_0_16px_rgba(228,228,231,0.28)]"
+                    />
+
+                    {/* Mascot riding atop the platinum bar endcap via GPU translateX */}
+                    <div
+                      className="pointer-events-none absolute inset-y-0 left-0"
+                      style={{ width: `${row.chalzPct}%` }}
+                    >
+                      <motion.div
+                        key={`mascot-${raceRun}-${mode}-${row.label}`}
+                        initial={reduceMotion ? false : { x: '-100%' }}
+                        animate={{ x: activeRun ? '0%' : '-100%' }}
+                        transition={reduceMotion ? REDUCED_INSTANT : SPRING_RACE}
+                        className="relative h-full w-full"
+                      >
+                        <img
+                          src="/brand/mascot-peek.png"
+                          alt=""
+                          width={28}
+                          height={28}
+                          className="absolute -top-[23px] right-0 h-[28px] w-[28px] translate-x-1/2 object-contain drop-shadow-[0_6px_12px_rgba(0,0,0,0.8)]"
+                        />
+                      </motion.div>
+                    </div>
+                  </div>
+
+                  <span className="font-mono-tabular order-2 text-right text-xs font-semibold text-zinc-100 sm:order-3">
+                    {row.chalz}
+                  </span>
+                </div>
+
+                {/* Architecture Baselines (Illustrative) */}
+                <p className="pt-1 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                  Architecture Baselines (Illustrative)
+                </p>
+
+                {/* .NET / WPF Lane */}
+                <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 sm:grid-cols-[165px_1fr_210px]">
+                  <span className="flex items-center gap-2 text-xs text-zinc-400">
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-500" />
+                    .NET / WPF Docks
+                  </span>
+
+                  <div className="col-span-2 order-3 h-2 w-full overflow-hidden rounded-full bg-white/[0.04] sm:col-span-1 sm:order-2">
+                    <motion.div
+                      key={`wpf-${raceRun}-${mode}-${row.label}`}
+                      style={{ originX: 0 }}
+                      initial={reduceMotion ? false : { scaleX: 0 }}
+                      animate={{ scaleX: activeRun ? row.wpfPct / 100 : 0 }}
+                      transition={reduceMotion ? REDUCED_INSTANT : RACE_WPF_TRANSITION}
+                      className="h-full w-full rounded-full bg-zinc-500/80"
+                    />
+                  </div>
+
+                  <span className="font-mono-tabular order-2 text-right text-xs text-zinc-400 sm:order-3">
+                    {row.wpf}
+                  </span>
+                </div>
+
+                {/* Electron / JS Lane */}
+                <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 sm:grid-cols-[165px_1fr_210px]">
+                  <span className="flex items-center gap-2 text-xs text-zinc-400">
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-600" />
+                    Electron / JS Docks
+                  </span>
+
+                  <div className="col-span-2 order-3 h-2 w-full overflow-hidden rounded-full bg-white/[0.04] sm:col-span-1 sm:order-2">
+                    <motion.div
+                      key={`electron-${raceRun}-${mode}-${row.label}`}
+                      style={{ originX: 0 }}
+                      initial={reduceMotion ? false : { scaleX: 0 }}
+                      animate={{ scaleX: activeRun ? row.electronPct / 100 : 0 }}
+                      transition={reduceMotion ? REDUCED_INSTANT : RACE_ELECTRON_TRANSITION}
+                      className="h-full w-full rounded-full bg-zinc-700"
+                    />
+                  </div>
+
+                  <span className="font-mono-tabular order-2 text-right text-xs text-zinc-400 sm:order-3">
+                    {row.electron}
+                  </span>
+                </div>
+              </div>
+            </div>
+          ))}
+
+          {/* Qualitative Architecture Spec Rows (Zero Cross-Unit Bars) */}
+          {specRows.map((spec) => {
+            const SpecIcon = spec.id === 'packaging' ? Package : Gauge;
+            return (
+              <div key={spec.id} className="py-7 last:pb-2">
+                <div className="mb-4 flex items-center justify-between gap-3">
+                  <h3 className="inline-flex items-center gap-2 text-sm font-semibold tracking-[-0.01em] text-zinc-100">
+                    <SpecIcon className="h-4 w-4 text-zinc-400" />
+                    {spec.label}
+                  </h3>
+                  <span className="font-mono-tabular text-[11px] text-zinc-400">
+                    Architecture Spec
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="rounded-xl border border-white/15 bg-[#12151C] px-3.5 py-3">
+                    <span className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-[#E4E4E7]" />
+                      ChalzDock (Rust)
+                    </span>
+                    <p className="font-mono-tabular mt-1.5 text-xs font-semibold text-zinc-100">
+                      {spec.chalz}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-[#0D0F13] px-3.5 py-3">
+                    <span className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-500" />
+                      .NET / WPF Docks
+                    </span>
+                    <p className="font-mono-tabular mt-1.5 text-xs text-zinc-400">
+                      {spec.wpf}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-[#0D0F13] px-3.5 py-3">
+                    <span className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-zinc-600" />
+                      Electron / JS Docks
+                    </span>
+                    <p className="font-mono-tabular mt-1.5 text-xs text-zinc-400">
+                      {spec.electron}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Compact 4-item inline verification strip */}
+        <div className="mt-8 grid grid-cols-1 gap-x-6 gap-y-3 border-t border-white/[0.07] pt-6 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          {VERIFICATION_ITEMS.map((item) => (
+            <div key={item.label} className="flex items-center gap-2 text-zinc-300">
+              {item.ok ? (
+                <Check className="h-4 w-4 shrink-0 text-[#E4E4E7]" />
+              ) : (
+                <X className="h-4 w-4 shrink-0 text-zinc-400" />
+              )}
+              <span className="font-medium leading-snug text-zinc-300">{item.label}</span>
+            </div>
+          ))}
+        </div>
+
+        <p className="mt-5 text-xs text-zinc-400">
+          Illustrative architecture baselines; comparator bars show relative footprint tiers rather
+          than third-party benchmark runs.
+        </p>
+      </div>
+    </section>
+  );
+}

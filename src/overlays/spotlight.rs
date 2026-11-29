@@ -1,0 +1,309 @@
+use crate::config::AppConfig;
+use crate::gfx::dcomp::{
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+};
+use crate::overlays::catalog::{evaluate_math, AppCatalog};
+use std::collections::HashMap;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+
+pub const SPOTLIGHT_W: u32 = 560;
+pub const SPOTLIGHT_H: u32 = 410;
+
+#[derive(Debug, Clone)]
+pub enum SpotlightAction {
+    Launch(String, String),
+    CopyMath(String),
+    WebSearch(String),
+}
+
+#[derive(Debug, Clone)]
+struct SpotRow {
+    title: String,
+    subtitle: String,
+    badge: String,
+    icon_target: Option<String>,
+    action: SpotlightAction,
+}
+
+pub struct SpotlightView {
+    pub visible: bool,
+    pub surface: CompositionSurface,
+    pub w: f32,
+    pub h: f32,
+    query: String,
+    selected: usize,
+    mouse_pos: Option<(f32, f32)>,
+    rows: Vec<SpotRow>,
+    row_rects: Vec<D2D_RECT_F>,
+    gpu_icons: HashMap<String, ID2D1Bitmap1>,
+    fmt_input: IDWriteTextFormat,
+    fmt_title: IDWriteTextFormat,
+    fmt_sub: IDWriteTextFormat,
+    fmt_badge: IDWriteTextFormat,
+}
+
+impl SpotlightView {
+    pub fn new(gfx: &GfxContext, hwnd: HWND, dpi_scale: f32, acrylic: bool) -> windows::core::Result<Self> {
+        let pw = (SPOTLIGHT_W as f32 * dpi_scale).round() as u32;
+        let ph = (SPOTLIGHT_H as f32 * dpi_scale).round() as u32;
+        let surface = CompositionSurface::new(gfx, hwnd, pw, ph, dpi_scale)?;
+        if acrylic {
+            apply_dwm_acrylic(hwnd, true);
+        }
+
+        Ok(Self {
+            visible: false,
+            surface,
+            w: SPOTLIGHT_W as f32,
+            h: SPOTLIGHT_H as f32,
+            query: String::new(),
+            selected: 0,
+            mouse_pos: None,
+            rows: Vec::new(),
+            row_rects: Vec::new(),
+            gpu_icons: HashMap::new(),
+            fmt_input: gfx.create_text_format(16.0, FontWeight::Normal, TextAlign::Left, false)?,
+            fmt_title: gfx.create_text_format(13.0, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_sub: gfx.create_text_format(11.0, FontWeight::Normal, TextAlign::Left, false)?,
+            fmt_badge: gfx.create_text_format(10.5, FontWeight::SemiBold, TextAlign::Right, false)?,
+        })
+    }
+
+    pub fn reset_open(&mut self) {
+        self.query.clear();
+        self.selected = 0;
+        self.visible = true;
+    }
+
+    pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) {
+        self.mouse_pos = pos;
+    }
+
+    pub fn on_char(&mut self, ch: char) {
+        if ch == '\x08' {
+            self.query.pop();
+            self.selected = 0;
+        } else if !ch.is_control() && self.query.len() < 72 {
+            self.query.push(ch);
+            self.selected = 0;
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let n = self.rows.len() as isize;
+        self.selected = ((self.selected as isize + delta).rem_euclid(n)) as usize;
+    }
+
+    pub fn activate_selected(&self) -> Option<SpotlightAction> {
+        self.rows.get(self.selected).map(|r| r.action.clone())
+    }
+
+    pub fn on_click(&self, x: f32, y: f32) -> Option<SpotlightAction> {
+        for (i, r) in self.row_rects.iter().enumerate() {
+            if point_in_rect(x, y, *r) {
+                return self.rows.get(i).map(|row| row.action.clone());
+            }
+        }
+        None
+    }
+
+    fn rebuild_rows(&mut self, catalog: &AppCatalog) {
+        let mut rows = Vec::new();
+        let q = self.query.trim();
+
+        if let Some(ans) = evaluate_math(q) {
+            rows.push(SpotRow {
+                title: format!("= {}", ans),
+                subtitle: format!("{}  •  Press Enter to copy result", q),
+                badge: "CALC".to_string(),
+                icon_target: None,
+                action: SpotlightAction::CopyMath(ans),
+            });
+        }
+
+        let matches = catalog.search(q, 6);
+        for m in matches {
+            let badge = if m.is_pinned {
+                "PINNED"
+            } else if m.is_system {
+                "SYSTEM"
+            } else {
+                "APP"
+            };
+            rows.push(SpotRow {
+                title: m.name.clone(),
+                subtitle: m.subtitle.clone(),
+                badge: badge.to_string(),
+                icon_target: Some(m.target.clone()),
+                action: SpotlightAction::Launch(m.target, m.name),
+            });
+        }
+
+        if !q.is_empty() && rows.len() < 7 {
+            rows.push(SpotRow {
+                title: format!("Search Google for \"{}\"", q),
+                subtitle: "Open web search in default browser".to_string(),
+                badge: "WEB".to_string(),
+                icon_target: None,
+                action: SpotlightAction::WebSearch(q.to_string()),
+            });
+        }
+
+        rows.truncate(7);
+        if self.selected >= rows.len() {
+            self.selected = 0;
+        }
+        self.rows = rows;
+    }
+
+    pub fn render(&mut self, gfx: &GfxContext, cfg: &AppConfig, catalog: &mut AppCatalog) {
+        self.rebuild_rows(catalog);
+
+        for row in &self.rows {
+            if let Some(ref tgt) = row.icon_target {
+                if !self.gpu_icons.contains_key(tgt) {
+                    if let Some(raw) = catalog.get_icon(tgt) {
+                        if let Ok(bmp) = gfx.load_bitmap_from_bgra(
+                            &self.surface.dc,
+                            raw.width,
+                            raw.height,
+                            &raw.bgra,
+                        ) {
+                            self.gpu_icons.insert(tgt.clone(), bmp);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.row_rects.clear();
+        self.surface.begin_draw();
+
+        // Pure transparent Smoked Black Glass matching the Dock & Dynamic Island
+        let alpha = if cfg.acrylic_backdrop { 0.20 } else { cfg.dock_opacity.clamp(0.42, 0.90) };
+        self.surface
+            .draw_smoked_glass(rect_f(0.0, 0.0, self.w, self.h), 16.0, alpha, false);
+
+        // Spotlight input row
+        self.surface.stroke_ellipse(30.0, 29.0, 7.0, 7.0, 1.8, (0.86, 0.89, 0.96, 0.95));
+        self.surface
+            .draw_line(35.2, 34.2, 40.5, 39.5, 1.9, (0.86, 0.89, 0.96, 0.95));
+
+        let placeholder = self.query.is_empty();
+        let display_q = if placeholder {
+            "Search apps, calculate (24*16), or browse..."
+        } else {
+            &self.query
+        };
+        self.surface.draw_text(
+            display_q,
+            &self.fmt_input,
+            rect_f(52.0, 10.0, self.w - 110.0, 42.0),
+            if placeholder {
+                (0.54, 0.58, 0.65, 0.9)
+            } else {
+                (0.97, 0.98, 1.0, 1.0)
+            },
+        );
+
+        // Esc hint chip
+        self.surface
+            .fill_rounded_rect(rect_f(self.w - 54.0, 19.0, 38.0, 22.0), 6.0, (1.0, 1.0, 1.0, 0.08));
+        self.surface.draw_text(
+            "ESC",
+            &self.fmt_badge,
+            rect_f(self.w - 58.0, 19.0, 36.0, 22.0),
+            (0.65, 0.70, 0.78, 0.9),
+        );
+
+        self.surface
+            .draw_line(16.0, 58.0, self.w - 16.0, 58.0, 1.0, (1.0, 1.0, 1.0, 0.10));
+
+        // Results list
+        let mut y = 66.0;
+        let row_h = 46.0;
+        for (i, row) in self.rows.iter().enumerate() {
+            let r = rect_f(12.0, y, self.w - 24.0, row_h - 4.0);
+            let hovered = self
+                .mouse_pos
+                .map(|(mx, my)| point_in_rect(mx, my, r))
+                .unwrap_or(false);
+            let active = i == self.selected || hovered;
+
+            if active {
+                self.surface
+                    .fill_rounded_rect(r, 10.0, (1.0, 1.0, 1.0, 0.12));
+                self.surface
+                    .stroke_rounded_rect(r, 10.0, 1.0, (1.0, 1.0, 1.0, 0.14));
+            }
+
+            let icon_r = rect_f(r.left + 10.0, r.top + 7.0, 28.0, 28.0);
+            if let Some(bmp) = row.icon_target.as_ref().and_then(|t| self.gpu_icons.get(t)) {
+                self.surface.draw_bitmap(bmp, icon_r, 1.0);
+            } else {
+                self.surface
+                    .fill_rounded_rect(icon_r, 8.0, (1.0, 1.0, 1.0, 0.10));
+                let glyph = if row.badge == "CALC" {
+                    "="
+                } else if row.badge == "WEB" {
+                    "G"
+                } else {
+                    "•"
+                };
+                self.surface.draw_text(
+                    glyph,
+                    &self.fmt_title,
+                    rect_f(icon_r.left + 9.0, icon_r.top, 20.0, 28.0),
+                    (0.95, 0.97, 1.0, 1.0),
+                );
+            }
+
+            self.surface.draw_text(
+                &row.title,
+                &self.fmt_title,
+                rect_f(r.left + 48.0, r.top + 4.0, r.right - r.left - 120.0, 18.0),
+                (0.96, 0.97, 0.99, 1.0),
+            );
+            self.surface.draw_text(
+                &row.subtitle,
+                &self.fmt_sub,
+                rect_f(r.left + 48.0, r.top + 22.0, r.right - r.left - 120.0, 16.0),
+                (0.64, 0.68, 0.76, 0.9),
+            );
+            self.surface.draw_text(
+                &row.badge,
+                &self.fmt_badge,
+                rect_f(r.right - 70.0, r.top + 12.0, 58.0, 18.0),
+                (0.56, 0.62, 0.72, 0.85),
+            );
+
+            self.row_rects.push(r);
+            y += row_h;
+        }
+
+        // Quiet keyboard shortcut footer (Raycast / macOS Spotlight craft)
+        let foot_y = self.h - 26.0;
+        self.surface.draw_line(
+            16.0,
+            foot_y - 4.0,
+            self.w - 16.0,
+            foot_y - 4.0,
+            1.0,
+            (1.0, 1.0, 1.0, 0.07),
+        );
+        self.surface.draw_text(
+            "↑↓ Navigate    ↵ Open    ESC Dismiss",
+            &self.fmt_sub,
+            rect_f(18.0, foot_y, self.w - 36.0, 18.0),
+            (0.56, 0.60, 0.68, 0.85),
+        );
+
+        self.surface.end_draw();
+    }
+}
