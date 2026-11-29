@@ -139,21 +139,36 @@ export function HeroDesktopStage() {
           Pure Rust on Direct2D and DirectComposition. Single 2.17 MB executable with zero Chromium bloat.
         </motion.p>
 
-        {/* Clean, unobstructed platinum CTA pill */}
+        {/* Compact platinum CTA + subtle secondary GitHub link */}
         <motion.div
           initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.12, ease: EASE_OUT }}
-          className="mt-8 flex justify-center"
+          className="mt-8 flex flex-col items-center gap-3"
         >
-          <a
-            href="/ChalzDock.exe"
-            download="ChalzDock.exe"
-            className="inline-flex items-center gap-2.5 rounded-full bg-[#E4E4E7] px-6 py-3 text-sm font-semibold text-[#08090B] shadow-[0_10px_30px_rgba(228,228,231,0.14)] transition-[background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:transition-[background-color,transform] motion-safe:active:scale-[0.97]"
-          >
-            <Download className="h-4 w-4 stroke-[2.3]" />
-            <span>Download ChalzDock.exe · 2.17 MB</span>
-          </a>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <a
+              href="/ChalzDock.exe"
+              download="ChalzDock.exe"
+              className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_10px_30px_rgba(228,228,231,0.14)] transition-[background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:transition-[background-color,transform] motion-safe:active:scale-[0.97]"
+            >
+              <Download className="h-4 w-4 stroke-[2.3]" />
+              <span>Download for Windows</span>
+            </a>
+
+            <a
+              href="https://github.com/chals1029/ChalzDock"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.04] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-colors duration-150 hover:border-white/25 hover:bg-white/[0.08] motion-safe:active:scale-[0.97]"
+            >
+              <span>GitHub</span>
+            </a>
+          </div>
+
+          <span className="font-mono-tabular text-[11px] text-[#7D8494]">
+            Windows 10/11 · 2.17 MB · GPL-3.0
+          </span>
         </motion.div>
       </div>
 

@@ -33,17 +33,14 @@ export function FooterCta() {
             <a
               href="/ChalzDock.exe"
               download="ChalzDock.exe"
-              className="inline-flex items-center gap-2.5 rounded-full bg-[#E4E4E7] px-6 py-3.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_32px_rgba(0,0,0,0.65)] motion-safe:transition-colors motion-safe:duration-150 hover:bg-white motion-safe:active:scale-[0.98]"
+              className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_32px_rgba(0,0,0,0.65)] motion-safe:transition-colors motion-safe:duration-150 hover:bg-white motion-safe:active:scale-[0.98]"
             >
               <Download className="h-4 w-4 stroke-[2.3]" />
-              <span>Download ChalzDock.exe</span>
-              <span className="font-mono-tabular rounded-full bg-[#08090B]/10 px-2 py-0.5 text-xs">
-                Beta · 2.17 MB
-              </span>
+              <span>Download for Windows</span>
             </a>
 
-            <p className="mt-4 text-xs text-zinc-500">
-              Open Source (GPL-3.0) · Unsigned Beta —{' '}
+            <p className="mt-3.5 text-xs text-zinc-500">
+              2.17 MB · GPL-3.0 Unsigned Beta —{' '}
               <a
                 href="https://github.com/chals1029/ChalzDock/releases"
                 target="_blank"
@@ -51,8 +48,8 @@ export function FooterCta() {
                 className="text-zinc-400 underline decoration-white/20 underline-offset-2 transition-colors hover:text-zinc-200"
               >
                 verify SHA-256 on GitHub Releases
-              </a>{' '}
-              or build from source.
+              </a>
+              .
             </p>
           </div>
         </div>

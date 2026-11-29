@@ -80,7 +80,7 @@ export function Navbar() {
             className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#E4E4E7] px-3.5 py-1.5 text-xs font-semibold text-[#08090B] shadow-[0_6px_20px_rgba(0,0,0,0.35)] transition-[background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:transition-[background-color,transform] motion-safe:active:scale-[0.97]"
           >
             <Download className="h-3.5 w-3.5 shrink-0 stroke-[2.2]" />
-            <span className="whitespace-nowrap">Download · 2.17 MB</span>
+            <span className="whitespace-nowrap">Download</span>
           </a>
         </div>
       </nav>
