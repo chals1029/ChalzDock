@@ -84,13 +84,10 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 
 ---
 
-## Code Signing Policy
+## Privacy & Verification
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application in progress).
-
-- **Build & signing boundary:** Official release binaries are built exclusively on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) and submitted to SignPath for signing.
-- **Roles:** Committers and reviewers are managed by the repository maintainer (`@chals1029`); signing approval is restricted to release tags (`v*`).
-- **Privacy:** ChalzDock runs locally on Windows and collects no analytics or telemetry. Network requests occur only when the user explicitly enables Weather or connects an optional AI Quota provider.
+- **Local-first & zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only when you enable Weather or connect an optional AI Quota provider.
+- **Reproducible CI builds:** Tagged releases (`v*`) are built on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) with SHA-256 checksums published on [GitHub Releases](https://github.com/chals1029/ChalzDock/releases).
 
 ---
 

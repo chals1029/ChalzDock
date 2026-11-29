@@ -43,25 +43,16 @@ export function FooterCta() {
             </a>
 
             <p className="mt-4 text-xs text-zinc-500">
-              Free code signing provided by{' '}
+              Open Source (GPL-3.0) · Unsigned Beta —{' '}
               <a
-                href="https://signpath.io/"
+                href="https://github.com/chals1029/ChalzDock/releases"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-zinc-400 underline decoration-white/20 underline-offset-2 transition-colors hover:text-zinc-200"
               >
-                SignPath.io
-              </a>
-              , certificate by{' '}
-              <a
-                href="https://signpath.org/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-zinc-400 underline decoration-white/20 underline-offset-2 transition-colors hover:text-zinc-200"
-              >
-                SignPath Foundation
-              </a>
-              .
+                verify SHA-256 on GitHub Releases
+              </a>{' '}
+              or build from source.
             </p>
           </div>
         </div>
