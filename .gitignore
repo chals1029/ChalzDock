@@ -8,6 +8,7 @@
 /site/dist/
 /site/.vercel/
 /site/public/ChalzDock.exe
+*.tsbuildinfo
 
 # Local promo videos, legacy crate & internal agent rules
 /promo/
