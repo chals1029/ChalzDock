@@ -12,6 +12,8 @@ pub struct AppConfig {
     pub dock_bottom_gap: f32,
     pub dock_opacity: f32,
     pub magnification_enabled: bool,
+    pub icon_wiggle_enabled: bool,
+    pub auto_check_updates: bool,
     pub magnification_max_scale: f32,
     pub dynamic_island_enabled: bool,
     pub dynamic_island_hide_in_fullscreen: bool,
@@ -31,6 +33,8 @@ impl Default for AppConfig {
             dock_bottom_gap: 8.0,
             dock_opacity: 0.76,
             magnification_enabled: true,
+            icon_wiggle_enabled: true,
+            auto_check_updates: true,
             magnification_max_scale: 1.48,
             dynamic_island_enabled: true,
             dynamic_island_hide_in_fullscreen: true,
@@ -144,6 +148,15 @@ fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_json_defaults_icon_wiggle_and_update_checks_on() {
+        let config: AppConfig = serde_json::from_str(r#"{"magnification_enabled":false}"#).unwrap();
+
+        assert!(config.icon_wiggle_enabled);
+        assert!(config.auto_check_updates);
+        assert!(!config.magnification_enabled);
+    }
 
     #[test]
     fn dynamic_island_scale_defaults_to_one() {

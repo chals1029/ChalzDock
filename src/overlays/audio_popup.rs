@@ -3,6 +3,9 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
 };
 use crate::sys::audio::{AppAudioSession, AudioController, AudioDeviceInfo, AudioState};
+use crate::sys::brightness::{
+    open_bluetooth_settings, open_wifi_settings, BrightnessController,
+};
 use std::collections::HashMap;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -10,17 +13,27 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 pub const AUDIO_W: u32 = 368;
-pub const AUDIO_H: u32 = 468;
+pub const AUDIO_H: u32 = 548;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPopupOutcome {
+    None,
+    OpenSoundSettings,
+    OpenQuickSettings,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioTab {
-    Mixer,
+    Controls,
     Devices,
 }
 
 #[derive(Debug, Clone)]
 enum HitAction {
     SwitchTab(AudioTab),
+    OpenWifiSettings,
+    OpenBluetoothSettings,
+    OpenQuickSettings,
     ToggleOutputMute,
     ToggleMicMute,
     ToggleAppMute(usize),
@@ -30,6 +43,7 @@ enum HitAction {
 
 #[derive(Debug, Clone, Copy)]
 enum DragTarget {
+    Brightness,
     Output,
     Mic,
     App(usize),
@@ -81,7 +95,7 @@ impl AudioPopupView {
             surface,
             w: AUDIO_W as f32,
             h: AUDIO_H as f32,
-            tab: AudioTab::Mixer,
+            tab: AudioTab::Controls,
             outputs: Vec::new(),
             inputs: Vec::new(),
             sessions: Vec::new(),
@@ -106,7 +120,13 @@ impl AudioPopupView {
         self.dragging = None;
     }
 
-    pub fn on_mouse_move(&mut self, x: f32, y: f32, audio: &mut AudioController) -> bool {
+    pub fn on_mouse_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        audio: &mut AudioController,
+        brightness: &BrightnessController,
+    ) -> bool {
         self.mouse_pos = Some((x, y));
         if let Some(target) = self.dragging {
             for sl in &self.sliders {
@@ -116,8 +136,8 @@ impl AudioPopupView {
                             continue;
                         }
                     }
-                    let frac = ((x - sl.rect.left) / (sl.rect.right - sl.rect.left)).clamp(0.0, 1.0);
-                    self.apply_slider(target, frac, audio);
+                    let frac = slider_x_to_frac(x, sl.rect);
+                    self.apply_slider(target, frac, audio, brightness);
                     return true;
                 }
             }
@@ -127,11 +147,23 @@ impl AudioPopupView {
 
     pub fn on_mouse_leave(&mut self) {
         self.mouse_pos = None;
+    }
+
+    pub fn cancel_drag(&mut self) {
         self.dragging = None;
     }
 
-    pub fn on_mouse_down(&mut self, x: f32, y: f32, audio: &mut AudioController) -> bool {
+    pub fn on_mouse_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        audio: &mut AudioController,
+        brightness: &BrightnessController,
+    ) -> bool {
         for sl in &self.sliders {
+            if matches!(sl.target, DragTarget::Brightness) && !brightness.supported() {
+                continue;
+            }
             let expanded = rect_f(
                 sl.rect.left - 4.0,
                 sl.rect.top - 9.0,
@@ -139,26 +171,34 @@ impl AudioPopupView {
                 (sl.rect.bottom - sl.rect.top) + 18.0,
             );
             if point_in_rect(x, y, expanded) {
-                let frac = ((x - sl.rect.left) / (sl.rect.right - sl.rect.left)).clamp(0.0, 1.0);
+                let frac = slider_x_to_frac(x, sl.rect);
                 self.dragging = Some(sl.target);
-                self.apply_slider(sl.target, frac, audio);
+                self.apply_slider(sl.target, frac, audio, brightness);
                 return true;
             }
         }
         false
     }
 
-    /// Returns `Some(open_settings)` when mouse releases.
-    pub fn on_mouse_up(&mut self, x: f32, y: f32, audio: &mut AudioController) -> bool {
+    /// Returns an `AudioPopupOutcome` when mouse releases.
+    pub fn on_mouse_up(
+        &mut self,
+        x: f32,
+        y: f32,
+        audio: &mut AudioController,
+    ) -> AudioPopupOutcome {
         if self.dragging.take().is_some() {
-            return false;
+            return AudioPopupOutcome::None;
         }
-        let mut open_settings = false;
+        let mut outcome = AudioPopupOutcome::None;
         let hits = self.hits.clone();
         for (r, act) in hits.into_iter().rev() {
             if point_in_rect(x, y, r) {
                 match act {
                     HitAction::SwitchTab(t) => self.tab = t,
+                    HitAction::OpenWifiSettings => open_wifi_settings(),
+                    HitAction::OpenBluetoothSettings => open_bluetooth_settings(),
+                    HitAction::OpenQuickSettings => outcome = AudioPopupOutcome::OpenQuickSettings,
                     HitAction::ToggleOutputMute => audio.toggle_mute(),
                     HitAction::ToggleMicMute => audio.toggle_mic_mute(),
                     HitAction::ToggleAppMute(i) => {
@@ -171,16 +211,27 @@ impl AudioPopupView {
                             self.refresh(audio);
                         }
                     }
-                    HitAction::OpenSoundSettings => open_settings = true,
+                    HitAction::OpenSoundSettings => outcome = AudioPopupOutcome::OpenSoundSettings,
                 }
                 break;
             }
         }
-        open_settings
+        outcome
     }
 
-    fn apply_slider(&mut self, target: DragTarget, frac: f32, audio: &mut AudioController) {
+    fn apply_slider(
+        &mut self,
+        target: DragTarget,
+        frac: f32,
+        audio: &mut AudioController,
+        brightness: &BrightnessController,
+    ) {
         match target {
+            DragTarget::Brightness => {
+                if brightness.supported() {
+                    brightness.set_percent((frac * 100.0).round().clamp(0.0, 100.0) as u8);
+                }
+            }
             DragTarget::Output => audio.set_volume(frac),
             DragTarget::Mic => audio.set_mic_volume(frac),
             DragTarget::App(idx) => {
@@ -191,7 +242,13 @@ impl AudioPopupView {
         }
     }
 
-    pub fn render(&mut self, gfx: &GfxContext, cfg: &AppConfig, state: AudioState) {
+    pub fn render(
+        &mut self,
+        gfx: &GfxContext,
+        cfg: &AppConfig,
+        state: AudioState,
+        brightness_pct: Option<u8>,
+    ) {
         for s in &self.sessions {
             if !self.gpu_icons.contains_key(&s.id) {
                 if let Some(ref raw) = s.icon {
@@ -213,23 +270,23 @@ impl AudioPopupView {
         self.surface
             .draw_smoked_glass(rect_f(0.0, 0.0, self.w, self.h), 16.0, alpha, false);
 
-        // Header + segmented tab switcher (Mixer | Devices)
+        // Header + segmented tab switcher (Controls | Devices)
         self.surface.draw_text(
-            "Sound & Mixer",
+            "Control Center",
             &self.fmt_hdr,
-            rect_f(16.0, 14.0, 140.0, 24.0),
+            rect_f(16.0, 14.0, 160.0, 24.0),
             (0.97, 0.98, 1.0, 1.0),
         );
 
-        let seg_bg = rect_f(self.w - 144.0, 14.0, 128.0, 24.0);
+        let seg_bg = rect_f(self.w - 150.0, 14.0, 134.0, 24.0);
         self.surface
             .fill_rounded_rect(seg_bg, 12.0, (1.0, 1.0, 1.0, 0.06));
         self.surface
             .stroke_rounded_rect(seg_bg, 12.0, 0.8, (1.0, 1.0, 1.0, 0.08));
-        let tab_mixer = rect_f(seg_bg.left + 2.0, seg_bg.top + 2.0, 61.0, 20.0);
-        let tab_dev = rect_f(seg_bg.left + 65.0, seg_bg.top + 2.0, 61.0, 20.0);
+        let tab_controls = rect_f(seg_bg.left + 2.0, seg_bg.top + 2.0, 64.0, 20.0);
+        let tab_dev = rect_f(seg_bg.left + 68.0, seg_bg.top + 2.0, 64.0, 20.0);
         for (r, label, kind) in [
-            (tab_mixer, "Mixer", AudioTab::Mixer),
+            (tab_controls, "Controls", AudioTab::Controls),
             (tab_dev, "Devices", AudioTab::Devices),
         ] {
             let active = self.tab == kind;
@@ -261,7 +318,7 @@ impl AudioPopupView {
             .draw_line(14.0, 48.0, self.w - 14.0, 48.0, 1.0, (1.0, 1.0, 1.0, 0.12));
 
         match self.tab {
-            AudioTab::Mixer => self.draw_mixer_tab(state),
+            AudioTab::Controls => self.draw_controls_tab(state, brightness_pct),
             AudioTab::Devices => self.draw_devices_tab(),
         }
 
@@ -289,8 +346,115 @@ impl AudioPopupView {
         self.surface.end_draw();
     }
 
-    fn draw_mixer_tab(&mut self, state: AudioState) {
+    fn draw_controls_tab(&mut self, state: AudioState, brightness_pct: Option<u8>) {
         let mut y = 56.0;
+
+        // 0. Quick Action tiles (Wi-Fi, Bluetooth, Quick Settings)
+        let tile_gap = 8.0;
+        let tile_w = (self.w - 24.0 - tile_gap * 2.0) / 3.0;
+        let tile_h = 38.0;
+        let quick_tiles = [
+            ("Wi-Fi", 0u8, HitAction::OpenWifiSettings),
+            ("Bluetooth", 1u8, HitAction::OpenBluetoothSettings),
+            ("Quick", 2u8, HitAction::OpenQuickSettings),
+        ];
+        for (i, (label, icon_kind, act)) in quick_tiles.into_iter().enumerate() {
+            let tx = 12.0 + i as f32 * (tile_w + tile_gap);
+            let tr = rect_f(tx, y, tile_w, tile_h);
+            let hov = self
+                .mouse_pos
+                .map(|(mx, my)| point_in_rect(mx, my, tr))
+                .unwrap_or(false);
+            self.surface.fill_rounded_rect(
+                tr,
+                10.0,
+                if hov {
+                    (1.0, 1.0, 1.0, 0.13)
+                } else {
+                    (1.0, 1.0, 1.0, 0.055)
+                },
+            );
+            self.surface.stroke_rounded_rect(
+                tr,
+                10.0,
+                0.8,
+                if hov {
+                    (1.0, 1.0, 1.0, 0.22)
+                } else {
+                    (1.0, 1.0, 1.0, 0.09)
+                },
+            );
+            let col = if hov {
+                (0.98, 0.99, 1.0, 1.0)
+            } else {
+                (0.88, 0.91, 0.96, 0.95)
+            };
+            let icx = tr.left + 18.0;
+            let icy = tr.top + tile_h * 0.5;
+            match icon_kind {
+                0 => {
+                    // Wi-Fi: concentric arcs + center dot
+                    self.surface
+                        .draw_arc(icx, icy + 4.5, 8.2, -135.0, 90.0, 1.4, col);
+                    self.surface
+                        .draw_arc(icx, icy + 4.5, 5.2, -135.0, 90.0, 1.4, col);
+                    self.surface.fill_ellipse(icx, icy + 4.5, 1.3, 1.3, col);
+                }
+                1 => {
+                    // Bluetooth rune
+                    self.surface
+                        .draw_line(icx, icy - 6.0, icx, icy + 6.0, 1.35, col);
+                    self.surface
+                        .draw_line(icx, icy - 6.0, icx + 3.6, icy - 2.6, 1.35, col);
+                    self.surface
+                        .draw_line(icx + 3.6, icy - 2.6, icx - 3.2, icy + 3.2, 1.35, col);
+                    self.surface
+                        .draw_line(icx, icy + 6.0, icx + 3.6, icy + 2.6, 1.35, col);
+                    self.surface
+                        .draw_line(icx + 3.6, icy + 2.6, icx - 3.2, icy - 3.2, 1.35, col);
+                }
+                _ => {
+                    // Quick: 2 crisp slider/control lines
+                    self.surface
+                        .draw_line(icx - 6.0, icy - 3.0, icx + 6.0, icy - 3.0, 1.4, col);
+                    self.surface
+                        .fill_ellipse(icx - 2.0, icy - 3.0, 2.0, 2.0, col);
+                    self.surface
+                        .draw_line(icx - 6.0, icy + 3.0, icx + 6.0, icy + 3.0, 1.4, col);
+                    self.surface
+                        .fill_ellipse(icx + 2.4, icy + 3.0, 2.0, 2.0, col);
+                }
+            }
+            self.surface.draw_text(
+                label,
+                &self.fmt_name,
+                rect_f(tr.left + 32.0, tr.top + 9.0, tile_w - 38.0, 20.0),
+                col,
+            );
+            self.hits.push((tr, act));
+        }
+        y += tile_h + 8.0;
+
+        // 0b. Display Brightness slider card
+        self.surface.draw_text(
+            "DISPLAY",
+            &self.fmt_sec,
+            rect_f(16.0, y, 80.0, 16.0),
+            (0.65, 0.70, 0.78, 0.9),
+        );
+        self.surface.draw_text(
+            "Brightness",
+            &self.fmt_sub,
+            rect_f(82.0, y, self.w - 98.0, 16.0),
+            (0.76, 0.80, 0.88, 0.92),
+        );
+        y += 18.0;
+        self.draw_brightness_row(y, brightness_pct);
+        y += 42.0;
+
+        self.surface
+            .draw_line(14.0, y - 4.0, self.w - 14.0, y - 4.0, 1.0, (1.0, 1.0, 1.0, 0.10));
+        y += 2.0;
 
         // 1. MASTER OUTPUT
         let def_out = self
@@ -435,6 +599,54 @@ impl AudioPopupView {
 
             y += 48.0;
         }
+    }
+
+    fn draw_brightness_row(&mut self, y: f32, brightness_pct: Option<u8>) {
+        let row = rect_f(12.0, y, self.w - 24.0, 36.0);
+        self.surface
+            .fill_rounded_rect(row, 11.0, (1.0, 1.0, 1.0, 0.055));
+        self.surface
+            .stroke_rounded_rect(row, 11.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+
+        let supported = brightness_pct.is_some();
+        let col = if supported {
+            (0.94, 0.96, 1.0, 0.96)
+        } else {
+            (0.62, 0.66, 0.74, 0.55)
+        };
+        let cx = row.left + 18.0;
+        let cy = row.top + 18.0;
+        self.surface.stroke_ellipse(cx, cy, 3.1, 3.1, 1.4, col);
+        for i in 0..8 {
+            let a = (i as f32 * 45.0).to_radians();
+            self.surface.draw_line(
+                cx + 4.9 * a.cos(),
+                cy + 4.9 * a.sin(),
+                cx + 6.7 * a.cos(),
+                cy + 6.7 * a.sin(),
+                1.35,
+                col,
+            );
+        }
+
+        let track = rect_f(
+            row.left + 40.0,
+            row.top + 11.0,
+            row.right - row.left - 92.0,
+            14.0,
+        );
+        let level = brightness_pct.map(|p| f32::from(p) / 100.0).unwrap_or(0.0);
+        self.draw_slider_bar(track, level, DragTarget::Brightness);
+
+        let pct_text = brightness_pct
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "N/A".to_string());
+        self.surface.draw_text(
+            &pct_text,
+            &self.fmt_pct,
+            rect_f(row.right - 46.0, row.top + 8.0, 38.0, 20.0),
+            col,
+        );
     }
 
     fn draw_slider_row(
@@ -601,5 +813,30 @@ impl AudioPopupView {
         );
         self.hits.push((r, HitAction::SelectDevice(dev.id.clone())));
         y + 39.0
+    }
+}
+
+fn slider_x_to_frac(x: f32, track: D2D_RECT_F) -> f32 {
+    let h = track.bottom - track.top;
+    let r = h * 0.5;
+    let travel_left = track.left + r;
+    let travel_w = ((track.right - r) - travel_left).max(1.0);
+    ((x - travel_left) / travel_w).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_hit_math_matches_thumb_travel_bounds() {
+        let track = rect_f(52.0, 100.0, 252.0, 14.0);
+        let r = 7.0;
+        assert_eq!(slider_x_to_frac(track.left, track), 0.0);
+        assert_eq!(slider_x_to_frac(track.left + r, track), 0.0);
+        assert_eq!(slider_x_to_frac(track.right - r, track), 1.0);
+        assert_eq!(slider_x_to_frac(track.right, track), 1.0);
+        let mid_x = (track.left + r + track.right - r) * 0.5;
+        assert!((slider_x_to_frac(mid_x, track) - 0.5).abs() < 1e-5);
     }
 }

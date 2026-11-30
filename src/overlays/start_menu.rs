@@ -16,6 +16,7 @@ pub const START_H: u32 = 510;
 pub enum StartMenuAction {
     Launch(String, String),
     LockPc,
+    SleepPc,
     RestartPc,
     ShutDownPc,
 }
@@ -330,10 +331,11 @@ impl StartMenuView {
             (0.94, 0.95, 0.98, 0.96),
         );
 
-        let footer_btns: [(&'static str, u8, StartMenuAction); 5] = [
+        let footer_btns: [(&'static str, u8, StartMenuAction); 6] = [
             ("Files", 0, StartMenuAction::Launch("explorer.exe".into(), "File Explorer".into())),
             ("Settings", 1, StartMenuAction::Launch("ms-settings:".into(), "Windows Settings".into())),
             ("Lock", 2, StartMenuAction::LockPc),
+            ("Sleep", 5, StartMenuAction::SleepPc),
             ("Restart", 3, StartMenuAction::RestartPc),
             ("Shut Down", 4, StartMenuAction::ShutDownPc),
         ];
@@ -446,6 +448,13 @@ impl StartMenuView {
                         (tip_x + 0.9, tip_y - 2.6),
                         ic,
                     );
+                }
+                5 => {
+                    // Sleep: crisp crescent moon via two joined draw_arc curves
+                    self.surface
+                        .draw_arc(icx, icy, 5.8, 10.0, 250.0, 1.55, ic);
+                    self.surface
+                        .draw_arc(icx + 2.546, icy - 2.546, 4.759, 48.29, 173.42, 1.55, ic);
                 }
                 _ => {
                     // Power: open-top arc via draw_arc + vertical top stem

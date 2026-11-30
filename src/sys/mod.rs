@@ -1,8 +1,13 @@
 pub mod audio;
+// Builder 2 wires these backend APIs into the application.
+#[allow(dead_code)]
+pub mod brightness;
 pub mod media;
 pub mod notifications;
 pub mod power;
 pub mod shelf;
 pub mod stats;
 pub mod storage;
+#[allow(dead_code)]
+pub mod updater;
 pub mod weather;

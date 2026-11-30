@@ -3,6 +3,7 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
 };
 use crate::shell::scanner::{ScanCategory, ScannedApp, MAX_SCAN_RESULTS};
+use crate::sys::updater::UpdateStatus;
 use std::collections::{HashMap, HashSet};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -116,6 +117,7 @@ pub enum SettingsAction {
     ToggleMagnification,
     SetMagnificationScale(f32),
     ToggleSmartAutoHide,
+    ToggleIconWiggle,
     ToggleAcrylic,
     ToggleIslandEnabled,
     ToggleIslandHideFullscreen,
@@ -125,6 +127,9 @@ pub enum SettingsAction {
     SetIslandOpacity(f32),
     ToggleStartWithWindows,
     ToggleAiBlur,
+    ToggleAutoCheckUpdates,
+    CheckForUpdates,
+    OpenUpdateRelease(String),
     TriggerAutoScan {
         categories: Vec<ScanCategory>,
         quick_pin: bool,
@@ -258,6 +263,7 @@ enum RowIcon {
     Magnify,
     Zoom,
     AutoHide,
+    Wiggle,
     Acrylic,
     ShowIsland,
     HideFullscreen,
@@ -267,6 +273,7 @@ enum RowIcon {
     Presets,
     Startup,
     AiBlur,
+    Update,
     Radar,
     QuickPin,
     Undo,
@@ -509,6 +516,7 @@ impl SettingsWindowView {
         cfg: &AppConfig,
         startup_enabled: bool,
         ai_blur_enabled: bool,
+        update_status: &UpdateStatus,
         scan: &ScanUiState<'_>,
     ) {
         if scan.version != self.cached_scan_version {
@@ -546,7 +554,9 @@ impl SettingsWindowView {
             SettingsTab::Island => self.draw_island_tab(cfg),
             SettingsTab::Surface => self.draw_surface_tab(cfg),
             SettingsTab::Scan => self.draw_scan_tab(scan),
-            SettingsTab::General => self.draw_general_tab(startup_enabled, ai_blur_enabled),
+            SettingsTab::General => {
+                self.draw_general_tab(startup_enabled, ai_blur_enabled, cfg.auto_check_updates, update_status)
+            }
         }
 
         self.surface.end_draw();
@@ -1169,11 +1179,13 @@ impl SettingsWindowView {
     fn draw_dock_tab(&mut self, cfg: &AppConfig) {
         self.draw_dock_preview(cfg);
 
-        // DIMENSIONS card (y: 170..290, 3 x 40px)
+        let dock_row_h = 36.0;
+
+        // DIMENSIONS card (y: 170..278, 3 x 36px)
         let dim_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
         self.draw_section_label("DIMENSIONS", dim_label_y);
         let dim_card_y = dim_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
-        self.draw_card(rect_f(CONTENT_X, dim_card_y, CONTENT_W, 3.0 * ROW_H));
+        self.draw_card(rect_f(CONTENT_X, dim_card_y, CONTENT_W, 3.0 * dock_row_h));
 
         let dim_rows = [
             (
@@ -1199,32 +1211,32 @@ impl SettingsWindowView {
             ),
         ];
         for (i, (icon, label, kind, val, val_text)) in dim_rows.into_iter().enumerate() {
-            let ry = dim_card_y + i as f32 * ROW_H;
+            let ry = dim_card_y + i as f32 * dock_row_h;
             if i > 0 {
                 self.draw_row_divider(ry);
             }
-            self.draw_slider_row(ry, ROW_H, icon, label, kind, val, &val_text, true, 1.0);
+            self.draw_slider_row(ry, dock_row_h, icon, label, kind, val, &val_text, true, 1.0);
         }
 
-        // BEHAVIOR card (y: 324..444, 3 x 40px)
-        let beh_label_y = dim_card_y + 3.0 * ROW_H + GROUP_GAP; // 304.0
+        // BEHAVIOR card (y: 312..456, 4 x 36px)
+        let beh_label_y = dim_card_y + 3.0 * dock_row_h + GROUP_GAP; // 292.0
         self.draw_section_label("BEHAVIOR", beh_label_y);
-        let beh_card_y = beh_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 324.0
-        self.draw_card(rect_f(CONTENT_X, beh_card_y, CONTENT_W, 3.0 * ROW_H));
+        let beh_card_y = beh_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 312.0
+        self.draw_card(rect_f(CONTENT_X, beh_card_y, CONTENT_W, 4.0 * dock_row_h));
 
         self.draw_toggle_row(
             beh_card_y,
-            ROW_H,
+            dock_row_h,
             RowIcon::Magnify,
             "Magnify",
             cfg.magnification_enabled,
             SettingsAction::ToggleMagnification,
         );
-        self.draw_row_divider(beh_card_y + ROW_H);
+        self.draw_row_divider(beh_card_y + dock_row_h);
         let zoom_alpha = if cfg.magnification_enabled { 1.0 } else { 0.36 };
         self.draw_slider_row(
-            beh_card_y + ROW_H,
-            ROW_H,
+            beh_card_y + dock_row_h,
+            dock_row_h,
             RowIcon::Zoom,
             "Zoom",
             SliderKind::MagnificationScale,
@@ -1233,14 +1245,23 @@ impl SettingsWindowView {
             cfg.magnification_enabled,
             zoom_alpha,
         );
-        self.draw_row_divider(beh_card_y + 2.0 * ROW_H);
+        self.draw_row_divider(beh_card_y + 2.0 * dock_row_h);
         self.draw_toggle_row(
-            beh_card_y + 2.0 * ROW_H,
-            ROW_H,
+            beh_card_y + 2.0 * dock_row_h,
+            dock_row_h,
             RowIcon::AutoHide,
             "Auto-Hide",
             cfg.smart_auto_hide,
             SettingsAction::ToggleSmartAutoHide,
+        );
+        self.draw_row_divider(beh_card_y + 3.0 * dock_row_h);
+        self.draw_toggle_row(
+            beh_card_y + 3.0 * dock_row_h,
+            dock_row_h,
+            RowIcon::Wiggle,
+            "Icon Wiggle",
+            cfg.icon_wiggle_enabled,
+            SettingsAction::ToggleIconWiggle,
         );
     }
 
@@ -1971,7 +1992,13 @@ impl SettingsWindowView {
         }
     }
 
-    fn draw_general_tab(&mut self, startup_enabled: bool, ai_blur_enabled: bool) {
+    fn draw_general_tab(
+        &mut self,
+        startup_enabled: bool,
+        ai_blur_enabled: bool,
+        auto_check_updates: bool,
+        update_status: &UpdateStatus,
+    ) {
         // Brand summary card (y: 60..124, h = 64px)
         let brand_card_h = 64.0;
         let brand_card = rect_f(CONTENT_X, PREVIEW_Y, CONTENT_W, brand_card_h);
@@ -2015,11 +2042,11 @@ impl SettingsWindowView {
             TEXT_MUTED,
         );
 
-        // SYSTEM card (y: 158..238, 2 x 40px)
+        // SYSTEM card (y: 158..278, 3 x 40px)
         let sys_label_y = PREVIEW_Y + brand_card_h + GROUP_GAP; // 138.0
         self.draw_section_label("SYSTEM", sys_label_y);
         let sys_card_y = sys_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 158.0
-        self.draw_card(rect_f(CONTENT_X, sys_card_y, CONTENT_W, 2.0 * ROW_H));
+        self.draw_card(rect_f(CONTENT_X, sys_card_y, CONTENT_W, 3.0 * ROW_H));
 
         self.draw_toggle_row(
             sys_card_y,
@@ -2038,15 +2065,26 @@ impl SettingsWindowView {
             ai_blur_enabled,
             SettingsAction::ToggleAiBlur,
         );
+        self.draw_row_divider(sys_card_y + 2.0 * ROW_H);
+        self.draw_toggle_row(
+            sys_card_y + 2.0 * ROW_H,
+            ROW_H,
+            RowIcon::Update,
+            "Auto-Check Updates",
+            auto_check_updates,
+            SettingsAction::ToggleAutoCheckUpdates,
+        );
 
-        // MAINTENANCE card (y: 272..352, 2 x 40px)
-        let maint_label_y = sys_card_y + 2.0 * ROW_H + GROUP_GAP; // 252.0
+        // MAINTENANCE card (y: 312..432, 3 x 40px)
+        let maint_label_y = sys_card_y + 3.0 * ROW_H + GROUP_GAP; // 292.0
         self.draw_section_label("MAINTENANCE", maint_label_y);
-        let maint_card_y = maint_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 272.0
-        self.draw_card(rect_f(CONTENT_X, maint_card_y, CONTENT_W, 2.0 * ROW_H));
+        let maint_card_y = maint_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 312.0
+        self.draw_card(rect_f(CONTENT_X, maint_card_y, CONTENT_W, 3.0 * ROW_H));
 
+        self.draw_updates_row(maint_card_y, ROW_H, update_status);
+        self.draw_row_divider(maint_card_y + ROW_H);
         self.draw_action_row(
-            maint_card_y,
+            maint_card_y + ROW_H,
             ROW_H,
             RowIcon::Reset,
             "Reset Defaults",
@@ -2054,9 +2092,9 @@ impl SettingsWindowView {
             false,
             SettingsAction::ResetDefaults,
         );
-        self.draw_row_divider(maint_card_y + ROW_H);
+        self.draw_row_divider(maint_card_y + 2.0 * ROW_H);
         self.draw_action_row(
-            maint_card_y + ROW_H,
+            maint_card_y + 2.0 * ROW_H,
             ROW_H,
             RowIcon::Quit,
             "Quit ChalzDock",
@@ -2064,6 +2102,83 @@ impl SettingsWindowView {
             true,
             SettingsAction::ExitChalzDock,
         );
+    }
+
+    fn draw_updates_row(&mut self, y: f32, h: f32, update_status: &UpdateStatus) {
+        let row_r = rect_f(CONTENT_X + 3.0, y + 3.0, CONTENT_W - 6.0, h - 6.0);
+        let cy = y + h * 0.5;
+        self.draw_row_icon(RowIcon::Update, CONTENT_X + 14.0, cy - 7.5, ICON_GLYPH);
+        self.surface.draw_text(
+            "Updates",
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, y, 90.0, h),
+            TEXT_PRIMARY,
+        );
+
+        let (status_text, status_col, btn_label, btn_action, is_available) = match update_status {
+            UpdateStatus::Idle => ("Ready", TEXT_MUTED, "Check", Some(SettingsAction::CheckForUpdates), false),
+            UpdateStatus::Checking => ("Checking…", TEXT_MUTED, "Checking", None, false),
+            UpdateStatus::UpToDate => ("Up to date", TEXT_MUTED, "Check", Some(SettingsAction::CheckForUpdates), false),
+            UpdateStatus::Available(info) => (
+                info.tag.as_str(),
+                (0.95, 0.97, 1.0, 1.0),
+                "Update",
+                Some(SettingsAction::OpenUpdateRelease(info.url.clone())),
+                true,
+            ),
+            UpdateStatus::Error(_) => (
+                "Check failed",
+                (0.96, 0.55, 0.55, 0.95),
+                "Check",
+                Some(SettingsAction::CheckForUpdates),
+                false,
+            ),
+        };
+        let display_status = if let UpdateStatus::Available(info) = update_status {
+            format!("{} available", info.tag)
+        } else {
+            status_text.to_string()
+        };
+        self.surface.draw_text(
+            &display_status,
+            &self.fmt_meta,
+            rect_f(CONTENT_X + 126.0, y + 11.0, 200.0, 18.0),
+            status_col,
+        );
+
+        let btn_w = 70.0;
+        let btn_h = 24.0;
+        let btn_r = rect_f(
+            CONTENT_X + CONTENT_W - 14.0 - btn_w,
+            cy - btn_h * 0.5,
+            btn_w,
+            btn_h,
+        );
+        let hovered = btn_action.is_some() && self.is_hovered(btn_r);
+        let (fill, border, fg) = if is_available {
+            if hovered {
+                (PLATINUM_HOVER, PLATINUM_HOVER, OBSIDIAN_INK)
+            } else {
+                (PLATINUM_FILL, PLATINUM_FILL, OBSIDIAN_INK)
+            }
+        } else if btn_action.is_none() {
+            (
+                (1.0, 1.0, 1.0, 0.03),
+                (1.0, 1.0, 1.0, 0.06),
+                scale_alpha(TEXT_MUTED, 0.45),
+            )
+        } else if hovered {
+            ((1.0, 1.0, 1.0, 0.14), (1.0, 1.0, 1.0, 0.22), TEXT_HERO)
+        } else {
+            ((1.0, 1.0, 1.0, 0.07), (1.0, 1.0, 1.0, 0.12), TEXT_MUTED)
+        };
+        self.surface.fill_rounded_rect(btn_r, 6.5, fill);
+        self.surface.stroke_rounded_rect(btn_r, 6.5, 0.9, border);
+        self.surface.draw_text(btn_label, &self.fmt_stage_tag, btn_r, fg);
+        if let Some(act) = btn_action {
+            let _ = row_r;
+            self.hits.push((btn_r, HitTarget::Action(act)));
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2622,6 +2737,26 @@ impl SettingsWindowView {
                 self.surface
                     .draw_line(x + 12.2, y + 4.7, x + 9.0, y + 5.5, 1.35, col);
             }
+            RowIcon::Wiggle => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 3.4, y + 3.4, 8.2, 8.2),
+                    2.2,
+                    1.3,
+                    col,
+                );
+                self.surface
+                    .draw_arc(x + 2.2, y + 4.0, 2.5, 130.0, 90.0, 1.25, col);
+                self.surface
+                    .draw_arc(x + 12.8, y + 11.0, 2.5, -50.0, 90.0, 1.25, col);
+            }
+            RowIcon::Update => {
+                self.surface
+                    .draw_arc(x + 7.5, y + 7.5, 5.2, -45.0, 275.0, 1.35, col);
+                self.surface
+                    .draw_line(x + 11.2, y + 2.0, x + 11.2, y + 5.2, 1.35, col);
+                self.surface
+                    .draw_line(x + 8.0, y + 5.2, x + 11.2, y + 5.2, 1.35, col);
+            }
             RowIcon::Quit => {
                 self.surface
                     .draw_arc(x + 7.5, y + 8.0, 4.9, -55.0, 290.0, 1.35, col);
@@ -2739,9 +2874,10 @@ mod tests {
 
         let group_header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
 
-        // Dock tab: Preview (60..136) + DIMENSIONS (3x40) + BEHAVIOR (3x40)
-        let dock_card1_bottom = PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 3.0 * ROW_H;
-        let dock_card2_bottom = dock_card1_bottom + GROUP_GAP + group_header_span + 3.0 * ROW_H;
+        // Dock tab: Preview (60..136) + DIMENSIONS (3x36) + BEHAVIOR (4x36)
+        let dock_row_h = 36.0;
+        let dock_card1_bottom = PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 3.0 * dock_row_h;
+        let dock_card2_bottom = dock_card1_bottom + GROUP_GAP + group_header_span + 4.0 * dock_row_h;
         assert!(dock_card2_bottom <= 462.0);
         assert!(dock_card2_bottom <= max_bottom);
 
@@ -2780,12 +2916,12 @@ mod tests {
         assert!(SCAN_BTN_W + 8.0 + SCAN_QUICK_PIN_W + 8.0 + SCAN_UNDO_SIZE <= CONTENT_W);
         assert!(SCAN_MERGE_W + 8.0 + SCAN_REPLACE_W <= CONTENT_W);
 
-        // General tab: Brand card (60..124) + SYSTEM (2x40) + MAINTENANCE (2x40)
+        // General tab: Brand card (60..124) + SYSTEM (3x40) + MAINTENANCE (3x40)
         let general_brand_bottom = PREVIEW_Y + 64.0;
         let general_card1_bottom =
-            general_brand_bottom + GROUP_GAP + group_header_span + 2.0 * ROW_H;
+            general_brand_bottom + GROUP_GAP + group_header_span + 3.0 * ROW_H;
         let general_card2_bottom =
-            general_card1_bottom + GROUP_GAP + group_header_span + 2.0 * ROW_H;
+            general_card1_bottom + GROUP_GAP + group_header_span + 3.0 * ROW_H;
         assert!(general_card2_bottom <= 462.0);
         assert!(general_card2_bottom <= max_bottom);
 

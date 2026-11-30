@@ -12,6 +12,7 @@
 
 # Local promo videos, legacy crate & internal agent rules
 /promo/
+/promo-ad/
 /watchdog/
 AGENTS.md
 

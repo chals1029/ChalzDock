@@ -10,10 +10,13 @@ use crate::sys::audio::AudioState;
 use crate::sys::stats::SystemSnapshot;
 use std::collections::HashMap;
 use std::time::Instant;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+
+const WIGGLE_DURATION_SECS: f32 = 0.42;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockAction {
@@ -44,6 +47,7 @@ struct DragState {
     drag_x: f32,
     pinned_index: usize,
     active: bool,
+    started_at: Instant,
 }
 
 #[derive(Default)]
@@ -91,6 +95,7 @@ impl DockPointerState {
                                 drag_x: center_x,
                                 pinned_index: pinned_idx,
                                 active: false,
+                                started_at: Instant::now(),
                             });
                             return true;
                         }
@@ -128,6 +133,7 @@ impl DockPointerState {
                 return (false, None);
             }
             drag.active = true;
+            drag.started_at = Instant::now();
             became_active = true;
         }
 
@@ -228,6 +234,8 @@ pub struct DockView {
     mouse_pos: Option<(f32, f32)>,
     hover_leave_at: Option<Instant>,
     icon_springs: Vec<Spring>,
+    icon_wiggles: HashMap<String, Instant>,
+    last_hovered_app: Option<String>,
     gpu_icons: HashMap<String, ID2D1Bitmap1>,
     recycle_bmp: Option<ID2D1Bitmap1>,
     hits: Vec<HitZone>,
@@ -270,6 +278,8 @@ impl DockView {
             mouse_pos: None,
             hover_leave_at: None,
             icon_springs: Vec::new(),
+            icon_wiggles: HashMap::new(),
+            last_hovered_app: None,
             gpu_icons: HashMap::new(),
             recycle_bmp,
             hits: Vec::new(),
@@ -332,6 +342,12 @@ impl DockView {
     pub fn on_mouse_up(&mut self, x: f32, y: f32) -> (bool, Option<DockAction>) {
         let click_hit = self.click(x, y);
         self.pointer.on_mouse_up(click_hit)
+    }
+
+    pub fn trigger_wiggle(&mut self, id: &str, cfg: &AppConfig) {
+        if cfg.icon_wiggle_enabled {
+            self.icon_wiggles.insert(id.to_string(), Instant::now());
+        }
     }
 
     pub fn reveal_temporarily(&mut self) {
@@ -477,6 +493,38 @@ impl DockView {
             }
         }
 
+        if cfg.icon_wiggle_enabled {
+            let hovered_app = if dragging || self.is_hidden {
+                None
+            } else {
+                self.mouse_pos.and_then(|(mx, my)| {
+                    self.hits.iter().find_map(|z| {
+                        if let DockAction::ActivateApp(idx) = z.action {
+                            if point_in_rect(mx, my, z.rect) {
+                                return items.get(idx).map(|it| it.id.clone());
+                            }
+                        }
+                        None
+                    })
+                })
+            };
+            if hovered_app != self.last_hovered_app {
+                if let Some(ref id) = hovered_app {
+                    self.icon_wiggles.insert(id.clone(), Instant::now());
+                }
+                self.last_hovered_app = hovered_app;
+            }
+            if prune_expired_wiggles(&mut self.icon_wiggles, Instant::now()) {
+                animating = true;
+            }
+        } else {
+            if !self.icon_wiggles.is_empty() {
+                self.icon_wiggles.clear();
+                animating = true;
+            }
+            self.last_hovered_app = None;
+        }
+
         animating
     }
 
@@ -592,12 +640,12 @@ impl DockView {
 
             self.apps_start_x = cx;
             self.pinned_slot_centers.clear();
-            let active_drag: Option<(String, f32)> = self
+            let active_drag: Option<(String, f32, Instant)> = self
                 .pointer
                 .drag
                 .as_ref()
                 .filter(|d| d.active)
-                .map(|d| (d.id.clone(), d.drag_x));
+                .map(|d| (d.id.clone(), d.drag_x, d.started_at));
 
             // 3. Pinned + Running Apps with smooth fisheye magnification
             for (i, item) in items.iter().enumerate() {
@@ -614,7 +662,7 @@ impl DockView {
                 let hit = rect_f(cx, y0 - 14.0, sw, self.host_height - (y0 - 14.0));
                 let is_dragged_slot = active_drag
                     .as_ref()
-                    .map(|(did, _)| did == &item.id)
+                    .map(|(did, _, _)| did == &item.id)
                     .unwrap_or(false);
 
                 if is_dragged_slot {
@@ -634,6 +682,30 @@ impl DockView {
                         self.hovered_tooltip = Some((item.name.clone(), cx + sw * 0.5));
                     }
 
+                    let wiggle_deg = if cfg.icon_wiggle_enabled {
+                        self.icon_wiggles
+                            .get(&item.id)
+                            .and_then(|started| {
+                                let t = started.elapsed().as_secs_f32();
+                                (t < WIGGLE_DURATION_SECS).then(|| {
+                                    let decay = (1.0 - t / WIGGLE_DURATION_SECS).powi(2);
+                                    7.0 * decay * (t * std::f32::consts::TAU * 3.5).sin()
+                                })
+                            })
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    if wiggle_deg.abs() > 0.01 {
+                        unsafe {
+                            self.surface.dc.SetTransform(&Matrix3x2::rotation(
+                                wiggle_deg,
+                                ix + draw_size * 0.5,
+                                iy + draw_size * 0.5,
+                            ));
+                        }
+                    }
+
                     if let Some(bmp) = self.gpu_icons.get(&item.id) {
                         self.surface
                             .draw_bitmap(bmp, rect_f(ix, iy, draw_size, draw_size), 1.0);
@@ -643,6 +715,12 @@ impl DockView {
                             8.0,
                             (0.24, 0.26, 0.30, 0.9),
                         );
+                    }
+
+                    if wiggle_deg.abs() > 0.01 {
+                        unsafe {
+                            self.surface.dc.SetTransform(&Matrix3x2::identity());
+                        }
                     }
 
                     // Active / running indicator (paired pills when multiple windows are open!)
@@ -693,9 +771,9 @@ impl DockView {
                 self.surface
                     .fill_rounded_rect(audio_rect, 9.0, (1.0, 1.0, 1.0, 0.10));
                 let tip = if audio.muted {
-                    "Muted".to_string()
+                    "Control Center · Muted".to_string()
                 } else {
-                    format!("Volume · {vol_pct}%")
+                    format!("Control Center · {vol_pct}%")
                 };
                 self.hovered_tooltip = Some((tip, audio_rect.left + 17.0));
             }
@@ -709,7 +787,7 @@ impl DockView {
             self.hits.push(HitZone {
                 rect: audio_hit,
                 action: DockAction::ToggleAudioPopup,
-                tooltip: Some("Volume".into()),
+                tooltip: Some("Control Center".into()),
             });
             cx += audio_w;
 
@@ -823,10 +901,25 @@ impl DockView {
             });
 
             // Draw dragged pinned icon LAST on top of everything (1:1 with pointer, lifted -6px at 1.16x)
-            if let Some((ref drag_id, drag_x)) = active_drag {
+            if let Some((ref drag_id, drag_x, drag_started)) = active_drag {
                 let draw_size = icon_base * 1.16;
                 let ix = drag_x - draw_size * 0.5;
                 let iy = mid_y - draw_size * 0.5 - 6.0;
+                let drag_deg = if cfg.icon_wiggle_enabled {
+                    let t = drag_started.elapsed().as_secs_f32();
+                    3.5 * (t * std::f32::consts::TAU * 2.8).sin()
+                } else {
+                    0.0
+                };
+                if drag_deg.abs() > 0.01 {
+                    unsafe {
+                        self.surface.dc.SetTransform(&Matrix3x2::rotation(
+                            drag_deg,
+                            ix + draw_size * 0.5,
+                            iy + draw_size * 0.5,
+                        ));
+                    }
+                }
 
                 // Soft grounded shadow + crisp glass halo highlight
                 self.surface.fill_rounded_rect(
@@ -849,6 +942,11 @@ impl DockView {
                         9.0,
                         (0.24, 0.26, 0.30, 0.95),
                     );
+                }
+                if drag_deg.abs() > 0.01 {
+                    unsafe {
+                        self.surface.dc.SetTransform(&Matrix3x2::identity());
+                    }
                 }
             }
 
@@ -983,4 +1081,39 @@ mod tests {
         assert!(!was_drag2);
         assert_eq!(act2, None);
     }
+
+    #[test]
+    fn wiggle_expiry_requests_final_neutral_frame_then_settles() {
+        let now = Instant::now();
+        let mut wiggles = HashMap::new();
+        wiggles.insert("app".to_string(), now);
+
+        // Active wiggle keeps animation running
+        assert!(prune_expired_wiggles(
+            &mut wiggles,
+            now + std::time::Duration::from_millis(100)
+        ));
+        assert_eq!(wiggles.len(), 1);
+
+        // Expiry tick prunes the entry but still returns true for one final 0-deg frame
+        assert!(prune_expired_wiggles(
+            &mut wiggles,
+            now + std::time::Duration::from_millis(500)
+        ));
+        assert!(wiggles.is_empty());
+
+        // Subsequent tick has nothing active or pruned and returns false
+        assert!(!prune_expired_wiggles(
+            &mut wiggles,
+            now + std::time::Duration::from_millis(520)
+        ));
+    }
+}
+
+fn prune_expired_wiggles(wiggles: &mut HashMap<String, Instant>, now: Instant) -> bool {
+    let had_wiggles = !wiggles.is_empty();
+    wiggles.retain(|_, started| {
+        now.saturating_duration_since(*started).as_secs_f32() < WIGGLE_DURATION_SECS
+    });
+    had_wiggles || !wiggles.is_empty()
 }

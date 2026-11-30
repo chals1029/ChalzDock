@@ -17,7 +17,7 @@ use crate::dock::{DockAction, DockView};
 use crate::gfx::dcomp::{apply_dwm_acrylic, wide_null, GfxContext};
 use crate::island::{DynamicIslandView, IslandAction, IslandPage, ISLAND_HOST_H, ISLAND_HOST_W};
 use crate::overlays::app_menu::{AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W};
-use crate::overlays::audio_popup::{AudioPopupView, AUDIO_H, AUDIO_W};
+use crate::overlays::audio_popup::{AudioPopupOutcome, AudioPopupView, AUDIO_H, AUDIO_W};
 use crate::overlays::catalog::AppCatalog;
 use crate::overlays::clock_popup::{ClockPopupView, CLOCK_H, CLOCK_W};
 use crate::overlays::settings_popup::{
@@ -42,6 +42,8 @@ use crate::shell::windows::{
     try_save_pinned_apps, unpin_app_from_dock, DockAppItem,
 };
 use crate::sys::audio::AudioController;
+use crate::sys::brightness::{sleep_pc, trigger_windows_quick_settings, BrightnessController};
+use crate::sys::updater::{check_latest_release, is_safe_release_url, UpdateInfo, UpdateStatus};
 use crate::sys::media::{MediaCommand, MediaService};
 use crate::sys::notifications::{NotificationService, SystemNotification};
 use crate::sys::power::PowerMonitor;
@@ -98,10 +100,11 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SendMessageTimeoutW,
     SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, HTCAPTION, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE,
+    CS_VREDRAW, HTCAPTION, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MB_ICONWARNING,
+    MB_OK, MB_SETFOREGROUND, MSG, PM_REMOVE,
     QS_ALLINPUT, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CHAR,
@@ -162,6 +165,7 @@ enum UiEvent {
     AudioMouseLeave,
     AudioMouseDown(f32, f32),
     AudioMouseUp(f32, f32),
+    AudioCancelDrag,
     AudioKey(u16),
     AudioPaint,
     AudioDeactivate,
@@ -214,6 +218,7 @@ struct HitState {
     dpi_scale: f32,
     island_scale: f32,
     settings_scale: f32,
+    audio_scale: f32,
     clock_scale: f32,
     stats_scale: f32,
 }
@@ -231,6 +236,7 @@ impl Default for HitState {
             dpi_scale: 1.0,
             island_scale: 1.0,
             settings_scale: 1.0,
+            audio_scale: 1.0,
             clock_scale: 1.0,
             stats_scale: 1.0,
         }
@@ -657,7 +663,8 @@ unsafe extern "system" fn audio_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     match msg {
         WM_MOUSEMOVE => {
             ensure_mouse_track(hwnd);
-            let (x, y) = unpack_xy(lp);
+            let scale = HIT_STATE.with(|h| h.borrow().audio_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::AudioMouseMove(x, y));
             return LRESULT(0);
         }
@@ -667,13 +674,27 @@ unsafe extern "system" fn audio_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
-            let (x, y) = unpack_xy(lp);
+            unsafe {
+                SetCapture(hwnd);
+            }
+            let scale = HIT_STATE.with(|h| h.borrow().audio_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::AudioMouseDown(x, y));
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let (x, y) = unpack_xy(lp);
+            let scale = HIT_STATE.with(|h| h.borrow().audio_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::AudioMouseUp(x, y));
+            unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            push_event(UiEvent::AudioCancelDrag);
             return LRESULT(0);
         }
         WM_KEYDOWN => {
@@ -1485,6 +1506,22 @@ fn should_suppress_native_toasts(
         && pending_notif_count < MAX_PENDING_NOTIFICATIONS
 }
 
+fn enqueue_pending_notification(
+    pending_notifs: &mut VecDeque<SystemNotification>,
+    resume_pending_notif: bool,
+    notif: SystemNotification,
+) {
+    while pending_notifs.len() >= MAX_PENDING_NOTIFICATIONS {
+        if resume_pending_notif && pending_notifs.len() > 1 {
+            // Keep the interrupted toast at the front until it can resume.
+            pending_notifs.remove(1);
+        } else {
+            pending_notifs.pop_front();
+        }
+    }
+    pending_notifs.push_back(notif);
+}
+
 fn requeue_interrupted_notification(
     interrupted: bool,
     active_notif: &mut Option<SystemNotification>,
@@ -1631,10 +1668,11 @@ fn main() {
     let mut spot_w_px = (SPOTLIGHT_W as f32 * dpi_scale).round() as i32;
     let mut spot_h_px = (SPOTLIGHT_H as f32 * dpi_scale).round() as i32;
     let mut tray_w_px = (TRAY_W as f32 * dpi_scale).round() as i32;
-    let mut audio_w_px = (AUDIO_W as f32 * dpi_scale).round() as i32;
-    let mut audio_h_px = (AUDIO_H as f32 * dpi_scale).round() as i32;
     let avail_w = (mon.bounds.right - mon.bounds.left - 16).max(320);
     let avail_h = (mon.bounds.bottom - mon.bounds.top - 16).max(320);
+    let mut audio_scale = fitted_popup_scale(AUDIO_W, AUDIO_H, dpi_scale, avail_w, avail_h);
+    let mut audio_w_px = (AUDIO_W as f32 * audio_scale).round() as i32;
+    let mut audio_h_px = (AUDIO_H as f32 * audio_scale).round() as i32;
     let mut island_scale = fitted_popup_scale(
         ISLAND_HOST_W,
         ISLAND_HOST_H,
@@ -1909,6 +1947,7 @@ fn main() {
         st.dpi_scale = dpi_scale;
         st.island_scale = island_scale;
         st.settings_scale = settings_scale;
+        st.audio_scale = audio_scale;
         st.clock_scale = clock_scale;
         st.stats_scale = stats_scale;
     });
@@ -1921,6 +1960,15 @@ fn main() {
     let mut icon_cache: HashMap<String, Option<RawIcon>> = HashMap::new();
     let mut audio = AudioController::new();
     let (mut audio_state, _) = audio.poll();
+    let brightness = BrightnessController::new();
+    let mut last_audio_brightness = brightness.percent();
+    let mut update_status = UpdateStatus::Idle;
+    let (update_tx, update_rx) =
+        std::sync::mpsc::channel::<Result<Option<UpdateInfo>, String>>();
+    let (sleep_fail_tx, sleep_fail_rx) =
+        std::sync::mpsc::channel::<(&'static str, &'static str)>();
+    let mut startup_update_pending = cfg.auto_check_updates;
+    let startup_time = Instant::now();
     let mut stats_mon = StatsMonitor::new();
     let mut stats_snap = stats_mon.sample(true);
     let storage_svc = StorageService::start();
@@ -2179,10 +2227,12 @@ fn main() {
                                     stats_pop.close(stats_hwnd, |v| v.visible = false);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                                     if let Some(av) = audio_pop.get_or_init(|| {
-                                        AudioPopupView::new(&gfx, audio_hwnd, dpi_scale, cfg.acrylic_backdrop)
+                                        AudioPopupView::new(&gfx, audio_hwnd, audio_scale, cfg.acrylic_backdrop)
                                     }) {
                                         av.refresh(&mut audio);
+                                        brightness.request_refresh();
                                         audio_state = audio.poll().0;
+                                        last_audio_brightness = brightness.percent();
                                         av.visible = true;
                                         overlay_opened_at = Instant::now();
                                         let anchor_x = dock_view
@@ -2208,7 +2258,7 @@ fn main() {
                                             audio_h_px,
                                             cfg.acrylic_backdrop,
                                         );
-                                        av.render(&gfx, &cfg, audio_state);
+                                        av.render(&gfx, &cfg, audio_state, last_audio_brightness);
                                     }
                                 }
                             }
@@ -2362,6 +2412,8 @@ fn main() {
                             }
                             DockAction::ActivateApp(idx) => {
                                 if let Some(item) = dock_items.get(idx) {
+                                    dock_view.trigger_wiggle(&item.id, &cfg);
+                                    force_dock_render = true;
                                     activate_or_launch(item);
                                 }
                             }
@@ -2808,6 +2860,9 @@ fn main() {
                         SettingsAction::ToggleSmartAutoHide => {
                             cfg.smart_auto_hide = !cfg.smart_auto_hide
                         }
+                        SettingsAction::ToggleIconWiggle => {
+                            cfg.icon_wiggle_enabled = !cfg.icon_wiggle_enabled;
+                        }
                         SettingsAction::ToggleAcrylic => {
                             cfg.acrylic_backdrop = !cfg.acrylic_backdrop;
                             apply_dwm_acrylic(settings_hwnd, cfg.acrylic_backdrop);
@@ -2836,6 +2891,18 @@ fn main() {
                         }
                         SettingsAction::ToggleAiBlur => {
                             ai_blur_enabled = AiAccountStore::toggle_blur();
+                        }
+                        SettingsAction::ToggleAutoCheckUpdates => {
+                            cfg.auto_check_updates = !cfg.auto_check_updates;
+                        }
+                        SettingsAction::CheckForUpdates => {
+                            spawn_update_check(&update_tx, &mut update_status);
+                            settings_dirty = true;
+                            continue;
+                        }
+                        SettingsAction::OpenUpdateRelease(url) => {
+                            open_release_url(&url);
+                            continue;
                         }
                         SettingsAction::TriggerAutoScan { categories, quick_pin } => {
                             if !categories.is_empty() {
@@ -2989,14 +3056,26 @@ fn main() {
                     } else if vk == VK_RETURN.0 {
                         let act = start_pop.as_mut().and_then(|sv| sv.on_enter(&catalog));
                         if let Some(act) = act {
-                            handle_start_action(act, &mut catalog, &mut start_pop, start_hwnd);
+                            handle_start_action(
+                                act,
+                                &mut catalog,
+                                &mut start_pop,
+                                start_hwnd,
+                                &sleep_fail_tx,
+                            );
                         }
                     }
                 }
                 UiEvent::StartClick(x, y) => {
                     let act = start_pop.as_mut().and_then(|sv| sv.on_click(x, y));
                     if let Some(act) = act {
-                        handle_start_action(act, &mut catalog, &mut start_pop, start_hwnd);
+                        handle_start_action(
+                            act,
+                            &mut catalog,
+                            &mut start_pop,
+                            start_hwnd,
+                            &sleep_fail_tx,
+                        );
                     } else if let Some(sv) = start_pop.as_mut() {
                         if sv.visible {
                             sv.render(&gfx, &cfg, &mut catalog);
@@ -3205,13 +3284,14 @@ fn main() {
                 }
                 UiEvent::AudioMouseMove(x, y) => {
                     if let Some(av) = audio_pop.as_mut() {
-                        let changed = av.on_mouse_move(x, y, &mut audio);
+                        let changed = av.on_mouse_move(x, y, &mut audio, &brightness);
                         if changed {
                             audio_state = audio.poll().0;
+                            last_audio_brightness = brightness.percent();
                             force_dock_render = true;
                         }
                         if av.visible {
-                            av.render(&gfx, &cfg, audio_state);
+                            av.render(&gfx, &cfg, audio_state, brightness.percent());
                         }
                     }
                 }
@@ -3219,35 +3299,51 @@ fn main() {
                     if let Some(av) = audio_pop.as_mut() {
                         av.on_mouse_leave();
                         if av.visible {
-                            av.render(&gfx, &cfg, audio_state);
+                            av.render(&gfx, &cfg, audio_state, brightness.percent());
                         }
                     }
                 }
                 UiEvent::AudioMouseDown(x, y) => {
                     if let Some(av) = audio_pop.as_mut() {
-                        if av.on_mouse_down(x, y, &mut audio) {
+                        if av.on_mouse_down(x, y, &mut audio, &brightness) {
                             audio_state = audio.poll().0;
+                            last_audio_brightness = brightness.percent();
                             force_dock_render = true;
                         }
                         if av.visible {
-                            av.render(&gfx, &cfg, audio_state);
+                            av.render(&gfx, &cfg, audio_state, brightness.percent());
                         }
                     }
                 }
                 UiEvent::AudioMouseUp(x, y) => {
-                    let open_settings = audio_pop
+                    let outcome = audio_pop
                         .as_mut()
                         .map(|av| av.on_mouse_up(x, y, &mut audio))
-                        .unwrap_or(false);
+                        .unwrap_or(AudioPopupOutcome::None);
                     audio_state = audio.poll().0;
+                    last_audio_brightness = brightness.percent();
                     force_dock_render = true;
-                    if open_settings {
-                        audio_pop.close(audio_hwnd, |v| v.visible = false);
-                        launch_target("ms-settings:sound");
-                    } else if let Some(av) = audio_pop.as_mut() {
-                        if av.visible {
-                            av.render(&gfx, &cfg, audio_state);
+                    match outcome {
+                        AudioPopupOutcome::OpenSoundSettings => {
+                            audio_pop.close(audio_hwnd, |v| v.visible = false);
+                            launch_target("ms-settings:sound");
                         }
+                        AudioPopupOutcome::OpenQuickSettings => {
+                            audio_pop.close(audio_hwnd, |v| v.visible = false);
+                            trigger_windows_quick_settings();
+                        }
+                        AudioPopupOutcome::None => {
+                            if let Some(av) = audio_pop.as_mut() {
+                                if av.visible {
+                                    av.render(&gfx, &cfg, audio_state, last_audio_brightness);
+                                }
+                            }
+                        }
+                    }
+                }
+                UiEvent::AudioCancelDrag => {
+                    if let Some(av) = audio_pop.as_mut() {
+                        av.cancel_drag();
                     }
                 }
                 UiEvent::AudioKey(vk) => {
@@ -3258,12 +3354,16 @@ fn main() {
                 UiEvent::AudioPaint => {
                     if let Some(av) = audio_pop.as_mut() {
                         if av.visible {
-                            av.render(&gfx, &cfg, audio_state);
+                            last_audio_brightness = brightness.percent();
+                            av.render(&gfx, &cfg, audio_state, last_audio_brightness);
                         }
                     }
                 }
                 UiEvent::AudioDeactivate => {
                     if overlay_opened_at.elapsed() >= Duration::from_millis(260) {
+                        if let Some(av) = audio_pop.as_mut() {
+                            av.cancel_drag();
+                        }
                         audio_pop.close(audio_hwnd, |v| v.visible = false);
                     }
                 }
@@ -3542,10 +3642,11 @@ fn main() {
                     spot_w_px = (SPOTLIGHT_W as f32 * dpi_scale).round() as i32;
                     spot_h_px = (SPOTLIGHT_H as f32 * dpi_scale).round() as i32;
                     tray_w_px = (TRAY_W as f32 * dpi_scale).round() as i32;
-                    audio_w_px = (AUDIO_W as f32 * dpi_scale).round() as i32;
-                    audio_h_px = (AUDIO_H as f32 * dpi_scale).round() as i32;
                     let avail_w = (mon.bounds.right - mon.bounds.left - 16).max(320);
                     let avail_h = (mon.bounds.bottom - mon.bounds.top - 16).max(320);
+                    audio_scale = fitted_popup_scale(AUDIO_W, AUDIO_H, dpi_scale, avail_w, avail_h);
+                    audio_w_px = (AUDIO_W as f32 * audio_scale).round() as i32;
+                    audio_h_px = (AUDIO_H as f32 * audio_scale).round() as i32;
                     settings_scale = settings_dimensions(dpi_scale, mon.work).0;
                     clock_scale = fitted_popup_scale(CLOCK_W, CLOCK_H, dpi_scale, avail_w, avail_h);
                     stats_scale = fitted_popup_scale(STATS_W, STATS_H, dpi_scale, avail_w, avail_h);
@@ -3590,6 +3691,7 @@ fn main() {
                         let mut st = h.borrow_mut();
                         st.dpi_scale = dpi_scale;
                         st.settings_scale = settings_scale;
+                        st.audio_scale = audio_scale;
                         st.clock_scale = clock_scale;
                         st.stats_scale = stats_scale;
                     });
@@ -3708,6 +3810,35 @@ fn main() {
             refresh_scan_pinned_flags(&mut scan_results, &pinned_apps);
             force_dock_render = true;
         }
+        if startup_update_pending && startup_time.elapsed() >= Duration::from_secs(6) {
+            startup_update_pending = false;
+            if cfg.auto_check_updates {
+                spawn_update_check(&update_tx, &mut update_status);
+                settings_dirty = true;
+            }
+        }
+        let mut pending_update_notif: Option<SystemNotification> = None;
+        while let Ok(res) = update_rx.try_recv() {
+            match res {
+                Ok(Some(info)) => {
+                    update_status = UpdateStatus::Available(info.clone());
+                    pending_update_notif = Some(SystemNotification {
+                        id: -1001,
+                        app_name: "ChalzDock".into(),
+                        title: format!("Update {} available", info.tag),
+                        body: "Open Settings → General to download".into(),
+                        avatar_bgra: None,
+                    });
+                }
+                Ok(None) => {
+                    update_status = UpdateStatus::UpToDate;
+                }
+                Err(err) => {
+                    update_status = UpdateStatus::Error(err);
+                }
+            }
+            settings_dirty = true;
+        }
         if settings_visible && settings_dirty {
             if let Some(sv) = settings_pop.as_mut() {
                 if sv.surface.dpi_scale != settings_scale {
@@ -3721,7 +3852,23 @@ fn main() {
                     can_undo: scan_undo_backup.is_some(),
                     status_note: scan_status_note.as_deref(),
                 };
-                sv.render(&gfx, &cfg, startup_enabled, ai_blur_enabled, &scan_state);
+                sv.render(
+                    &gfx,
+                    &cfg,
+                    startup_enabled,
+                    ai_blur_enabled,
+                    &update_status,
+                    &scan_state,
+                );
+            }
+        }
+        if let Some(av) = audio_pop.as_mut() {
+            if av.visible {
+                let current_brightness = brightness.percent();
+                if current_brightness != last_audio_brightness {
+                    last_audio_brightness = current_brightness;
+                    av.render(&gfx, &cfg, audio_state, current_brightness);
+                }
             }
         }
 
@@ -3983,16 +4130,24 @@ fn main() {
         }
         let notifications = notif_svc.drain();
         if notifications_visible {
+            if let Some(notif) = pending_update_notif.take() {
+                enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+            }
+            while let Ok((title, body)) = sleep_fail_rx.try_recv() {
+                enqueue_pending_notification(
+                    &mut pending_notifs,
+                    resume_pending_notif,
+                    SystemNotification {
+                        id: -1002,
+                        app_name: "ChalzDock".into(),
+                        title: title.into(),
+                        body: body.into(),
+                        avatar_bgra: None,
+                    },
+                );
+            }
             for notif in notifications {
-                if pending_notifs.len() == MAX_PENDING_NOTIFICATIONS {
-                    if resume_pending_notif {
-                        // Keep the interrupted toast at the front until it can resume.
-                        pending_notifs.remove(1);
-                    } else {
-                        pending_notifs.pop_front();
-                    }
-                }
-                pending_notifs.push_back(notif);
+                enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
             }
             if !island_view.has_any_toast() && !island_view.expanded {
                 if let Some(notif) = pending_notifs.pop_front() {
@@ -4009,6 +4164,9 @@ fn main() {
             if island_view.has_notification_toast() {
                 island_view.dismiss_notification_toast();
                 force_island_render = true;
+            }
+            while let Ok((title, body)) = sleep_fail_rx.try_recv() {
+                show_sleep_alert(title, body);
             }
         }
         let (island_spring, island_wave, island_timer_tick) = island_view.tick(
@@ -4238,6 +4396,7 @@ fn handle_start_action(
     catalog: &mut AppCatalog,
     start_pop: &mut LazyPopup<StartMenuView>,
     start_hwnd: HWND,
+    sleep_fail_tx: &std::sync::mpsc::Sender<(&'static str, &'static str)>,
 ) {
     start_pop.close(start_hwnd, |v| v.visible = false);
     match act {
@@ -4254,8 +4413,84 @@ fn handle_start_action(
             }
         }
         StartMenuAction::LockPc => lock_pc(),
+        StartMenuAction::SleepPc => {
+            let tx = sleep_fail_tx.clone();
+            if std::thread::Builder::new()
+                .name("sleep-pc".into())
+                .spawn(move || {
+                    if !sleep_pc() {
+                        let _ = tx.send((
+                            "Sleep unavailable",
+                            "Windows could not enter sleep mode",
+                        ));
+                    }
+                })
+                .is_err()
+            {
+                let _ = sleep_fail_tx.send(("Sleep failed", "Could not start sleep request"));
+            }
+        }
         StartMenuAction::RestartPc => restart_pc(),
         StartMenuAction::ShutDownPc => shutdown_pc(),
+    }
+}
+
+fn show_sleep_alert(title: &'static str, body: &'static str) {
+    let show = move || {
+        let title_w = wide_null(title);
+        let body_w = wide_null(body);
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(body_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+            );
+        }
+    };
+    if std::thread::Builder::new()
+        .name("sleep-alert".into())
+        .spawn(show)
+        .is_err()
+    {
+        show();
+    }
+}
+
+fn open_release_url(url: &str) {
+    if !is_safe_release_url(url) {
+        return;
+    }
+    let wide = wide_null(url);
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn spawn_update_check(
+    tx: &std::sync::mpsc::Sender<Result<Option<UpdateInfo>, String>>,
+    status: &mut UpdateStatus,
+) {
+    if matches!(status, UpdateStatus::Checking) {
+        return;
+    }
+    *status = UpdateStatus::Checking;
+    let tx = tx.clone();
+    if std::thread::Builder::new()
+        .name("update-check".into())
+        .spawn(move || {
+            let _ = tx.send(check_latest_release());
+        })
+        .is_err()
+    {
+        *status = UpdateStatus::Error("Failed to start update check".into());
     }
 }
 
@@ -4511,6 +4746,42 @@ mod tests {
             .chain(2..=MAX_PENDING_NOTIFICATIONS as i64)
             .collect();
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn enqueue_pending_notification_caps_queue_and_preserves_resumed_front() {
+        let notification = |id| SystemNotification {
+            id,
+            app_name: String::new(),
+            title: String::new(),
+            body: String::new(),
+            avatar_bgra: None,
+        };
+
+        // Without resume_pending_notif: oldest front item is evicted
+        let mut q1 = (0..MAX_PENDING_NOTIFICATIONS as i64)
+            .map(notification)
+            .collect::<VecDeque<_>>();
+        enqueue_pending_notification(&mut q1, false, notification(99));
+        let ids1: Vec<_> = q1.iter().map(|n| n.id).collect();
+        let expected1: Vec<_> = (1..MAX_PENDING_NOTIFICATIONS as i64)
+            .chain(std::iter::once(99))
+            .collect();
+        assert_eq!(ids1.len(), MAX_PENDING_NOTIFICATIONS);
+        assert_eq!(ids1, expected1);
+
+        // With resume_pending_notif: index 0 is preserved and index 1 is evicted
+        let mut q2 = (0..MAX_PENDING_NOTIFICATIONS as i64)
+            .map(notification)
+            .collect::<VecDeque<_>>();
+        enqueue_pending_notification(&mut q2, true, notification(99));
+        let ids2: Vec<_> = q2.iter().map(|n| n.id).collect();
+        let expected2: Vec<_> = std::iter::once(0)
+            .chain(2..MAX_PENDING_NOTIFICATIONS as i64)
+            .chain(std::iter::once(99))
+            .collect();
+        assert_eq!(ids2.len(), MAX_PENDING_NOTIFICATIONS);
+        assert_eq!(ids2, expected2);
     }
 
     #[test]
