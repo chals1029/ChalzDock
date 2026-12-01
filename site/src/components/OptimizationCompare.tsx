@@ -57,7 +57,7 @@ export function OptimizationCompare() {
                 Native Rust speed. Light private RAM.
               </h2>
               <p className="mt-1.5 text-sm text-zinc-400">
-                Local Win11 sample (PrivateMemorySize64) vs illustrative architecture tiers.
+                Local Win11 sample (PrivateMemorySize64) vs Windows 11 Shell UI &amp; architecture tiers.
               </p>
             </div>
           </div>
@@ -155,6 +155,29 @@ export function OptimizationCompare() {
 
                   <span className="font-mono-tabular order-2 text-right text-xs font-semibold text-zinc-100 sm:order-3">
                     {row.chalz}
+                  </span>
+                </div>
+
+                {/* Windows 11 Built-in Shell UI Lane (Measured) */}
+                <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 sm:grid-cols-[165px_1fr_210px]">
+                  <span className="flex items-center gap-2 text-xs text-sky-300/90">
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-sky-400/80" />
+                    Windows 11 Shell UI
+                  </span>
+
+                  <div className="col-span-2 order-3 h-2 w-full overflow-hidden rounded-full bg-white/[0.04] sm:col-span-1 sm:order-2">
+                    <motion.div
+                      key={`winshell-${raceRun}-${mode}-${row.label}`}
+                      style={{ originX: 0 }}
+                      initial={reduceMotion ? false : { scaleX: 0 }}
+                      animate={{ scaleX: activeRun ? row.winShellPct / 100 : 0 }}
+                      transition={reduceMotion ? REDUCED_INSTANT : RACE_WPF_TRANSITION}
+                      className="h-full w-full rounded-full bg-sky-400/55"
+                    />
+                  </div>
+
+                  <span className="font-mono-tabular order-2 text-right text-xs text-sky-300/90 sm:order-3">
+                    {row.winShell}
                   </span>
                 </div>
 
@@ -278,8 +301,12 @@ export function OptimizationCompare() {
         </div>
 
         <p className="mt-5 text-xs text-zinc-400">
-          Illustrative architecture baselines; comparator bars show relative footprint tiers rather
-          than third-party benchmark runs.
+          Windows 11 Shell UI combines measured{' '}
+          <span className="font-mono-tabular text-zinc-300">StartMenuExperienceHost</span> (139.1 MB)
+          + <span className="font-mono-tabular text-zinc-300">SearchHost</span> (52.4 MB) +{' '}
+          <span className="font-mono-tabular text-zinc-300">ShellExperienceHost</span> (48.2 MB)
+          private memory on Win11 (<span className="font-mono-tabular text-zinc-300">explorer.exe</span>{' '}
+          runs underneath for desktop &amp; files). WPF and Electron bars are illustrative tiers.
         </p>
       </div>
     </section>

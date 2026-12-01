@@ -21,6 +21,8 @@ export interface CompareRow {
   label: string;
   chalz: string;
   chalzPct: number;
+  winShell: string;
+  winShellPct: number;
   wpf: string;
   wpfPct: number;
   electron: string;
@@ -31,11 +33,13 @@ export const BENCHMARKS_IDLE: CompareRow[] = [
   {
     label: 'Private Memory (5s Cold Idle Sample)',
     chalz: '35.9 MB',
-    chalzPct: 16,
+    chalzPct: 15,
+    winShell: '239.7 MB measured',
+    winShellPct: 100,
     wpf: '~75 MB typical',
-    wpfPct: 34,
+    wpfPct: 31,
     electron: '~220 MB typical',
-    electronPct: 100,
+    electronPct: 92,
   },
 ];
 
@@ -44,6 +48,8 @@ export const BENCHMARKS_ACTIVE: CompareRow[] = [
     label: 'Private Memory (Active Popups Sample)',
     chalz: '51.6 MB',
     chalzPct: 18,
+    winShell: '239.7 MB measured',
+    winShellPct: 83,
     wpf: '~95 MB typical',
     wpfPct: 33,
     electron: '~290 MB typical',
