@@ -507,6 +507,35 @@ impl CompositionSurface {
         }
     }
 
+    pub fn draw_text_sensitive(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        rgba: (f32, f32, f32, f32),
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(b) = self.brush(rgba.0, rgba.1, rgba.2, rgba.3) {
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            unsafe {
+                self.dc.DrawText(
+                    &wide,
+                    fmt,
+                    &rect,
+                    &b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+                for w in &mut wide {
+                    std::ptr::write_volatile(w, 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Draws text through hardware `D2D1GaussianBlur` using a dedicated offscreen `ID2D1DeviceContext`
     /// so `self.dc` never changes targets mid-frame (100% Direct2D spec compliant).
     pub fn draw_blurred_text(

@@ -42,7 +42,7 @@ use crate::shell::windows::{
     try_save_pinned_apps, unpin_app_from_dock, DockAppItem,
 };
 use crate::sys::audio::AudioController;
-use crate::sys::brightness::{sleep_pc, trigger_windows_quick_settings, BrightnessController};
+use crate::sys::brightness::{sleep_pc, BrightnessController};
 use crate::sys::updater::{check_latest_release, is_safe_release_url, UpdateInfo, UpdateStatus};
 use crate::sys::media::{MediaCommand, MediaService};
 use crate::sys::notifications::{NotificationService, SystemNotification};
@@ -166,6 +166,7 @@ enum UiEvent {
     AudioMouseDown(f32, f32),
     AudioMouseUp(f32, f32),
     AudioCancelDrag,
+    AudioChar(char),
     AudioKey(u16),
     AudioPaint,
     AudioDeactivate,
@@ -180,6 +181,7 @@ enum UiEvent {
     ClockDeactivate,
     StatsMouseMove(f32, f32),
     StatsMouseLeave,
+    StatsMouseDown(f32, f32),
     StatsClick(f32, f32),
     StatsKey(u16),
     StatsPaint,
@@ -675,6 +677,8 @@ unsafe extern "system" fn audio_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         }
         WM_LBUTTONDOWN => {
             unsafe {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
                 SetCapture(hwnd);
             }
             let scale = HIT_STATE.with(|h| h.borrow().audio_scale);
@@ -695,6 +699,19 @@ unsafe extern "system" fn audio_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         }
         WM_CAPTURECHANGED => {
             push_event(UiEvent::AudioCancelDrag);
+            return LRESULT(0);
+        }
+        WM_CHAR => {
+            let unit = (wp.0 & 0xFFFF) as u16;
+            let decoded = AUDIO_HIGH_SURROGATE.with(|cell| {
+                let mut pending = cell.get();
+                let ch = decode_utf16_char(&mut pending, unit);
+                cell.set(pending);
+                ch
+            });
+            if let Some(ch) = decoded {
+                push_event(UiEvent::AudioChar(ch));
+            }
             return LRESULT(0);
         }
         WM_KEYDOWN => {
@@ -721,6 +738,7 @@ unsafe extern "system" fn audio_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
 
 thread_local! {
     static CLOCK_HIGH_SURROGATE: Cell<u16> = const { Cell::new(0) };
+    static AUDIO_HIGH_SURROGATE: Cell<u16> = const { Cell::new(0) };
 }
 
 fn decode_utf16_char(pending: &mut u16, code_unit: u16) -> Option<char> {
@@ -844,6 +862,12 @@ unsafe extern "system" fn stats_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             push_event(UiEvent::StatsMouseLeave);
             return LRESULT(0);
         }
+        WM_LBUTTONDOWN => {
+            let scale = HIT_STATE.with(|h| h.borrow().stats_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::StatsMouseDown(x, y));
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let scale = HIT_STATE.with(|h| h.borrow().stats_scale);
             let (x, y) = unpack_xy_with_scale(lp, scale);
@@ -965,6 +989,44 @@ fn open_shelf_file(path: &str) {
             SW_SHOWNORMAL,
         );
     }
+}
+
+fn launch_system32_tool(exe_name: &str) -> bool {
+    let mut stack_dir = [0u16; 260];
+    let len = unsafe {
+        windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut stack_dir))
+    } as usize;
+    if len == 0 {
+        return false;
+    }
+    let mut wide = if len < stack_dir.len() {
+        stack_dir[..len].to_vec()
+    } else {
+        let mut dyn_dir = vec![0u16; len + 1];
+        let dyn_len = unsafe {
+            windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut dyn_dir))
+        } as usize;
+        if dyn_len == 0 || dyn_len >= dyn_dir.len() {
+            return false;
+        }
+        dyn_dir[..dyn_len].to_vec()
+    };
+    if wide.last().copied() != Some(b'\\' as u16) {
+        wide.push(b'\\' as u16);
+    }
+    wide.extend(exe_name.encode_utf16());
+    wide.push(0);
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (hinst.0 as isize) > 32
 }
 
 fn copy_text_to_clipboard(text: &str) {
@@ -1120,6 +1182,26 @@ impl<T> LazyPopup<T> {
         }
         false
     }
+}
+
+fn close_audio_popup(audio_pop: &mut LazyPopup<AudioPopupView>, audio_hwnd: HWND) {
+    audio_pop.close(audio_hwnd, |v| {
+        v.reset_page();
+        v.cancel_drag();
+        v.visible = false;
+    });
+    if unsafe { GetCapture() } == audio_hwnd {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+fn close_stats_popup(stats_pop: &mut LazyPopup<StatsPopupView>, stats_hwnd: HWND) {
+    stats_pop.close(stats_hwnd, |v| {
+        v.clear_input();
+        v.visible = false;
+    });
 }
 
 fn dock_items_signature(items: &[DockAppItem]) -> Vec<(String, bool, bool, usize)> {
@@ -1955,6 +2037,8 @@ fn main() {
     // Core services
     let mut pinned_apps = load_pinned_apps();
     let mut catalog = AppCatalog::start(&pinned_apps);
+    let mut last_catalog_entries_ver = catalog.entries_version();
+    let mut last_catalog_icons_ver = catalog.icons_version();
     let mut dock_items: Vec<DockAppItem> = pinned_apps.clone();
     let mut last_dock_sig = dock_items_signature(&dock_items);
     let mut icon_cache: HashMap<String, Option<RawIcon>> = HashMap::new();
@@ -1962,7 +2046,12 @@ fn main() {
     let (mut audio_state, _) = audio.poll();
     let brightness = BrightnessController::new();
     let mut last_audio_brightness = brightness.percent();
+    let quick_controls = crate::sys::quick_controls::QuickControlsController::new();
+    let mut last_qc_version = quick_controls.version();
+    let mut last_qc_poll = Instant::now();
     let mut update_status = UpdateStatus::Idle;
+    let mut manual_update_toast = false;
+    let mut pending_manual_update_toast: Option<SystemNotification> = None;
     let (update_tx, update_rx) =
         std::sync::mpsc::channel::<Result<Option<UpdateInfo>, String>>();
     let (sleep_fail_tx, sleep_fail_rx) =
@@ -2079,7 +2168,7 @@ fn main() {
                     island_view.clear_drag_hover();
                     if island_view.expanded {
                         if island_view.current_page() != IslandPage::Shelf {
-                            island_view.expand_to_shelf_for_drag();
+                            island_view.select_shelf_page();
                         }
                         if added > 0 {
                             island_view.scroll_shelf(-(shelf_store.items().len() as isize));
@@ -2160,9 +2249,9 @@ fn main() {
                                 } else {
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                                     tray_pop.close(tray_hwnd, |v| v.visible = false);
-                                    audio_pop.close(audio_hwnd, |v| v.visible = false);
+                                    close_audio_popup(&mut audio_pop, audio_hwnd);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
-                                    stats_pop.close(stats_hwnd, |v| v.visible = false);
+                                    close_stats_popup(&mut stats_pop, stats_hwnd);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                                     if let Some(sv) = start_pop.get_or_init(|| {
                                         StartMenuView::new(&gfx, start_hwnd, dpi_scale, cfg.acrylic_backdrop)
@@ -2194,9 +2283,9 @@ fn main() {
                                 }
                             }
                             DockAction::ToggleSpotlight => {
-                                audio_pop.close(audio_hwnd, |v| v.visible = false);
+                                close_audio_popup(&mut audio_pop, audio_hwnd);
                                 clock_pop.close(clock_hwnd, |v| v.visible = false);
-                                stats_pop.close(stats_hwnd, |v| v.visible = false);
+                                close_stats_popup(&mut stats_pop, stats_hwnd);
                                 app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                                 overlay_opened_at = Instant::now();
                                 toggle_spotlight(
@@ -2218,21 +2307,26 @@ fn main() {
                             }
                             DockAction::ToggleAudioPopup => {
                                 if audio_pop.is_visible(|v| v.visible) {
-                                    audio_pop.close(audio_hwnd, |v| v.visible = false);
+                                    close_audio_popup(&mut audio_pop, audio_hwnd);
                                 } else {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                                     tray_pop.close(tray_hwnd, |v| v.visible = false);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
-                                    stats_pop.close(stats_hwnd, |v| v.visible = false);
+                                    close_stats_popup(&mut stats_pop, stats_hwnd);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                                     if let Some(av) = audio_pop.get_or_init(|| {
                                         AudioPopupView::new(&gfx, audio_hwnd, audio_scale, cfg.acrylic_backdrop)
                                     }) {
                                         av.refresh(&mut audio);
+                                        av.reset_page();
                                         brightness.request_refresh();
+                                        quick_controls.request_refresh();
                                         audio_state = audio.poll().0;
                                         last_audio_brightness = brightness.percent();
+                                        let qc_snap = quick_controls.snapshot();
+                                        last_qc_version = qc_snap.version;
+                                        last_qc_poll = Instant::now();
                                         av.visible = true;
                                         overlay_opened_at = Instant::now();
                                         let anchor_x = dock_view
@@ -2258,18 +2352,18 @@ fn main() {
                                             audio_h_px,
                                             cfg.acrylic_backdrop,
                                         );
-                                        av.render(&gfx, &cfg, audio_state, last_audio_brightness);
+                                        av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
                                     }
                                 }
                             }
                             DockAction::ToggleStatsPopup => {
                                 if stats_pop.is_visible(|v| v.visible) {
-                                    stats_pop.close(stats_hwnd, |v| v.visible = false);
+                                    close_stats_popup(&mut stats_pop, stats_hwnd);
                                 } else {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                                     tray_pop.close(tray_hwnd, |v| v.visible = false);
-                                    audio_pop.close(audio_hwnd, |v| v.visible = false);
+                                    close_audio_popup(&mut audio_pop, audio_hwnd);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                                     if let Some(sv) = stats_pop.get_or_init(|| {
@@ -2319,8 +2413,8 @@ fn main() {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                                     tray_pop.close(tray_hwnd, |v| v.visible = false);
-                                    audio_pop.close(audio_hwnd, |v| v.visible = false);
-                                    stats_pop.close(stats_hwnd, |v| v.visible = false);
+                                    close_audio_popup(&mut audio_pop, audio_hwnd);
+                                    close_stats_popup(&mut stats_pop, stats_hwnd);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                                     if let Some(cv) = clock_pop.get_or_init(|| {
                                         ClockPopupView::new(
@@ -2371,9 +2465,9 @@ fn main() {
                                 } else {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
-                                    audio_pop.close(audio_hwnd, |v| v.visible = false);
+                                    close_audio_popup(&mut audio_pop, audio_hwnd);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
-                                    stats_pop.close(stats_hwnd, |v| v.visible = false);
+                                    close_stats_popup(&mut stats_pop, stats_hwnd);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                                     if let Some(tv) = tray_pop.get_or_init(|| {
                                         TrayPopupView::new(&gfx, tray_hwnd, dpi_scale, cfg.acrylic_backdrop)
@@ -2439,9 +2533,9 @@ fn main() {
                             start_pop.close(start_hwnd, |v| v.visible = false);
                             spot_pop.close(spot_hwnd, |v| v.visible = false);
                             tray_pop.close(tray_hwnd, |v| v.visible = false);
-                            audio_pop.close(audio_hwnd, |v| v.visible = false);
+                            close_audio_popup(&mut audio_pop, audio_hwnd);
                             clock_pop.close(clock_hwnd, |v| v.visible = false);
-                            stats_pop.close(stats_hwnd, |v| v.visible = false);
+                            close_stats_popup(&mut stats_pop, stats_hwnd);
                             if let Some(amv) = app_menu_pop.get_or_init(|| {
                                 AppMenuPopupView::new(
                                     &gfx,
@@ -2601,6 +2695,16 @@ fn main() {
                             IslandAction::OpenAppSettings => {
                                 island_view.expanded = false;
                                 push_event(UiEvent::OpenSettingsWindow);
+                            }
+                            IslandAction::CheckOrOpenUpdate => {
+                                if let UpdateStatus::Available(ref info) = update_status {
+                                    open_release_url(&info.url);
+                                } else if spawn_update_check(&update_tx, &mut update_status) {
+                                    manual_update_toast = true;
+                                    settings_dirty = true;
+                                } else if matches!(update_status, UpdateStatus::Error(_)) {
+                                    settings_dirty = true;
+                                }
                             }
                             IslandAction::OpenWindowsSettings => launch_target("ms-settings:"),
                             IslandAction::LockPc => lock_pc(),
@@ -2896,8 +3000,14 @@ fn main() {
                             cfg.auto_check_updates = !cfg.auto_check_updates;
                         }
                         SettingsAction::CheckForUpdates => {
-                            spawn_update_check(&update_tx, &mut update_status);
-                            settings_dirty = true;
+                            if spawn_update_check(&update_tx, &mut update_status) {
+                                manual_update_toast = true;
+                                settings_dirty = true;
+                                force_island_render = true;
+                            } else if matches!(update_status, UpdateStatus::Error(_)) {
+                                settings_dirty = true;
+                                force_island_render = true;
+                            }
                             continue;
                         }
                         SettingsAction::OpenUpdateRelease(url) => {
@@ -3020,16 +3130,14 @@ fn main() {
                 }
                 UiEvent::StartMouseMove(x, y) => {
                     if let Some(sv) = start_pop.as_mut() {
-                        sv.set_mouse(Some((x, y)));
-                        if sv.visible {
+                        if sv.set_mouse(Some((x, y))) && sv.visible {
                             sv.render(&gfx, &cfg, &mut catalog);
                         }
                     }
                 }
                 UiEvent::StartMouseLeave => {
                     if let Some(sv) = start_pop.as_mut() {
-                        sv.set_mouse(None);
-                        if sv.visible {
+                        if sv.set_mouse(None) && sv.visible {
                             sv.render(&gfx, &cfg, &mut catalog);
                         }
                     }
@@ -3096,16 +3204,14 @@ fn main() {
                 }
                 UiEvent::SpotMouseMove(x, y) => {
                     if let Some(sv) = spot_pop.as_mut() {
-                        sv.set_mouse(Some((x, y)));
-                        if sv.visible {
+                        if sv.set_mouse(Some((x, y))) && sv.visible {
                             sv.render(&gfx, &cfg, &mut catalog);
                         }
                     }
                 }
                 UiEvent::SpotMouseLeave => {
                     if let Some(sv) = spot_pop.as_mut() {
-                        sv.set_mouse(None);
-                        if sv.visible {
+                        if sv.set_mouse(None) && sv.visible {
                             sv.render(&gfx, &cfg, &mut catalog);
                         }
                     }
@@ -3283,60 +3389,58 @@ fn main() {
                     }
                 }
                 UiEvent::AudioMouseMove(x, y) => {
-                    if let Some(av) = audio_pop.as_mut() {
+                    if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
                         let changed = av.on_mouse_move(x, y, &mut audio, &brightness);
                         if changed {
                             audio_state = audio.poll().0;
                             last_audio_brightness = brightness.percent();
                             force_dock_render = true;
                         }
-                        if av.visible {
-                            av.render(&gfx, &cfg, audio_state, brightness.percent());
-                        }
+                        let qc_snap = quick_controls.snapshot();
+                        last_qc_version = qc_snap.version;
+                        av.render(&gfx, &cfg, audio_state, brightness.percent(), &qc_snap);
                     }
                 }
                 UiEvent::AudioMouseLeave => {
                     if let Some(av) = audio_pop.as_mut() {
                         av.on_mouse_leave();
                         if av.visible {
-                            av.render(&gfx, &cfg, audio_state, brightness.percent());
+                            let qc_snap = quick_controls.snapshot();
+                            last_qc_version = qc_snap.version;
+                            av.render(&gfx, &cfg, audio_state, brightness.percent(), &qc_snap);
                         }
                     }
                 }
                 UiEvent::AudioMouseDown(x, y) => {
-                    if let Some(av) = audio_pop.as_mut() {
+                    if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
                         if av.on_mouse_down(x, y, &mut audio, &brightness) {
                             audio_state = audio.poll().0;
                             last_audio_brightness = brightness.percent();
                             force_dock_render = true;
                         }
-                        if av.visible {
-                            av.render(&gfx, &cfg, audio_state, brightness.percent());
-                        }
+                        let qc_snap = quick_controls.snapshot();
+                        last_qc_version = qc_snap.version;
+                        av.render(&gfx, &cfg, audio_state, brightness.percent(), &qc_snap);
                     }
                 }
                 UiEvent::AudioMouseUp(x, y) => {
-                    let outcome = audio_pop
-                        .as_mut()
-                        .map(|av| av.on_mouse_up(x, y, &mut audio))
-                        .unwrap_or(AudioPopupOutcome::None);
+                    let Some(av) = audio_pop.as_mut().filter(|v| v.visible) else {
+                        continue;
+                    };
+                    let outcome = av.on_mouse_up(x, y, &mut audio, &quick_controls);
                     audio_state = audio.poll().0;
                     last_audio_brightness = brightness.percent();
                     force_dock_render = true;
                     match outcome {
                         AudioPopupOutcome::OpenSoundSettings => {
-                            audio_pop.close(audio_hwnd, |v| v.visible = false);
+                            close_audio_popup(&mut audio_pop, audio_hwnd);
                             launch_target("ms-settings:sound");
                         }
-                        AudioPopupOutcome::OpenQuickSettings => {
-                            audio_pop.close(audio_hwnd, |v| v.visible = false);
-                            trigger_windows_quick_settings();
-                        }
                         AudioPopupOutcome::None => {
-                            if let Some(av) = audio_pop.as_mut() {
-                                if av.visible {
-                                    av.render(&gfx, &cfg, audio_state, last_audio_brightness);
-                                }
+                            if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
+                                let qc_snap = quick_controls.snapshot();
+                                last_qc_version = qc_snap.version;
+                                av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
                             }
                         }
                     }
@@ -3346,16 +3450,51 @@ fn main() {
                         av.cancel_drag();
                     }
                 }
+                UiEvent::AudioChar(ch) => {
+                    if let Some(av) = audio_pop
+                        .as_mut()
+                        .filter(|v| v.visible && v.has_password_prompt())
+                    {
+                        if av.on_char(ch) {
+                            let qc_snap = quick_controls.snapshot();
+                            last_qc_version = qc_snap.version;
+                            av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                        }
+                    }
+                }
                 UiEvent::AudioKey(vk) => {
+                    if let Some(av) = audio_pop
+                        .as_mut()
+                        .filter(|v| v.visible && v.has_password_prompt())
+                    {
+                        if vk == VK_RETURN.0 {
+                            if av.submit_password(&quick_controls) {
+                                let qc_snap = quick_controls.snapshot();
+                                last_qc_version = qc_snap.version;
+                                av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                            }
+                            continue;
+                        }
+                        if vk == VK_ESCAPE.0 {
+                            if av.cancel_password() {
+                                let qc_snap = quick_controls.snapshot();
+                                last_qc_version = qc_snap.version;
+                                av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                            }
+                            continue;
+                        }
+                    }
                     if vk == VK_ESCAPE.0 {
-                        audio_pop.close(audio_hwnd, |v| v.visible = false);
+                        close_audio_popup(&mut audio_pop, audio_hwnd);
                     }
                 }
                 UiEvent::AudioPaint => {
                     if let Some(av) = audio_pop.as_mut() {
                         if av.visible {
                             last_audio_brightness = brightness.percent();
-                            av.render(&gfx, &cfg, audio_state, last_audio_brightness);
+                            let qc_snap = quick_controls.snapshot();
+                            last_qc_version = qc_snap.version;
+                            av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
                         }
                     }
                 }
@@ -3364,7 +3503,7 @@ fn main() {
                         if let Some(av) = audio_pop.as_mut() {
                             av.cancel_drag();
                         }
-                        audio_pop.close(audio_hwnd, |v| v.visible = false);
+                        close_audio_popup(&mut audio_pop, audio_hwnd);
                     }
                 }
                 UiEvent::ClockMouseMove(x, y) => {
@@ -3472,22 +3611,51 @@ fn main() {
                         }
                     }
                 }
+                UiEvent::StatsMouseDown(x, y) => {
+                    if let Some(sv) = stats_pop.as_mut().filter(|sv| sv.visible) {
+                        sv.on_mouse_down(x, y);
+                    }
+                }
                 UiEvent::StatsClick(x, y) => {
                     let Some(sv) = stats_pop.as_mut().filter(|sv| sv.visible) else {
                         continue;
                     };
-                    let Some(act) = sv.on_click(x, y) else {
+                    let Some(act) = sv.on_mouse_up(x, y) else {
                         continue;
                     };
                     match act {
                         StatsAction::OpenTaskManager => {
-                            stats_pop.close(stats_hwnd, |v| v.visible = false);
-                            launch_target("taskmgr.exe");
+                            close_stats_popup(&mut stats_pop, stats_hwnd);
+                            if !launch_system32_tool("taskmgr.exe") {
+                                enqueue_pending_notification(
+                                    &mut pending_notifs,
+                                    resume_pending_notif,
+                                    SystemNotification {
+                                        id: -1003,
+                                        app_name: "ChalzDock".into(),
+                                        title: "Could not open tool".into(),
+                                        body: "Task Manager could not be launched.".into(),
+                                        avatar_bgra: None,
+                                    },
+                                );
+                            }
                             continue;
                         }
                         StatsAction::OpenResourceMonitor => {
-                            stats_pop.close(stats_hwnd, |v| v.visible = false);
-                            let _ = Command::new("perfmon.exe").arg("/res").spawn();
+                            close_stats_popup(&mut stats_pop, stats_hwnd);
+                            if !launch_system32_tool("resmon.exe") {
+                                enqueue_pending_notification(
+                                    &mut pending_notifs,
+                                    resume_pending_notif,
+                                    SystemNotification {
+                                        id: -1004,
+                                        app_name: "ChalzDock".into(),
+                                        title: "Could not open tool".into(),
+                                        body: "Resource Monitor could not be launched.".into(),
+                                        avatar_bgra: None,
+                                    },
+                                );
+                            }
                             continue;
                         }
                         StatsAction::SelectTab(tab) => {
@@ -3496,7 +3664,7 @@ fn main() {
                                 storage_snap.drives = scan_drives();
                             }
                         }
-                        StatsAction::RefreshStorage => {
+                        StatsAction::RefreshDrivesIcon | StatsAction::ScanStorageButton => {
                             if pending_storage_scans == 0 {
                                 storage_snap.scanning = true;
                                 storage_svc.request_scan();
@@ -3524,7 +3692,7 @@ fn main() {
                 }
                 UiEvent::StatsKey(vk) => {
                     if vk == VK_ESCAPE.0 {
-                        stats_pop.close(stats_hwnd, |v| v.visible = false);
+                        close_stats_popup(&mut stats_pop, stats_hwnd);
                     }
                 }
                 UiEvent::StatsPaint => {
@@ -3536,7 +3704,7 @@ fn main() {
                 }
                 UiEvent::StatsDeactivate => {
                     if overlay_opened_at.elapsed() >= Duration::from_millis(260) {
-                        stats_pop.close(stats_hwnd, |v| v.visible = false);
+                        close_stats_popup(&mut stats_pop, stats_hwnd);
                     }
                 }
                 UiEvent::AppMenuMouseMove(x, y) => {
@@ -3676,9 +3844,9 @@ fn main() {
                     start_pop.close(start_hwnd, |v| v.visible = false);
                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                     tray_pop.close(tray_hwnd, |v| v.visible = false);
-                    audio_pop.close(audio_hwnd, |v| v.visible = false);
+                    close_audio_popup(&mut audio_pop, audio_hwnd);
                     clock_pop.close(clock_hwnd, |v| v.visible = false);
-                    stats_pop.close(stats_hwnd, |v| v.visible = false);
+                    close_stats_popup(&mut stats_pop, stats_hwnd);
                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                     start_pop.view = None;
                     spot_pop.view = None;
@@ -3702,9 +3870,9 @@ fn main() {
                     force_island_render = true;
                 }
                 UiEvent::HotkeySpotlight => {
-                    audio_pop.close(audio_hwnd, |v| v.visible = false);
+                    close_audio_popup(&mut audio_pop, audio_hwnd);
                     clock_pop.close(clock_hwnd, |v| v.visible = false);
-                    stats_pop.close(stats_hwnd, |v| v.visible = false);
+                    close_stats_popup(&mut stats_pop, stats_hwnd);
                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                     overlay_opened_at = Instant::now();
                     toggle_spotlight(
@@ -3807,6 +3975,20 @@ fn main() {
             dock_items = merge_dock_items(&pinned_apps, &running_wins, &mut icon_cache);
             last_dock_sig = dock_items_signature(&dock_items);
             catalog = AppCatalog::start(&pinned_apps);
+            last_catalog_entries_ver = catalog.entries_version();
+            last_catalog_icons_ver = catalog.icons_version();
+            if let Some(sv) = spot_pop.as_mut() {
+                sv.invalidate_catalog();
+                if sv.visible {
+                    sv.render(&gfx, &cfg, &mut catalog);
+                }
+            }
+            if let Some(stv) = start_pop.as_mut() {
+                stv.invalidate_catalog();
+                if stv.visible {
+                    stv.render(&gfx, &cfg, &mut catalog);
+                }
+            }
             refresh_scan_pinned_flags(&mut scan_results, &pinned_apps);
             force_dock_render = true;
         }
@@ -3819,25 +4001,50 @@ fn main() {
         }
         let mut pending_update_notif: Option<SystemNotification> = None;
         while let Ok(res) = update_rx.try_recv() {
+            let is_manual = std::mem::take(&mut manual_update_toast);
             match res {
                 Ok(Some(info)) => {
                     update_status = UpdateStatus::Available(info.clone());
-                    pending_update_notif = Some(SystemNotification {
+                    let notif = SystemNotification {
                         id: -1001,
                         app_name: "ChalzDock".into(),
                         title: format!("Update {} available", info.tag),
-                        body: "Open Settings → General to download".into(),
+                        body: "Click the Update button to download".into(),
                         avatar_bgra: None,
-                    });
+                    };
+                    if is_manual {
+                        pending_manual_update_toast = Some(notif);
+                    } else {
+                        pending_update_notif = Some(notif);
+                    }
                 }
                 Ok(None) => {
                     update_status = UpdateStatus::UpToDate;
+                    if is_manual {
+                        pending_manual_update_toast = Some(SystemNotification {
+                            id: -1001,
+                            app_name: "ChalzDock".into(),
+                            title: "ChalzDock is up to date".into(),
+                            body: format!("Running v{}", env!("CARGO_PKG_VERSION")),
+                            avatar_bgra: None,
+                        });
+                    }
                 }
                 Err(err) => {
-                    update_status = UpdateStatus::Error(err);
+                    update_status = UpdateStatus::Error(err.clone());
+                    if is_manual {
+                        pending_manual_update_toast = Some(SystemNotification {
+                            id: -1001,
+                            app_name: "ChalzDock".into(),
+                            title: "Update check failed".into(),
+                            body: err,
+                            avatar_bgra: None,
+                        });
+                    }
                 }
             }
             settings_dirty = true;
+            force_island_render = true;
         }
         if settings_visible && settings_dirty {
             if let Some(sv) = settings_pop.as_mut() {
@@ -3864,11 +4071,30 @@ fn main() {
         }
         if let Some(av) = audio_pop.as_mut() {
             if av.visible {
-                let current_brightness = brightness.percent();
-                if current_brightness != last_audio_brightness {
-                    last_audio_brightness = current_brightness;
-                    av.render(&gfx, &cfg, audio_state, current_brightness);
+                if last_qc_poll.elapsed() >= Duration::from_millis(2500) {
+                    last_qc_poll = Instant::now();
+                    quick_controls.request_refresh();
                 }
+                let current_brightness = brightness.percent();
+                let qc_ver = quick_controls.version();
+                if current_brightness != last_audio_brightness || qc_ver != last_qc_version {
+                    last_audio_brightness = current_brightness;
+                    last_qc_version = qc_ver;
+                    let qc_snap = quick_controls.snapshot();
+                    av.render(&gfx, &cfg, audio_state, current_brightness, &qc_snap);
+                }
+            }
+        }
+        let cat_entries_ver = catalog.entries_version();
+        let cat_icons_ver = catalog.icons_version();
+        if cat_entries_ver != last_catalog_entries_ver || cat_icons_ver != last_catalog_icons_ver {
+            last_catalog_entries_ver = cat_entries_ver;
+            last_catalog_icons_ver = cat_icons_ver;
+            if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
+                sv.render(&gfx, &cfg, &mut catalog);
+            }
+            if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
+                sv.render(&gfx, &cfg, &mut catalog);
             }
         }
 
@@ -4149,15 +4375,23 @@ fn main() {
             for notif in notifications {
                 enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
             }
-            if !island_view.has_any_toast() && !island_view.expanded {
-                if let Some(notif) = pending_notifs.pop_front() {
-                    resume_pending_notif = false;
+            if !island_view.has_any_toast() && !island_view.is_drag_active() {
+                if let Some(notif) = pending_manual_update_toast.take() {
+                    island_view.expanded = false;
                     island_view.post_notification(&gfx, &notif);
                     active_notif = Some(notif);
                     force_island_render = true;
+                } else if !island_view.expanded {
+                    if let Some(notif) = pending_notifs.pop_front() {
+                        resume_pending_notif = false;
+                        island_view.post_notification(&gfx, &notif);
+                        active_notif = Some(notif);
+                        force_island_render = true;
+                    }
                 }
             }
         } else {
+            pending_manual_update_toast = None;
             pending_notifs.clear();
             resume_pending_notif = false;
             active_notif = None;
@@ -4221,6 +4455,7 @@ fn main() {
                 &ai_mgr,
                 &weather_snap,
                 &shelf_store,
+                &update_status,
             );
             force_island_render = false;
         }
@@ -4320,11 +4555,22 @@ fn main() {
             last_island_rgn = Some(want_island_rgn);
         }
 
-        // Adaptive pacing: 60fps VSync for springs/drag, ~18fps for media equalizer, 100ms deep idle sleep
+        let start_anim = if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
+            if sv.tick(dt) {
+                sv.render(&gfx, &cfg, &mut catalog);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // Adaptive pacing: 60fps VSync for springs/drag/smooth scroll, ~18fps for media equalizer, 100ms deep idle sleep
         if EVENTS.with(|q| !q.borrow().is_empty()) {
             continue;
         }
-        if dock_anim || dock_dragging || island_spring {
+        if dock_anim || dock_dragging || island_spring || start_anim {
             unsafe {
                 let _ = DwmFlush();
             }
@@ -4477,9 +4723,9 @@ fn open_release_url(url: &str) {
 fn spawn_update_check(
     tx: &std::sync::mpsc::Sender<Result<Option<UpdateInfo>, String>>,
     status: &mut UpdateStatus,
-) {
+) -> bool {
     if matches!(status, UpdateStatus::Checking) {
-        return;
+        return false;
     }
     *status = UpdateStatus::Checking;
     let tx = tx.clone();
@@ -4491,7 +4737,9 @@ fn spawn_update_check(
         .is_err()
     {
         *status = UpdateStatus::Error("Failed to start update check".into());
+        return false;
     }
+    true
 }
 
 fn handle_spotlight_action(
@@ -4938,9 +5186,9 @@ mod tests {
         assert!((CLOCK_W as f32 * c_scale).round() as i32 <= 1024 - 16);
         assert!((CLOCK_H as f32 * c_scale).round() as i32 <= 768 - 16);
 
-        // 768px tall @ 150% DPI: STATS_H (496 * 1.5 = 744) vs avail_h = 752 fits at 1.5;
+        // 800px tall @ 150% DPI: STATS_H (508 * 1.5 = 762) vs avail_h = 784 fits at 1.5;
         // at 720px tall @ 150% DPI (avail_h = 704), STATS_H must shrink to fit
-        let s_fit = fitted_popup_scale(STATS_W, STATS_H, 1.5, 1366 - 16, 768 - 16);
+        let s_fit = fitted_popup_scale(STATS_W, STATS_H, 1.5, 1366 - 16, 800 - 16);
         assert!((s_fit - 1.5).abs() < 1e-4);
         let s_shrink = fitted_popup_scale(STATS_W, STATS_H, 1.5, 1366 - 16, 720 - 16);
         assert!(s_shrink < 1.5);

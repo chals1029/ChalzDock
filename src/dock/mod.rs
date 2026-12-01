@@ -763,7 +763,7 @@ impl DockView {
 
             cx += 8.0;
 
-            // 4. Icon-only Audio button (seamless vector speaker; click opens Audio Mixer, hover shows volume)
+            // 4. Icon-only Control Center button (toggle-sliders glyph; click opens Control Center, hover shows volume)
             let audio_rect = rect_f(cx - 2.0, y0 + 5.0, 34.0, dock_h - 10.0);
             let audio_hit = rect_f(cx - 2.0, y0, 34.0, self.host_height - y0);
             let vol_pct = (audio.volume * 100.0).round() as i32;
@@ -777,13 +777,35 @@ impl DockView {
                 };
                 self.hovered_tooltip = Some((tip, audio_rect.left + 17.0));
             }
-            let sp_col = if audio.muted {
-                (0.95, 0.38, 0.38, 0.98)
-            } else {
-                (0.95, 0.96, 0.99, 0.95)
-            };
+            let ctrl_cx = audio_rect.left + 17.0;
+            let track_w = 16.0;
+            let track_x = ctrl_cx - track_w * 0.5;
+            let top_y = mid_y - 3.25;
+            let bot_y = mid_y + 3.25;
+            let track_col = (0.95, 0.96, 0.99, 0.38);
+            let knob_col = (0.95, 0.96, 0.99, 0.96);
+
+            // Top slider track + left-positioned circular knob
             self.surface
-                .draw_speaker_icon(audio_rect.left + 9.5, mid_y, audio.volume, audio.muted, sp_col);
+                .fill_rounded_rect(rect_f(track_x, top_y - 1.0, track_w, 2.0), 1.0, track_col);
+            self.surface
+                .fill_ellipse(ctrl_cx - 3.5, top_y, 2.5, 2.5, knob_col);
+
+            // Bottom slider track + right-positioned circular knob
+            self.surface
+                .fill_rounded_rect(rect_f(track_x, bot_y - 1.0, track_w, 2.0), 1.0, track_col);
+            self.surface
+                .fill_ellipse(ctrl_cx + 3.5, bot_y, 2.5, 2.5, knob_col);
+
+            if audio.muted {
+                self.surface.fill_ellipse(
+                    ctrl_cx + 9.0,
+                    mid_y - 6.2,
+                    2.2,
+                    2.2,
+                    (0.95, 0.38, 0.38, 0.98),
+                );
+            }
             self.hits.push(HitZone {
                 rect: audio_hit,
                 action: DockAction::ToggleAudioPopup,

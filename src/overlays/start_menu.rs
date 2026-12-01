@@ -6,7 +6,7 @@ use crate::overlays::catalog::{AppCatalog, AppEntry};
 use std::collections::HashMap;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 pub const START_W: u32 = 560;
@@ -39,7 +39,13 @@ pub struct StartMenuView {
     pub h: f32,
     tab: StartTab,
     query: String,
-    scroll_row: usize,
+    cached_items: Vec<AppEntry>,
+    cached_query: String,
+    cached_tab: StartTab,
+    cached_entries_ver: u64,
+    scroll_y: f32,
+    target_scroll_y: f32,
+    max_scroll_px: f32,
     mouse_pos: Option<(f32, f32)>,
     hits: Vec<HitItem>,
     tab_hits: Vec<(D2D_RECT_F, StartTab)>,
@@ -69,7 +75,13 @@ impl StartMenuView {
             h: START_H as f32,
             tab: StartTab::Pinned,
             query: String::new(),
-            scroll_row: 0,
+            cached_items: Vec::new(),
+            cached_query: String::new(),
+            cached_tab: StartTab::Pinned,
+            cached_entries_ver: u64::MAX,
+            scroll_y: 0.0,
+            target_scroll_y: 0.0,
+            max_scroll_px: 0.0,
             mouse_pos: None,
             hits: Vec::new(),
             tab_hits: Vec::new(),
@@ -85,36 +97,73 @@ impl StartMenuView {
 
     pub fn reset_open(&mut self) {
         self.query.clear();
-        self.scroll_row = 0;
+        self.cached_entries_ver = u64::MAX;
+        self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
+        self.max_scroll_px = 0.0;
         self.tab = StartTab::Pinned;
+        self.mouse_pos = None;
         self.visible = true;
     }
 
-    pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) {
+    pub fn invalidate_catalog(&mut self) {
+        self.cached_entries_ver = u64::MAX;
+    }
+
+    fn hovered_state(&self) -> (Option<usize>, Option<usize>) {
+        let Some((mx, my)) = self.mouse_pos else {
+            return (None, None);
+        };
+        let tab_idx = self
+            .tab_hits
+            .iter()
+            .position(|(r, _)| point_in_rect(mx, my, *r));
+        let hit_idx = self.hits.iter().position(|h| point_in_rect(mx, my, h.rect));
+        (tab_idx, hit_idx)
+    }
+
+    pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) -> bool {
+        let old = self.hovered_state();
         self.mouse_pos = pos;
+        let new = self.hovered_state();
+        old != new
     }
 
     pub fn on_char(&mut self, ch: char) {
         if ch == '\x08' {
             self.query.pop();
-            self.scroll_row = 0;
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
         } else if !ch.is_control() && self.query.len() < 48 {
             self.query.push(ch);
-            self.scroll_row = 0;
+            self.scroll_y = 0.0;
+            self.target_scroll_y = 0.0;
         }
     }
 
     pub fn on_wheel(&mut self, delta: i32) {
-        if delta < 0 {
-            self.scroll_row = self.scroll_row.saturating_add(1);
-        } else {
-            self.scroll_row = self.scroll_row.saturating_sub(1);
-        }
+        let step = (delta as f32 / 120.0) * (84.0 * 0.85);
+        self.target_scroll_y = (self.target_scroll_y - step).clamp(0.0, self.max_scroll_px);
     }
 
-    pub fn on_enter(&self, catalog: &AppCatalog) -> Option<StartMenuAction> {
-        let items = self.filtered_items(catalog);
-        items
+    pub fn tick(&mut self, dt: f32) -> bool {
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_px);
+        let diff = self.target_scroll_y - self.scroll_y;
+        if diff.abs() < 0.35 {
+            if self.scroll_y != self.target_scroll_y {
+                self.scroll_y = self.target_scroll_y;
+                return true;
+            }
+            return false;
+        }
+        let alpha = 1.0 - (-18.0 * dt.clamp(0.0, 0.05)).exp();
+        self.scroll_y += diff * alpha;
+        true
+    }
+
+    pub fn on_enter(&mut self, catalog: &AppCatalog) -> Option<StartMenuAction> {
+        self.ensure_cached_items(catalog);
+        self.cached_items
             .first()
             .map(|e| StartMenuAction::Launch(e.target.clone(), e.name.clone()))
     }
@@ -123,7 +172,8 @@ impl StartMenuView {
         for (r, t) in &self.tab_hits {
             if point_in_rect(x, y, *r) {
                 self.tab = *t;
-                self.scroll_row = 0;
+                self.scroll_y = 0.0;
+                self.target_scroll_y = 0.0;
                 return None;
             }
         }
@@ -133,6 +183,19 @@ impl StartMenuView {
             }
         }
         None
+    }
+
+    fn ensure_cached_items(&mut self, catalog: &AppCatalog) {
+        let entries_ver = catalog.entries_version();
+        if self.query != self.cached_query
+            || self.tab != self.cached_tab
+            || entries_ver != self.cached_entries_ver
+        {
+            self.cached_items = self.filtered_items(catalog);
+            self.cached_query = self.query.clone();
+            self.cached_tab = self.tab;
+            self.cached_entries_ver = entries_ver;
+        }
     }
 
     fn filtered_items(&self, catalog: &AppCatalog) -> Vec<AppEntry> {
@@ -146,29 +209,44 @@ impl StartMenuView {
     }
 
     pub fn render(&mut self, gfx: &GfxContext, cfg: &AppConfig, catalog: &mut AppCatalog) {
-        let items = self.filtered_items(catalog);
+        self.ensure_cached_items(catalog);
         let cols = 5usize;
-        let visible_rows = 4usize;
-        let total_rows = items.len().div_ceil(cols);
-        let max_scroll = total_rows.saturating_sub(visible_rows);
-        if self.scroll_row > max_scroll {
-            self.scroll_row = max_scroll;
-        }
+        let grid_x = 20.0;
+        let grid_y = 108.0;
+        let cell_w = (self.w - 40.0) / cols as f32;
+        let cell_h = 84.0;
+        let foot_y = self.h - 54.0;
+        let viewport_bottom = foot_y - 6.0;
+        let viewport_h = viewport_bottom - grid_y;
 
-        let start_idx = self.scroll_row * cols;
-        let slice_end = (start_idx + cols * visible_rows).min(items.len());
-        let visible_slice = &items[start_idx.min(items.len())..slice_end];
+        let total_rows = self.cached_items.len().div_ceil(cols);
+        let total_h = total_rows as f32 * cell_h;
+        self.max_scroll_px = (total_h - viewport_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_px);
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_px);
 
-        // Lazy upload GPU icons only for visible items
-        for item in visible_slice {
+        let first_row = (self.scroll_y / cell_h).floor().max(0.0) as usize;
+        let last_row = ((self.scroll_y + viewport_h) / cell_h).ceil().max(0.0) as usize;
+        let start_idx = (first_row * cols).min(self.cached_items.len());
+        let visible_end = (last_row * cols).min(self.cached_items.len());
+        let prefetch_end = (visible_end + cols).min(self.cached_items.len());
+
+        // Non-blocking GPU icon upload for visible items
+        for item in &self.cached_items[start_idx..visible_end] {
             if !self.gpu_icons.contains_key(&item.target) {
-                if let Some(raw) = catalog.get_icon(&item.target) {
+                if let Some(raw) = catalog.get_icon_async(&item.target) {
                     if let Ok(bmp) =
                         gfx.load_bitmap_from_bgra(&self.surface.dc, raw.width, raw.height, &raw.bgra)
                     {
                         self.gpu_icons.insert(item.target.clone(), bmp);
                     }
                 }
+            }
+        }
+        // Asynchronous prefetch for the next 1 row below the viewport
+        for item in &self.cached_items[visible_end..prefetch_end] {
+            if !self.gpu_icons.contains_key(&item.target) {
+                let _ = catalog.get_icon_async(&item.target);
             }
         }
 
@@ -248,22 +326,25 @@ impl StartMenuView {
             self.tab_hits.push((r, tab_kind));
         }
 
-        // 5-column crisp app icon grid
-        let grid_x = 20.0;
-        let grid_y = 108.0;
-        let cell_w = (self.w - 40.0) / cols as f32;
-        let cell_h = 84.0;
+        // 5-column crisp app icon grid (sub-pixel scrolled & clipped cleanly to viewport)
+        let clip_rect = rect_f(0.0, grid_y, self.w, viewport_bottom - grid_y);
+        unsafe {
+            self.surface
+                .dc
+                .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
 
-        for (idx, item) in visible_slice.iter().enumerate() {
-            let row = idx / cols;
-            let col = idx % cols;
+        for (rel_idx, item) in self.cached_items[start_idx..visible_end].iter().enumerate() {
+            let abs_idx = start_idx + rel_idx;
+            let row = abs_idx / cols;
+            let col = abs_idx % cols;
             let cx = grid_x + col as f32 * cell_w;
-            let cy = grid_y + row as f32 * cell_h;
+            let cy = grid_y + row as f32 * cell_h - self.scroll_y;
             let tile = rect_f(cx + 4.0, cy + 2.0, cell_w - 8.0, cell_h - 6.0);
 
             let hovered = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, tile))
+                .map(|(mx, my)| point_in_rect(mx, my, tile) && my >= grid_y && my <= viewport_bottom)
                 .unwrap_or(false);
             if hovered {
                 self.surface
@@ -300,14 +381,38 @@ impl StartMenuView {
                 (0.90, 0.92, 0.96, 0.96),
             );
 
-            self.hits.push(HitItem {
-                rect: tile,
-                action: StartMenuAction::Launch(item.target.clone(), item.name.clone()),
-            });
+            let hit_top = tile.top.max(grid_y);
+            let hit_bottom = tile.bottom.min(viewport_bottom);
+            if hit_bottom > hit_top {
+                self.hits.push(HitItem {
+                    rect: D2D_RECT_F {
+                        left: tile.left,
+                        top: hit_top,
+                        right: tile.right,
+                        bottom: hit_bottom,
+                    },
+                    action: StartMenuAction::Launch(item.target.clone(), item.name.clone()),
+                });
+            }
+        }
+
+        unsafe {
+            self.surface.dc.PopAxisAlignedClip();
+        }
+
+        // Subtle vertical pill scrollbar indicator when scrollable
+        if self.max_scroll_px > 1.0 && total_h > 0.0 {
+            let track_h = viewport_h - 8.0;
+            let thumb_h = ((viewport_h / total_h) * track_h).clamp(24.0, track_h);
+            let thumb_y = grid_y + 4.0 + (self.scroll_y / self.max_scroll_px) * (track_h - thumb_h);
+            self.surface.fill_rounded_rect(
+                rect_f(self.w - 9.0, thumb_y, 3.5, thumb_h),
+                1.75,
+                (1.0, 1.0, 1.0, 0.28),
+            );
         }
 
         // Bottom user & power footer
-        let foot_y = self.h - 54.0;
         self.surface
             .draw_line(18.0, foot_y, self.w - 18.0, foot_y, 1.0, (1.0, 1.0, 1.0, 0.10));
 

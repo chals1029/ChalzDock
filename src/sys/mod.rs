@@ -5,6 +5,7 @@ pub mod brightness;
 pub mod media;
 pub mod notifications;
 pub mod power;
+pub mod quick_controls;
 pub mod shelf;
 pub mod stats;
 pub mod storage;

@@ -11,6 +11,7 @@ use crate::sys::audio::AudioState;
 use crate::sys::media::MediaSnapshot;
 use crate::sys::power::PowerEvent;
 use crate::sys::shelf::{ShelfKind, ShelfStore, MAX_SHELF_ITEMS};
+use crate::sys::updater::UpdateStatus;
 use crate::sys::weather::{WeatherKind, WeatherSnapshot};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -124,6 +125,7 @@ pub enum IslandAction {
     ExitChalzDock,
     OpenWindowsSettings,
     OpenAppSettings,
+    CheckOrOpenUpdate,
     LockPc,
     SelectAiAccount(AiProvider, String),
     RemoveAiAccount(AiProvider, String),
@@ -254,6 +256,7 @@ pub struct DynamicIslandView {
     shelf_scroll: usize,
     shelf_len: usize,
     auto_expanded_for_drag: bool,
+    drag_in_progress: bool,
     art_key: String,
     art_bmp: Option<ID2D1Bitmap1>,
     fmt_title: IDWriteTextFormat,
@@ -331,6 +334,7 @@ impl DynamicIslandView {
             shelf_scroll: 0,
             shelf_len: 0,
             auto_expanded_for_drag: false,
+            drag_in_progress: false,
             art_key: String::new(),
             art_bmp: None,
         })
@@ -561,7 +565,12 @@ impl DynamicIslandView {
         }
     }
 
+    pub fn select_shelf_page(&mut self) {
+        self.select_page(IslandPage::SHELF_INDEX);
+    }
+
     pub fn expand_to_shelf_for_drag(&mut self) {
+        self.drag_in_progress = true;
         self.dismiss_toast();
         if apply_drag_enter(
             &mut self.expanded,
@@ -574,6 +583,7 @@ impl DynamicIslandView {
     }
 
     pub fn collapse_after_drag_leave_if_auto(&mut self) {
+        self.drag_in_progress = false;
         if apply_drag_leave(&mut self.expanded, &mut self.auto_expanded_for_drag) {
             self.hits.clear();
             self.hits_dirty = true;
@@ -582,10 +592,15 @@ impl DynamicIslandView {
 
     pub fn clear_drag_hover(&mut self) {
         self.auto_expanded_for_drag = false;
+        self.drag_in_progress = false;
     }
 
     pub fn drag_hover_active(&self) -> bool {
         self.auto_expanded_for_drag
+    }
+
+    pub fn is_drag_active(&self) -> bool {
+        self.drag_in_progress || self.drag_hover_active()
     }
 
     pub fn show_shelf_toast(&mut self, title: &str, subtitle: &str) {
@@ -803,6 +818,7 @@ impl DynamicIslandView {
         ai: &AiQuotaManager,
         weather: &WeatherSnapshot,
         shelf: &ShelfStore,
+        update_status: &UpdateStatus,
     ) {
         self.sync_shelf_bitmaps(gfx, shelf);
         self.shelf_len = shelf.items().len();
@@ -930,6 +946,7 @@ impl DynamicIslandView {
                         expanded_alpha,
                         cfg,
                         audio,
+                        update_status,
                     ),
                     IslandPage::Antigravity | IslandPage::Codex | IslandPage::Claude => {
                         if let Some(prov) = page.ai_provider() {
@@ -2079,6 +2096,22 @@ impl DynamicIslandView {
         }
     }
 
+    fn draw_update_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
+        // Vertical shaft + downward chevron into a subtle bottom tray line
+        self.surface
+            .draw_line(cx, cy - 5.2, cx, cy + 1.8, 1.5, rgba);
+        self.surface
+            .draw_line(cx - 3.2, cy - 1.0, cx, cy + 2.2, 1.5, rgba);
+        self.surface
+            .draw_line(cx + 3.2, cy - 1.0, cx, cy + 2.2, 1.5, rgba);
+        self.surface
+            .draw_line(cx - 4.5, cy + 5.0, cx + 4.5, cy + 5.0, 1.5, rgba);
+        self.surface
+            .draw_line(cx - 4.5, cy + 3.6, cx - 4.5, cy + 5.0, 1.5, rgba);
+        self.surface
+            .draw_line(cx + 4.5, cy + 3.6, cx + 4.5, cy + 5.0, 1.5, rgba);
+    }
+
     fn draw_expanded_quick_settings(
         &mut self,
         x0: f32,
@@ -2088,40 +2121,91 @@ impl DynamicIslandView {
         alpha: f32,
         cfg: &AppConfig,
         audio: AudioState,
+        update_status: &UpdateStatus,
     ) {
         let pad = 16.0;
 
-        // Refined macOS pill segmented switcher in header top-right: Quick | App
-        let seg = rect_f(x0 + w - 128.0, y0 + 11.0, 112.0, 24.0);
+        // Refined macOS pill segmented switcher in header top-right: Quick | App,
+        // with circular Settings [⚙] and Update icon buttons cleanly to its left.
+        let (update_r, gear_r, seg) = quick_settings_header_rects(x0, y0, w);
+        let (show_update_btn, show_gear_btn) = quick_settings_header_buttons_fit(x0, y0, w);
+
+        if show_update_btn {
+            let update_hov = self
+                .mouse_pos
+                .map(|(mx, my)| point_in_rect(mx, my, update_r))
+                .unwrap_or(false);
+            let ucx = update_r.left + 12.0;
+            let ucy = update_r.top + 12.0;
+            let update_available = matches!(update_status, UpdateStatus::Available(_));
+            let update_checking = matches!(update_status, UpdateStatus::Checking);
+            let (u_fill, u_border, u_icon) = if update_available {
+                (
+                    (0.26, 0.70, 0.98, if update_hov { 0.34 } else { 0.24 } * alpha),
+                    (0.34, 0.76, 1.0, if update_hov { 0.75 } else { 0.55 } * alpha),
+                    (0.95, 0.98, 1.0, alpha),
+                )
+            } else if update_checking {
+                (
+                    (0.26, 0.70, 0.98, 0.12 * alpha),
+                    (0.34, 0.76, 1.0, 0.28 * alpha),
+                    (0.68, 0.85, 0.98, 0.72 * alpha),
+                )
+            } else {
+                (
+                    (1.0, 1.0, 1.0, if update_hov { 0.16 } else { 0.08 } * alpha),
+                    (1.0, 1.0, 1.0, if update_hov { 0.22 } else { 0.10 } * alpha),
+                    (0.92, 0.94, 0.98, alpha),
+                )
+            };
+            self.surface.fill_ellipse(ucx, ucy, 12.0, 12.0, u_fill);
+            self.surface
+                .stroke_ellipse(ucx, ucy, 12.0, 12.0, 0.8, u_border);
+            self.draw_update_icon(ucx, ucy, u_icon);
+            if update_available {
+                self.surface.fill_ellipse(
+                    ucx + 8.5,
+                    ucy - 8.5,
+                    2.6,
+                    2.6,
+                    (0.34, 0.78, 1.0, 0.98 * alpha),
+                );
+            }
+            self.hits.push(HitBox {
+                rect: update_r,
+                action: IslandAction::CheckOrOpenUpdate,
+            });
+        }
 
         // Icon-first circular Settings / Customize button cleanly to the left of Quick | App
-        let gear_r = rect_f(seg.left - 30.0, y0 + 11.0, 24.0, 24.0);
-        let gear_hov = self
-            .mouse_pos
-            .map(|(mx, my)| point_in_rect(mx, my, gear_r))
-            .unwrap_or(false);
-        let gcx = gear_r.left + 12.0;
-        let gcy = gear_r.top + 12.0;
-        self.surface.fill_ellipse(
-            gcx,
-            gcy,
-            12.0,
-            12.0,
-            (1.0, 1.0, 1.0, if gear_hov { 0.16 } else { 0.08 } * alpha),
-        );
-        self.surface.stroke_ellipse(
-            gcx,
-            gcy,
-            12.0,
-            12.0,
-            0.8,
-            (1.0, 1.0, 1.0, if gear_hov { 0.22 } else { 0.10 } * alpha),
-        );
-        self.draw_gear_icon(gcx, gcy, 0.82, (0.92, 0.94, 0.98, alpha));
-        self.hits.push(HitBox {
-            rect: gear_r,
-            action: IslandAction::OpenAppSettings,
-        });
+        if show_gear_btn {
+            let gear_hov = self
+                .mouse_pos
+                .map(|(mx, my)| point_in_rect(mx, my, gear_r))
+                .unwrap_or(false);
+            let gcx = gear_r.left + 12.0;
+            let gcy = gear_r.top + 12.0;
+            self.surface.fill_ellipse(
+                gcx,
+                gcy,
+                12.0,
+                12.0,
+                (1.0, 1.0, 1.0, if gear_hov { 0.16 } else { 0.08 } * alpha),
+            );
+            self.surface.stroke_ellipse(
+                gcx,
+                gcy,
+                12.0,
+                12.0,
+                0.8,
+                (1.0, 1.0, 1.0, if gear_hov { 0.22 } else { 0.10 } * alpha),
+            );
+            self.draw_gear_icon(gcx, gcy, 0.82, (0.92, 0.94, 0.98, alpha));
+            self.hits.push(HitBox {
+                rect: gear_r,
+                action: IslandAction::OpenAppSettings,
+            });
+        }
         self.surface
             .fill_rounded_rect(seg, 12.0, (1.0, 1.0, 1.0, 0.06 * alpha));
         self.surface
@@ -4077,6 +4161,23 @@ fn shelf_visible_range(total: usize, scroll: usize, visible_rows: usize) -> (usi
     (clamped, clamped, end)
 }
 
+fn quick_settings_header_rects(
+    x0: f32,
+    y0: f32,
+    w: f32,
+) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    let seg = rect_f(x0 + w - 128.0, y0 + 11.0, 112.0, 24.0);
+    let gear_r = rect_f(seg.left - 30.0, y0 + 11.0, 24.0, 24.0);
+    let update_r = rect_f(gear_r.left - 30.0, y0 + 11.0, 24.0, 24.0);
+    (update_r, gear_r, seg)
+}
+
+fn quick_settings_header_buttons_fit(x0: f32, y0: f32, w: f32) -> (bool, bool) {
+    let (update_r, gear_r, _) = quick_settings_header_rects(x0, y0, w);
+    let title_end = x0 + 43.0 + 165.0;
+    (update_r.left >= title_end, gear_r.left >= title_end)
+}
+
 fn shelf_row_rects(
     x0: f32,
     y0: f32,
@@ -4536,5 +4637,48 @@ mod tests {
         // Empty ShelfStore initializes cleanly
         let store = ShelfStore::new();
         assert!(store.items().is_empty());
+    }
+
+    #[test]
+    fn quick_settings_update_button_sits_cleanly_left_of_gear_without_overlap() {
+        let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
+        let y0 = TOP_MARGIN;
+        let title_r = rect_f(x0 + 43.0, y0, 165.0, 44.0);
+        let (update_r, gear_r, seg_r) = quick_settings_header_rects(x0, y0, EXPANDED_W);
+
+        // Same 24x24 circular footprint as the Settings gear button
+        assert_eq!(update_r.right - update_r.left, 24.0);
+        assert_eq!(update_r.bottom - update_r.top, 24.0);
+        assert_eq!(gear_r.right - gear_r.left, 24.0);
+        assert_eq!(gear_r.bottom - gear_r.top, 24.0);
+
+        // Cleanly between title on the left and [⚙] gear on the right with zero overlap
+        assert!(title_r.right < update_r.left);
+        assert!(update_r.right < gear_r.left);
+        assert!(gear_r.right < seg_r.left);
+        assert!((gear_r.left - update_r.right - 6.0).abs() < 0.01);
+
+        let pill = rect_f(x0, y0, EXPANDED_W, WIDGET_EXPANDED_H);
+        let hits = [
+            HitBox {
+                rect: update_r,
+                action: IslandAction::CheckOrOpenUpdate,
+            },
+            HitBox {
+                rect: gear_r,
+                action: IslandAction::OpenAppSettings,
+            },
+        ];
+        let ucx = (update_r.left + update_r.right) * 0.5;
+        let ucy = (update_r.top + update_r.bottom) * 0.5;
+        assert!(matches!(
+            resolve_island_click(ucx, ucy, true, false, false, pill, &hits),
+            Some(IslandAction::CheckOrOpenUpdate)
+        ));
+
+        // Both buttons fit at full expanded width, and hide cleanly when cramped mid-spring
+        assert_eq!(quick_settings_header_buttons_fit(x0, y0, EXPANDED_W), (true, true));
+        assert_eq!(quick_settings_header_buttons_fit(x0, y0, 330.0), (false, false));
+        assert_eq!(quick_settings_header_buttons_fit(x0, y0, COMPACT_W), (false, false));
     }
 }

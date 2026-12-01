@@ -10,10 +10,20 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
-pub const STATS_W: u32 = 368;
-pub const STATS_H: u32 = 496;
+pub const STATS_W: u32 = 376;
+pub const STATS_H: u32 = 508;
 
-const PLATINUM: (f32, f32, f32, f32) = (0.894, 0.894, 0.906, 0.98);
+const HEADER_DIVIDER_Y: f32 = 46.0;
+const CARD_RADIUS: f32 = 12.0;
+const CARD_FILL: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 0.048);
+const CARD_BORDER: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 0.09);
+
+const INK_PRIMARY: (f32, f32, f32, f32) = (0.96, 0.97, 1.0, 0.98);
+const INK_SECONDARY: (f32, f32, f32, f32) = (0.62, 0.66, 0.74, 0.88);
+const ACCENT_PLATINUM: (f32, f32, f32, f32) = (0.92, 0.94, 0.98, 0.92);
+const ACCENT_SKY: (f32, f32, f32, f32) = (0.34, 0.74, 1.0, 0.94);
+const TONE_AMBER: (f32, f32, f32, f32) = (0.96, 0.74, 0.28, 0.95);
+const TONE_CORAL: (f32, f32, f32, f32) = (0.96, 0.42, 0.40, 0.96);
 const OBSIDIAN_INK: (f32, f32, f32, f32) = (0.08, 0.09, 0.11, 1.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,7 +38,8 @@ pub enum StatsAction {
     OpenTaskManager,
     OpenResourceMonitor,
     SelectTab(StatsTab),
-    RefreshStorage,
+    RefreshDrivesIcon,
+    ScanStorageButton,
     ToggleCacheCategory(CacheCategory),
     CleanSelectedCaches,
 }
@@ -42,15 +53,17 @@ pub struct StatsPopupView {
     top_procs: Vec<ProcessMemoryRow>,
     last_proc_sample: Instant,
     mouse_pos: Option<(f32, f32)>,
+    pressed_action: Option<StatsAction>,
     hits: Vec<(D2D_RECT_F, StatsAction)>,
     fmt_hdr: IDWriteTextFormat,
+    fmt_micro: IDWriteTextFormat,
+    fmt_metric: IDWriteTextFormat,
     fmt_sub: IDWriteTextFormat,
     fmt_sub_left: IDWriteTextFormat,
     fmt_tiny_left: IDWriteTextFormat,
     fmt_lbl: IDWriteTextFormat,
     fmt_center: IDWriteTextFormat,
     fmt_tiny_center: IDWriteTextFormat,
-    fmt_gauge: IDWriteTextFormat,
     fmt_proc: IDWriteTextFormat,
     fmt_btn: IDWriteTextFormat,
 }
@@ -78,8 +91,11 @@ impl StatsPopupView {
             top_procs: Vec::new(),
             last_proc_sample: Instant::now() - Duration::from_secs(10),
             mouse_pos: None,
+            pressed_action: None,
             hits: Vec::new(),
             fmt_hdr: gfx.create_text_format(13.5, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_micro: gfx.create_text_format(10.0, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_metric: gfx.create_text_format(22.0, FontWeight::SemiBold, TextAlign::Left, false)?,
             fmt_sub: gfx.create_text_format(11.0, FontWeight::Normal, TextAlign::Right, false)?,
             fmt_sub_left: gfx.create_text_format(
                 10.5,
@@ -88,7 +104,7 @@ impl StatsPopupView {
                 false,
             )?,
             fmt_tiny_left: gfx.create_text_format(
-                10.0,
+                9.8,
                 FontWeight::Normal,
                 TextAlign::Left,
                 false,
@@ -102,12 +118,6 @@ impl StatsPopupView {
             )?,
             fmt_tiny_center: gfx.create_text_format(
                 9.8,
-                FontWeight::Normal,
-                TextAlign::Center,
-                false,
-            )?,
-            fmt_gauge: gfx.create_text_format(
-                14.5,
                 FontWeight::SemiBold,
                 TextAlign::Center,
                 false,
@@ -119,6 +129,13 @@ impl StatsPopupView {
 
     pub fn set_tab(&mut self, tab: StatsTab) {
         self.tab = tab;
+        self.pressed_action = None;
+        self.mouse_pos = None;
+    }
+
+    pub fn clear_input(&mut self) {
+        self.pressed_action = None;
+        self.mouse_pos = None;
     }
 
     pub fn current_tab(&self) -> StatsTab {
@@ -134,8 +151,21 @@ impl StatsPopupView {
 
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) {
         self.mouse_pos = pos;
+        if pos.is_none() {
+            self.pressed_action = None;
+        }
     }
 
+    pub fn on_mouse_down(&mut self, x: f32, y: f32) {
+        self.pressed_action = hit_test_rects(&self.hits, x, y);
+    }
+
+    pub fn on_mouse_up(&mut self, x: f32, y: f32) -> Option<StatsAction> {
+        let pressed = self.pressed_action.take();
+        resolve_release_action(pressed, &self.hits, x, y)
+    }
+
+    #[allow(dead_code)]
     pub fn on_click(&self, x: f32, y: f32) -> Option<StatsAction> {
         hit_test_rects(&self.hits, x, y)
     }
@@ -150,7 +180,6 @@ impl StatsPopupView {
         self.hits.clear();
         self.surface.begin_draw();
 
-        // Pure transparent Smoked Black Glass matching the Dock & Dynamic Island
         let alpha = if cfg.acrylic_backdrop {
             0.20
         } else {
@@ -171,18 +200,17 @@ impl StatsPopupView {
     }
 
     fn render_header(&mut self, header: &HeaderLayout) {
-        self.draw_pulse_icon(16.0, 21.5, (0.44, 0.76, 1.0, 0.96));
         self.surface.draw_text(
             "System Monitor",
             &self.fmt_hdr,
             header.title,
-            (0.97, 0.98, 1.0, 1.0),
+            INK_PRIMARY,
         );
 
         self.surface
             .fill_rounded_rect(header.switcher_track, 12.0, (1.0, 1.0, 1.0, 0.06));
         self.surface
-            .stroke_rounded_rect(header.switcher_track, 12.0, 0.8, (1.0, 1.0, 1.0, 0.10));
+            .stroke_rounded_rect(header.switcher_track, 12.0, 0.8, (1.0, 1.0, 1.0, 0.08));
 
         for (tab, pill, label) in [
             (StatsTab::Monitor, header.tab_monitor, "Monitor"),
@@ -191,15 +219,16 @@ impl StatsPopupView {
             let active = self.tab == tab;
             let hov = self.is_hovered(pill);
             if active {
-                self.surface.fill_rounded_rect(pill, 10.0, PLATINUM);
+                self.surface
+                    .fill_rounded_rect(pill, 10.0, (1.0, 1.0, 1.0, 0.17));
             } else if hov {
                 self.surface
-                    .fill_rounded_rect(pill, 10.0, (1.0, 1.0, 1.0, 0.09));
+                    .fill_rounded_rect(pill, 10.0, (1.0, 1.0, 1.0, 0.08));
             }
             let text_col = if active {
-                OBSIDIAN_INK
+                (0.97, 0.98, 1.0, 0.98)
             } else if hov {
-                (0.92, 0.94, 0.98, 0.96)
+                (0.92, 0.94, 0.98, 0.95)
             } else {
                 (0.74, 0.78, 0.85, 0.90)
             };
@@ -208,85 +237,57 @@ impl StatsPopupView {
             self.hits.push((pill, StatsAction::SelectTab(tab)));
         }
 
-        self.surface
-            .draw_line(14.0, 42.0, self.w - 14.0, 42.0, 1.0, (1.0, 1.0, 1.0, 0.09));
+        self.surface.draw_line(
+            14.0,
+            HEADER_DIVIDER_Y,
+            self.w - 14.0,
+            HEADER_DIVIDER_Y,
+            1.0,
+            (1.0, 1.0, 1.0, 0.10),
+        );
     }
 
     fn render_monitor(&mut self, snap: &SystemSnapshot, battery: &BatteryHealth) {
-        let layout = MonitorLayout::new(self.w);
+        let layout = MonitorLayout::new(self.w, self.h);
 
-        // Row 1 (y: 52..154): 3 Sculptural Radial Arc Gauges side-by-side (zero nested boxes)
-        let inner_w = self.w - 28.0;
-        let col_w = inner_w / 3.0;
-        let gauge_cy = 84.0;
-        let cpu_col = metric_color(snap.cpu_pct, (0.44, 0.76, 1.0, 0.96));
-        let ram_col = metric_color(snap.ram_pct, (0.96, 0.74, 0.30, 0.96));
-        let gpu_col = metric_color(snap.gpu_pct, (0.38, 0.88, 0.62, 0.96));
-
+        // Row 1: 3 Grounded Bento Metric Cards (CPU, MEMORY, GPU)
         let ram_detail = if snap.ram_total_gb > 0.1 {
-            Some(format!("{:.1}/{:.1} GB", snap.ram_used_gb, snap.ram_total_gb))
+            format!("{:.1} / {:.1} GB", snap.ram_used_gb, snap.ram_total_gb)
         } else {
-            None
+            "Memory".to_string()
         };
 
-        self.draw_radial_gauge(
-            14.0 + col_w * 0.5,
-            gauge_cy,
-            "CPU",
-            snap.cpu_pct,
-            cpu_col,
-            None,
-            Some(&snap.cpu_history),
-        );
-        self.draw_radial_gauge(
-            14.0 + col_w * 1.5,
-            gauge_cy,
-            "RAM",
-            snap.ram_pct,
-            ram_col,
-            ram_detail.as_deref(),
-            None,
-        );
-        self.draw_radial_gauge(
-            14.0 + col_w * 2.5,
-            gauge_cy,
-            "GPU",
-            snap.gpu_pct,
-            gpu_col,
-            None,
-            Some(&snap.gpu_history),
-        );
+        self.draw_sparkline_card(layout.cpu_card, "CPU", snap.cpu_pct, &snap.cpu_history);
+        self.draw_memory_card(layout.mem_card, "MEMORY", snap.ram_pct, &ram_detail);
+        self.draw_sparkline_card(layout.gpu_card, "GPU", snap.gpu_pct, &snap.gpu_history);
 
-        // Row 2 (y: 162..236): Integrated Laptop Battery & Health Module
-        self.draw_battery_module(162.0, battery);
+        // Row 2: Power & System Bento Strip
+        self.draw_power_card(layout.power_card, battery, &snap.uptime_text);
 
-        // Row 3 (y: 248..434): Top Memory Processes with quiet uptime readout & horizontal tint bars
+        // Row 3: Top Memory Bento Card
+        self.draw_bento_card(layout.proc_card);
         self.surface.draw_text(
             "Top Memory",
             &self.fmt_lbl,
-            layout.top_mem_title,
-            (0.92, 0.94, 0.98, 0.95),
+            layout.proc_title,
+            INK_PRIMARY,
         );
         if !snap.uptime_text.is_empty() {
             self.surface.draw_text(
                 &snap.uptime_text,
                 &self.fmt_sub,
-                layout.uptime_label,
-                (0.62, 0.66, 0.74, 0.80),
+                layout.proc_uptime,
+                INK_SECONDARY,
             );
         }
-        self.surface.draw_text(
-            "MB",
-            &self.fmt_sub,
-            layout.unit_label,
-            (0.62, 0.66, 0.74, 0.86),
+        self.surface.draw_line(
+            layout.proc_card.left + 12.0,
+            layout.proc_divider_y,
+            layout.proc_card.right - 12.0,
+            layout.proc_divider_y,
+            1.0,
+            (1.0, 1.0, 1.0, 0.06),
         );
-
-        let list_bg = layout.proc_card;
-        self.surface
-            .fill_rounded_rect(list_bg, 13.0, (1.0, 1.0, 1.0, 0.05));
-        self.surface
-            .stroke_rounded_rect(list_bg, 13.0, 0.8, (1.0, 1.0, 1.0, 0.08));
 
         let max_mem = self
             .top_procs
@@ -296,35 +297,15 @@ impl StatsPopupView {
             .max()
             .unwrap_or(1)
             .max(1);
-        let row_h = 30.0f32;
-        let row_inner_w = inner_w - 16.0;
+        let row_h = 35.0f32;
+        let row_inner_w = (layout.proc_card.right - layout.proc_card.left) - 24.0;
         for (i, proc) in self.top_procs.iter().take(5).enumerate() {
-            let ry = list_bg.top + 7.0 + i as f32 * row_h;
-            if i > 0 {
-                self.surface.draw_line(
-                    list_bg.left + 12.0,
-                    ry - 1.5,
-                    list_bg.right - 12.0,
-                    ry - 1.5,
-                    1.0,
-                    (1.0, 1.0, 1.0, 0.055),
-                );
-            }
-
-            // Whisper-soft proportional horizontal tint bar behind row
-            let frac = (proc.mem_mb as f32 / max_mem as f32).clamp(0.05, 1.0);
-            let bar_w = (row_inner_w * frac).max(12.0);
-            self.surface.fill_rounded_rect(
-                rect_f(list_bg.left + 8.0, ry + 2.0, bar_w, row_h - 6.0),
-                6.0,
-                (0.43, 0.69, 1.0, 0.09),
-            );
-
+            let ry = layout.proc_rows_top + i as f32 * row_h;
             self.surface.draw_text(
                 &proc.name,
                 &self.fmt_proc,
-                rect_f(list_bg.left + 14.0, ry, inner_w - 104.0, row_h - 2.0),
-                (0.93, 0.95, 0.99, 0.96),
+                rect_f(layout.proc_card.left + 12.0, ry + 2.0, row_inner_w - 86.0, 22.0),
+                (0.94, 0.95, 0.99, 0.96),
             );
             let mem_lbl = if proc.mem_mb >= 1024 {
                 format!("{:.2} GB", proc.mem_mb as f32 / 1024.0)
@@ -334,12 +315,28 @@ impl StatsPopupView {
             self.surface.draw_text(
                 &mem_lbl,
                 &self.fmt_sub,
-                rect_f(list_bg.right - 90.0, ry, 76.0, row_h - 2.0),
-                (0.76, 0.80, 0.88, 0.95),
+                rect_f(layout.proc_card.right - 88.0, ry + 2.0, 76.0, 22.0),
+                (0.76, 0.80, 0.88, 0.94),
+            );
+
+            // Whisper-soft 3px proportional accent bar tucked along bottom edge of each row
+            let bar_y = ry + 27.0;
+            let bar_x = layout.proc_card.left + 12.0;
+            self.surface.fill_rounded_rect(
+                rect_f(bar_x, bar_y, row_inner_w, 3.0),
+                1.5,
+                (1.0, 1.0, 1.0, 0.05),
+            );
+            let frac = (proc.mem_mb as f32 / max_mem as f32).clamp(0.04, 1.0);
+            let fill_w = (row_inner_w * frac).max(8.0);
+            self.surface.fill_rounded_rect(
+                rect_f(bar_x, bar_y, fill_w, 3.0),
+                1.5,
+                (ACCENT_SKY.0, ACCENT_SKY.1, ACCENT_SKY.2, 0.52),
             );
         }
 
-        // Footer (y: 446..480): two icon-equipped smoked-glass pill buttons
+        // Footer: Task Manager & Resource Monitor frosted pill buttons
         let btn_w = layout.task_manager_btn.right - layout.task_manager_btn.left;
         for (idx, (r, label, act)) in [
             (
@@ -359,65 +356,265 @@ impl StatsPopupView {
             let hov = self.is_hovered(r);
             self.surface.fill_rounded_rect(
                 r,
-                11.0,
+                10.0,
                 if hov {
-                    (1.0, 1.0, 1.0, 0.16)
+                    (1.0, 1.0, 1.0, 0.14)
                 } else {
-                    (1.0, 1.0, 1.0, 0.08)
+                    (1.0, 1.0, 1.0, 0.07)
                 },
             );
             self.surface.stroke_rounded_rect(
                 r,
-                11.0,
-                0.9,
-                (1.0, 1.0, 1.0, if hov { 0.18 } else { 0.11 }),
+                10.0,
+                0.85,
+                (1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 }),
             );
 
             let ic = (0.90, 0.93, 0.98, 0.95);
-            let icy = r.top + 17.0;
+            let icy = (r.top + r.bottom) * 0.5;
             if idx == 0 {
-                self.draw_pulse_icon(r.left + 16.0, icy, ic);
+                self.draw_grid_activity_icon(r.left + 21.0, icy, ic);
             } else {
-                // Crisp speedometer / gauge arc + needle
-                let gcx = r.left + 21.0;
-                self.surface
-                    .draw_arc(gcx, icy + 1.5, 5.8, 165.0, 210.0, 1.4, ic);
-                self.surface
-                    .draw_line(gcx, icy + 1.5, gcx + 3.2, icy - 2.4, 1.4, ic);
-                self.surface.fill_ellipse(gcx, icy + 1.5, 1.3, 1.3, ic);
+                self.draw_gauge_icon(r.left + 21.0, icy, ic);
             }
             self.surface.draw_text(
                 label,
                 &self.fmt_btn,
-                rect_f(r.left + 22.0, r.top, btn_w - 26.0, 34.0),
-                (0.96, 0.97, 1.0, 0.98),
+                rect_f(r.left + 22.0, r.top, btn_w - 28.0, r.bottom - r.top),
+                INK_PRIMARY,
             );
             self.hits.push((r, act));
         }
     }
 
+    fn draw_bento_card(&self, card: D2D_RECT_F) {
+        self.surface
+            .fill_rounded_rect(card, CARD_RADIUS, CARD_FILL);
+        self.surface
+            .stroke_rounded_rect(card, CARD_RADIUS, 0.85, CARD_BORDER);
+    }
+
+    fn draw_sparkline_card(&self, card: D2D_RECT_F, title: &str, pct: u32, history: &[u32]) {
+        self.draw_bento_card(card);
+        let inner_w = (card.right - card.left) - 20.0;
+        self.surface.draw_text(
+            title,
+            &self.fmt_micro,
+            rect_f(card.left + 10.0, card.top + 9.0, inner_w, 14.0),
+            INK_SECONDARY,
+        );
+        self.surface.draw_text(
+            &format!("{pct}%"),
+            &self.fmt_metric,
+            rect_f(card.left + 10.0, card.top + 24.0, inner_w, 28.0),
+            load_headline_color(pct),
+        );
+
+        let sx = card.left + 10.0;
+        let sh = 22.0f32;
+        let sy = card.bottom - 10.0 - sh;
+        let base_y = sy + sh;
+        self.surface
+            .draw_line(sx, base_y, sx + inner_w, base_y, 1.0, (1.0, 1.0, 1.0, 0.08));
+
+        let stroke_col = load_accent_color(pct, ACCENT_SKY);
+        if history.len() >= 2 {
+            let step = inner_w / (history.len() - 1) as f32;
+            for i in 1..history.len() {
+                let x0 = sx + (i - 1) as f32 * step;
+                let x1 = sx + i as f32 * step;
+                let y0 = sy + sh - (history[i - 1].min(100) as f32 / 100.0) * (sh - 3.0) - 1.5;
+                let y1 = sy + sh - (history[i].min(100) as f32 / 100.0) * (sh - 3.0) - 1.5;
+                self.surface.draw_line(x0, y0, x1, y1, 1.6, stroke_col);
+            }
+        } else {
+            let flat_y = sy + sh - (pct.min(100) as f32 / 100.0) * (sh - 3.0) - 1.5;
+            self.surface
+                .draw_line(sx, flat_y, sx + inner_w, flat_y, 1.6, stroke_col);
+        }
+    }
+
+    fn draw_memory_card(&self, card: D2D_RECT_F, title: &str, pct: u32, detail: &str) {
+        self.draw_bento_card(card);
+        let inner_w = (card.right - card.left) - 20.0;
+        self.surface.draw_text(
+            title,
+            &self.fmt_micro,
+            rect_f(card.left + 10.0, card.top + 9.0, inner_w, 14.0),
+            INK_SECONDARY,
+        );
+        self.surface.draw_text(
+            &format!("{pct}%"),
+            &self.fmt_metric,
+            rect_f(card.left + 10.0, card.top + 24.0, inner_w, 28.0),
+            load_headline_color(pct),
+        );
+
+        let bar_h = 6.0f32;
+        let bar_y = card.bottom - 10.0 - bar_h;
+        self.surface.draw_text(
+            detail,
+            &self.fmt_tiny_left,
+            rect_f(card.left + 10.0, bar_y - 17.0, inner_w, 14.0),
+            INK_SECONDARY,
+        );
+
+        let track = rect_f(card.left + 10.0, bar_y, inner_w, bar_h);
+        self.surface
+            .fill_rounded_rect(track, 3.0, (1.0, 1.0, 1.0, 0.10));
+        if pct > 0 {
+            let fill_w = (inner_w * (pct.min(100) as f32 / 100.0)).max(6.0);
+            self.surface.fill_rounded_rect(
+                rect_f(track.left, track.top, fill_w, bar_h),
+                3.0,
+                load_accent_color(pct, ACCENT_PLATINUM),
+            );
+        }
+    }
+
+    fn draw_power_card(&self, card: D2D_RECT_F, battery: &BatteryHealth, uptime_text: &str) {
+        self.draw_bento_card(card);
+
+        if !battery.has_battery {
+            let mid_y = (card.top + card.bottom) * 0.5;
+            self.draw_ac_plug_icon(card.left + 18.0, mid_y, ACCENT_PLATINUM);
+            let (ac_rect, uptime_rect) = ac_power_label_rects(card);
+            self.surface.draw_text(
+                "AC Power",
+                &self.fmt_lbl,
+                ac_rect,
+                INK_PRIMARY,
+            );
+            let right_label = if uptime_text.is_empty() {
+                "System Uptime".to_string()
+            } else {
+                format!("System Uptime · {uptime_text}")
+            };
+            self.surface.draw_text(
+                &right_label,
+                &self.fmt_sub,
+                uptime_rect,
+                INK_SECONDARY,
+            );
+            return;
+        }
+
+        let bar_col = if battery.percent <= 15 && !battery.charging && !battery.ac_online {
+            TONE_CORAL
+        } else if battery.percent <= 25 && !battery.charging && !battery.ac_online {
+            TONE_AMBER
+        } else {
+            ACCENT_PLATINUM
+        };
+
+        // Top-left: Battery icon + bold percentage + status
+        let bx = card.left + 12.0;
+        let by = card.top + 13.0;
+        self.surface
+            .stroke_rounded_rect(rect_f(bx, by, 18.0, 10.5), 2.5, 1.3, bar_col);
+        self.surface
+            .fill_rounded_rect(rect_f(bx + 18.8, by + 3.0, 2.0, 4.5), 0.9, bar_col);
+        let inner_fill = ((battery.percent.min(100) as f32 / 100.0) * 13.5).max(1.5);
+        self.surface
+            .fill_rounded_rect(rect_f(bx + 2.2, by + 2.2, inner_fill, 6.1), 1.2, bar_col);
+        if battery.charging || battery.ac_online {
+            let bolt = (0.98, 0.99, 1.0, 0.98);
+            self.surface
+                .draw_line(bx + 10.0, by - 1.5, bx + 7.5, by + 5.2, 1.35, bolt);
+            self.surface
+                .draw_line(bx + 7.5, by + 5.2, bx + 11.2, by + 5.2, 1.35, bolt);
+            self.surface
+                .draw_line(bx + 11.2, by + 5.2, bx + 8.8, by + 11.8, 1.35, bolt);
+        }
+
+        self.surface.draw_text(
+            &format!("{}%", battery.percent),
+            &self.fmt_lbl,
+            rect_f(bx + 26.0, card.top + 9.0, 40.0, 18.0),
+            INK_PRIMARY,
+        );
+
+        let status = if battery.charging {
+            "Charging".to_string()
+        } else if battery.ac_online {
+            "Plugged In".to_string()
+        } else if let Some(secs) = battery.life_secs {
+            let mins = secs / 60;
+            let h = mins / 60;
+            let m = mins % 60;
+            if h > 0 {
+                format!("{h}h {m}m left")
+            } else {
+                format!("{m}m left")
+            }
+        } else {
+            "On Battery".to_string()
+        };
+        self.surface.draw_text(
+            &status,
+            &self.fmt_sub_left,
+            rect_f(bx + 66.0, card.top + 9.5, 110.0, 17.0),
+            INK_SECONDARY,
+        );
+
+        // Top-right: subtle Health pill (no orphaned floating dot)
+        if let Some(hp) = battery.health_pct {
+            let h_col = battery_health_color(hp);
+            let (pill_w, text) = if battery.packs_partial {
+                (106.0, format!("Pack 1 {hp}%"))
+            } else {
+                (82.0, format!("Health {hp}%"))
+            };
+            let pill = rect_f(card.right - 12.0 - pill_w, card.top + 9.5, pill_w, 18.0);
+            self.surface
+                .fill_rounded_rect(pill, 9.0, (h_col.0, h_col.1, h_col.2, 0.14));
+            self.surface
+                .draw_text(&text, &self.fmt_tiny_center, pill, h_col);
+        }
+
+        // Middle quiet metadata: cycles & uptime / capacity
+        let meta = format_battery_meta(battery, uptime_text);
+        if !meta.is_empty() {
+            self.surface.draw_text(
+                &meta,
+                &self.fmt_tiny_left,
+                rect_f(bx, card.top + 28.0, (card.right - card.left) - 24.0, 14.0),
+                (INK_SECONDARY.0, INK_SECONDARY.1, INK_SECONDARY.2, 0.80),
+            );
+        }
+
+        // Bottom: sleek 4.5px full-width capsule battery bar
+        let bar_x = card.left + 12.0;
+        let bar_w = (card.right - card.left) - 24.0;
+        let bar_y = card.bottom - 12.0;
+        self.surface.fill_rounded_rect(
+            rect_f(bar_x, bar_y, bar_w, 4.5),
+            2.25,
+            (1.0, 1.0, 1.0, 0.09),
+        );
+        let fill_w = (bar_w * (battery.percent.min(100) as f32 / 100.0)).max(4.5);
+        self.surface
+            .fill_rounded_rect(rect_f(bar_x, bar_y, fill_w, 4.5), 2.25, bar_col);
+    }
+
     fn render_storage(&mut self, storage: &StorageSnapshot) {
         let drive_count = storage.drives.len().min(3);
         let cat_count = storage.categories.len().min(5);
-        let layout = StorageLayout::new(self.w, drive_count, cat_count);
+        let layout = StorageLayout::new(self.w, self.h, drive_count, cat_count);
 
-        // Card 1 (y: 52..166): Drives Card
-        self.surface
-            .fill_rounded_rect(layout.drives_card, 13.0, (1.0, 1.0, 1.0, 0.05));
-        self.surface
-            .stroke_rounded_rect(layout.drives_card, 13.0, 0.8, (1.0, 1.0, 1.0, 0.08));
-
+        // Card 1: Drives Bento Card
+        self.draw_bento_card(layout.drives_card);
         self.surface.draw_text(
             "Drives",
             &self.fmt_lbl,
             layout.drives_title,
-            (0.92, 0.94, 0.98, 0.95),
+            INK_PRIMARY,
         );
 
         let refresh_hov = self.is_hovered(layout.refresh_btn);
         self.surface.fill_rounded_rect(
             layout.refresh_btn,
-            7.0,
+            12.0,
             if refresh_hov {
                 (1.0, 1.0, 1.0, 0.14)
             } else {
@@ -426,12 +623,12 @@ impl StatsPopupView {
         );
         self.surface.stroke_rounded_rect(
             layout.refresh_btn,
-            7.0,
+            12.0,
             0.8,
             (1.0, 1.0, 1.0, if refresh_hov { 0.18 } else { 0.09 }),
         );
         let refresh_col = if storage.scanning || refresh_hov {
-            (0.95, 0.96, 0.99, 0.98)
+            INK_PRIMARY
         } else {
             (0.76, 0.80, 0.88, 0.90)
         };
@@ -441,7 +638,7 @@ impl StatsPopupView {
             refresh_col,
         );
         self.hits
-            .push((layout.refresh_btn, StatsAction::RefreshStorage));
+            .push((layout.refresh_btn, StatsAction::RefreshDrivesIcon));
 
         if storage.drives.is_empty() {
             let empty_msg = if storage.scanning {
@@ -453,41 +650,42 @@ impl StatsPopupView {
                 empty_msg,
                 &self.fmt_center,
                 layout.drives_empty,
-                (0.76, 0.80, 0.88, 0.90),
+                INK_SECONDARY,
             );
         } else {
             for (drive, row) in storage.drives.iter().take(3).zip(&layout.drive_rows) {
-                let root = if drive.letter.ends_with('\\') {
-                    drive.letter.clone()
+                let badge_text = drive.letter.trim_end_matches('\\');
+                self.surface
+                    .fill_rounded_rect(row.badge, 5.0, (1.0, 1.0, 1.0, 0.08));
+                self.surface
+                    .draw_text(badge_text, &self.fmt_tiny_center, row.badge, INK_PRIMARY);
+
+                let vol_name = if drive.label.is_empty() {
+                    "Local Disk"
                 } else {
-                    format!("{}\\", drive.letter)
-                };
-                let title = if drive.label.is_empty() {
-                    root
-                } else {
-                    format!("{root} · {}", drive.label)
+                    &drive.label
                 };
                 self.surface.draw_text(
-                    &title,
+                    vol_name,
                     &self.fmt_sub_left,
                     row.label,
-                    (0.94, 0.95, 0.99, 0.96),
+                    (0.86, 0.89, 0.94, 0.94),
                 );
 
                 let pct = drive.used_pct().min(100);
-                let capacity = format!("{pct}%  ·  {} free", format_bytes(drive.free_bytes));
+                let capacity = format!("{pct}% · {} free", format_bytes(drive.free_bytes));
                 self.surface.draw_text(
                     &capacity,
                     &self.fmt_sub,
                     row.capacity,
-                    (0.68, 0.72, 0.80, 0.90),
+                    INK_SECONDARY,
                 );
 
                 self.surface
-                    .fill_rounded_rect(row.bar_track, 2.25, (1.0, 1.0, 1.0, 0.10));
+                    .fill_rounded_rect(row.bar_track, 3.5, (1.0, 1.0, 1.0, 0.10));
                 if pct > 0 {
                     let track_w = row.bar_track.right - row.bar_track.left;
-                    let fill_w = (track_w * (pct as f32 / 100.0)).max(4.0);
+                    let fill_w = (track_w * (pct as f32 / 100.0)).max(7.0);
                     let bar_fill = rect_f(
                         row.bar_track.left,
                         row.bar_track.top,
@@ -495,22 +693,18 @@ impl StatsPopupView {
                         row.bar_track.bottom - row.bar_track.top,
                     );
                     self.surface
-                        .fill_rounded_rect(bar_fill, 2.25, drive_bar_color(pct));
+                        .fill_rounded_rect(bar_fill, 3.5, drive_bar_color(pct));
                 }
             }
         }
 
-        // Card 2 (y: 176..436): Safe Caches Card
-        self.surface
-            .fill_rounded_rect(layout.caches_card, 13.0, (1.0, 1.0, 1.0, 0.05));
-        self.surface
-            .stroke_rounded_rect(layout.caches_card, 13.0, 0.8, (1.0, 1.0, 1.0, 0.08));
-
+        // Card 2: Safe Caches Bento Card
+        self.draw_bento_card(layout.caches_card);
         self.surface.draw_text(
             "Safe Caches",
             &self.fmt_lbl,
             layout.caches_title,
-            (0.92, 0.94, 0.98, 0.95),
+            INK_PRIMARY,
         );
 
         let badge_text = if storage.scanning {
@@ -521,18 +715,18 @@ impl StatsPopupView {
             format_bytes(storage.total_reclaimable)
         };
         self.surface
-            .fill_rounded_rect(layout.reclaim_badge, 10.0, (1.0, 1.0, 1.0, 0.06));
+            .fill_rounded_rect(layout.reclaim_badge, 10.0, (1.0, 1.0, 1.0, 0.07));
         self.surface.draw_text(
             &badge_text,
             &self.fmt_tiny_center,
             layout.reclaim_badge,
-            (0.84, 0.87, 0.93, 0.92),
+            (0.86, 0.89, 0.95, 0.94),
         );
         self.surface.draw_line(
-            layout.caches_card.left + 10.0,
-            211.0,
-            layout.caches_card.right - 10.0,
-            211.0,
+            layout.caches_card.left + 12.0,
+            layout.caches_divider_y,
+            layout.caches_card.right - 12.0,
+            layout.caches_divider_y,
             1.0,
             (1.0, 1.0, 1.0, 0.06),
         );
@@ -547,7 +741,7 @@ impl StatsPopupView {
                 empty_msg,
                 &self.fmt_center,
                 layout.caches_empty,
-                (0.76, 0.80, 0.88, 0.90),
+                INK_SECONDARY,
             );
         } else {
             for (i, (info, row)) in storage
@@ -576,13 +770,13 @@ impl StatsPopupView {
 
                 self.draw_checkbox(row.checkbox, info.selected, hov);
 
-                let label_alpha = if info.selected { 0.97 } else { 0.72 };
+                let label_alpha = if info.selected { 0.98 } else { 0.72 };
                 let sub_alpha = if info.selected { 0.86 } else { 0.56 };
                 self.surface.draw_text(
                     info.category.label(),
                     &self.fmt_lbl,
                     row.label,
-                    (0.95, 0.96, 0.99, label_alpha),
+                    (INK_PRIMARY.0, INK_PRIMARY.1, INK_PRIMARY.2, label_alpha),
                 );
                 let subtitle = if info.category == CacheCategory::RecycleBin && info.item_count > 0
                 {
@@ -594,13 +788,13 @@ impl StatsPopupView {
                     &subtitle,
                     &self.fmt_tiny_left,
                     row.subtitle,
-                    (0.62, 0.66, 0.74, sub_alpha),
+                    (INK_SECONDARY.0, INK_SECONDARY.1, INK_SECONDARY.2, sub_alpha),
                 );
 
                 let size_col = if info.bytes == 0 {
                     (0.74, 0.78, 0.85, 0.84)
                 } else if info.selected {
-                    (0.95, 0.96, 1.0, 0.98)
+                    INK_PRIMARY
                 } else {
                     (0.72, 0.76, 0.84, 0.84)
                 };
@@ -616,11 +810,11 @@ impl StatsPopupView {
             }
         }
 
-        // Footer (y: 449..477): summary + compact Scan (with icon) + compact Clean (with icon)
+        // Footer: summary + smoked-glass Scan + luminous platinum Clean CTA
         let selected_bytes = storage_selected_bytes(storage);
         let summary_text = format_storage_summary(storage, selected_bytes);
         let summary_col = if storage.last_freed_bytes.is_some() && !storage.cleaning {
-            (0.94, 0.95, 0.98, 0.98)
+            INK_PRIMARY
         } else {
             (0.84, 0.87, 0.93, 0.94)
         };
@@ -631,37 +825,25 @@ impl StatsPopupView {
             summary_col,
         );
 
-        let needs_initial_scan = storage.categories.is_empty() && !storage.scanning && !storage.cleaning;
         let scan_enabled = !storage.scanning && !storage.cleaning;
         let scan_hov = scan_enabled && self.is_hovered(layout.scan_btn);
-        let scan_fill = if needs_initial_scan {
-            if scan_hov {
-                (0.93, 0.93, 0.95, 1.0)
-            } else {
-                (0.894, 0.894, 0.906, 0.94)
-            }
-        } else if scan_hov {
-            (1.0, 1.0, 1.0, 0.16)
+        let scan_fill = if scan_hov {
+            (1.0, 1.0, 1.0, 0.14)
         } else {
-            (1.0, 1.0, 1.0, 0.08)
+            (1.0, 1.0, 1.0, 0.07)
         };
-        let scan_stroke = if needs_initial_scan {
-            (1.0, 1.0, 1.0, 0.24)
-        } else {
-            (1.0, 1.0, 1.0, if scan_hov { 0.18 } else { 0.12 })
-        };
-        let scan_ink = if needs_initial_scan {
-            OBSIDIAN_INK
-        } else if scan_enabled {
-            (0.95, 0.96, 0.99, 0.96)
+        let scan_stroke = (1.0, 1.0, 1.0, if scan_hov { 0.18 } else { 0.11 });
+        let scan_ink = if scan_enabled {
+            INK_PRIMARY
         } else {
             (0.62, 0.66, 0.74, 0.48)
         };
-        self.surface.fill_rounded_rect(layout.scan_btn, 9.0, scan_fill);
         self.surface
-            .stroke_rounded_rect(layout.scan_btn, 9.0, 0.85, scan_stroke);
+            .fill_rounded_rect(layout.scan_btn, 10.0, scan_fill);
+        self.surface
+            .stroke_rounded_rect(layout.scan_btn, 10.0, 0.85, scan_stroke);
         self.draw_scan_icon(
-            layout.scan_btn.left + 15.5,
+            layout.scan_btn.left + 16.0,
             (layout.scan_btn.top + layout.scan_btn.bottom) * 0.5,
             scan_ink,
         );
@@ -677,7 +859,7 @@ impl StatsPopupView {
             scan_ink,
         );
         if scan_enabled {
-            self.hits.push((layout.scan_btn, StatsAction::RefreshStorage));
+            self.hits.push((layout.scan_btn, StatsAction::ScanStorageButton));
         }
 
         let clean_enabled = can_clean_storage(storage, selected_bytes);
@@ -685,25 +867,26 @@ impl StatsPopupView {
         let (clean_fill, clean_stroke, clean_ink) = if clean_enabled {
             (
                 if clean_hov {
-                    (0.93, 0.93, 0.95, 1.0)
+                    (0.97, 0.98, 1.0, 1.0)
                 } else {
-                    (0.894, 0.894, 0.906, 0.94)
+                    ACCENT_PLATINUM
                 },
                 (1.0, 1.0, 1.0, 0.24),
                 OBSIDIAN_INK,
             )
         } else {
             (
-                (1.0, 1.0, 1.0, 0.06),
-                (1.0, 1.0, 1.0, 0.09),
-                (0.62, 0.66, 0.74, 0.48),
+                (1.0, 1.0, 1.0, 0.05),
+                (1.0, 1.0, 1.0, 0.08),
+                (0.62, 0.66, 0.74, 0.45),
             )
         };
-        self.surface.fill_rounded_rect(layout.clean_btn, 9.0, clean_fill);
         self.surface
-            .stroke_rounded_rect(layout.clean_btn, 9.0, 0.85, clean_stroke);
+            .fill_rounded_rect(layout.clean_btn, 10.0, clean_fill);
+        self.surface
+            .stroke_rounded_rect(layout.clean_btn, 10.0, 0.85, clean_stroke);
         self.draw_clean_icon(
-            layout.clean_btn.left + 15.5,
+            layout.clean_btn.left + 16.0,
             (layout.clean_btn.top + layout.clean_btn.bottom) * 0.5,
             clean_ink,
         );
@@ -731,7 +914,7 @@ impl StatsPopupView {
 
     fn draw_checkbox(&self, rect: D2D_RECT_F, checked: bool, hovered: bool) {
         if checked {
-            self.surface.fill_rounded_rect(rect, 4.5, PLATINUM);
+            self.surface.fill_rounded_rect(rect, 4.5, ACCENT_SKY);
             self.surface.draw_line(
                 rect.left + 3.8,
                 rect.top + 8.3,
@@ -752,22 +935,47 @@ impl StatsPopupView {
             self.surface.fill_rounded_rect(
                 rect,
                 4.5,
-                (1.0, 1.0, 1.0, if hovered { 0.08 } else { 0.03 }),
+                (1.0, 1.0, 1.0, if hovered { 0.09 } else { 0.04 }),
             );
             self.surface.stroke_rounded_rect(
                 rect,
                 4.5,
-                1.2,
-                (0.76, 0.80, 0.88, if hovered { 0.70 } else { 0.45 }),
+                1.1,
+                (0.76, 0.80, 0.88, if hovered { 0.70 } else { 0.42 }),
             );
         }
+    }
+
+    fn draw_grid_activity_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
+        // Minimalist 2x2 Bento activity grid icon
+        let s = 4.2f32;
+        let g = 1.6f32;
+        for (dx, dy) in [(-s - g * 0.5, -s - g * 0.5), (g * 0.5, -s - g * 0.5), (-s - g * 0.5, g * 0.5), (g * 0.5, g * 0.5)] {
+            self.surface
+                .stroke_rounded_rect(rect_f(cx + dx, cy + dy, s, s), 1.0, 1.2, rgba);
+        }
+    }
+
+    fn draw_gauge_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
+        self.surface
+            .draw_arc(cx, cy + 1.5, 5.6, 165.0, 210.0, 1.4, rgba);
+        self.surface
+            .draw_line(cx, cy + 1.5, cx + 3.1, cy - 2.3, 1.4, rgba);
+        self.surface.fill_ellipse(cx, cy + 1.5, 1.25, 1.25, rgba);
+    }
+
+    fn draw_ac_plug_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
+        self.surface.draw_line(cx - 2.0, cy - 4.5, cx - 2.0, cy - 1.5, 1.3, rgba);
+        self.surface.draw_line(cx + 2.0, cy - 4.5, cx + 2.0, cy - 1.5, 1.3, rgba);
+        self.surface
+            .stroke_rounded_rect(rect_f(cx - 3.8, cy - 1.5, 7.6, 4.8), 1.5, 1.3, rgba);
+        self.surface.draw_line(cx, cy + 3.3, cx, cy + 6.0, 1.3, rgba);
     }
 
     fn draw_refresh_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
         let r = 5.0f32;
         self.surface.draw_arc(cx, cy, r, 25.0, 285.0, 1.45, rgba);
 
-        // Clockwise arrowhead at end angle 310° (-50°)
         let end_rad = (-50.0_f32).to_radians();
         let px = cx + r * end_rad.cos();
         let py = cy + r * end_rad.sin();
@@ -783,7 +991,6 @@ impl StatsPopupView {
     }
 
     fn draw_scan_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
-        // Minimalist search/scan lens + handle
         self.surface
             .stroke_ellipse(cx - 1.0, cy - 1.0, 3.6, 3.6, 1.35, rgba);
         self.surface
@@ -791,7 +998,6 @@ impl StatsPopupView {
     }
 
     fn draw_clean_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
-        // Minimalist trash/bin silhouette matching Island Shelf clear glyph
         self.surface
             .draw_line(cx - 2.0, cy - 4.8, cx + 2.0, cy - 4.8, 1.25, rgba);
         self.surface
@@ -807,223 +1013,6 @@ impl StatsPopupView {
         self.surface
             .draw_line(cx + 1.3, cy - 0.8, cx + 1.3, cy + 2.8, 1.1, rgba);
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_radial_gauge(
-        &self,
-        cx: f32,
-        cy: f32,
-        label: &str,
-        pct: u32,
-        color: (f32, f32, f32, f32),
-        sub_text: Option<&str>,
-        history: Option<&[u32]>,
-    ) {
-        let radius = 27.0f32;
-        let stroke = 4.6f32;
-        self.surface
-            .stroke_ellipse(cx, cy, radius, radius, stroke, (1.0, 1.0, 1.0, 0.08));
-        let sweep = (pct.min(100) as f32 / 100.0) * 360.0;
-        if sweep > 1.0 {
-            self.surface
-                .draw_arc(cx, cy, radius, -90.0, sweep, stroke, color);
-        }
-
-        // Bold percentage centered inside the ring
-        self.surface.draw_text(
-            &format!("{pct}%"),
-            &self.fmt_gauge,
-            rect_f(cx - 26.0, cy - 11.0, 52.0, 22.0),
-            (0.98, 0.99, 1.0, 0.98),
-        );
-
-        // Metric label right below
-        self.surface.draw_text(
-            label,
-            &self.fmt_center,
-            rect_f(cx - 34.0, cy + 31.0, 68.0, 16.0),
-            (0.76, 0.80, 0.88, 0.94),
-        );
-
-        // Sub-metric (RAM GB) or micro-sparkline (CPU / GPU)
-        if let Some(sub) = sub_text {
-            self.surface.draw_text(
-                sub,
-                &self.fmt_tiny_center,
-                rect_f(cx - 48.0, cy + 48.0, 96.0, 15.0),
-                (0.62, 0.66, 0.75, 0.88),
-            );
-        } else if let Some(hist) = history {
-            let sw = 56.0f32;
-            let sh = 14.0f32;
-            let sx = cx - sw * 0.5;
-            let sy = cy + 49.0;
-            let line_col = (color.0, color.1, color.2, 0.72);
-            if hist.len() >= 2 {
-                let step = sw / (hist.len() - 1) as f32;
-                for i in 1..hist.len() {
-                    let x0 = sx + (i - 1) as f32 * step;
-                    let x1 = sx + i as f32 * step;
-                    let y0 = sy + sh - (hist[i - 1].min(100) as f32 / 100.0) * (sh - 2.0) - 1.0;
-                    let y1 = sy + sh - (hist[i].min(100) as f32 / 100.0) * (sh - 2.0) - 1.0;
-                    self.surface.draw_line(x0, y0, x1, y1, 1.35, line_col);
-                }
-            } else {
-                self.surface.draw_line(
-                    sx,
-                    sy + sh - 2.0,
-                    sx + sw,
-                    sy + sh - 2.0,
-                    1.2,
-                    (1.0, 1.0, 1.0, 0.14),
-                );
-            }
-        }
-    }
-
-    fn draw_battery_module(&self, y: f32, battery: &BatteryHealth) {
-        let card = rect_f(14.0, y, self.w - 28.0, 74.0);
-        self.surface
-            .fill_rounded_rect(card, 13.0, (1.0, 1.0, 1.0, 0.05));
-        self.surface
-            .stroke_rounded_rect(card, 13.0, 0.8, (1.0, 1.0, 1.0, 0.08));
-
-        if !battery.has_battery {
-            self.surface.draw_text(
-                "AC Power · Desktop",
-                &self.fmt_center,
-                card,
-                (0.76, 0.80, 0.88, 0.90),
-            );
-            return;
-        }
-
-        let charge_col = if battery.charging || battery.ac_online {
-            (0.32, 0.86, 0.58, 0.96)
-        } else if battery.percent <= 15 {
-            (0.96, 0.40, 0.38, 0.96)
-        } else if battery.percent <= 30 {
-            (0.96, 0.76, 0.30, 0.96)
-        } else {
-            (0.38, 0.88, 0.62, 0.96)
-        };
-
-        // Top row: crisp vector battery + lightning bolt + charge % + status on left; Health badge on right
-        let bx = card.left + 12.0;
-        let by = card.top + 14.0;
-        self.surface
-            .stroke_rounded_rect(rect_f(bx, by, 18.0, 10.5), 2.5, 1.3, charge_col);
-        self.surface
-            .fill_rounded_rect(rect_f(bx + 18.8, by + 3.0, 2.0, 4.5), 0.9, charge_col);
-        let inner_fill = ((battery.percent.min(100) as f32 / 100.0) * 13.5).max(1.5);
-        self.surface
-            .fill_rounded_rect(rect_f(bx + 2.2, by + 2.2, inner_fill, 6.1), 1.2, charge_col);
-        if battery.charging || battery.ac_online {
-            let bolt = (0.98, 0.99, 1.0, 0.98);
-            self.surface
-                .draw_line(bx + 10.0, by - 1.5, bx + 7.5, by + 5.2, 1.4, bolt);
-            self.surface
-                .draw_line(bx + 7.5, by + 5.2, bx + 11.2, by + 5.2, 1.4, bolt);
-            self.surface
-                .draw_line(bx + 11.2, by + 5.2, bx + 8.8, by + 11.8, 1.4, bolt);
-        }
-
-        self.surface.draw_text(
-            &format!("{}%", battery.percent),
-            &self.fmt_lbl,
-            rect_f(bx + 26.0, card.top + 10.0, 42.0, 19.0),
-            (0.97, 0.98, 1.0, 0.98),
-        );
-
-        let status = if battery.charging {
-            "Charging".to_string()
-        } else if battery.ac_online {
-            "Plugged In".to_string()
-        } else if let Some(secs) = battery.life_secs {
-            let mins = secs / 60;
-            let h = mins / 60;
-            let m = mins % 60;
-            if h > 0 {
-                format!("{h}h {m}m left")
-            } else {
-                format!("{m}m left")
-            }
-        } else {
-            "On Battery".to_string()
-        };
-        self.surface.draw_text(
-            &status,
-            &self.fmt_sub_left,
-            rect_f(bx + 68.0, card.top + 10.5, 118.0, 18.0),
-            (0.68, 0.72, 0.80, 0.92),
-        );
-
-        if let Some(hp) = battery.health_pct {
-            let h_col = if hp >= 80 {
-                (0.32, 0.86, 0.58, 0.96)
-            } else if hp >= 55 {
-                (0.96, 0.76, 0.30, 0.96)
-            } else {
-                (0.96, 0.44, 0.42, 0.96)
-            };
-            let (dot_x, lbl_x, lbl_w, text) = if battery.packs_partial {
-                (
-                    card.right - 122.0,
-                    card.right - 116.0,
-                    104.0,
-                    format!("Pack 1 Health {hp}%"),
-                )
-            } else {
-                (
-                    card.right - 90.0,
-                    card.right - 84.0,
-                    72.0,
-                    format!("Health {hp}%"),
-                )
-            };
-            self.surface
-                .fill_ellipse(dot_x, card.top + 19.5, 3.0, 3.0, h_col);
-            self.surface.draw_text(
-                &text,
-                &self.fmt_sub,
-                rect_f(lbl_x, card.top + 10.5, lbl_w, 18.0),
-                h_col,
-            );
-        }
-
-        // Middle: thin horizontal charge bar
-        let bar_x = card.left + 12.0;
-        let bar_w = card.right - card.left - 24.0;
-        let bar_y = card.top + 37.0;
-        self.surface
-            .fill_rounded_rect(rect_f(bar_x, bar_y, bar_w, 5.0), 2.5, (1.0, 1.0, 1.0, 0.10));
-        let fill_w = (bar_w * (battery.percent.min(100) as f32 / 100.0)).max(3.0);
-        self.surface
-            .fill_rounded_rect(rect_f(bar_x, bar_y, fill_w, 5.0), 2.5, charge_col);
-
-        // Bottom metadata line: capacity Wh + cycle count
-        let meta = format_battery_meta(battery);
-        if !meta.is_empty() {
-            self.surface.draw_text(
-                &meta,
-                &self.fmt_sub_left,
-                rect_f(bar_x, card.top + 49.0, bar_w, 17.0),
-                (0.64, 0.68, 0.76, 0.88),
-            );
-        }
-    }
-
-    fn draw_pulse_icon(&self, x: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
-        self.surface.draw_line(x, cy, x + 3.2, cy, 1.45, rgba);
-        self.surface
-            .draw_line(x + 3.2, cy, x + 5.2, cy - 5.2, 1.45, rgba);
-        self.surface
-            .draw_line(x + 5.2, cy - 5.2, x + 8.0, cy + 5.0, 1.45, rgba);
-        self.surface
-            .draw_line(x + 8.0, cy + 5.0, x + 10.2, cy - 1.5, 1.45, rgba);
-        self.surface
-            .draw_line(x + 10.2, cy - 1.5, x + 13.0, cy, 1.45, rgba);
-    }
 }
 
 struct HeaderLayout {
@@ -1038,39 +1027,60 @@ impl HeaderLayout {
         let track_w = 134.0;
         let track_x = w - 14.0 - track_w;
         Self {
-            title: rect_f(36.0, 11.0, track_x - 44.0, 22.0),
-            switcher_track: rect_f(track_x, 9.0, track_w, 24.0),
-            tab_monitor: rect_f(track_x + 2.0, 11.0, 64.0, 20.0),
-            tab_storage: rect_f(track_x + 68.0, 11.0, 64.0, 20.0),
+            title: rect_f(16.0, 14.0, track_x - 24.0, 24.0),
+            switcher_track: rect_f(track_x, 14.0, track_w, 24.0),
+            tab_monitor: rect_f(track_x + 2.0, 16.0, 64.0, 20.0),
+            tab_storage: rect_f(track_x + 68.0, 16.0, 64.0, 20.0),
         }
     }
 }
 
 struct MonitorLayout {
-    top_mem_title: D2D_RECT_F,
-    uptime_label: D2D_RECT_F,
-    unit_label: D2D_RECT_F,
+    cpu_card: D2D_RECT_F,
+    mem_card: D2D_RECT_F,
+    gpu_card: D2D_RECT_F,
+    power_card: D2D_RECT_F,
     proc_card: D2D_RECT_F,
+    proc_title: D2D_RECT_F,
+    proc_uptime: D2D_RECT_F,
+    proc_divider_y: f32,
+    proc_rows_top: f32,
     task_manager_btn: D2D_RECT_F,
     resource_monitor_btn: D2D_RECT_F,
 }
 
 impl MonitorLayout {
-    fn new(w: f32) -> Self {
+    fn new(w: f32, h: f32) -> Self {
         let inner_w = w - 28.0;
-        let btn_w = (w - 38.0) * 0.5;
+        let gap = 8.0;
+        let card_w = (inner_w - gap * 2.0) / 3.0;
+        let row1_y = 54.0;
+        let row1_h = 94.0;
+        let power_y = row1_y + row1_h + 8.0;
+        let power_h = 62.0;
+        let proc_y = power_y + power_h + 8.0;
+        let footer_y = h - 46.0;
+        let proc_h = (footer_y - 12.0) - proc_y;
+        let btn_w = (inner_w - 10.0) * 0.5;
+
         Self {
-            top_mem_title: rect_f(16.0, 248.0, 96.0, 18.0),
-            uptime_label: rect_f(116.0, 248.0, w - 170.0, 18.0),
-            unit_label: rect_f(w - 50.0, 248.0, 34.0, 18.0),
-            proc_card: rect_f(14.0, 270.0, inner_w, 164.0),
-            task_manager_btn: rect_f(14.0, 446.0, btn_w, 34.0),
-            resource_monitor_btn: rect_f(14.0 + btn_w + 10.0, 446.0, btn_w, 34.0),
+            cpu_card: rect_f(14.0, row1_y, card_w, row1_h),
+            mem_card: rect_f(14.0 + card_w + gap, row1_y, card_w, row1_h),
+            gpu_card: rect_f(14.0 + (card_w + gap) * 2.0, row1_y, card_w, row1_h),
+            power_card: rect_f(14.0, power_y, inner_w, power_h),
+            proc_card: rect_f(14.0, proc_y, inner_w, proc_h),
+            proc_title: rect_f(26.0, proc_y + 10.0, 120.0, 18.0),
+            proc_uptime: rect_f(w - 140.0, proc_y + 10.0, 114.0, 18.0),
+            proc_divider_y: proc_y + 34.0,
+            proc_rows_top: proc_y + 40.0,
+            task_manager_btn: rect_f(14.0, footer_y, btn_w, 34.0),
+            resource_monitor_btn: rect_f(14.0 + btn_w + 10.0, footer_y, btn_w, 34.0),
         }
     }
 }
 
 struct DriveRowLayout {
+    badge: D2D_RECT_F,
     label: D2D_RECT_F,
     capacity: D2D_RECT_F,
     bar_track: D2D_RECT_F,
@@ -1093,6 +1103,7 @@ struct StorageLayout {
     caches_card: D2D_RECT_F,
     caches_title: D2D_RECT_F,
     reclaim_badge: D2D_RECT_F,
+    caches_divider_y: f32,
     caches_empty: D2D_RECT_F,
     category_rows: Vec<CategoryRowLayout>,
     footer_summary: D2D_RECT_F,
@@ -1101,52 +1112,58 @@ struct StorageLayout {
 }
 
 impl StorageLayout {
-    fn new(w: f32, drive_count: usize, category_count: usize) -> Self {
+    fn new(w: f32, h: f32, drive_count: usize, category_count: usize) -> Self {
         let inner_w = w - 28.0;
-        let drives_card = rect_f(14.0, 52.0, inner_w, 114.0);
-        let refresh_btn = rect_f(drives_card.right - 32.0, 56.0, 22.0, 22.0);
+        let drives_card = rect_f(14.0, 54.0, inner_w, 128.0);
+        let refresh_btn = rect_f(drives_card.right - 34.0, 62.0, 24.0, 24.0);
         let row_inner_w = inner_w - 24.0;
 
         let mut drive_rows = Vec::with_capacity(drive_count.min(3));
         for i in 0..drive_count.min(3) {
-            let ry = 82.0 + i as f32 * 27.0;
+            let ry = 90.0 + i as f32 * 29.0;
             drive_rows.push(DriveRowLayout {
-                label: rect_f(26.0, ry, 130.0, 15.0),
-                capacity: rect_f(158.0, ry, row_inner_w - 132.0, 15.0),
-                bar_track: rect_f(26.0, ry + 17.5, row_inner_w, 4.5),
+                badge: rect_f(26.0, ry, 24.0, 16.0),
+                label: rect_f(56.0, ry, 114.0, 16.0),
+                capacity: rect_f(174.0, ry, row_inner_w - 148.0, 16.0),
+                bar_track: rect_f(26.0, ry + 18.5, row_inner_w, 7.0),
             });
         }
 
-        let caches_card = rect_f(14.0, 176.0, inner_w, 260.0);
-        let reclaim_badge = rect_f(caches_card.right - 98.0, 183.0, 86.0, 20.0);
+        let footer_y = h - 46.0;
+        let caches_y = 190.0;
+        let caches_h = (footer_y - 12.0) - caches_y;
+        let caches_card = rect_f(14.0, caches_y, inner_w, caches_h);
+        let reclaim_badge = rect_f(caches_card.right - 98.0, caches_y + 9.0, 86.0, 20.0);
+        let caches_divider_y = caches_y + 35.0;
 
         let mut category_rows = Vec::with_capacity(category_count.min(5));
         for i in 0..category_count.min(5) {
-            let ry = 216.0 + i as f32 * 42.0;
+            let ry = caches_divider_y + 5.0 + i as f32 * 42.0;
             let bounds = rect_f(20.0, ry, inner_w - 12.0, 40.0);
             category_rows.push(CategoryRowLayout {
                 bounds,
                 checkbox: rect_f(28.0, ry + 12.0, 16.0, 16.0),
-                label: rect_f(52.0, ry + 4.0, inner_w - 132.0, 16.0),
-                subtitle: rect_f(52.0, ry + 21.0, inner_w - 132.0, 15.0),
+                label: rect_f(52.0, ry + 4.0, inner_w - 134.0, 16.0),
+                subtitle: rect_f(52.0, ry + 21.0, inner_w - 134.0, 15.0),
                 size: rect_f(bounds.right - 84.0, ry + 11.0, 76.0, 18.0),
             });
         }
 
-        let clean_btn = rect_f(w - 14.0 - 78.0, 449.0, 78.0, 28.0);
-        let scan_btn = rect_f(clean_btn.left - 8.0 - 74.0, 449.0, 74.0, 28.0);
+        let clean_btn = rect_f(w - 14.0 - 80.0, footer_y + 1.0, 80.0, 32.0);
+        let scan_btn = rect_f(clean_btn.left - 8.0 - 76.0, footer_y + 1.0, 76.0, 32.0);
         Self {
             drives_card,
-            drives_title: rect_f(26.0, 58.0, 120.0, 18.0),
+            drives_title: rect_f(26.0, 64.0, 120.0, 18.0),
             refresh_btn,
-            drives_empty: rect_f(26.0, 82.0, row_inner_w, 74.0),
+            drives_empty: rect_f(26.0, 92.0, row_inner_w, 78.0),
             drive_rows,
             caches_card,
-            caches_title: rect_f(26.0, 184.0, 150.0, 18.0),
+            caches_title: rect_f(26.0, caches_y + 10.0, 150.0, 18.0),
             reclaim_badge,
-            caches_empty: rect_f(26.0, 216.0, row_inner_w, 208.0),
+            caches_divider_y,
+            caches_empty: rect_f(26.0, caches_divider_y + 8.0, row_inner_w, caches_h - 48.0),
             category_rows,
-            footer_summary: rect_f(18.0, 449.0, scan_btn.left - 24.0, 28.0),
+            footer_summary: rect_f(18.0, footer_y + 1.0, scan_btn.left - 24.0, 32.0),
             scan_btn,
             clean_btn,
         }
@@ -1154,12 +1171,23 @@ impl StorageLayout {
 }
 
 fn hit_test_rects(hits: &[(D2D_RECT_F, StatsAction)], x: f32, y: f32) -> Option<StatsAction> {
-    for (r, act) in hits {
+    for (r, act) in hits.iter().rev() {
         if point_in_rect(x, y, *r) {
             return Some(*act);
         }
     }
     None
+}
+
+fn resolve_release_action(
+    pressed: Option<StatsAction>,
+    hits: &[(D2D_RECT_F, StatsAction)],
+    x: f32,
+    y: f32,
+) -> Option<StatsAction> {
+    let pressed_act = pressed?;
+    let released_act = hit_test_rects(hits, x, y)?;
+    (released_act == pressed_act).then_some(released_act)
 }
 
 fn storage_selected_bytes(storage: &StorageSnapshot) -> u64 {
@@ -1186,27 +1214,51 @@ fn format_storage_summary(storage: &StorageSnapshot, selected_bytes: u64) -> Str
             format!("Freed {}", format_bytes(freed))
         } else {
             format!(
-                "Freed {} · Selected {}",
+                "Freed {} · {} selected",
                 format_bytes(freed),
                 format_bytes(selected_bytes)
             )
         }
     } else {
-        format!("Selected {}", format_bytes(selected_bytes))
+        format!("{} selected", format_bytes(selected_bytes))
+    }
+}
+
+fn load_headline_color(pct: u32) -> (f32, f32, f32, f32) {
+    if pct >= 90 {
+        TONE_CORAL
+    } else if pct >= 80 {
+        TONE_AMBER
+    } else {
+        INK_PRIMARY
+    }
+}
+
+fn load_accent_color(pct: u32, normal: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    if pct >= 90 {
+        TONE_CORAL
+    } else if pct >= 80 {
+        TONE_AMBER
+    } else {
+        normal
     }
 }
 
 fn drive_bar_color(used_pct: u32) -> (f32, f32, f32, f32) {
-    if used_pct >= 92 {
-        (0.96, 0.40, 0.38, 0.96)
-    } else if used_pct >= 80 {
-        (0.96, 0.76, 0.30, 0.96)
+    load_accent_color(used_pct, ACCENT_PLATINUM)
+}
+
+fn battery_health_color(health_pct: u8) -> (f32, f32, f32, f32) {
+    if health_pct < 50 {
+        TONE_CORAL
+    } else if health_pct < 65 {
+        TONE_AMBER
     } else {
-        (0.894, 0.894, 0.906, 0.94)
+        ACCENT_PLATINUM
     }
 }
 
-fn format_battery_meta(battery: &BatteryHealth) -> String {
+fn format_battery_meta(battery: &BatteryHealth, uptime_text: &str) -> String {
     let cap = if !battery.capacity_is_relative
         && !battery.packs_partial
         && battery.full_charge_mwh > 0
@@ -1221,22 +1273,26 @@ fn format_battery_meta(battery: &BatteryHealth) -> String {
         None
     };
     let cyc = battery.cycle_count.map(|c| format!("{c} cycles"));
-    match (cap, cyc) {
-        (Some(c), Some(k)) => format!("{c}  ·  {k}"),
-        (Some(c), None) => c,
-        (None, Some(k)) => k,
-        (None, None) => String::new(),
+    let up = (!uptime_text.is_empty()).then(|| uptime_text.to_string());
+    let mut parts = Vec::with_capacity(3);
+    if let Some(k) = cyc {
+        parts.push(k);
+    } else if let Some(c) = cap {
+        parts.push(c);
     }
+    if let Some(u) = up {
+        parts.push(u);
+    }
+    parts.join(" · ")
 }
 
-fn metric_color(pct: u32, normal: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
-    if pct >= 88 {
-        (0.96, 0.40, 0.38, 1.0)
-    } else if pct >= 75 {
-        (0.96, 0.76, 0.30, 1.0)
-    } else {
-        normal
-    }
+fn ac_power_label_rects(card: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
+    let h = card.bottom - card.top;
+    let ac_rect = rect_f(card.left + 32.0, card.top, 90.0, h);
+    let uptime_left = ac_rect.right + 8.0;
+    let uptime_w = (card.right - 12.0 - uptime_left).max(0.0);
+    let uptime_rect = rect_f(uptime_left, card.top, uptime_w, h);
+    (ac_rect, uptime_rect)
 }
 
 #[cfg(test)]
@@ -1303,10 +1359,13 @@ mod tests {
         }
     }
 
-    fn storage_hits_for_test(layout: &StorageLayout, storage: &StorageSnapshot) -> Vec<(D2D_RECT_F, StatsAction)> {
-        let mut hits = vec![(layout.refresh_btn, StatsAction::RefreshStorage)];
+    fn storage_hits_for_test(
+        layout: &StorageLayout,
+        storage: &StorageSnapshot,
+    ) -> Vec<(D2D_RECT_F, StatsAction)> {
+        let mut hits = vec![(layout.refresh_btn, StatsAction::RefreshDrivesIcon)];
         if !storage.scanning && !storage.cleaning {
-            hits.push((layout.scan_btn, StatsAction::RefreshStorage));
+            hits.push((layout.scan_btn, StatsAction::ScanStorageButton));
         }
         for (info, row) in storage.categories.iter().take(5).zip(&layout.category_rows) {
             hits.push((row.bounds, StatsAction::ToggleCacheCategory(info.category)));
@@ -1328,7 +1387,10 @@ mod tests {
             (header.tab_storage, "header.tab_storage"),
         ] {
             assert_inside_window(r, name);
-            assert!(r.bottom <= 42.0, "{name} crosses header divider: {r:?}");
+            assert!(
+                r.bottom <= HEADER_DIVIDER_Y,
+                "{name} crosses header divider: {r:?}"
+            );
         }
         assert!(!rects_overlap(header.title, header.switcher_track));
         assert!(!rects_overlap(header.tab_monitor, header.tab_storage));
@@ -1338,34 +1400,53 @@ mod tests {
             (header.tab_storage, StatsAction::SelectTab(StatsTab::Storage)),
         ];
         let (mx, my) = rect_center(header.tab_monitor);
-        assert_eq!(hit_test_rects(&hits, mx, my), Some(StatsAction::SelectTab(StatsTab::Monitor)));
+        assert_eq!(
+            hit_test_rects(&hits, mx, my),
+            Some(StatsAction::SelectTab(StatsTab::Monitor))
+        );
         let (sx, sy) = rect_center(header.tab_storage);
-        assert_eq!(hit_test_rects(&hits, sx, sy), Some(StatsAction::SelectTab(StatsTab::Storage)));
+        assert_eq!(
+            hit_test_rects(&hits, sx, sy),
+            Some(StatsAction::SelectTab(StatsTab::Storage))
+        );
     }
 
     #[test]
     fn monitor_layout_stays_within_window_bounds() {
-        let layout = MonitorLayout::new(STATS_W as f32);
+        let layout = MonitorLayout::new(STATS_W as f32, STATS_H as f32);
         for (r, name) in [
-            (layout.top_mem_title, "monitor.top_mem_title"),
-            (layout.uptime_label, "monitor.uptime_label"),
-            (layout.unit_label, "monitor.unit_label"),
+            (layout.cpu_card, "monitor.cpu_card"),
+            (layout.mem_card, "monitor.mem_card"),
+            (layout.gpu_card, "monitor.gpu_card"),
+            (layout.power_card, "monitor.power_card"),
             (layout.proc_card, "monitor.proc_card"),
+            (layout.proc_title, "monitor.proc_title"),
+            (layout.proc_uptime, "monitor.proc_uptime"),
             (layout.task_manager_btn, "monitor.task_manager_btn"),
             (layout.resource_monitor_btn, "monitor.resource_monitor_btn"),
         ] {
             assert_inside_window(r, name);
-            assert!(r.top >= 42.0, "{name} overlaps header: {r:?}");
+            assert!(
+                r.top >= HEADER_DIVIDER_Y,
+                "{name} overlaps header: {r:?}"
+            );
         }
-        assert!(!rects_overlap(layout.top_mem_title, layout.uptime_label));
-        assert!(!rects_overlap(layout.uptime_label, layout.unit_label));
+        assert!(!rects_overlap(layout.cpu_card, layout.mem_card));
+        assert!(!rects_overlap(layout.mem_card, layout.gpu_card));
+        assert!(!rects_overlap(layout.cpu_card, layout.power_card));
+        assert!(!rects_overlap(layout.power_card, layout.proc_card));
+        assert!(!rects_overlap(layout.proc_title, layout.proc_uptime));
         assert!(!rects_overlap(layout.proc_card, layout.task_manager_btn));
-        assert!(!rects_overlap(layout.task_manager_btn, layout.resource_monitor_btn));
+        assert!(!rects_overlap(
+            layout.task_manager_btn,
+            layout.resource_monitor_btn
+        ));
+        assert!(layout.proc_rows_top + 5.0 * 35.0 <= layout.proc_card.bottom);
     }
 
     #[test]
     fn storage_layout_bounds_and_disjoint_rows() {
-        let layout = StorageLayout::new(STATS_W as f32, 3, 5);
+        let layout = StorageLayout::new(STATS_W as f32, STATS_H as f32, 3, 5);
         for (r, name) in [
             (layout.drives_card, "storage.drives_card"),
             (layout.drives_title, "storage.drives_title"),
@@ -1380,7 +1461,10 @@ mod tests {
             (layout.clean_btn, "storage.clean_btn"),
         ] {
             assert_inside_window(r, name);
-            assert!(r.top >= 42.0, "{name} overlaps header: {r:?}");
+            assert!(
+                r.top >= HEADER_DIVIDER_Y,
+                "{name} overlaps header: {r:?}"
+            );
         }
 
         assert!(!rects_overlap(layout.drives_card, layout.caches_card));
@@ -1395,17 +1479,21 @@ mod tests {
 
         for (i, row) in layout.drive_rows.iter().enumerate() {
             for (r, suffix) in [
+                (row.badge, "badge"),
                 (row.label, "label"),
                 (row.capacity, "capacity"),
                 (row.bar_track, "bar_track"),
             ] {
                 assert_inside_window(r, &format!("drive[{i}].{suffix}"));
                 assert!(
-                    r.left >= layout.drives_card.left && r.right <= layout.drives_card.right
-                        && r.top >= layout.drives_card.top && r.bottom <= layout.drives_card.bottom,
+                    r.left >= layout.drives_card.left
+                        && r.right <= layout.drives_card.right
+                        && r.top >= layout.drives_card.top
+                        && r.bottom <= layout.drives_card.bottom,
                     "drive[{i}].{suffix} escapes drives_card: {r:?}"
                 );
             }
+            assert!(!rects_overlap(row.badge, row.label));
             assert!(!rects_overlap(row.label, row.capacity));
         }
 
@@ -1419,8 +1507,10 @@ mod tests {
             ] {
                 assert_inside_window(r, &format!("cat[{i}].{suffix}"));
                 assert!(
-                    r.left >= layout.caches_card.left && r.right <= layout.caches_card.right
-                        && r.top >= layout.caches_card.top && r.bottom <= layout.caches_card.bottom,
+                    r.left >= layout.caches_card.left
+                        && r.right <= layout.caches_card.right
+                        && r.top >= layout.caches_card.top
+                        && r.bottom <= layout.caches_card.bottom,
                     "cat[{i}].{suffix} escapes caches_card: {r:?}"
                 );
             }
@@ -1428,7 +1518,10 @@ mod tests {
             assert!(!rects_overlap(row.label, row.size));
             assert!(!rects_overlap(row.subtitle, row.size));
             if i > 0 {
-                assert!(!rects_overlap(layout.category_rows[i - 1].bounds, row.bounds));
+                assert!(!rects_overlap(
+                    layout.category_rows[i - 1].bounds,
+                    row.bounds
+                ));
             }
         }
     }
@@ -1436,21 +1529,34 @@ mod tests {
     #[test]
     fn storage_hit_targets_toggle_categories_refresh_and_clean() {
         let mut storage = sample_storage();
-        let layout = StorageLayout::new(STATS_W as f32, storage.drives.len(), storage.categories.len());
+        let layout = StorageLayout::new(
+            STATS_W as f32,
+            STATS_H as f32,
+            storage.drives.len(),
+            storage.categories.len(),
+        );
         let hits = storage_hits_for_test(&layout, &storage);
 
         let (rx, ry) = rect_center(layout.refresh_btn);
-        assert_eq!(hit_test_rects(&hits, rx, ry), Some(StatsAction::RefreshStorage));
+        assert_eq!(
+            hit_test_rects(&hits, rx, ry),
+            Some(StatsAction::RefreshDrivesIcon)
+        );
 
         for (cat, row) in CacheCategory::ALL.into_iter().zip(&layout.category_rows) {
             let (cx, cy) = rect_center(row.bounds);
-            assert_eq!(hit_test_rects(&hits, cx, cy), Some(StatsAction::ToggleCacheCategory(cat)));
+            assert_eq!(
+                hit_test_rects(&hits, cx, cy),
+                Some(StatsAction::ToggleCacheCategory(cat))
+            );
         }
 
         let (clx, cly) = rect_center(layout.clean_btn);
-        assert_eq!(hit_test_rects(&hits, clx, cly), Some(StatsAction::CleanSelectedCaches));
+        assert_eq!(
+            hit_test_rects(&hits, clx, cly),
+            Some(StatsAction::CleanSelectedCaches)
+        );
 
-        // Disabled states must suppress CleanSelectedCaches hit target
         storage.scanning = true;
         assert_eq!(
             hit_test_rects(&storage_hits_for_test(&layout, &storage), clx, cly),
@@ -1474,22 +1580,67 @@ mod tests {
         let unscanned = StorageSnapshot::default();
         assert_eq!(format_storage_summary(&unscanned, 0), "Ready to scan");
         let (scx, scy) = rect_center(layout.scan_btn);
+        let unscanned_hits = storage_hits_for_test(&layout, &unscanned);
         assert_eq!(
-            hit_test_rects(&storage_hits_for_test(&layout, &unscanned), scx, scy),
-            Some(StatsAction::RefreshStorage)
+            hit_test_rects(&unscanned_hits, scx, scy),
+            Some(StatsAction::ScanStorageButton)
+        );
+        // Dragging from Scan button to Drives Refresh icon must NOT fire!
+        assert_eq!(
+            resolve_release_action(Some(StatsAction::ScanStorageButton), &unscanned_hits, rx, ry),
+            None
         );
         assert_eq!(
-            hit_test_rects(&storage_hits_for_test(&layout, &unscanned), clx, cly),
+            hit_test_rects(&unscanned_hits, clx, cly),
             None
         );
     }
 
     #[test]
-    fn storage_summary_and_bar_colors_reflect_state() {
+    fn desktop_ac_power_and_uptime_rects_have_clean_gap() {
+        let layout = MonitorLayout::new(STATS_W as f32, STATS_H as f32);
+        let (ac_rect, uptime_rect) = ac_power_label_rects(layout.power_card);
+        assert!(
+            ac_rect.right + 8.0 <= uptime_rect.left,
+            "AC Power ({}..{}) and Uptime ({}..{}) must have >= 8px gap",
+            ac_rect.left,
+            ac_rect.right,
+            uptime_rect.left,
+            uptime_rect.right
+        );
+        assert!(uptime_rect.right <= layout.power_card.right - 12.0 + 0.01);
+    }
+
+    #[test]
+    fn press_release_requires_matching_action_identity() {
+        let layout = MonitorLayout::new(STATS_W as f32, STATS_H as f32);
+        let hits = vec![
+            (layout.task_manager_btn, StatsAction::OpenTaskManager),
+            (
+                layout.resource_monitor_btn,
+                StatsAction::OpenResourceMonitor,
+            ),
+        ];
+        let (tx, ty) = rect_center(layout.task_manager_btn);
+        let (rx, ry) = rect_center(layout.resource_monitor_btn);
+
+        assert_eq!(
+            resolve_release_action(Some(StatsAction::OpenTaskManager), &hits, tx, ty),
+            Some(StatsAction::OpenTaskManager)
+        );
+        assert_eq!(
+            resolve_release_action(Some(StatsAction::OpenTaskManager), &hits, rx, ry),
+            None
+        );
+        assert_eq!(resolve_release_action(None, &hits, tx, ty), None);
+    }
+
+    #[test]
+    fn storage_summary_and_threshold_colors_reflect_state() {
         let mut storage = sample_storage();
         assert_eq!(
             format_storage_summary(&storage, storage_selected_bytes(&storage)),
-            "Selected 960 MB"
+            "960 MB selected"
         );
 
         for info in &mut storage.categories {
@@ -1501,8 +1652,16 @@ mod tests {
         storage.cleaning = true;
         assert_eq!(format_storage_summary(&storage, 0), "Cleaning...");
 
-        assert_eq!(drive_bar_color(79), (0.894, 0.894, 0.906, 0.94));
-        assert_eq!(drive_bar_color(80), (0.96, 0.76, 0.30, 0.96));
-        assert_eq!(drive_bar_color(92), (0.96, 0.40, 0.38, 0.96));
+        assert_eq!(drive_bar_color(79), ACCENT_PLATINUM);
+        assert_eq!(drive_bar_color(80), TONE_AMBER);
+        assert_eq!(drive_bar_color(90), TONE_CORAL);
+
+        assert_eq!(load_headline_color(79), INK_PRIMARY);
+        assert_eq!(load_headline_color(80), TONE_AMBER);
+        assert_eq!(load_headline_color(90), TONE_CORAL);
+
+        assert_eq!(battery_health_color(65), ACCENT_PLATINUM);
+        assert_eq!(battery_health_color(64), TONE_AMBER);
+        assert_eq!(battery_health_color(49), TONE_CORAL);
     }
 }

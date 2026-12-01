@@ -4,8 +4,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    QS_ALLINPUT, WM_QUIT,
+};
+
+fn next_catalog_version() -> u64 {
+    static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+    NEXT_VERSION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone)]
 pub struct AppEntry {
@@ -16,6 +31,8 @@ pub struct AppEntry {
     pub target: String,
     pub is_pinned: bool,
     pub is_system: bool,
+    name_lower: String,
+    subtitle_lower: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -24,10 +41,67 @@ struct RecentFile {
     recent: Vec<String>,
 }
 
+#[derive(Default)]
+struct IconCache {
+    icons: HashMap<String, Option<RawIcon>>,
+    in_flight: HashSet<String>,
+}
+
+struct IconWakeEvent(HANDLE);
+
+// The kernel event supports concurrent waits and signals. Arc keeps it open for both.
+unsafe impl Send for IconWakeEvent {}
+unsafe impl Sync for IconWakeEvent {}
+
+impl IconWakeEvent {
+    fn signal(&self) {
+        if let Err(error) = unsafe { SetEvent(self.0) } {
+            eprintln!("Failed to signal catalog icon worker: {error}");
+        }
+    }
+}
+
+impl Drop for IconWakeEvent {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct IconWorker {
+    queue: Sender<String>,
+    wake_event: Arc<IconWakeEvent>,
+    shutdown: Arc<AtomicBool>,
+    #[cfg(test)]
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for IconWorker {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.wake_event.signal();
+    }
+}
+
 pub struct AppCatalog {
     entries: Arc<Mutex<Vec<AppEntry>>>,
+    entries_version: Arc<AtomicU64>,
     recent: Vec<String>,
-    icon_cache: HashMap<String, Option<RawIcon>>,
+    icon_cache: Arc<Mutex<IconCache>>,
+    icons_version: Arc<AtomicU64>,
+    icon_worker: Mutex<Option<IconWorker>>,
+}
+
+impl Default for AppCatalog {
+    fn default() -> Self {
+        Self {
+            entries: Arc::default(),
+            entries_version: Arc::new(AtomicU64::new(next_catalog_version())),
+            recent: Vec::new(),
+            icon_cache: Arc::default(),
+            icons_version: Arc::new(AtomicU64::new(next_catalog_version())),
+            icon_worker: Mutex::default(),
+        }
+    }
 }
 
 impl AppCatalog {
@@ -37,7 +111,7 @@ impl AppCatalog {
 
         for p in pinned {
             let key = p.name.to_ascii_lowercase();
-            if seen.insert(key) {
+            if seen.insert(key.clone()) {
                 initial.push(AppEntry {
                     id: p.id.clone(),
                     name: p.name.clone(),
@@ -45,51 +119,63 @@ impl AppCatalog {
                     target: p.launch_target.clone(),
                     is_pinned: true,
                     is_system: false,
+                    name_lower: key,
+                    subtitle_lower: "pinned app".to_string(),
                 });
             }
         }
 
         for b in builtin_entries() {
-            let key = b.name.to_ascii_lowercase();
-            if seen.insert(key) {
+            if seen.insert(b.name_lower.clone()) {
                 initial.push(b);
             }
         }
 
-        let entries = Arc::new(Mutex::new(initial));
-        let bg_entries = Arc::clone(&entries);
+        let catalog = Self {
+            entries: Arc::new(Mutex::new(initial)),
+            recent: load_recent(),
+            ..Self::default()
+        };
+        catalog.spawn_scan(scan_start_menu_shortcuts);
+        catalog
+    }
 
+    fn spawn_scan(
+        &self,
+        scan: impl FnOnce() -> Vec<AppEntry> + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        let bg_entries = Arc::clone(&self.entries);
+        let version = Arc::clone(&self.entries_version);
         thread::spawn(move || {
-            let scanned = scan_start_menu_shortcuts();
+            let scanned = scan();
             if let Ok(mut list) = bg_entries.lock() {
                 let mut existing: HashSet<String> =
-                    list.iter().map(|e| e.name.to_ascii_lowercase()).collect();
+                    list.iter().map(|e| e.name_lower.clone()).collect();
                 for item in scanned {
-                    if existing.insert(item.name.to_ascii_lowercase()) {
+                    if existing.insert(item.name_lower.clone()) {
                         list.push(item);
                     }
                 }
                 list.sort_by(|a, b| {
                     b.is_pinned
                         .cmp(&a.is_pinned)
-                        .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                        .then_with(|| a.name_lower.cmp(&b.name_lower))
                 });
             }
-        });
+            version.store(next_catalog_version(), Ordering::Release);
+        })
+    }
 
-        let recent = load_recent();
-        Self {
-            entries,
-            recent,
-            icon_cache: HashMap::new(),
-        }
+    pub fn entries_version(&self) -> u64 {
+        self.entries_version.load(Ordering::Acquire)
+    }
+
+    pub fn icons_version(&self) -> u64 {
+        self.icons_version.load(Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> Vec<AppEntry> {
-        self.entries
-            .lock()
-            .map(|v| v.clone())
-            .unwrap_or_default()
+        self.entries.lock().map(|v| v.clone()).unwrap_or_default()
     }
 
     pub fn pinned_entries(&self) -> Vec<AppEntry> {
@@ -131,12 +217,15 @@ impl AppCatalog {
         if q.is_empty() {
             return self.recent_entries(limit);
         }
-        let all = self.snapshot();
-        let mut scored: Vec<(i32, AppEntry)> = all
-            .into_iter()
+        let q = q.to_ascii_lowercase();
+        let Ok(all) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(i32, &AppEntry)> = all
+            .iter()
             .filter_map(|e| {
-                let s = fuzzy_score(q, &e.name)
-                    .max(fuzzy_score(q, &e.subtitle) - 18)
+                let s = fuzzy_score_lower(&q, &e.name_lower)
+                    .max(fuzzy_score_lower(&q, &e.subtitle_lower) - 18)
                     + if e.is_pinned { 8 } else { 0 };
                 if s > 0 {
                     Some((s, e))
@@ -147,25 +236,133 @@ impl AppCatalog {
             .collect();
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| a.1.name.to_ascii_lowercase().cmp(&b.1.name.to_ascii_lowercase()))
+                .then_with(|| a.1.name_lower.cmp(&b.1.name_lower))
         });
-        scored.into_iter().take(limit).map(|(_, e)| e).collect()
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, e)| e.clone())
+            .collect()
     }
 
-    pub fn get_icon(&mut self, target: &str) -> Option<&RawIcon> {
-        if !self.icon_cache.contains_key(target) {
-            let extracted = if target.starts_with("ms-settings:")
-                || target.starts_with("action:")
-                || target.starts_with("https://")
-            {
-                None
-            } else {
-                extract_icon(target, 48)
-            };
-            self.icon_cache.insert(target.to_string(), extracted);
+    pub fn get_icon_async(&self, target: &str) -> Option<RawIcon> {
+        let mut cache = self.icon_cache.try_lock().ok()?;
+        if let Some(icon) = cache.icons.get(target) {
+            return icon.clone();
         }
-        self.icon_cache.get(target).and_then(|o| o.as_ref())
+        if target.is_empty()
+            || target.starts_with("ms-settings:")
+            || target.starts_with("action:")
+            || target.starts_with("https://")
+        {
+            cache.icons.insert(target.to_owned(), None);
+            return None;
+        }
+        if cache.in_flight.contains(target) {
+            return None;
+        }
+        let mut worker = self.icon_worker.try_lock().ok()?;
+        if worker.is_none() {
+            let (send, receive) = mpsc::channel::<String>();
+            let wake_event = Arc::new(IconWakeEvent(
+                unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?,
+            ));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let worker_event = Arc::clone(&wake_event);
+            let worker_shutdown = Arc::clone(&shutdown);
+            let icon_cache = Arc::clone(&self.icon_cache);
+            let version = Arc::clone(&self.icons_version);
+            let _thread = thread::Builder::new()
+                .name("catalog-icons".to_owned())
+                .spawn(move || {
+                    let initialized =
+                        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+                    'worker: loop {
+                        // Read shutdown before draining so the final pass sees all sends.
+                        let stopping = worker_shutdown.load(Ordering::Acquire);
+                        if !pump_icon_messages() {
+                            break;
+                        }
+                        for target in receive.try_iter() {
+                            let icon = initialized.then(|| extract_icon(&target, 48)).flatten();
+                            finish_icon(&icon_cache, &version, target, icon);
+                            if !pump_icon_messages() {
+                                break 'worker;
+                            }
+                        }
+                        if stopping {
+                            break;
+                        }
+                        let result = unsafe {
+                            MsgWaitForMultipleObjects(
+                                Some(&[worker_event.0]),
+                                false,
+                                INFINITE,
+                                QS_ALLINPUT,
+                            )
+                        };
+                        if result == WAIT_FAILED {
+                            eprintln!(
+                                "Catalog icon worker wait failed: {}",
+                                windows::core::Error::from_win32()
+                            );
+                            break;
+                        }
+                    }
+                    if let Ok(mut cache) = icon_cache.lock() {
+                        drop(receive);
+                        cache.in_flight.clear();
+                    }
+                    if initialized {
+                        unsafe { CoUninitialize() };
+                    }
+                })
+                .ok()?;
+            *worker = Some(IconWorker {
+                queue: send,
+                wake_event,
+                shutdown,
+                #[cfg(test)]
+                thread: Some(_thread),
+            });
+        }
+        let active_worker = worker.as_ref()?;
+        if active_worker.queue.send(target.to_owned()).is_ok() {
+            cache.in_flight.insert(target.to_owned());
+            active_worker.wake_event.signal();
+        } else {
+            *worker = None;
+        }
+        None
     }
+}
+
+fn pump_icon_messages() -> bool {
+    let mut message = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            if message.message == WM_QUIT {
+                return false;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    true
+}
+
+fn finish_icon(
+    cache: &Mutex<IconCache>,
+    version: &AtomicU64,
+    target: String,
+    icon: Option<RawIcon>,
+) {
+    if let Ok(mut cache) = cache.lock() {
+        cache.in_flight.remove(&target);
+        cache.icons.insert(target, icon);
+    }
+    // A redraw triggered by this version must be able to acquire the cache.
+    version.store(next_catalog_version(), Ordering::Release);
 }
 
 fn builtin_entries() -> Vec<AppEntry> {
@@ -173,7 +370,11 @@ fn builtin_entries() -> Vec<AppEntry> {
     let specs = [
         ("Windows Settings", "System settings", "ms-settings:"),
         ("File Explorer", "Browse files and folders", "explorer.exe"),
-        ("Task Manager", "Monitor processes and performance", "taskmgr.exe"),
+        (
+            "Task Manager",
+            "Monitor processes and performance",
+            "taskmgr.exe",
+        ),
         ("Calculator", "Standard & scientific calculator", "calc.exe"),
         ("Notepad", "Quick plain text editor", "notepad.exe"),
         ("Paint", "Drawing and image editor", "mspaint.exe"),
@@ -202,6 +403,8 @@ fn builtin_entries() -> Vec<AppEntry> {
                 target,
                 is_pinned: false,
                 is_system: true,
+                name_lower: name.to_ascii_lowercase(),
+                subtitle_lower: sub.to_ascii_lowercase(),
             }
         })
         .collect()
@@ -274,6 +477,8 @@ fn walk_links(dir: &Path, out: &mut Vec<AppEntry>, depth: usize) {
                 target,
                 is_pinned: false,
                 is_system: false,
+                name_lower: lower,
+                subtitle_lower: "application".to_string(),
             });
         }
     }
@@ -311,24 +516,30 @@ fn save_recent(recent: &[String]) {
     }
 }
 
-pub fn fuzzy_score(query: &str, candidate: &str) -> i32 {
-    let q = query.trim().to_ascii_lowercase();
-    let c = candidate.to_ascii_lowercase();
+#[cfg(test)]
+fn fuzzy_score(query: &str, candidate: &str) -> i32 {
+    fuzzy_score_lower(
+        &query.trim().to_ascii_lowercase(),
+        &candidate.to_ascii_lowercase(),
+    )
+}
+
+fn fuzzy_score_lower(q: &str, c: &str) -> i32 {
     if q.is_empty() || c.is_empty() {
         return 0;
     }
     if c == q {
         return 100;
     }
-    if c.starts_with(&q) {
+    if c.starts_with(q) {
         return 85;
     }
     for word in c.split(|ch: char| !ch.is_alphanumeric()) {
-        if word.starts_with(&q) {
+        if word.starts_with(q) {
             return 72;
         }
     }
-    if c.contains(&q) {
+    if c.contains(q) {
         return 54;
     }
     // Ordered subsequence check
@@ -352,7 +563,9 @@ pub fn evaluate_math(expr: &str) -> Option<String> {
     if s.len() < 3 || s.len() > 80 {
         return None;
     }
-    let has_op = s.chars().any(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | 'x' | 'X'));
+    let has_op = s
+        .chars()
+        .any(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | 'x' | 'X'));
     let has_digit = s.chars().any(|c| c.is_ascii_digit());
     if !has_op || !has_digit {
         return None;
@@ -360,7 +573,10 @@ pub fn evaluate_math(expr: &str) -> Option<String> {
     // Reject anything outside math characters
     if !s.chars().all(|c| {
         c.is_ascii_digit()
-            || matches!(c, '+' | '-' | '*' | '/' | '%' | '(' | ')' | '.' | ' ' | 'x' | 'X')
+            || matches!(
+                c,
+                '+' | '-' | '*' | '/' | '%' | '(' | ')' | '.' | ' ' | 'x' | 'X'
+            )
     }) {
         return None;
     }
@@ -498,6 +714,160 @@ impl<'a> MathParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn entries_version_advances_after_scan_even_when_empty() {
+        let catalog = AppCatalog::default();
+        let initial = catalog.entries_version();
+
+        catalog.spawn_scan(builtin_entries).join().unwrap();
+        let scanned = catalog.entries_version();
+        assert!(scanned > initial);
+        assert!(!catalog.snapshot().is_empty());
+        catalog.spawn_scan(Vec::new).join().unwrap();
+        assert!(catalog.entries_version() > scanned);
+    }
+
+    #[test]
+    fn icons_version_advances_for_positive_and_negative_completions() {
+        let catalog = AppCatalog::default();
+        let mut previous = catalog.icons_version();
+
+        let icon = RawIcon {
+            width: 1,
+            height: 1,
+            bgra: vec![0; 4],
+        };
+        for (target, icon) in [("example.exe", Some(icon)), ("missing.exe", None)] {
+            catalog
+                .icon_cache
+                .lock()
+                .unwrap()
+                .in_flight
+                .insert(target.to_owned());
+            finish_icon(
+                &catalog.icon_cache,
+                &catalog.icons_version,
+                target.to_owned(),
+                icon,
+            );
+            let updated = catalog.icons_version();
+            assert!(updated > previous);
+            previous = updated;
+        }
+
+        assert!(catalog.icon_cache.lock().unwrap().in_flight.is_empty());
+        assert_eq!(catalog.get_icon_async("example.exe").unwrap().width, 1);
+        assert!(catalog.get_icon_async("missing.exe").is_none());
+        assert!(catalog.icon_worker.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn skips_targets_without_spawning_an_icon_worker() {
+        let catalog = AppCatalog::default();
+        let initial = catalog.icons_version();
+        for target in ["ms-settings:wifi", "https://example.org", "action:lock", ""] {
+            assert!(catalog.get_icon_async(target).is_none());
+            assert!(matches!(
+                catalog.icon_cache.lock().unwrap().icons.get(target),
+                Some(None)
+            ));
+        }
+        assert!(catalog.icon_worker.lock().unwrap().is_none());
+        assert_eq!(catalog.icons_version(), initial);
+    }
+
+    #[test]
+    fn icon_worker_processes_new_requests_and_exits_when_catalog_drops() {
+        fn wait_until(mut ready: impl FnMut() -> bool, failure: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{failure}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let catalog = AppCatalog::default();
+        let cache = Arc::clone(&catalog.icon_cache);
+        for target in ["chalzdock-test-first.exe", "chalzdock-test-second.exe"] {
+            let version = catalog.icons_version();
+            catalog.get_icon_async(target);
+            wait_until(
+                || catalog.icons_version() > version,
+                "icon worker did not process the queued target",
+            );
+            assert!(cache.lock().unwrap().icons.contains_key(target));
+        }
+        let worker_thread = catalog
+            .icon_worker
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .thread
+            .take()
+            .unwrap();
+        assert!(!worker_thread.is_finished());
+
+        let last_target = "chalzdock-test-final.exe";
+        catalog.get_icon_async(last_target);
+        drop(catalog);
+        wait_until(
+            || worker_thread.is_finished(),
+            "icon worker did not exit after catalog drop",
+        );
+        worker_thread.join().unwrap();
+        assert!(cache.lock().unwrap().icons.contains_key(last_target));
+    }
+
+    #[test]
+    fn replacement_versions_are_newer_and_late_updates_do_not_collide() {
+        let old = AppCatalog::default();
+        old.spawn_scan(Vec::new).join().unwrap();
+        finish_icon(&old.icon_cache, &old.icons_version, "old.exe".into(), None);
+
+        let replacement = AppCatalog::default();
+        assert!(replacement.entries_version() > old.entries_version());
+        assert!(replacement.icons_version() > old.icons_version());
+        finish_icon(&old.icon_cache, &old.icons_version, "late.exe".into(), None);
+        finish_icon(
+            &replacement.icon_cache,
+            &replacement.icons_version,
+            "new.exe".into(),
+            None,
+        );
+        assert!(replacement.icons_version() > old.icons_version());
+    }
+
+    #[test]
+    fn precomputed_search_preserves_scores_and_order() {
+        let catalog = AppCatalog::default();
+        let mut entries = builtin_entries();
+        entries[0].is_pinned = true;
+        *catalog.entries.lock().unwrap() = entries.clone();
+        for query in ["  S  ", "Sys", " CALC ", "pro perf", "eXpl", "xyz"] {
+            let mut expected: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| {
+                    let score = fuzzy_score(query, &entry.name)
+                        .max(fuzzy_score(query, &entry.subtitle) - 18)
+                        + if entry.is_pinned { 8 } else { 0 };
+                    (score > 0).then_some((score, entry.name.to_ascii_lowercase(), &entry.id))
+                })
+                .collect();
+            expected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let actual = catalog.search(query, 4);
+            assert_eq!(
+                actual.iter().map(|entry| &entry.id).collect::<Vec<_>>(),
+                expected
+                    .into_iter()
+                    .take(4)
+                    .map(|(_, _, id)| id)
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
 
     #[test]
     fn evaluates_spotlight_math_safely() {

@@ -34,6 +34,8 @@ pub struct SpotlightView {
     pub w: f32,
     pub h: f32,
     query: String,
+    cached_query: String,
+    cached_entries_ver: u64,
     selected: usize,
     mouse_pos: Option<(f32, f32)>,
     rows: Vec<SpotRow>,
@@ -60,6 +62,8 @@ impl SpotlightView {
             w: SPOTLIGHT_W as f32,
             h: SPOTLIGHT_H as f32,
             query: String::new(),
+            cached_query: String::new(),
+            cached_entries_ver: u64::MAX,
             selected: 0,
             mouse_pos: None,
             rows: Vec::new(),
@@ -74,12 +78,28 @@ impl SpotlightView {
 
     pub fn reset_open(&mut self) {
         self.query.clear();
+        self.cached_entries_ver = u64::MAX;
         self.selected = 0;
+        self.mouse_pos = None;
         self.visible = true;
     }
 
-    pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) {
+    pub fn invalidate_catalog(&mut self) {
+        self.cached_entries_ver = u64::MAX;
+    }
+
+    fn hovered_index(&self) -> Option<usize> {
+        let (mx, my) = self.mouse_pos?;
+        self.row_rects
+            .iter()
+            .position(|r| point_in_rect(mx, my, *r))
+    }
+
+    pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) -> bool {
+        let old_hov = self.hovered_index();
         self.mouse_pos = pos;
+        let new_hov = self.hovered_index();
+        old_hov != new_hov
     }
 
     pub fn on_char(&mut self, ch: char) {
@@ -163,12 +183,17 @@ impl SpotlightView {
     }
 
     pub fn render(&mut self, gfx: &GfxContext, cfg: &AppConfig, catalog: &mut AppCatalog) {
-        self.rebuild_rows(catalog);
+        let entries_ver = catalog.entries_version();
+        if self.query != self.cached_query || entries_ver != self.cached_entries_ver {
+            self.rebuild_rows(catalog);
+            self.cached_query = self.query.clone();
+            self.cached_entries_ver = entries_ver;
+        }
 
         for row in &self.rows {
             if let Some(ref tgt) = row.icon_target {
                 if !self.gpu_icons.contains_key(tgt) {
-                    if let Some(raw) = catalog.get_icon(tgt) {
+                    if let Some(raw) = catalog.get_icon_async(tgt) {
                         if let Ok(bmp) = gfx.load_bitmap_from_bgra(
                             &self.surface.dc,
                             raw.width,
@@ -250,14 +275,18 @@ impl SpotlightView {
                 self.surface
                     .fill_rounded_rect(icon_r, 8.0, (1.0, 1.0, 1.0, 0.10));
                 let glyph = if row.badge == "CALC" {
-                    "="
+                    "=".to_string()
                 } else if row.badge == "WEB" {
-                    "G"
+                    "G".to_string()
                 } else {
-                    "•"
+                    row.title
+                        .chars()
+                        .next()
+                        .map(|c| c.to_ascii_uppercase().to_string())
+                        .unwrap_or_else(|| "•".to_string())
                 };
                 self.surface.draw_text(
-                    glyph,
+                    &glyph,
                     &self.fmt_title,
                     rect_f(icon_r.left + 9.0, icon_r.top, 20.0, 28.0),
                     (0.95, 0.97, 1.0, 1.0),

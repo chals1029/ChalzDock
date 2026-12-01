@@ -63,7 +63,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '2.22 MB single EXE (2,219,520 B)',
+    chalz: '2.37 MB single EXE (2,366,464 B)',
     wpf: 'App + .NET runtime',
     electron: 'App + Chromium bundle',
   },
@@ -120,7 +120,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '2.22 MB Single EXE',
+    badge: '2.37 MB Single EXE',
     file: 'src/main.rs',
     role: 'Branches early into --watchdog or initializes the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',
