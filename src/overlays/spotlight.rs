@@ -4,9 +4,13 @@ use crate::gfx::dcomp::{
 };
 use crate::overlays::catalog::{evaluate_math, AppCatalog};
 use std::collections::HashMap;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1,
+};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 pub const SPOTLIGHT_W: u32 = 560;
@@ -33,6 +37,7 @@ pub struct SpotlightView {
     pub surface: CompositionSurface,
     pub w: f32,
     pub h: f32,
+    open_anim: f32,
     query: String,
     cached_query: String,
     cached_entries_ver: u64,
@@ -61,6 +66,7 @@ impl SpotlightView {
             surface,
             w: SPOTLIGHT_W as f32,
             h: SPOTLIGHT_H as f32,
+            open_anim: 1.0,
             query: String::new(),
             cached_query: String::new(),
             cached_entries_ver: u64::MAX,
@@ -81,7 +87,12 @@ impl SpotlightView {
         self.cached_entries_ver = u64::MAX;
         self.selected = 0;
         self.mouse_pos = None;
+        self.open_anim = 0.0;
         self.visible = true;
+    }
+
+    pub fn tick(&mut self, dt: f32) -> bool {
+        step_open_anim(&mut self.open_anim, dt, 26.0)
     }
 
     pub fn invalidate_catalog(&mut self) {
@@ -89,10 +100,26 @@ impl SpotlightView {
     }
 
     fn hovered_index(&self) -> Option<usize> {
-        let (mx, my) = self.mouse_pos?;
+        let (mx, my) = self.hover_point()?;
         self.row_rects
             .iter()
             .position(|r| point_in_rect(mx, my, *r))
+    }
+
+    fn hover_point(&self) -> Option<(f32, f32)> {
+        self.mouse_pos.map(|(x, y)| self.inverse_open_point(x, y))
+    }
+
+    fn inverse_open_point(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.open_anim >= 0.999 {
+            return (x, y);
+        }
+        let t = self.open_anim.clamp(0.0, 1.0);
+        let scale = 0.96 + 0.04 * t;
+        let slide_y = (1.0 - t) * -10.0;
+        let cx = self.w * 0.5;
+        let cy = self.h * 0.35;
+        (cx + (x - cx) / scale, cy + (y - slide_y - cy) / scale)
     }
 
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) -> bool {
@@ -125,6 +152,7 @@ impl SpotlightView {
     }
 
     pub fn on_click(&self, x: f32, y: f32) -> Option<SpotlightAction> {
+        let (x, y) = self.inverse_open_point(x, y);
         for (i, r) in self.row_rects.iter().enumerate() {
             if point_in_rect(x, y, *r) {
                 return self.rows.get(i).map(|row| row.action.clone());
@@ -207,8 +235,40 @@ impl SpotlightView {
             }
         }
 
+        let hover_pos = self.hover_point();
         self.row_rects.clear();
         self.surface.begin_draw();
+
+        let animating_open = self.open_anim < 0.999;
+        if animating_open {
+            let t = self.open_anim.clamp(0.0, 1.0);
+            let scale = 0.96 + 0.04 * t;
+            let slide_y = (1.0 - t) * -10.0;
+            let opacity = (t * 1.15).clamp(0.0, 1.0);
+            let cx = self.w * 0.5;
+            let cy = self.h * 0.35;
+            let m = Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: cx * (1.0 - scale),
+                M32: cy * (1.0 - scale) + slide_y,
+            };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect_f(0.0, 0.0, self.w, self.h),
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            unsafe {
+                self.surface.dc.SetTransform(&m);
+                self.surface.dc.PushLayer(&params, None);
+            }
+        }
 
         // Pure transparent Smoked Black Glass matching the Dock & Dynamic Island
         let alpha = if cfg.acrylic_backdrop { 0.20 } else { cfg.dock_opacity.clamp(0.42, 0.90) };
@@ -255,8 +315,7 @@ impl SpotlightView {
         let row_h = 46.0;
         for (i, row) in self.rows.iter().enumerate() {
             let r = rect_f(12.0, y, self.w - 24.0, row_h - 4.0);
-            let hovered = self
-                .mouse_pos
+            let hovered = hover_pos
                 .map(|(mx, my)| point_in_rect(mx, my, r))
                 .unwrap_or(false);
             let active = i == self.selected || hovered;
@@ -333,6 +392,43 @@ impl SpotlightView {
             (0.56, 0.60, 0.68, 0.85),
         );
 
+        if animating_open {
+            unsafe {
+                self.surface.dc.PopLayer();
+                self.surface.dc.SetTransform(&Matrix3x2::identity());
+            }
+        }
+
         self.surface.end_draw();
+    }
+}
+
+fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
+    if *open_anim >= 1.0 {
+        return false;
+    }
+    let dt_c = dt.clamp(0.0, 0.05);
+    *open_anim += (1.0 - *open_anim) * (1.0 - (-rate * dt_c).exp());
+    if *open_anim >= 0.996 {
+        *open_anim = 1.0;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_open_anim;
+
+    #[test]
+    fn spotlight_open_anim_settles_to_idle() {
+        let mut anim = 0.0f32;
+        let mut frames = 0;
+        while step_open_anim(&mut anim, 1.0 / 60.0, 26.0) {
+            frames += 1;
+            assert!(frames < 60, "open_anim should settle well under 1s");
+        }
+        assert_eq!(anim, 1.0);
+        assert!(frames >= 9 && frames <= 18, "expected ~170ms (9-18 frames at 60fps), got {frames}");
+        assert!(!step_open_anim(&mut anim, 1.0 / 60.0, 26.0));
     }
 }

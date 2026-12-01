@@ -4,9 +4,13 @@ use crate::gfx::dcomp::{
 };
 use crate::overlays::catalog::{AppCatalog, AppEntry};
 use std::collections::HashMap;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1,
+};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 pub const START_W: u32 = 560;
@@ -37,6 +41,7 @@ pub struct StartMenuView {
     pub surface: CompositionSurface,
     pub w: f32,
     pub h: f32,
+    open_anim: f32,
     tab: StartTab,
     query: String,
     cached_items: Vec<AppEntry>,
@@ -73,6 +78,7 @@ impl StartMenuView {
             surface,
             w: START_W as f32,
             h: START_H as f32,
+            open_anim: 1.0,
             tab: StartTab::Pinned,
             query: String::new(),
             cached_items: Vec::new(),
@@ -103,6 +109,7 @@ impl StartMenuView {
         self.max_scroll_px = 0.0;
         self.tab = StartTab::Pinned;
         self.mouse_pos = None;
+        self.open_anim = 0.0;
         self.visible = true;
     }
 
@@ -111,7 +118,7 @@ impl StartMenuView {
     }
 
     fn hovered_state(&self) -> (Option<usize>, Option<usize>) {
-        let Some((mx, my)) = self.mouse_pos else {
+        let Some((mx, my)) = self.hover_point() else {
             return (None, None);
         };
         let tab_idx = self
@@ -120,6 +127,22 @@ impl StartMenuView {
             .position(|(r, _)| point_in_rect(mx, my, *r));
         let hit_idx = self.hits.iter().position(|h| point_in_rect(mx, my, h.rect));
         (tab_idx, hit_idx)
+    }
+
+    fn hover_point(&self) -> Option<(f32, f32)> {
+        self.mouse_pos.map(|(x, y)| self.inverse_open_point(x, y))
+    }
+
+    fn inverse_open_point(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.open_anim >= 0.999 {
+            return (x, y);
+        }
+        let t = self.open_anim.clamp(0.0, 1.0);
+        let scale = 0.955 + 0.045 * t;
+        let slide_y = (1.0 - t) * 14.0;
+        let cx = self.w * 0.5;
+        let cy = self.h;
+        (cx + (x - cx) / scale, cy + (y - slide_y - cy) / scale)
     }
 
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) -> bool {
@@ -147,18 +170,20 @@ impl StartMenuView {
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
+        let mut active = step_open_anim(&mut self.open_anim, dt, 24.0);
         self.target_scroll_y = self.target_scroll_y.clamp(0.0, self.max_scroll_px);
         let diff = self.target_scroll_y - self.scroll_y;
         if diff.abs() < 0.35 {
             if self.scroll_y != self.target_scroll_y {
                 self.scroll_y = self.target_scroll_y;
-                return true;
+                active = true;
             }
-            return false;
+        } else {
+            let alpha = 1.0 - (-18.0 * dt.clamp(0.0, 0.05)).exp();
+            self.scroll_y += diff * alpha;
+            active = true;
         }
-        let alpha = 1.0 - (-18.0 * dt.clamp(0.0, 0.05)).exp();
-        self.scroll_y += diff * alpha;
-        true
+        active
     }
 
     pub fn on_enter(&mut self, catalog: &AppCatalog) -> Option<StartMenuAction> {
@@ -169,6 +194,7 @@ impl StartMenuView {
     }
 
     pub fn on_click(&mut self, x: f32, y: f32) -> Option<StartMenuAction> {
+        let (x, y) = self.inverse_open_point(x, y);
         for (r, t) in &self.tab_hits {
             if point_in_rect(x, y, *r) {
                 self.tab = *t;
@@ -250,9 +276,41 @@ impl StartMenuView {
             }
         }
 
+        let hover_pos = self.hover_point();
         self.hits.clear();
         self.tab_hits.clear();
         self.surface.begin_draw();
+
+        let animating_open = self.open_anim < 0.999;
+        if animating_open {
+            let t = self.open_anim.clamp(0.0, 1.0);
+            let scale = 0.955 + 0.045 * t;
+            let slide_y = (1.0 - t) * 14.0;
+            let opacity = (t * 1.15).clamp(0.0, 1.0);
+            let cx = self.w * 0.5;
+            let cy = self.h;
+            let m = Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: cx * (1.0 - scale),
+                M32: cy * (1.0 - scale) + slide_y,
+            };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect_f(0.0, 0.0, self.w, self.h),
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            unsafe {
+                self.surface.dc.SetTransform(&m);
+                self.surface.dc.PushLayer(&params, None);
+            }
+        }
 
         // Pure transparent Smoked Black Glass matching the Dock & Dynamic Island
         let alpha = if cfg.acrylic_backdrop { 0.20 } else { cfg.dock_opacity.clamp(0.42, 0.90) };
@@ -302,8 +360,7 @@ impl StartMenuView {
             (all_r, "All Apps", StartTab::AllApps),
         ] {
             let active = self.tab == tab_kind && self.query.is_empty();
-            let hov = self
-                .mouse_pos
+            let hov = hover_pos
                 .map(|(mx, my)| point_in_rect(mx, my, r))
                 .unwrap_or(false);
             if active {
@@ -342,8 +399,7 @@ impl StartMenuView {
             let cy = grid_y + row as f32 * cell_h - self.scroll_y;
             let tile = rect_f(cx + 4.0, cy + 2.0, cell_w - 8.0, cell_h - 6.0);
 
-            let hovered = self
-                .mouse_pos
+            let hovered = hover_pos
                 .map(|(mx, my)| point_in_rect(mx, my, tile) && my >= grid_y && my <= viewport_bottom)
                 .unwrap_or(false);
             if hovered {
@@ -453,8 +509,7 @@ impl StartMenuView {
         for (label, icon_kind, act) in footer_btns.into_iter().rev() {
             bx -= btn_size;
             let r = rect_f(bx, btn_y, btn_size, btn_size);
-            let hov = self
-                .mouse_pos
+            let hov = hover_pos
                 .map(|(mx, my)| point_in_rect(mx, my, r))
                 .unwrap_or(false);
             let is_power = icon_kind == 4;
@@ -587,6 +642,43 @@ impl StartMenuView {
                 .draw_text(tip_label, &self.fmt_btn, tip_r, (0.96, 0.97, 1.0, 0.98));
         }
 
+        if animating_open {
+            unsafe {
+                self.surface.dc.PopLayer();
+                self.surface.dc.SetTransform(&Matrix3x2::identity());
+            }
+        }
+
         self.surface.end_draw();
+    }
+}
+
+fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
+    if *open_anim >= 1.0 {
+        return false;
+    }
+    let dt_c = dt.clamp(0.0, 0.05);
+    *open_anim += (1.0 - *open_anim) * (1.0 - (-rate * dt_c).exp());
+    if *open_anim >= 0.996 {
+        *open_anim = 1.0;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_open_anim;
+
+    #[test]
+    fn start_menu_open_anim_settles_to_idle() {
+        let mut anim = 0.0f32;
+        let mut frames = 0;
+        while step_open_anim(&mut anim, 1.0 / 60.0, 24.0) {
+            frames += 1;
+            assert!(frames < 60, "open_anim should settle well under 1s");
+        }
+        assert_eq!(anim, 1.0);
+        assert!(frames >= 10 && frames <= 20, "expected ~180-210ms (10-20 frames at 60fps), got {frames}");
+        assert!(!step_open_anim(&mut anim, 1.0 / 60.0, 24.0));
     }
 }

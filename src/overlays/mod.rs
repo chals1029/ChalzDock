@@ -2,6 +2,7 @@ pub mod app_menu;
 pub mod audio_popup;
 pub mod catalog;
 pub mod clock_popup;
+pub mod run_popup;
 pub mod settings_popup;
 pub mod spotlight;
 pub mod start_menu;

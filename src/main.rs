@@ -12,7 +12,7 @@ mod sys;
 use crate::ai::oauth::AuthToastEvent;
 use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AiAccountStore, MAX_SLOTS_PER_PROVIDER};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, SpotlightHotkey};
 use crate::dock::{DockAction, DockView};
 use crate::gfx::dcomp::{apply_dwm_acrylic, wide_null, GfxContext};
 use crate::island::{DynamicIslandView, IslandAction, IslandPage, ISLAND_HOST_H, ISLAND_HOST_W};
@@ -20,6 +20,7 @@ use crate::overlays::app_menu::{AppMenuAction, AppMenuPopupView, APP_MENU_H, APP
 use crate::overlays::audio_popup::{AudioPopupOutcome, AudioPopupView, AUDIO_H, AUDIO_W};
 use crate::overlays::catalog::AppCatalog;
 use crate::overlays::clock_popup::{ClockPopupView, CLOCK_H, CLOCK_W};
+use crate::overlays::run_popup::{RunPopupAction, RunPopupView, RUN_H, RUN_W};
 use crate::overlays::settings_popup::{
     is_header_drag_point, ScanUiState, SettingsAction, SettingsWindowView, SETTINGS_H, SETTINGS_W,
 };
@@ -36,6 +37,7 @@ use crate::shell::taskbar::{
     is_any_true_fullscreen_on_primary, primary_monitor, NativeTaskbarGuard,
 };
 use crate::shell::tray::{force_stop_tray_app, open_tray_app};
+use crate::shell::win_key::{WinKeyHook, WM_CHALZDOCK_RUN_DIALOG, WM_CHALZDOCK_WIN_KEY};
 use crate::shell::windows::{
     activate_or_launch, close_app_windows, enumerate_running_windows, focus_window, launch_target,
     load_pinned_apps, merge_dock_items, pin_app_to_dock, reorder_pinned_in_memory, save_pinned_apps,
@@ -43,6 +45,9 @@ use crate::shell::windows::{
 };
 use crate::sys::audio::AudioController;
 use crate::sys::brightness::{sleep_pc, BrightnessController};
+use crate::sys::run_dialog::{
+    browse_for_executable, execute_run_command, load_run_mru, save_run_mru_entry,
+};
 use crate::sys::updater::{
     check_latest_release, download_and_stage_update, is_safe_release_url,
     spawn_apply_update_helper, StagedUpdate, UpdateInfo, UpdateStatus,
@@ -63,7 +68,7 @@ use std::io::Write;
 use std::os::windows::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -80,11 +85,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, OpenClipboard,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
     RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
@@ -94,10 +99,11 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetFocus, RegisterHotKey, ReleaseCapture, SendInput, SetCapture, SetFocus,
-    TrackMouseEvent, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOD_ALT, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_B, VK_D, VK_DOWN, VK_ESCAPE, VK_LWIN,
-    VK_RETURN, VK_SPACE, VK_UP,
+    EnableWindow, GetCapture, GetFocus, GetKeyState, RegisterHotKey, ReleaseCapture, SendInput,
+    SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_B,
+    VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -117,8 +123,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-const HOTKEY_SPOTLIGHT: i32 = 101;
+const HOTKEY_SPOTLIGHT_ALT: i32 = 101;
 const HOTKEY_REVEAL_DOCK: i32 = 102;
+const HOTKEY_SPOTLIGHT_CTRL: i32 = 103;
 const DOCK_HOST_H: u32 = 136;
 const SETTINGS_TOP_CLEARANCE: i32 = 56;
 const MAX_PENDING_NOTIFICATIONS: usize = 8;
@@ -157,6 +164,14 @@ enum UiEvent {
     SpotKey(u16),
     SpotPaint,
     SpotDeactivate,
+    RunMouseMove(f32, f32),
+    RunMouseLeave,
+    RunMouseDown(f32, f32),
+    RunMouseUp(f32, f32),
+    RunChar(char),
+    RunKey { vk: u16, ctrl: bool, shift: bool },
+    RunPaint,
+    RunDeactivate,
     TrayMouseMove(f32, f32),
     TrayMouseLeave,
     TrayClick(f32, f32),
@@ -208,6 +223,8 @@ enum UiEvent {
     DisplayChanged,
     HotkeySpotlight,
     HotkeyRevealDock,
+    WinKeyPressed,
+    WinRunPressed,
     Quit,
 }
 
@@ -223,6 +240,9 @@ struct HitState {
     dpi_scale: f32,
     island_scale: f32,
     settings_scale: f32,
+    start_scale: f32,
+    spot_scale: f32,
+    run_scale: f32,
     audio_scale: f32,
     clock_scale: f32,
     stats_scale: f32,
@@ -241,6 +261,9 @@ impl Default for HitState {
             dpi_scale: 1.0,
             island_scale: 1.0,
             settings_scale: 1.0,
+            start_scale: 1.0,
+            spot_scale: 1.0,
+            run_scale: 1.0,
             audio_scale: 1.0,
             clock_scale: 1.0,
             stats_scale: 1.0,
@@ -304,6 +327,14 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     let open_settings_msg = OPEN_SETTINGS_MSG.load(Ordering::Relaxed);
     if open_settings_msg != 0 && msg == open_settings_msg {
         push_event(UiEvent::OpenSettingsWindow);
+        return LRESULT(0);
+    }
+    if msg == WM_CHALZDOCK_WIN_KEY {
+        push_event(UiEvent::WinKeyPressed);
+        return LRESULT(0);
+    }
+    if msg == WM_CHALZDOCK_RUN_DIALOG {
+        push_event(UiEvent::WinRunPressed);
         return LRESULT(0);
     }
 
@@ -389,9 +420,10 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             return LRESULT(0);
         }
         WM_HOTKEY => {
-            if wp.0 as i32 == HOTKEY_SPOTLIGHT {
+            let id = wp.0 as i32;
+            if id == HOTKEY_SPOTLIGHT_ALT || id == HOTKEY_SPOTLIGHT_CTRL {
                 push_event(UiEvent::HotkeySpotlight);
-            } else if wp.0 as i32 == HOTKEY_REVEAL_DOCK {
+            } else if id == HOTKEY_REVEAL_DOCK {
                 push_event(UiEvent::HotkeyRevealDock);
             }
             return LRESULT(0);
@@ -527,7 +559,8 @@ unsafe extern "system" fn start_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     match msg {
         WM_MOUSEMOVE => {
             ensure_mouse_track(hwnd);
-            let (x, y) = unpack_xy(lp);
+            let scale = HIT_STATE.with(|h| h.borrow().start_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::StartMouseMove(x, y));
             return LRESULT(0);
         }
@@ -537,7 +570,8 @@ unsafe extern "system" fn start_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let (x, y) = unpack_xy(lp);
+            let scale = HIT_STATE.with(|h| h.borrow().start_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::StartClick(x, y));
             return LRESULT(0);
         }
@@ -577,7 +611,8 @@ unsafe extern "system" fn spot_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     match msg {
         WM_MOUSEMOVE => {
             ensure_mouse_track(hwnd);
-            let (x, y) = unpack_xy(lp);
+            let scale = HIT_STATE.with(|h| h.borrow().spot_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::SpotMouseMove(x, y));
             return LRESULT(0);
         }
@@ -587,7 +622,8 @@ unsafe extern "system" fn spot_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let (x, y) = unpack_xy(lp);
+            let scale = HIT_STATE.with(|h| h.borrow().spot_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::SpotClick(x, y));
             return LRESULT(0);
         }
@@ -611,6 +647,83 @@ unsafe extern "system" fn spot_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) == 0 {
                 push_event(UiEvent::SpotDeactivate);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+static RUN_HIGH_SURROGATE: AtomicU16 = AtomicU16::new(0);
+
+unsafe extern "system" fn run_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            ensure_mouse_track(hwnd);
+            let scale = HIT_STATE.with(|h| h.borrow().run_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::RunMouseMove(x, y));
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            clear_mouse_track(hwnd);
+            push_event(UiEvent::RunMouseLeave);
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let scale = HIT_STATE.with(|h| h.borrow().run_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::RunMouseDown(x, y));
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let scale = HIT_STATE.with(|h| h.borrow().run_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::RunMouseUp(x, y));
+            return LRESULT(0);
+        }
+        WM_CHAR => {
+            let unit = wp.0 as u16;
+            if (0xD800..=0xDBFF).contains(&unit) {
+                RUN_HIGH_SURROGATE.store(unit, Ordering::Relaxed);
+                return LRESULT(0);
+            }
+            if (0xDC00..=0xDFFF).contains(&unit) {
+                let hi = RUN_HIGH_SURROGATE.swap(0, Ordering::Relaxed);
+                if (0xD800..=0xDBFF).contains(&hi) {
+                    if let Some(Ok(ch)) = char::decode_utf16([hi, unit]).next() {
+                        push_event(UiEvent::RunChar(ch));
+                    }
+                }
+                return LRESULT(0);
+            }
+            RUN_HIGH_SURROGATE.store(0, Ordering::Relaxed);
+            if let Some(ch) = char::from_u32(unit as u32) {
+                push_event(UiEvent::RunChar(ch));
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            push_event(UiEvent::RunKey {
+                vk: wp.0 as u16,
+                ctrl,
+                shift,
+            });
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            push_event(UiEvent::RunPaint);
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) == 0 {
+                push_event(UiEvent::RunDeactivate);
             }
             return LRESULT(0);
         }
@@ -1049,6 +1162,36 @@ fn copy_text_to_clipboard(text: &str) {
             }
         }
         let _ = CloseClipboard();
+    }
+}
+
+fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let max_u16 = (GlobalSize(hmem) / std::mem::size_of::<u16>()).min(1024);
+            if max_u16 == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let bounded = std::slice::from_raw_parts(ptr, max_u16);
+            let mut len = bounded.iter().position(|&u| u == 0).unwrap_or(max_u16);
+            if len > 0 && len == max_u16 && (0xD800..=0xDBFF).contains(&bounded[len - 1]) {
+                len -= 1;
+            }
+            let text = String::from_utf16_lossy(&bounded[..len]);
+            let _ = GlobalUnlock(hmem);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
     }
 }
 
@@ -1758,15 +1901,20 @@ fn main() {
 
     let mut mon = primary_monitor();
     let mut dpi_scale = primary_dpi_scale();
-    let mut screen_w = (mon.bounds.right - mon.bounds.left).max(640) as u32;
+    let mut screen_w = (mon.bounds.right - mon.bounds.left).max(1) as u32;
     let mut dock_h_px = (DOCK_HOST_H as f32 * dpi_scale).round() as u32;
-    let mut start_w_px = (START_W as f32 * dpi_scale).round() as i32;
-    let mut start_h_px = (START_H as f32 * dpi_scale).round() as i32;
-    let mut spot_w_px = (SPOTLIGHT_W as f32 * dpi_scale).round() as i32;
-    let mut spot_h_px = (SPOTLIGHT_H as f32 * dpi_scale).round() as i32;
+    let avail_w = (mon.bounds.right - mon.bounds.left - 16).max(1);
+    let avail_h = (mon.bounds.bottom - mon.bounds.top - 16).max(1);
+    let mut start_scale = fitted_popup_scale(START_W, START_H, dpi_scale, avail_w, avail_h);
+    let mut start_w_px = (START_W as f32 * start_scale).round() as i32;
+    let mut start_h_px = (START_H as f32 * start_scale).round() as i32;
+    let mut spot_scale = fitted_popup_scale(SPOTLIGHT_W, SPOTLIGHT_H, dpi_scale, avail_w, avail_h);
+    let mut spot_w_px = (SPOTLIGHT_W as f32 * spot_scale).round() as i32;
+    let mut spot_h_px = (SPOTLIGHT_H as f32 * spot_scale).round() as i32;
+    let mut run_scale = fitted_popup_scale(RUN_W, RUN_H, dpi_scale, avail_w, avail_h);
+    let mut run_w_px = (RUN_W as f32 * run_scale).round() as i32;
+    let mut run_h_px = (RUN_H as f32 * run_scale).round() as i32;
     let mut tray_w_px = (TRAY_W as f32 * dpi_scale).round() as i32;
-    let avail_w = (mon.bounds.right - mon.bounds.left - 16).max(320);
-    let avail_h = (mon.bounds.bottom - mon.bounds.top - 16).max(320);
     let mut audio_scale = fitted_popup_scale(AUDIO_W, AUDIO_H, dpi_scale, avail_w, avail_h);
     let mut audio_w_px = (AUDIO_W as f32 * audio_scale).round() as i32;
     let mut audio_h_px = (AUDIO_H as f32 * audio_scale).round() as i32;
@@ -1795,6 +1943,7 @@ fn main() {
     register_class(w!("ChalzDock_Settings"), settings_wnd_proc);
     register_class(w!("ChalzDock_Start"), start_wnd_proc);
     register_class(w!("ChalzDock_Spotlight"), spot_wnd_proc);
+    register_class(w!("ChalzDock_Run"), run_wnd_proc);
     register_class(w!("ChalzDock_Tray"), tray_wnd_proc);
     register_class(w!("ChalzDock_Audio"), audio_wnd_proc);
     register_class(w!("ChalzDock_Clock"), clock_wnd_proc);
@@ -1907,6 +2056,24 @@ fn main() {
         .unwrap_or_default()
     };
 
+    let run_hwnd = unsafe {
+        CreateWindowExW(
+            overlay_ex,
+            w!("ChalzDock_Run"),
+            w!("ChalzDock Run"),
+            WS_POPUP,
+            0,
+            0,
+            run_w_px,
+            run_h_px,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
     let tray_hwnd = unsafe {
         CreateWindowExW(
             overlay_ex,
@@ -1998,6 +2165,20 @@ fn main() {
     };
 
     let mut suppressed_fullscreen = is_any_true_fullscreen_on_primary();
+    let mut win_key_hook = if cfg.intercept_win_key || cfg.intercept_win_r {
+        let hook = WinKeyHook::install(dock_hwnd);
+        WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
+        WinKeyHook::set_suppressed(suppressed_fullscreen);
+        hook
+    } else {
+        WinKeyHook::set_options(false, false);
+        None
+    };
+    let mut registered_spotlight_hotkey = if register_spotlight_hotkey(dock_hwnd, cfg.spotlight_hotkey) {
+        Some(cfg.spotlight_hotkey)
+    } else {
+        None
+    };
     unsafe {
         let _ = ShowWindow(dock_hwnd, SW_SHOWNOACTIVATE);
         if cfg.dynamic_island_enabled
@@ -2005,7 +2186,6 @@ fn main() {
         {
             let _ = ShowWindow(island_hwnd, SW_SHOWNOACTIVATE);
         }
-        let _ = RegisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT, MOD_ALT, VK_SPACE.0 as u32);
         let _ = RegisterHotKey(
             dock_hwnd,
             HOTKEY_REVEAL_DOCK,
@@ -2029,6 +2209,10 @@ fn main() {
     let mut ai_blur_enabled = false;
     let mut start_pop: LazyPopup<StartMenuView> = LazyPopup::default();
     let mut spot_pop: LazyPopup<SpotlightView> = LazyPopup::default();
+    let mut run_pop: LazyPopup<RunPopupView> = LazyPopup::default();
+    let (browse_tx, browse_rx) = std::sync::mpsc::channel::<(u64, Option<String>)>();
+    let mut browse_in_progress = false;
+    let mut browse_generation: u64 = 0;
     let mut tray_pop: LazyPopup<TrayPopupView> = LazyPopup::default();
     let mut audio_pop: LazyPopup<AudioPopupView> = LazyPopup::default();
     let mut clock_pop: LazyPopup<ClockPopupView> = LazyPopup::default();
@@ -2044,6 +2228,9 @@ fn main() {
         st.dpi_scale = dpi_scale;
         st.island_scale = island_scale;
         st.settings_scale = settings_scale;
+        st.start_scale = start_scale;
+        st.spot_scale = spot_scale;
+        st.run_scale = run_scale;
         st.audio_scale = audio_scale;
         st.clock_scale = clock_scale;
         st.stats_scale = stats_scale;
@@ -2134,6 +2321,19 @@ fn main() {
     );
     let mut active_notif: Option<SystemNotification> = None;
     let mut resume_pending_notif = false;
+    if registered_spotlight_hotkey.is_none() {
+        let body = match cfg.spotlight_hotkey {
+            SpotlightHotkey::AltSpace => "Another app is already using Alt+Space",
+            SpotlightHotkey::CtrlSpace => "Another app is already using Ctrl+Space",
+        };
+        surface_settings_feedback(
+            island_notifications_visible(&cfg, suppressed_fullscreen),
+            &mut pending_notifs,
+            resume_pending_notif,
+            "Shortcut unavailable",
+            body,
+        );
+    }
     let mut drag_dirty = false;
     let (auth_tx, auth_rx) = mpsc::channel::<AuthToastEvent>();
 
@@ -2280,50 +2480,50 @@ fn main() {
                     } else if let Some(act) = click_act {
                         match act {
                             DockAction::ToggleStartMenu => {
-                                if start_pop.is_visible(|v| v.visible) {
-                                    start_pop.close(start_hwnd, |v| v.visible = false);
-                                } else {
-                                    spot_pop.close(spot_hwnd, |v| v.visible = false);
-                                    tray_pop.close(tray_hwnd, |v| v.visible = false);
-                                    close_audio_popup(&mut audio_pop, audio_hwnd);
-                                    clock_pop.close(clock_hwnd, |v| v.visible = false);
-                                    close_stats_popup(&mut stats_pop, stats_hwnd);
-                                    app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
-                                    if let Some(sv) = start_pop.get_or_init(|| {
-                                        StartMenuView::new(&gfx, start_hwnd, dpi_scale, cfg.acrylic_backdrop)
-                                    }) {
-                                        sv.reset_open();
-                                        overlay_opened_at = Instant::now();
-                                        let sx = safe_clamp(
-                                            mon.bounds.left + ((screen_w as i32 - start_w_px) / 2),
-                                            mon.bounds.left + 8,
-                                            mon.bounds.right - start_w_px - 8,
-                                        );
-                                        let sy = safe_clamp(
-                                            mon.bounds.bottom
-                                                - ((cfg.dock_height + cfg.dock_bottom_gap + 14.0) * dpi_scale) as i32
-                                                - start_h_px,
-                                            mon.bounds.top + 8,
-                                            mon.bounds.bottom - start_h_px - 8,
-                                        );
-                                        show_overlay(
-                                            start_hwnd,
-                                            sx,
-                                            sy,
-                                            start_w_px,
-                                            start_h_px,
-                                            cfg.acrylic_backdrop,
-                                        );
-                                        sv.render(&gfx, &cfg, &mut catalog);
-                                    }
-                                }
+                                toggle_start_menu(
+                                    &mut start_pop,
+                                    &mut spot_pop,
+                                    &mut tray_pop,
+                                    &mut audio_pop,
+                                    &mut clock_pop,
+                                    &mut stats_pop,
+                                    &mut app_menu_pop,
+                                    start_hwnd,
+                                    spot_hwnd,
+                                    tray_hwnd,
+                                    audio_hwnd,
+                                    clock_hwnd,
+                                    stats_hwnd,
+                                    app_menu_hwnd,
+                                    mon.bounds,
+                                    start_w_px,
+                                    start_h_px,
+                                    start_scale,
+                                    dpi_scale,
+                                    &gfx,
+                                    &cfg,
+                                    &mut catalog,
+                                    &mut overlay_opened_at,
+                                );
                             }
                             DockAction::ToggleSpotlight => {
+                                close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                                 close_audio_popup(&mut audio_pop, audio_hwnd);
                                 clock_pop.close(clock_hwnd, |v| v.visible = false);
                                 close_stats_popup(&mut stats_pop, stats_hwnd);
                                 app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                                 overlay_opened_at = Instant::now();
+                                let sx = safe_clamp(
+                                    mon.bounds.left
+                                        + (((mon.bounds.right - mon.bounds.left) - spot_w_px) / 2),
+                                    mon.bounds.left + 8,
+                                    mon.bounds.right - spot_w_px - 8,
+                                );
+                                let sy = safe_clamp(
+                                    mon.bounds.top + (86.0 * dpi_scale) as i32,
+                                    mon.bounds.top + 8,
+                                    mon.bounds.bottom - spot_h_px - 8,
+                                );
                                 toggle_spotlight(
                                     &mut spot_pop,
                                     &mut start_pop,
@@ -2331,11 +2531,11 @@ fn main() {
                                     spot_hwnd,
                                     start_hwnd,
                                     tray_hwnd,
-                                    mon.bounds.left + ((screen_w as i32 - spot_w_px) / 2),
-                                    mon.bounds.top + (86.0 * dpi_scale) as i32,
+                                    sx,
+                                    sy,
                                     spot_w_px,
                                     spot_h_px,
-                                    dpi_scale,
+                                    spot_scale,
                                     &gfx,
                                     &cfg,
                                     &mut catalog,
@@ -2347,6 +2547,7 @@ fn main() {
                                 } else {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
+                                    close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                                     tray_pop.close(tray_hwnd, |v| v.visible = false);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                                     close_stats_popup(&mut stats_pop, stats_hwnd);
@@ -2398,6 +2599,7 @@ fn main() {
                                 } else {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
+                                    close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                                     tray_pop.close(tray_hwnd, |v| v.visible = false);
                                     close_audio_popup(&mut audio_pop, audio_hwnd);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
@@ -2448,6 +2650,7 @@ fn main() {
                                 } else {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
+                                    close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                                     tray_pop.close(tray_hwnd, |v| v.visible = false);
                                     close_audio_popup(&mut audio_pop, audio_hwnd);
                                     close_stats_popup(&mut stats_pop, stats_hwnd);
@@ -2568,6 +2771,7 @@ fn main() {
                         if let Some(item) = dock_items.get(idx).cloned() {
                             start_pop.close(start_hwnd, |v| v.visible = false);
                             spot_pop.close(spot_hwnd, |v| v.visible = false);
+                            close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                             tray_pop.close(tray_hwnd, |v| v.visible = false);
                             close_audio_popup(&mut audio_pop, audio_hwnd);
                             clock_pop.close(clock_hwnd, |v| v.visible = false);
@@ -3051,6 +3255,88 @@ fn main() {
                         SettingsAction::ToggleAiBlur => {
                             ai_blur_enabled = AiAccountStore::toggle_blur();
                         }
+                        SettingsAction::ToggleInterceptWinKey => {
+                            let target = !cfg.intercept_win_key;
+                            if target || cfg.intercept_win_r {
+                                if win_key_hook.is_none() {
+                                    if let Some(hook) = WinKeyHook::install(dock_hwnd) {
+                                        WinKeyHook::set_suppressed(suppressed_fullscreen);
+                                        win_key_hook = Some(hook);
+                                        cfg.intercept_win_key = target;
+                                    } else {
+                                        cfg.intercept_win_key = false;
+                                        surface_settings_feedback(
+                                            island_notifications_visible(&cfg, suppressed_fullscreen),
+                                            &mut pending_notifs,
+                                            resume_pending_notif,
+                                            "Windows Key Hook Failed",
+                                            "Could not install the low-level Windows key hook.",
+                                        );
+                                    }
+                                } else {
+                                    cfg.intercept_win_key = target;
+                                }
+                            } else {
+                                cfg.intercept_win_key = false;
+                                win_key_hook = None;
+                            }
+                            WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
+                        }
+                        SettingsAction::ToggleInterceptWinR => {
+                            let target = !cfg.intercept_win_r;
+                            if target || cfg.intercept_win_key {
+                                if win_key_hook.is_none() {
+                                    if let Some(hook) = WinKeyHook::install(dock_hwnd) {
+                                        WinKeyHook::set_suppressed(suppressed_fullscreen);
+                                        win_key_hook = Some(hook);
+                                        cfg.intercept_win_r = target;
+                                    } else {
+                                        cfg.intercept_win_r = false;
+                                        surface_settings_feedback(
+                                            island_notifications_visible(&cfg, suppressed_fullscreen),
+                                            &mut pending_notifs,
+                                            resume_pending_notif,
+                                            "Windows Key Hook Failed",
+                                            "Could not install the low-level Windows key hook.",
+                                        );
+                                    }
+                                } else {
+                                    cfg.intercept_win_r = target;
+                                }
+                            } else {
+                                cfg.intercept_win_r = false;
+                                win_key_hook = None;
+                            }
+                            WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
+                        }
+                        SettingsAction::SetSpotlightHotkey(hk) => {
+                            if registered_spotlight_hotkey != Some(hk) {
+                                let ok = match registered_spotlight_hotkey {
+                                    Some(active) => switch_spotlight_hotkey(dock_hwnd, active, hk),
+                                    None => register_spotlight_hotkey(dock_hwnd, hk),
+                                };
+                                if ok {
+                                    cfg.spotlight_hotkey = hk;
+                                    registered_spotlight_hotkey = Some(hk);
+                                } else {
+                                    let body = match hk {
+                                        SpotlightHotkey::AltSpace => {
+                                            "Another app is already using Alt+Space"
+                                        }
+                                        SpotlightHotkey::CtrlSpace => {
+                                            "Another app is already using Ctrl+Space"
+                                        }
+                                    };
+                                    surface_settings_feedback(
+                                        island_notifications_visible(&cfg, suppressed_fullscreen),
+                                        &mut pending_notifs,
+                                        resume_pending_notif,
+                                        "Shortcut unavailable",
+                                        body,
+                                    );
+                                }
+                            }
+                        }
                         SettingsAction::ToggleAutoCheckUpdates => {
                             cfg.auto_check_updates = !cfg.auto_check_updates;
                         }
@@ -3130,11 +3416,51 @@ fn main() {
                             continue;
                         }
                         SettingsAction::ResetDefaults => {
+                            let prev_hotkey = cfg.spotlight_hotkey;
                             cfg = AppConfig::default();
                             apply_dwm_acrylic(settings_hwnd, cfg.acrylic_backdrop);
                             apply_dwm_acrylic(clock_hwnd, cfg.acrylic_backdrop);
                             AiAccountStore::set_blur_enabled(true);
                             ai_blur_enabled = AiAccountStore::is_blur_enabled();
+                            if (cfg.intercept_win_key || cfg.intercept_win_r) && win_key_hook.is_none() {
+                                if let Some(hook) = WinKeyHook::install(dock_hwnd) {
+                                    WinKeyHook::set_suppressed(suppressed_fullscreen);
+                                    win_key_hook = Some(hook);
+                                } else {
+                                    cfg.intercept_win_key = false;
+                                    cfg.intercept_win_r = false;
+                                    surface_settings_feedback(
+                                        island_notifications_visible(&cfg, suppressed_fullscreen),
+                                        &mut pending_notifs,
+                                        resume_pending_notif,
+                                        "Windows Key Hook Failed",
+                                        "Could not install the low-level Windows key hook.",
+                                    );
+                                }
+                            } else if !cfg.intercept_win_key && !cfg.intercept_win_r {
+                                win_key_hook = None;
+                            }
+                            WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
+                            if registered_spotlight_hotkey != Some(cfg.spotlight_hotkey) {
+                                let ok = match registered_spotlight_hotkey {
+                                    Some(active) => {
+                                        switch_spotlight_hotkey(dock_hwnd, active, cfg.spotlight_hotkey)
+                                    }
+                                    None => register_spotlight_hotkey(dock_hwnd, cfg.spotlight_hotkey),
+                                };
+                                if ok {
+                                    registered_spotlight_hotkey = Some(cfg.spotlight_hotkey);
+                                } else {
+                                    cfg.spotlight_hotkey = prev_hotkey;
+                                    surface_settings_feedback(
+                                        island_notifications_visible(&cfg, suppressed_fullscreen),
+                                        &mut pending_notifs,
+                                        resume_pending_notif,
+                                        "Shortcut unavailable",
+                                        "Another app is already using Alt+Space",
+                                    );
+                                }
+                            }
                         }
                     }
                     cfg.clamp_in_place();
@@ -3350,6 +3676,117 @@ fn main() {
                 UiEvent::SpotDeactivate => {
                     if overlay_opened_at.elapsed() >= Duration::from_millis(260) {
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
+                    }
+                }
+                UiEvent::RunMouseMove(x, y) => {
+                    if !browse_in_progress {
+                        if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+                            if rv.set_mouse(Some((x, y))) {
+                                rv.render(&gfx, &cfg);
+                            }
+                        }
+                    }
+                }
+                UiEvent::RunMouseLeave => {
+                    if !browse_in_progress {
+                        if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+                            if rv.set_mouse(None) {
+                                rv.render(&gfx, &cfg);
+                            }
+                        }
+                    }
+                }
+                UiEvent::RunMouseDown(x, y) => {
+                    if !browse_in_progress {
+                        if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+                            if rv.on_mouse_down(x, y) {
+                                rv.render(&gfx, &cfg);
+                            }
+                        }
+                    }
+                }
+                UiEvent::RunMouseUp(x, y) => {
+                    if !browse_in_progress {
+                        let (act, changed) = run_pop
+                            .as_mut()
+                            .filter(|v| v.visible)
+                            .map(|rv| rv.on_mouse_up(x, y))
+                            .unwrap_or((None, false));
+                        if let Some(act) = act {
+                            handle_run_action(
+                                act,
+                                &mut run_pop,
+                                run_hwnd,
+                                &gfx,
+                                &cfg,
+                                &browse_tx,
+                                &mut browse_in_progress,
+                                &mut browse_generation,
+                            );
+                        } else if changed {
+                            if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+                                rv.render(&gfx, &cfg);
+                            }
+                        }
+                    }
+                }
+                UiEvent::RunChar(ch) => {
+                    if !browse_in_progress {
+                        if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+                            rv.on_char(ch);
+                            rv.render(&gfx, &cfg);
+                        }
+                    }
+                }
+                UiEvent::RunKey { vk, ctrl, shift } => {
+                    if !browse_in_progress {
+                        if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+                            if vk == VK_ESCAPE.0 {
+                                close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                            } else if vk == VK_RETURN.0 {
+                                if let Some(act) = rv.submit(ctrl && shift) {
+                                    handle_run_action(
+                                        act,
+                                        &mut run_pop,
+                                        run_hwnd,
+                                        &gfx,
+                                        &cfg,
+                                        &browse_tx,
+                                        &mut browse_in_progress,
+                                        &mut browse_generation,
+                                    );
+                                }
+                            } else if vk == VK_TAB.0 || vk == VK_RIGHT.0 {
+                                if rv.accept_autocomplete() {
+                                    rv.render(&gfx, &cfg);
+                                }
+                            } else if vk == VK_UP.0 {
+                                rv.move_selection(-1);
+                                rv.render(&gfx, &cfg);
+                            } else if vk == VK_DOWN.0 {
+                                rv.move_selection(1);
+                                rv.render(&gfx, &cfg);
+                            } else if ctrl && vk == VK_A.0 {
+                                rv.on_select_all();
+                                rv.render(&gfx, &cfg);
+                            } else if ctrl && vk == VK_V.0 {
+                                if let Some(clip) = read_clipboard_text() {
+                                    rv.on_paste(&clip);
+                                    rv.render(&gfx, &cfg);
+                                }
+                            }
+                        }
+                    }
+                }
+                UiEvent::RunPaint => {
+                    if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+                        rv.render(&gfx, &cfg);
+                    }
+                }
+                UiEvent::RunDeactivate => {
+                    if !browse_in_progress && overlay_opened_at.elapsed() >= Duration::from_millis(260)
+                    {
+                        close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                     }
                 }
                 UiEvent::TrayMouseMove(x, y) => {
@@ -3864,16 +4301,21 @@ fn main() {
                 UiEvent::DisplayChanged => {
                     mon = primary_monitor();
                     dpi_scale = primary_dpi_scale();
-                    screen_w = (mon.bounds.right - mon.bounds.left).max(640) as u32;
+                    screen_w = (mon.bounds.right - mon.bounds.left).max(1) as u32;
                     dock_h_px = (DOCK_HOST_H as f32 * dpi_scale).round() as u32;
                     display_changed = true;
-                    start_w_px = (START_W as f32 * dpi_scale).round() as i32;
-                    start_h_px = (START_H as f32 * dpi_scale).round() as i32;
-                    spot_w_px = (SPOTLIGHT_W as f32 * dpi_scale).round() as i32;
-                    spot_h_px = (SPOTLIGHT_H as f32 * dpi_scale).round() as i32;
+                    let avail_w = (mon.bounds.right - mon.bounds.left - 16).max(1);
+                    let avail_h = (mon.bounds.bottom - mon.bounds.top - 16).max(1);
+                    start_scale = fitted_popup_scale(START_W, START_H, dpi_scale, avail_w, avail_h);
+                    start_w_px = (START_W as f32 * start_scale).round() as i32;
+                    start_h_px = (START_H as f32 * start_scale).round() as i32;
+                    spot_scale = fitted_popup_scale(SPOTLIGHT_W, SPOTLIGHT_H, dpi_scale, avail_w, avail_h);
+                    spot_w_px = (SPOTLIGHT_W as f32 * spot_scale).round() as i32;
+                    spot_h_px = (SPOTLIGHT_H as f32 * spot_scale).round() as i32;
+                    run_scale = fitted_popup_scale(RUN_W, RUN_H, dpi_scale, avail_w, avail_h);
+                    run_w_px = (RUN_W as f32 * run_scale).round() as i32;
+                    run_h_px = (RUN_H as f32 * run_scale).round() as i32;
                     tray_w_px = (TRAY_W as f32 * dpi_scale).round() as i32;
-                    let avail_w = (mon.bounds.right - mon.bounds.left - 16).max(320);
-                    let avail_h = (mon.bounds.bottom - mon.bounds.top - 16).max(320);
                     audio_scale = fitted_popup_scale(AUDIO_W, AUDIO_H, dpi_scale, avail_w, avail_h);
                     audio_w_px = (AUDIO_W as f32 * audio_scale).round() as i32;
                     audio_h_px = (AUDIO_H as f32 * audio_scale).round() as i32;
@@ -3905,6 +4347,7 @@ fn main() {
                     // Drop any cached popups so they re-init cleanly at the new DPI
                     start_pop.close(start_hwnd, |v| v.visible = false);
                     spot_pop.close(spot_hwnd, |v| v.visible = false);
+                    close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                     tray_pop.close(tray_hwnd, |v| v.visible = false);
                     close_audio_popup(&mut audio_pop, audio_hwnd);
                     clock_pop.close(clock_hwnd, |v| v.visible = false);
@@ -3912,6 +4355,7 @@ fn main() {
                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                     start_pop.view = None;
                     spot_pop.view = None;
+                    run_pop.view = None;
                     tray_pop.view = None;
                     audio_pop.view = None;
                     clock_pop.view = None;
@@ -3921,6 +4365,9 @@ fn main() {
                         let mut st = h.borrow_mut();
                         st.dpi_scale = dpi_scale;
                         st.settings_scale = settings_scale;
+                        st.start_scale = start_scale;
+                        st.spot_scale = spot_scale;
+                        st.run_scale = run_scale;
                         st.audio_scale = audio_scale;
                         st.clock_scale = clock_scale;
                         st.stats_scale = stats_scale;
@@ -3932,11 +4379,23 @@ fn main() {
                     force_island_render = true;
                 }
                 UiEvent::HotkeySpotlight => {
+                    close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                     close_audio_popup(&mut audio_pop, audio_hwnd);
                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                     close_stats_popup(&mut stats_pop, stats_hwnd);
                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                     overlay_opened_at = Instant::now();
+                    let sx = safe_clamp(
+                        mon.bounds.left
+                            + (((mon.bounds.right - mon.bounds.left) - spot_w_px) / 2),
+                        mon.bounds.left + 8,
+                        mon.bounds.right - spot_w_px - 8,
+                    );
+                    let sy = safe_clamp(
+                        mon.bounds.top + (86.0 * dpi_scale) as i32,
+                        mon.bounds.top + 8,
+                        mon.bounds.bottom - spot_h_px - 8,
+                    );
                     toggle_spotlight(
                         &mut spot_pop,
                         &mut start_pop,
@@ -3944,11 +4403,11 @@ fn main() {
                         spot_hwnd,
                         start_hwnd,
                         tray_hwnd,
-                        mon.bounds.left + ((screen_w as i32 - spot_w_px) / 2),
-                        mon.bounds.top + (86.0 * dpi_scale) as i32,
+                        sx,
+                        sy,
                         spot_w_px,
                         spot_h_px,
-                        dpi_scale,
+                        spot_scale,
                         &gfx,
                         &cfg,
                         &mut catalog,
@@ -3957,6 +4416,69 @@ fn main() {
                 UiEvent::HotkeyRevealDock => {
                     dock_view.reveal_temporarily();
                     force_dock_render = true;
+                }
+                UiEvent::WinKeyPressed => {
+                    close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                    toggle_start_menu(
+                        &mut start_pop,
+                        &mut spot_pop,
+                        &mut tray_pop,
+                        &mut audio_pop,
+                        &mut clock_pop,
+                        &mut stats_pop,
+                        &mut app_menu_pop,
+                        start_hwnd,
+                        spot_hwnd,
+                        tray_hwnd,
+                        audio_hwnd,
+                        clock_hwnd,
+                        stats_hwnd,
+                        app_menu_hwnd,
+                        mon.bounds,
+                        start_w_px,
+                        start_h_px,
+                        start_scale,
+                        dpi_scale,
+                        &gfx,
+                        &cfg,
+                        &mut catalog,
+                        &mut overlay_opened_at,
+                    );
+                }
+                UiEvent::WinRunPressed => {
+                    if browse_in_progress {
+                        continue;
+                    }
+                    start_pop.close(start_hwnd, |v| v.visible = false);
+                    spot_pop.close(spot_hwnd, |v| v.visible = false);
+                    tray_pop.close(tray_hwnd, |v| v.visible = false);
+                    close_audio_popup(&mut audio_pop, audio_hwnd);
+                    clock_pop.close(clock_hwnd, |v| v.visible = false);
+                    close_stats_popup(&mut stats_pop, stats_hwnd);
+                    app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                    overlay_opened_at = Instant::now();
+                    let mon_w = mon.bounds.right - mon.bounds.left;
+                    let mon_h = mon.bounds.bottom - mon.bounds.top;
+                    let rx = safe_clamp(
+                        mon.bounds.left + ((mon_w - run_w_px) / 2),
+                        mon.bounds.left + 8,
+                        mon.bounds.right - run_w_px - 8,
+                    );
+                    let ry = safe_clamp(
+                        mon.bounds.top + ((mon_h as f32 * 0.24).round() as i32),
+                        mon.bounds.top + 8,
+                        mon.bounds.bottom - run_h_px - 8,
+                    );
+                    if let Some(rv) = run_pop.get_or_init(|| {
+                        RunPopupView::new(&gfx, run_hwnd, run_scale, cfg.acrylic_backdrop)
+                    }) {
+                        RUN_HIGH_SURROGATE.store(0, Ordering::Relaxed);
+                        browse_generation = browse_generation.wrapping_add(1);
+                        let mru = load_run_mru();
+                        rv.reset_open(mru);
+                        show_overlay(run_hwnd, rx, ry, run_w_px, run_h_px, cfg.acrylic_backdrop);
+                        rv.render(&gfx, &cfg);
+                    }
                 }
             }
         }
@@ -4317,6 +4839,7 @@ fn main() {
             freed |= settings_pop.reap_if_idle(idle_limit);
             freed |= start_pop.reap_if_idle(idle_limit);
             freed |= spot_pop.reap_if_idle(idle_limit);
+            freed |= run_pop.reap_if_idle(idle_limit);
             freed |= tray_pop.reap_if_idle(idle_limit);
             freed |= audio_pop.reap_if_idle(idle_limit);
             freed |= clock_pop.reap_if_idle(idle_limit);
@@ -4351,6 +4874,7 @@ fn main() {
             let fs_now = is_any_true_fullscreen_on_primary();
             if fs_now != suppressed_fullscreen {
                 suppressed_fullscreen = fs_now;
+                WinKeyHook::set_suppressed(suppressed_fullscreen);
                 unsafe {
                     if cfg.dynamic_island_enabled {
                         let _ = ShowWindow(
@@ -4411,12 +4935,32 @@ fn main() {
             }
         }
 
+        while let Ok((gen_id, browsed)) = browse_rx.try_recv() {
+            browse_in_progress = false;
+            unsafe {
+                let _ = EnableWindow(run_hwnd, true);
+            }
+            if gen_id == browse_generation && run_pop.is_visible(|v| v.visible) {
+                if let Some(rv) = run_pop.as_mut() {
+                    if let Some(path) = browsed {
+                        rv.set_browsed_path(path);
+                    }
+                    unsafe {
+                        let _ = AllowSetForegroundWindow(std::process::id());
+                        let _ = SetForegroundWindow(run_hwnd);
+                    }
+                    rv.render(&gfx, &cfg);
+                }
+            }
+        }
+
         let now = Instant::now();
         let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.004, 0.05);
         last_frame = now;
 
         let popup_open = start_pop.is_visible(|v| v.visible)
             || spot_pop.is_visible(|v| v.visible)
+            || run_pop.is_visible(|v| v.visible)
             || tray_pop.is_visible(|v| v.visible)
             || audio_pop.is_visible(|v| v.visible)
             || clock_pop.is_visible(|v| v.visible)
@@ -4500,7 +5044,7 @@ fn main() {
                 force_island_render = true;
             }
             while let Ok((title, body)) = sleep_fail_rx.try_recv() {
-                show_sleep_alert(title, body);
+                show_warning_alert(title, body);
             }
         }
         let (island_spring, island_wave, island_timer_tick) = island_view.tick(
@@ -4665,12 +5209,32 @@ fn main() {
         } else {
             false
         };
+        let spot_anim = if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
+            if sv.tick(dt) {
+                sv.render(&gfx, &cfg, &mut catalog);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let run_anim = if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+            if rv.tick(dt) {
+                rv.render(&gfx, &cfg);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         // Adaptive pacing: 60fps VSync for springs/drag/smooth scroll, ~18fps for media equalizer, 100ms deep idle sleep
         if EVENTS.with(|q| !q.borrow().is_empty()) {
             continue;
         }
-        if dock_anim || dock_dragging || island_spring || start_anim {
+        if dock_anim || dock_dragging || island_spring || start_anim || spot_anim || run_anim {
             unsafe {
                 let _ = DwmFlush();
             }
@@ -4689,7 +5253,8 @@ fn main() {
     drop(settings_pop);
     drop(shelf_drop_guard);
     unsafe {
-        let _ = UnregisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT);
+        let _ = UnregisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT_ALT);
+        let _ = UnregisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT_CTRL);
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_REVEAL_DOCK);
         let _ = DestroyWindow(settings_hwnd);
         let _ = DestroyWindow(app_menu_hwnd);
@@ -4702,6 +5267,124 @@ fn main() {
         let _ = RemoveClipboardFormatListener(island_hwnd);
         let _ = DestroyWindow(island_hwnd);
         let _ = DestroyWindow(dock_hwnd);
+    }
+}
+
+fn spotlight_hotkey_id(hotkey: SpotlightHotkey) -> i32 {
+    match hotkey {
+        SpotlightHotkey::AltSpace => HOTKEY_SPOTLIGHT_ALT,
+        SpotlightHotkey::CtrlSpace => HOTKEY_SPOTLIGHT_CTRL,
+    }
+}
+
+fn register_spotlight_hotkey(hwnd: HWND, hotkey: SpotlightHotkey) -> bool {
+    let id = spotlight_hotkey_id(hotkey);
+    let mods = match hotkey {
+        SpotlightHotkey::AltSpace => MOD_ALT,
+        SpotlightHotkey::CtrlSpace => MOD_CONTROL,
+    };
+    unsafe { RegisterHotKey(hwnd, id, mods, VK_SPACE.0 as u32).is_ok() }
+}
+
+fn switch_spotlight_hotkey(hwnd: HWND, current: SpotlightHotkey, target: SpotlightHotkey) -> bool {
+    if current == target {
+        return register_spotlight_hotkey(hwnd, target);
+    }
+    if !register_spotlight_hotkey(hwnd, target) {
+        return false;
+    }
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, spotlight_hotkey_id(current));
+    }
+    true
+}
+
+fn surface_settings_feedback(
+    notifications_visible: bool,
+    pending_notifs: &mut VecDeque<SystemNotification>,
+    resume_pending_notif: bool,
+    title: &'static str,
+    body: &'static str,
+) {
+    if notifications_visible {
+        enqueue_pending_notification(
+            pending_notifs,
+            resume_pending_notif,
+            SystemNotification {
+                id: -1002,
+                app_name: "ChalzDock".into(),
+                title: title.into(),
+                body: body.into(),
+                avatar_bgra: None,
+            },
+        );
+    } else {
+        show_warning_alert(title, body);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_start_menu(
+    start_pop: &mut LazyPopup<StartMenuView>,
+    spot_pop: &mut LazyPopup<SpotlightView>,
+    tray_pop: &mut LazyPopup<TrayPopupView>,
+    audio_pop: &mut LazyPopup<AudioPopupView>,
+    clock_pop: &mut LazyPopup<ClockPopupView>,
+    stats_pop: &mut LazyPopup<StatsPopupView>,
+    app_menu_pop: &mut LazyPopup<AppMenuPopupView>,
+    start_hwnd: HWND,
+    spot_hwnd: HWND,
+    tray_hwnd: HWND,
+    audio_hwnd: HWND,
+    clock_hwnd: HWND,
+    stats_hwnd: HWND,
+    app_menu_hwnd: HWND,
+    mon_bounds: RECT,
+    start_w_px: i32,
+    start_h_px: i32,
+    start_scale: f32,
+    dpi_scale: f32,
+    gfx: &GfxContext,
+    cfg: &AppConfig,
+    catalog: &mut AppCatalog,
+    overlay_opened_at: &mut Instant,
+) {
+    if start_pop.is_visible(|v| v.visible) {
+        start_pop.close(start_hwnd, |v| v.visible = false);
+    } else {
+        spot_pop.close(spot_hwnd, |v| v.visible = false);
+        tray_pop.close(tray_hwnd, |v| v.visible = false);
+        close_audio_popup(audio_pop, audio_hwnd);
+        clock_pop.close(clock_hwnd, |v| v.visible = false);
+        close_stats_popup(stats_pop, stats_hwnd);
+        app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+        if let Some(sv) = start_pop.get_or_init(|| {
+            StartMenuView::new(gfx, start_hwnd, start_scale, cfg.acrylic_backdrop)
+        }) {
+            sv.reset_open();
+            *overlay_opened_at = Instant::now();
+            let sx = safe_clamp(
+                mon_bounds.left + (((mon_bounds.right - mon_bounds.left) - start_w_px) / 2),
+                mon_bounds.left + 8,
+                mon_bounds.right - start_w_px - 8,
+            );
+            let sy = safe_clamp(
+                mon_bounds.bottom
+                    - ((cfg.dock_height + cfg.dock_bottom_gap + 14.0) * dpi_scale) as i32
+                    - start_h_px,
+                mon_bounds.top + 8,
+                mon_bounds.bottom - start_h_px - 8,
+            );
+            show_overlay(
+                start_hwnd,
+                sx,
+                sy,
+                start_w_px,
+                start_h_px,
+                cfg.acrylic_backdrop,
+            );
+            sv.render(gfx, cfg, catalog);
+        }
     }
 }
 
@@ -4781,7 +5464,7 @@ fn handle_start_action(
     }
 }
 
-fn show_sleep_alert(title: &'static str, body: &'static str) {
+fn show_warning_alert(title: &'static str, body: &'static str) {
     let show = move || {
         let title_w = wide_null(title);
         let body_w = wide_null(body);
@@ -4795,7 +5478,7 @@ fn show_sleep_alert(title: &'static str, body: &'static str) {
         }
     };
     if std::thread::Builder::new()
-        .name("sleep-alert".into())
+        .name("warning-alert".into())
         .spawn(show)
         .is_err()
     {
@@ -4867,6 +5550,81 @@ fn spawn_update_install(
         return false;
     }
     true
+}
+
+fn close_run_popup(
+    run_pop: &mut LazyPopup<RunPopupView>,
+    run_hwnd: HWND,
+    browse_generation: &mut u64,
+) {
+    RUN_HIGH_SURROGATE.store(0, Ordering::Relaxed);
+    *browse_generation = browse_generation.wrapping_add(1);
+    unsafe {
+        let _ = EnableWindow(run_hwnd, true);
+    }
+    run_pop.close(run_hwnd, |v| v.visible = false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_run_action(
+    act: RunPopupAction,
+    run_pop: &mut LazyPopup<RunPopupView>,
+    run_hwnd: HWND,
+    gfx: &GfxContext,
+    cfg: &AppConfig,
+    browse_tx: &std::sync::mpsc::Sender<(u64, Option<String>)>,
+    browse_in_progress: &mut bool,
+    browse_generation: &mut u64,
+) {
+    match act {
+        RunPopupAction::Dismiss => {
+            close_run_popup(run_pop, run_hwnd, browse_generation);
+        }
+        RunPopupAction::Browse => {
+            if !*browse_in_progress {
+                *browse_in_progress = true;
+                *browse_generation = browse_generation.wrapping_add(1);
+                let gen_id = *browse_generation;
+                unsafe {
+                    let _ = EnableWindow(run_hwnd, false);
+                }
+                let owner_raw = run_hwnd.0 as isize;
+                let tx = browse_tx.clone();
+                if std::thread::Builder::new()
+                    .name("run-browse".into())
+                    .spawn(move || {
+                        let owner = HWND(owner_raw as *mut std::ffi::c_void);
+                        let _ = tx.send((gen_id, browse_for_executable(owner)));
+                    })
+                    .is_err()
+                {
+                    *browse_in_progress = false;
+                    unsafe {
+                        let _ = EnableWindow(run_hwnd, true);
+                    }
+                }
+            }
+        }
+        RunPopupAction::Run { command, as_admin } => match execute_run_command(&command, as_admin) {
+            Ok(()) => {
+                let cmd_owned = command;
+                let _ = std::thread::Builder::new()
+                    .name("run-mru-save".into())
+                    .spawn(move || {
+                        save_run_mru_entry(&cmd_owned);
+                    });
+                close_run_popup(run_pop, run_hwnd, browse_generation);
+            }
+            Err(msg) => {
+                if let Some(rv) = run_pop.as_mut() {
+                    rv.set_error(msg);
+                    if rv.visible {
+                        rv.render(gfx, cfg);
+                    }
+                }
+            }
+        },
+    }
 }
 
 fn handle_spotlight_action(

@@ -2,6 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotlightHotkey {
+    #[default]
+    AltSpace,
+    CtrlSpace,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -21,6 +29,9 @@ pub struct AppConfig {
     pub dynamic_island_scale: f32,
     pub island_notifications_enabled: bool,
     pub island_suppress_native_toasts: bool,
+    pub intercept_win_key: bool,
+    pub intercept_win_r: bool,
+    pub spotlight_hotkey: SpotlightHotkey,
 }
 
 impl Default for AppConfig {
@@ -42,6 +53,9 @@ impl Default for AppConfig {
             dynamic_island_scale: 1.0,
             island_notifications_enabled: true,
             island_suppress_native_toasts: true,
+            intercept_win_key: true,
+            intercept_win_r: true,
+            spotlight_hotkey: SpotlightHotkey::AltSpace,
         }
     }
 }
@@ -148,6 +162,34 @@ fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_json_defaults_keyboard_shortcuts() {
+        let config: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+
+        assert!(config.intercept_win_key);
+        assert!(config.intercept_win_r);
+        assert_eq!(config.spotlight_hotkey, SpotlightHotkey::AltSpace);
+        assert_eq!(config.dock_height, 52.0);
+    }
+
+    #[test]
+    fn keyboard_shortcut_preferences_round_trip() {
+        let config = AppConfig {
+            intercept_win_key: false,
+            intercept_win_r: false,
+            spotlight_hotkey: SpotlightHotkey::CtrlSpace,
+            ..AppConfig::default()
+        };
+
+        let json = serde_json::to_value(config).unwrap();
+        assert_eq!(json["spotlight_hotkey"], "ctrl_space");
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+
+        assert!(!restored.intercept_win_key);
+        assert!(!restored.intercept_win_r);
+        assert_eq!(restored.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
+    }
 
     #[test]
     fn legacy_json_defaults_icon_wiggle_and_update_checks_on() {

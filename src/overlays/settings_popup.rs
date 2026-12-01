@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, SpotlightHotkey};
 use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
 };
@@ -127,6 +127,9 @@ pub enum SettingsAction {
     SetIslandOpacity(f32),
     ToggleStartWithWindows,
     ToggleAiBlur,
+    ToggleInterceptWinKey,
+    ToggleInterceptWinR,
+    SetSpotlightHotkey(SpotlightHotkey),
     ToggleAutoCheckUpdates,
     CheckForUpdates,
     OpenUpdateRelease(String),
@@ -273,6 +276,9 @@ enum RowIcon {
     Presets,
     Startup,
     AiBlur,
+    WinKey,
+    Run,
+    Shortcut,
     Update,
     Radar,
     QuickPin,
@@ -554,9 +560,15 @@ impl SettingsWindowView {
             SettingsTab::Island => self.draw_island_tab(cfg),
             SettingsTab::Surface => self.draw_surface_tab(cfg),
             SettingsTab::Scan => self.draw_scan_tab(scan),
-            SettingsTab::General => {
-                self.draw_general_tab(startup_enabled, ai_blur_enabled, cfg.auto_check_updates, update_status)
-            }
+            SettingsTab::General => self.draw_general_tab(
+                startup_enabled,
+                ai_blur_enabled,
+                cfg.intercept_win_key,
+                cfg.intercept_win_r,
+                cfg.spotlight_hotkey,
+                cfg.auto_check_updates,
+                update_status,
+            ),
         }
 
         self.surface.end_draw();
@@ -1996,38 +2008,41 @@ impl SettingsWindowView {
         &mut self,
         startup_enabled: bool,
         ai_blur_enabled: bool,
+        intercept_win_key: bool,
+        intercept_win_r: bool,
+        spotlight_hotkey: SpotlightHotkey,
         auto_check_updates: bool,
         update_status: &UpdateStatus,
     ) {
-        // Brand summary card (y: 60..124, h = 64px)
-        let brand_card_h = 64.0;
+        // Brand summary card (y: 60..114, h = 54px)
+        let brand_card_h = 54.0;
         let brand_card = rect_f(CONTENT_X, PREVIEW_Y, CONTENT_W, brand_card_h);
         self.draw_card(brand_card);
 
         if let Some(bmp) = &self.icon_general {
             self.surface.draw_bitmap(
                 bmp,
-                rect_f(CONTENT_X + 14.0, PREVIEW_Y + 11.0, 42.0, 42.0),
+                rect_f(CONTENT_X + 14.0, PREVIEW_Y + 8.0, 38.0, 38.0),
                 1.0,
             );
         }
         self.surface.draw_text(
             "ChalzDock",
             &self.fmt_brand,
-            rect_f(CONTENT_X + 68.0, PREVIEW_Y + 12.0, 260.0, 20.0),
+            rect_f(CONTENT_X + 64.0, PREVIEW_Y + 8.0, 260.0, 20.0),
             TEXT_HERO,
         );
         self.surface.draw_text(
             "Native Desktop Dock & Dynamic Island",
             &self.fmt_meta,
-            rect_f(CONTENT_X + 68.0, PREVIEW_Y + 34.0, 286.0, 18.0),
+            rect_f(CONTENT_X + 64.0, PREVIEW_Y + 29.0, 286.0, 18.0),
             TEXT_MUTED,
         );
 
         // True crate version badge from Cargo.toml
         let ver_badge = rect_f(
             CONTENT_X + CONTENT_W - 62.0,
-            PREVIEW_Y + 21.0,
+            PREVIEW_Y + 16.0,
             48.0,
             22.0,
         );
@@ -2042,66 +2057,148 @@ impl SettingsWindowView {
             TEXT_MUTED,
         );
 
-        // SYSTEM card (y: 158..278, 3 x 40px)
-        let sys_label_y = PREVIEW_Y + brand_card_h + GROUP_GAP; // 138.0
+        let row_h = 31.0;
+
+        // SYSTEM card (y: 148..334, 6 x 31px)
+        let sys_label_y = PREVIEW_Y + brand_card_h + GROUP_GAP; // 128.0
         self.draw_section_label("SYSTEM", sys_label_y);
-        let sys_card_y = sys_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 158.0
-        self.draw_card(rect_f(CONTENT_X, sys_card_y, CONTENT_W, 3.0 * ROW_H));
+        let sys_card_y = sys_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 148.0
+        self.draw_card(rect_f(CONTENT_X, sys_card_y, CONTENT_W, 6.0 * row_h));
 
         self.draw_toggle_row(
             sys_card_y,
-            ROW_H,
+            row_h,
             RowIcon::Startup,
-            "Start with Windows",
+            "Launch at Windows Startup",
             startup_enabled,
             SettingsAction::ToggleStartWithWindows,
         );
-        self.draw_row_divider(sys_card_y + ROW_H);
+        self.draw_row_divider(sys_card_y + row_h);
         self.draw_toggle_row(
-            sys_card_y + ROW_H,
-            ROW_H,
+            sys_card_y + row_h,
+            row_h,
             RowIcon::AiBlur,
-            "Blur AI Emails",
+            "Hide AI Email & Plan",
             ai_blur_enabled,
             SettingsAction::ToggleAiBlur,
         );
-        self.draw_row_divider(sys_card_y + 2.0 * ROW_H);
+        self.draw_row_divider(sys_card_y + 2.0 * row_h);
         self.draw_toggle_row(
-            sys_card_y + 2.0 * ROW_H,
-            ROW_H,
+            sys_card_y + 2.0 * row_h,
+            row_h,
+            RowIcon::WinKey,
+            "Windows Key → Start",
+            intercept_win_key,
+            SettingsAction::ToggleInterceptWinKey,
+        );
+        self.draw_row_divider(sys_card_y + 3.0 * row_h);
+        self.draw_toggle_row(
+            sys_card_y + 3.0 * row_h,
+            row_h,
+            RowIcon::Run,
+            "Modern Run (Win+R)",
+            intercept_win_r,
+            SettingsAction::ToggleInterceptWinR,
+        );
+        self.draw_row_divider(sys_card_y + 4.0 * row_h);
+        self.draw_spotlight_hotkey_row(sys_card_y + 4.0 * row_h, row_h, spotlight_hotkey);
+        self.draw_row_divider(sys_card_y + 5.0 * row_h);
+        self.draw_toggle_row(
+            sys_card_y + 5.0 * row_h,
+            row_h,
             RowIcon::Update,
             "Auto-Check Updates",
             auto_check_updates,
             SettingsAction::ToggleAutoCheckUpdates,
         );
 
-        // MAINTENANCE card (y: 312..432, 3 x 40px)
-        let maint_label_y = sys_card_y + 3.0 * ROW_H + GROUP_GAP; // 292.0
+        // MAINTENANCE card (y: 368..461, 3 x 31px)
+        let maint_label_y = sys_card_y + 6.0 * row_h + GROUP_GAP; // 348.0
         self.draw_section_label("MAINTENANCE", maint_label_y);
-        let maint_card_y = maint_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 312.0
-        self.draw_card(rect_f(CONTENT_X, maint_card_y, CONTENT_W, 3.0 * ROW_H));
+        let maint_card_y = maint_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 352.0
+        self.draw_card(rect_f(CONTENT_X, maint_card_y, CONTENT_W, 3.0 * row_h));
 
-        self.draw_updates_row(maint_card_y, ROW_H, update_status);
-        self.draw_row_divider(maint_card_y + ROW_H);
+        self.draw_updates_row(maint_card_y, row_h, update_status);
+        self.draw_row_divider(maint_card_y + row_h);
         self.draw_action_row(
-            maint_card_y + ROW_H,
-            ROW_H,
+            maint_card_y + row_h,
+            row_h,
             RowIcon::Reset,
             "Reset Defaults",
             "Reset",
             false,
             SettingsAction::ResetDefaults,
         );
-        self.draw_row_divider(maint_card_y + 2.0 * ROW_H);
+        self.draw_row_divider(maint_card_y + 2.0 * row_h);
         self.draw_action_row(
-            maint_card_y + 2.0 * ROW_H,
-            ROW_H,
+            maint_card_y + 2.0 * row_h,
+            row_h,
             RowIcon::Quit,
             "Quit ChalzDock",
             "Quit",
             true,
             SettingsAction::ExitChalzDock,
         );
+    }
+
+    fn draw_spotlight_hotkey_row(&mut self, y: f32, h: f32, active_hotkey: SpotlightHotkey) {
+        let cy = y + h * 0.5;
+        self.draw_row_icon(RowIcon::Shortcut, CONTENT_X + 14.0, cy - 7.5, ICON_GLYPH);
+        self.surface.draw_text(
+            "Search Shortcut",
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, y, 180.0, h),
+            TEXT_PRIMARY,
+        );
+
+        let trough_w = 166.0;
+        let trough_h = 24.0;
+        let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
+        let trough_y = cy - trough_h * 0.5;
+        let trough = rect_f(trough_x, trough_y, trough_w, trough_h);
+        self.surface
+            .fill_rounded_rect(trough, 7.5, RECESSED_TRACK);
+        self.surface.stroke_rounded_rect(
+            rect_f(trough_x + 0.5, trough_y + 0.5, trough_w - 1.0, trough_h - 1.0),
+            7.0,
+            1.0,
+            (1.0, 1.0, 1.0, 0.10),
+        );
+
+        let pad = 2.5;
+        let seg_gap = 2.0;
+        let seg_w = (trough_w - pad * 2.0 - seg_gap) * 0.5;
+        let seg_h = trough_h - pad * 2.0;
+        let options = [
+            ("Alt+Space", SpotlightHotkey::AltSpace),
+            ("Ctrl+Space", SpotlightHotkey::CtrlSpace),
+        ];
+        for (idx, (label, hk)) in options.into_iter().enumerate() {
+            let sr = rect_f(
+                trough_x + pad + idx as f32 * (seg_w + seg_gap),
+                trough_y + pad,
+                seg_w,
+                seg_h,
+            );
+            let selected = active_hotkey == hk;
+            let hovered = self.is_hovered(sr);
+            if selected {
+                self.surface.fill_rounded_rect(sr, 5.5, PLATINUM_FILL);
+            } else if hovered {
+                self.surface
+                    .fill_rounded_rect(sr, 5.5, (1.0, 1.0, 1.0, 0.08));
+            }
+            let fg = if selected {
+                OBSIDIAN_INK
+            } else if hovered {
+                TEXT_HERO
+            } else {
+                TEXT_MUTED
+            };
+            self.surface.draw_text(label, &self.fmt_chip, sr, fg);
+            self.hits
+                .push((sr, HitTarget::Action(SettingsAction::SetSpotlightHotkey(hk))));
+        }
     }
 
     fn draw_updates_row(&mut self, y: f32, h: f32, update_status: &UpdateStatus) {
@@ -2695,6 +2792,34 @@ impl SettingsWindowView {
                 self.surface
                     .draw_line(x + 2.8, y + 12.2, x + 12.2, y + 2.8, 1.4, col);
             }
+            RowIcon::WinKey => {
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 2.2, y + 2.2, 4.6, 4.6), 1.1, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 8.2, y + 2.2, 4.6, 4.6), 1.1, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 2.2, y + 8.2, 4.6, 4.6), 1.1, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 8.2, y + 8.2, 4.6, 4.6), 1.1, col);
+            }
+            RowIcon::Run => {
+                self.surface
+                    .draw_line(x + 2.5, y + 4.0, x + 6.5, y + 7.5, 1.35, col);
+                self.surface
+                    .draw_line(x + 6.5, y + 7.5, x + 2.5, y + 11.0, 1.35, col);
+                self.surface
+                    .draw_line(x + 8.0, y + 11.2, x + 12.8, y + 11.2, 1.35, col);
+            }
+            RowIcon::Shortcut => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.8, y + 3.2, 11.4, 8.6),
+                    2.2,
+                    1.3,
+                    col,
+                );
+                self.surface
+                    .draw_line(x + 4.4, y + 8.8, x + 10.6, y + 8.8, 1.35, col);
+            }
             RowIcon::Radar => {
                 self.surface
                     .stroke_ellipse(x + 7.5, y + 7.5, 5.3, 5.3, 1.3, col);
@@ -2919,12 +3044,13 @@ mod tests {
         assert!(SCAN_BTN_W + 8.0 + SCAN_QUICK_PIN_W + 8.0 + SCAN_UNDO_SIZE <= CONTENT_W);
         assert!(SCAN_MERGE_W + 8.0 + SCAN_REPLACE_W <= CONTENT_W);
 
-        // General tab: Brand card (60..124) + SYSTEM (3x40) + MAINTENANCE (3x40)
-        let general_brand_bottom = PREVIEW_Y + 64.0;
+        // General tab: Brand card (60..114) + SYSTEM (6x31) + MAINTENANCE (3x31)
+        let general_brand_bottom = PREVIEW_Y + 54.0;
+        let general_row_h = 31.0;
         let general_card1_bottom =
-            general_brand_bottom + GROUP_GAP + group_header_span + 3.0 * ROW_H;
+            general_brand_bottom + GROUP_GAP + group_header_span + 6.0 * general_row_h;
         let general_card2_bottom =
-            general_card1_bottom + GROUP_GAP + group_header_span + 3.0 * ROW_H;
+            general_card1_bottom + GROUP_GAP + group_header_span + 3.0 * general_row_h;
         assert!(general_card2_bottom <= 462.0);
         assert!(general_card2_bottom <= max_bottom);
 
