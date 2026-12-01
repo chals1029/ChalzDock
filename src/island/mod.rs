@@ -2139,11 +2139,21 @@ impl DynamicIslandView {
             let ucy = update_r.top + 12.0;
             let update_available = matches!(update_status, UpdateStatus::Available(_));
             let update_checking = matches!(update_status, UpdateStatus::Checking);
+            let update_busy = matches!(
+                update_status,
+                UpdateStatus::Downloading(_) | UpdateStatus::Installing(_)
+            );
             let (u_fill, u_border, u_icon) = if update_available {
                 (
                     (0.26, 0.70, 0.98, if update_hov { 0.34 } else { 0.24 } * alpha),
                     (0.34, 0.76, 1.0, if update_hov { 0.75 } else { 0.55 } * alpha),
                     (0.95, 0.98, 1.0, alpha),
+                )
+            } else if update_busy {
+                (
+                    (0.26, 0.70, 0.98, 0.20 * alpha),
+                    (0.34, 0.78, 1.0, 0.62 * alpha),
+                    (0.88, 0.96, 1.0, alpha),
                 )
             } else if update_checking {
                 (
@@ -2161,6 +2171,16 @@ impl DynamicIslandView {
             self.surface.fill_ellipse(ucx, ucy, 12.0, 12.0, u_fill);
             self.surface
                 .stroke_ellipse(ucx, ucy, 12.0, 12.0, 0.8, u_border);
+            if update_busy {
+                self.surface.stroke_ellipse(
+                    ucx,
+                    ucy,
+                    13.5,
+                    13.5,
+                    1.0,
+                    (0.34, 0.78, 1.0, 0.42 * alpha),
+                );
+            }
             self.draw_update_icon(ucx, ucy, u_icon);
             if update_available {
                 self.surface.fill_ellipse(

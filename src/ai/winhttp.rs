@@ -1,10 +1,17 @@
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
 use windows::core::{w, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
-    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS,
+    WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 
 #[derive(Debug)]
@@ -20,131 +27,252 @@ pub fn request(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
-    let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut host_buf = [0u16; 256];
-    let mut path_buf = [0u16; 2048];
-    let mut comps = URL_COMPONENTS {
+    let response = open_response(method, url, headers, body, false)?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 65_536];
+    while bytes.len() <= 2 * 1024 * 1024 {
+        let read = response.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(HttpResponse {
+        status: response.status,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+pub fn download_file(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+    dest: &Path,
+) -> Result<u64, String> {
+    if !url.starts_with("https://") {
+        return Err("Update downloads require HTTPS".into());
+    }
+    let response = open_response("GET", url, headers, None, true)?;
+    if response.status != 200 {
+        return Err(format!("Update download returned HTTP {}", response.status));
+    }
+
+    let mut file = create_download(dest).map_err(|err| format!("Create download: {err}"))?;
+    let result = (|| {
+        let mut chunk = [0; 65_536];
+        let mut total = 0usize;
+        loop {
+            let read = response.read(&mut chunk)?;
+            if read == 0 {
+                file.flush()
+                    .map_err(|err| format!("Flush download: {err}"))?;
+                return Ok(total as u64);
+            }
+            if read > max_bytes - total {
+                return Err(format!("Update download exceeds {max_bytes} bytes"));
+            }
+            file.write_all(&chunk[..read])
+                .map_err(|err| format!("Write download: {err}"))?;
+            total += read;
+        }
+    })();
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    result
+}
+
+fn create_download(dest: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_creation_cannot_overwrite_an_existing_file() {
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "chalzdock-download-{:032x}.part",
+            u128::from_ne_bytes(nonce)
+        ));
+        let mut original = File::create_new(&path).unwrap();
+        original.write_all(b"original").unwrap();
+        drop(original);
+
+        let error = create_download(&path).unwrap_err();
+        let contents = fs::read(&path);
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(contents.unwrap(), b"original");
+    }
+}
+
+struct InternetHandle(*mut c_void);
+
+impl InternetHandle {
+    fn new(raw: *mut c_void, operation: &str) -> Result<Self, String> {
+        if raw.is_null() {
+            Err(format!("{operation}: {}", std::io::Error::last_os_error()))
+        } else {
+            Ok(Self(raw))
+        }
+    }
+}
+
+impl Drop for InternetHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = WinHttpCloseHandle(self.0);
+        }
+    }
+}
+
+struct Response {
+    // Fields drop in order. Close the request before its parent handles.
+    request: InternetHandle,
+    _connection: InternetHandle,
+    _session: InternetHandle,
+    status: u32,
+}
+
+impl Response {
+    fn read(&self, buffer: &mut [u8]) -> Result<usize, String> {
+        let mut read = 0;
+        unsafe {
+            WinHttpReadData(
+                self.request.0,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut read,
+            )
+        }
+        .map_err(|err| format!("Read HTTP response: {err}"))?;
+        Ok(read as usize)
+    }
+}
+
+fn open_response(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    https_only: bool,
+) -> Result<Response, String> {
+    let url_w: Vec<u16> = url.encode_utf16().collect();
+    let mut host = [0u16; 256];
+    let mut path = [0u16; 2048];
+    let mut components = URL_COMPONENTS {
         dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
-        lpszHostName: windows::core::PWSTR(host_buf.as_mut_ptr()),
-        dwHostNameLength: host_buf.len() as u32,
-        lpszUrlPath: windows::core::PWSTR(path_buf.as_mut_ptr()),
-        dwUrlPathLength: path_buf.len() as u32,
+        lpszHostName: windows::core::PWSTR(host.as_mut_ptr()),
+        dwHostNameLength: host.len() as u32,
+        lpszUrlPath: windows::core::PWSTR(path.as_mut_ptr()),
+        dwUrlPathLength: path.len() as u32,
         ..Default::default()
     };
 
     unsafe {
-        WinHttpCrackUrl(&url_w[..url_w.len() - 1], 0, &mut comps)
-            .map_err(|e| format!("crack url: {e}"))?;
+        WinHttpCrackUrl(&url_w, 0, &mut components).map_err(|err| format!("Crack URL: {err}"))?;
+        let host_w: Vec<_> = host[..components.dwHostNameLength as usize]
+            .iter()
+            .copied()
+            .chain([0])
+            .collect();
+        let path_w: Vec<_> = path[..components.dwUrlPathLength as usize]
+            .iter()
+            .copied()
+            .chain([0])
+            .collect();
 
-        let host_len = comps.dwHostNameLength as usize;
-        let mut host_w = Vec::with_capacity(host_len + 1);
-        host_w.extend_from_slice(&host_buf[..host_len]);
-        host_w.push(0);
-
-        let path_len = comps.dwUrlPathLength as usize;
-        let mut path_w = Vec::with_capacity(path_len + 1);
-        path_w.extend_from_slice(&path_buf[..path_len]);
-        path_w.push(0);
-
-        let session = WinHttpOpen(
-            w!("ChalzDock/1.0"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err("WinHttpOpen failed".into());
-        }
-        let _ = WinHttpSetTimeouts(session, 10_000, 10_000, 15_000, 15_000);
-
-        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), comps.nPort, 0);
-        if connect.is_null() {
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHttpConnect failed".into());
+        let session = InternetHandle::new(
+            WinHttpOpen(
+                w!("ChalzDock/1.0"),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            ),
+            "WinHttpOpen",
+        )?;
+        if https_only {
+            WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 30_000)
+                .map_err(|err| format!("Set download timeouts: {err}"))?;
+        } else {
+            let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000);
         }
 
-        let method_w: Vec<u16> = method.encode_utf16().chain(std::iter::once(0)).collect();
-        let flags = if comps.nPort == 443 || url.starts_with("https://") {
+        let connection = InternetHandle::new(
+            WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), components.nPort, 0),
+            "WinHttpConnect",
+        )?;
+        let method_w: Vec<_> = method.encode_utf16().chain([0]).collect();
+        let flags = if https_only || components.nPort == 443 || url.starts_with("https://") {
             WINHTTP_FLAG_SECURE
         } else {
             Default::default()
         };
-        let req = WinHttpOpenRequest(
-            connect,
-            PCWSTR(method_w.as_ptr()),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            flags,
-        );
-        if req.is_null() {
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err("WinHttpOpenRequest failed".into());
+        let request = InternetHandle::new(
+            WinHttpOpenRequest(
+                connection.0,
+                PCWSTR(method_w.as_ptr()),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
+            ),
+            "WinHttpOpenRequest",
+        )?;
+
+        if https_only {
+            let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes();
+            WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&policy),
+            )
+            .map_err(|err| format!("Set HTTPS redirect policy: {err}"))?;
         }
 
-        for (k, v) in headers {
-            let hdr: Vec<u16> = format!("{k}: {v}\r\n").encode_utf16().collect();
-            let _ = WinHttpAddRequestHeaders(
-                req,
-                &hdr,
+        for (name, value) in headers {
+            let header: Vec<u16> = format!("{name}: {value}\r\n").encode_utf16().collect();
+            WinHttpAddRequestHeaders(
+                request.0,
+                &header,
                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-            );
+            )
+            .map_err(|err| format!("Add HTTP request header: {err}"))?;
         }
 
-        let (ptr, len) = match body {
-            Some(b) => (Some(b.as_ptr() as *const core::ffi::c_void), b.len() as u32),
-            None => (None, 0),
-        };
-        let send_res = WinHttpSendRequest(req, None, ptr, len, len, 0);
-        if send_res.is_err() || WinHttpReceiveResponse(req, std::ptr::null_mut()).is_err() {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(connect);
-            let _ = WinHttpCloseHandle(session);
-            return Err("HTTP send/receive failed".into());
-        }
+        let (ptr, len) = body.map_or((None, 0), |bytes| {
+            (Some(bytes.as_ptr().cast()), bytes.len() as u32)
+        });
+        WinHttpSendRequest(request.0, None, ptr, len, len, 0)
+            .map_err(|err| format!("Send HTTP request: {err}"))?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+            .map_err(|err| format!("Receive HTTP response: {err}"))?;
 
-        let mut status: u32 = 0;
-        let mut status_sz = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
-            req,
+        let mut status = 0u32;
+        let mut status_size = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            request.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
-            Some(&mut status as *mut _ as *mut _),
-            &mut status_sz,
+            Some((&mut status as *mut u32).cast()),
+            &mut status_size,
             std::ptr::null_mut(),
-        );
+        )
+        .map_err(|err| format!("Read HTTP status: {err}"))?;
 
-        let mut bytes = Vec::new();
-        loop {
-            let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
-                break;
-            }
-            let chunk_len = avail.min(65536) as usize;
-            let mut buf = vec![0u8; chunk_len];
-            let mut read: u32 = 0;
-            if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, chunk_len as u32, &mut read)
-                .is_err()
-                || read == 0
-            {
-                break;
-            }
-            bytes.extend_from_slice(&buf[..read as usize]);
-            if bytes.len() > 2 * 1024 * 1024 {
-                break;
-            }
-        }
-
-        let _ = WinHttpCloseHandle(req);
-        let _ = WinHttpCloseHandle(connect);
-        let _ = WinHttpCloseHandle(session);
-
-        Ok(HttpResponse {
+        Ok(Response {
+            request,
+            _connection: connection,
+            _session: session,
             status,
-            body: String::from_utf8_lossy(&bytes).into_owned(),
         })
     }
 }

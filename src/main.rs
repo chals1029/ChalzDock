@@ -43,7 +43,10 @@ use crate::shell::windows::{
 };
 use crate::sys::audio::AudioController;
 use crate::sys::brightness::{sleep_pc, BrightnessController};
-use crate::sys::updater::{check_latest_release, is_safe_release_url, UpdateInfo, UpdateStatus};
+use crate::sys::updater::{
+    check_latest_release, download_and_stage_update, is_safe_release_url,
+    spawn_apply_update_helper, StagedUpdate, UpdateInfo, UpdateStatus,
+};
 use crate::sys::media::{MediaCommand, MediaService};
 use crate::sys::notifications::{NotificationService, SystemNotification};
 use crate::sys::power::PowerMonitor;
@@ -1714,7 +1717,11 @@ fn main() {
     if shell::taskbar::maybe_run_watchdog_mode() {
         return;
     }
+    if sys::updater::maybe_run_apply_update_mode() {
+        return;
+    }
     install_panic_log();
+    let just_updated = std::env::args().any(|a| a.eq_ignore_ascii_case("--updated"));
     let open_settings_on_start = std::env::args().any(|a| a.eq_ignore_ascii_case("--settings"));
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1724,16 +1731,24 @@ fn main() {
         OPEN_SETTINGS_MSG.store(open_settings_msg, Ordering::Relaxed);
 
         // Enforce single instance; re-launching opens Settings on the running instance
+        let update_guard = if !just_updated {
+            sys::updater::lock_startup_against_update()
+        } else {
+            None
+        };
         let _mutex = CreateMutexW(None, false, w!("Global\\ChalzDock_SingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+        drop(update_guard);
+        if already_running {
             wake_existing_settings(open_settings_msg);
             return;
         }
     }
 
+    std::thread::spawn(sys::updater::cleanup_stale_update_files);
     std::thread::spawn(ensure_settings_shortcut);
     let (mut cfg, is_first_run) = AppConfig::load_with_first_run();
-    let open_settings_on_start = open_settings_on_start || is_first_run;
+    let open_settings_on_start = !just_updated && (open_settings_on_start || is_first_run);
     let mut taskbar_guard = NativeTaskbarGuard::acquire(cfg.smart_auto_hide);
 
     let gfx = match GfxContext::new() {
@@ -2049,11 +2064,30 @@ fn main() {
     let quick_controls = crate::sys::quick_controls::QuickControlsController::new();
     let mut last_qc_version = quick_controls.version();
     let mut last_qc_poll = Instant::now();
-    let mut update_status = UpdateStatus::Idle;
+    let mut update_status = if just_updated
+        && (!cfg.dynamic_island_enabled || !cfg.island_notifications_enabled)
+    {
+        UpdateStatus::UpToDate
+    } else {
+        UpdateStatus::Idle
+    };
     let mut manual_update_toast = false;
-    let mut pending_manual_update_toast: Option<SystemNotification> = None;
+    let mut pending_manual_update_toast: Option<SystemNotification> =
+        if just_updated && cfg.dynamic_island_enabled && cfg.island_notifications_enabled {
+            Some(SystemNotification {
+                id: -1001,
+                app_name: "ChalzDock".into(),
+                title: "ChalzDock updated".into(),
+                body: format!("Now running v{}", sys::updater::current_version()),
+                avatar_bgra: None,
+            })
+        } else {
+            None
+        };
     let (update_tx, update_rx) =
         std::sync::mpsc::channel::<Result<Option<UpdateInfo>, String>>();
+    let (install_tx, install_rx) =
+        std::sync::mpsc::channel::<Result<StagedUpdate, String>>();
     let (sleep_fail_tx, sleep_fail_rx) =
         std::sync::mpsc::channel::<(&'static str, &'static str)>();
     let mut startup_update_pending = cfg.auto_check_updates;
@@ -2120,6 +2154,8 @@ fn main() {
     if open_settings_on_start {
         push_event(UiEvent::OpenSettingsWindow);
     }
+
+    sys::updater::signal_update_ready();
 
     while running {
         // Drain Win32 message queue without blocking
@@ -2697,8 +2733,27 @@ fn main() {
                                 push_event(UiEvent::OpenSettingsWindow);
                             }
                             IslandAction::CheckOrOpenUpdate => {
-                                if let UpdateStatus::Available(ref info) = update_status {
-                                    open_release_url(&info.url);
+                                if matches!(
+                                    update_status,
+                                    UpdateStatus::Checking
+                                        | UpdateStatus::Downloading(_)
+                                        | UpdateStatus::Installing(_)
+                                ) {
+                                    // Ignore clicks while an update check, download, or install is active
+                                } else if let UpdateStatus::Available(info) = update_status.clone() {
+                                    let tag = info.tag.clone();
+                                    if spawn_update_install(info, &install_tx, &mut update_status) {
+                                        pending_manual_update_toast = Some(SystemNotification {
+                                            id: -1001,
+                                            app_name: "ChalzDock".into(),
+                                            title: format!("Downloading {tag}..."),
+                                            body: "Verifying SHA-256 and restarting...".into(),
+                                            avatar_bgra: None,
+                                        });
+                                        settings_dirty = true;
+                                    } else if matches!(update_status, UpdateStatus::Error(_)) {
+                                        settings_dirty = true;
+                                    }
                                 } else if spawn_update_check(&update_tx, &mut update_status) {
                                     manual_update_toast = true;
                                     settings_dirty = true;
@@ -3010,8 +3065,15 @@ fn main() {
                             }
                             continue;
                         }
-                        SettingsAction::OpenUpdateRelease(url) => {
-                            open_release_url(&url);
+                        SettingsAction::OpenUpdateRelease(_url) => {
+                            if let UpdateStatus::Available(info) = update_status.clone() {
+                                if spawn_update_install(info, &install_tx, &mut update_status)
+                                    || matches!(update_status, UpdateStatus::Error(_))
+                                {
+                                    settings_dirty = true;
+                                    force_island_render = true;
+                                }
+                            }
                             continue;
                         }
                         SettingsAction::TriggerAutoScan { categories, quick_pin } => {
@@ -4046,6 +4108,42 @@ fn main() {
             settings_dirty = true;
             force_island_render = true;
         }
+        while let Ok(res) = install_rx.try_recv() {
+            match res {
+                Ok(staged) => match spawn_apply_update_helper(&staged) {
+                    Ok(()) => {
+                        update_status = UpdateStatus::Installing(staged.tag);
+                        running = false;
+                        break;
+                    }
+                    Err(err) => {
+                        update_status = UpdateStatus::Error(err.clone());
+                        pending_manual_update_toast = Some(SystemNotification {
+                            id: -1001,
+                            app_name: "ChalzDock".into(),
+                            title: "Update failed".into(),
+                            body: err,
+                            avatar_bgra: None,
+                        });
+                    }
+                },
+                Err(err) => {
+                    update_status = UpdateStatus::Error(err.clone());
+                    pending_manual_update_toast = Some(SystemNotification {
+                        id: -1001,
+                        app_name: "ChalzDock".into(),
+                        title: "Update failed".into(),
+                        body: err,
+                        avatar_bgra: None,
+                    });
+                }
+            }
+            settings_dirty = true;
+            force_island_render = true;
+        }
+        if !running {
+            break;
+        }
         if settings_visible && settings_dirty {
             if let Some(sv) = settings_pop.as_mut() {
                 if sv.surface.dpi_scale != settings_scale {
@@ -4391,7 +4489,9 @@ fn main() {
                 }
             }
         } else {
-            pending_manual_update_toast = None;
+            if !cfg.dynamic_island_enabled || !cfg.island_notifications_enabled {
+                pending_manual_update_toast = None;
+            }
             pending_notifs.clear();
             resume_pending_notif = false;
             active_notif = None;
@@ -4724,7 +4824,10 @@ fn spawn_update_check(
     tx: &std::sync::mpsc::Sender<Result<Option<UpdateInfo>, String>>,
     status: &mut UpdateStatus,
 ) -> bool {
-    if matches!(status, UpdateStatus::Checking) {
+    if matches!(
+        status,
+        UpdateStatus::Checking | UpdateStatus::Downloading(_) | UpdateStatus::Installing(_)
+    ) {
         return false;
     }
     *status = UpdateStatus::Checking;
@@ -4737,6 +4840,30 @@ fn spawn_update_check(
         .is_err()
     {
         *status = UpdateStatus::Error("Failed to start update check".into());
+        return false;
+    }
+    true
+}
+
+fn spawn_update_install(
+    info: UpdateInfo,
+    install_tx: &std::sync::mpsc::Sender<Result<StagedUpdate, String>>,
+    update_status: &mut UpdateStatus,
+) -> bool {
+    if info.download_url.is_none() || info.expected_sha256.is_none() {
+        open_release_url(&info.url);
+        return false;
+    }
+    *update_status = UpdateStatus::Downloading(info.tag.clone());
+    let tx = install_tx.clone();
+    if std::thread::Builder::new()
+        .name("update-download".into())
+        .spawn(move || {
+            let _ = tx.send(download_and_stage_update(&info));
+        })
+        .is_err()
+    {
+        *update_status = UpdateStatus::Error("Could not start update download".into());
         return false;
     }
     true

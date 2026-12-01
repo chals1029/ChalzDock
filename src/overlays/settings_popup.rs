@@ -2126,6 +2126,8 @@ impl SettingsWindowView {
                 Some(SettingsAction::OpenUpdateRelease(info.url.clone())),
                 true,
             ),
+            UpdateStatus::Downloading(_) => ("Downloading…", (0.68, 0.85, 0.98, 1.0), "...", None, false),
+            UpdateStatus::Installing(_) => ("Restarting…", (0.68, 0.85, 0.98, 1.0), "...", None, false),
             UpdateStatus::Error(_) => (
                 "Check failed",
                 (0.96, 0.55, 0.55, 0.95),
@@ -2134,10 +2136,11 @@ impl SettingsWindowView {
                 false,
             ),
         };
-        let display_status = if let UpdateStatus::Available(info) = update_status {
-            format!("{} available", info.tag)
-        } else {
-            status_text.to_string()
+        let display_status = match update_status {
+            UpdateStatus::Available(info) => format!("Update {} available", info.tag),
+            UpdateStatus::Downloading(tag) => format!("Downloading {tag}..."),
+            UpdateStatus::Installing(tag) => format!("Restarting to {tag}..."),
+            _ => status_text.to_string(),
         };
         self.surface.draw_text(
             &display_status,
