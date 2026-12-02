@@ -86,14 +86,14 @@ impl AppConfig {
     pub fn select_theme(&mut self, preset: ThemePreset) {
         self.theme = preset;
         self.glass_tint = 1.0;
-        self.acrylic_backdrop = matches!(preset, ThemePreset::LiquidGlass);
+        self.acrylic_backdrop = false;
     }
 
     pub fn reset_theme_glass(&mut self) {
         self.glass_tint = 1.0;
         self.dock_opacity = 0.76;
         self.dynamic_island_opacity = 0.84;
-        self.acrylic_backdrop = matches!(self.theme, ThemePreset::LiquidGlass);
+        self.acrylic_backdrop = false;
     }
 
     pub fn clamped(&self) -> Self {
@@ -383,18 +383,18 @@ mod tests {
         assert_eq!(cfg.theme, ThemePreset::LiquidGlass);
         assert!(cfg.is_liquid_glass());
         assert_eq!(cfg.glass_tint, 1.0);
-        assert!(cfg.acrylic_backdrop);
+        assert!(!cfg.acrylic_backdrop);
 
         cfg.glass_tint = 0.72;
         cfg.dock_opacity = 0.45;
         cfg.dynamic_island_opacity = 0.60;
-        cfg.acrylic_backdrop = false;
+        cfg.acrylic_backdrop = true;
         cfg.reset_theme_glass();
         assert_eq!(cfg.theme, ThemePreset::LiquidGlass);
         assert_eq!(cfg.glass_tint, 1.0);
         assert_eq!(cfg.dock_opacity, 0.76);
         assert_eq!(cfg.dynamic_island_opacity, 0.84);
-        assert!(cfg.acrylic_backdrop);
+        assert!(!cfg.acrylic_backdrop);
 
         cfg.select_theme(ThemePreset::SmokedObsidian);
         assert_eq!(cfg.theme, ThemePreset::SmokedObsidian);
