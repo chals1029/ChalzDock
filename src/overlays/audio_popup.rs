@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
+    SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::sys::audio::{AppAudioSession, AudioController, AudioDeviceInfo, AudioState};
 use crate::sys::brightness::BrightnessController;
@@ -627,33 +628,43 @@ impl AudioPopupView {
         } else {
             cfg.dock_opacity.clamp(0.42, 0.90)
         };
-        self.surface
-            .draw_smoked_glass(rect_f(0.0, 0.0, self.w, self.h), 16.0, alpha, false);
-
-        self.draw_header(qc);
-        self.surface.draw_line(
-            14.0,
-            HEADER_DIVIDER_Y,
-            self.w - 14.0,
-            HEADER_DIVIDER_Y,
-            1.0,
-            (1.0, 1.0, 1.0, 0.12),
+        let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
+        self.surface.draw_themed_glass(
+            cfg,
+            SurfaceRole::ControlCenterTray,
+            rect_f(0.0, 0.0, self.w, self.h),
+            radius,
+            alpha,
+            false,
         );
 
-        match (self.tab, self.page) {
-            (AudioTab::Devices, _) => self.draw_devices_tab(),
-            (AudioTab::Controls, ControlPage::Main) => {
-                self.draw_controls_tab(state, brightness_pct, qc);
-            }
-            (AudioTab::Controls, ControlPage::WifiPicker) => self.draw_wifi_picker(qc),
-            (AudioTab::Controls, ControlPage::BluetoothPicker) => self.draw_bluetooth_picker(qc),
+        self.draw_header(cfg, qc);
+        if !cfg.is_liquid_glass() {
+            self.surface.draw_line(
+                14.0,
+                HEADER_DIVIDER_Y,
+                self.w - 14.0,
+                HEADER_DIVIDER_Y,
+                1.0,
+                (1.0, 1.0, 1.0, 0.12),
+            );
         }
 
-        self.draw_footer(qc);
+        match (self.tab, self.page) {
+            (AudioTab::Devices, _) => self.draw_devices_tab(cfg),
+            (AudioTab::Controls, ControlPage::Main) => {
+                self.draw_controls_tab(cfg, state, brightness_pct, qc);
+            }
+            (AudioTab::Controls, ControlPage::WifiPicker) => self.draw_wifi_picker(cfg, qc),
+            (AudioTab::Controls, ControlPage::BluetoothPicker) => self.draw_bluetooth_picker(cfg, qc),
+        }
+
+        self.draw_footer(cfg, qc);
         self.surface.end_draw();
     }
 
-    fn draw_header(&mut self, qc: &QuickControlsSnapshot) {
+    fn draw_header(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
+        let tokens = ThemeTokens::from_config(cfg);
         if self.tab == AudioTab::Controls && self.page != ControlPage::Main {
             let (title, is_wifi) = match self.page {
                 ControlPage::WifiPicker => ("Wi-Fi", true),
@@ -750,18 +761,23 @@ impl AudioPopupView {
             return;
         }
 
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "Control Center",
             &self.fmt_hdr,
             rect_f(16.0, 14.0, 160.0, 24.0),
-            (0.97, 0.98, 1.0, 1.0),
+            tokens.text_primary,
         );
 
         let seg_bg = rect_f(self.w - 150.0, 14.0, 134.0, 24.0);
-        self.surface
-            .fill_rounded_rect(seg_bg, 12.0, (1.0, 1.0, 1.0, 0.06));
-        self.surface
-            .stroke_rounded_rect(seg_bg, 12.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+        if tokens.is_liquid {
+            self.surface.draw_themed_card(cfg, seg_bg, 12.0, false);
+        } else {
+            self.surface
+                .fill_rounded_rect(seg_bg, 12.0, (1.0, 1.0, 1.0, 0.06));
+            self.surface
+                .stroke_rounded_rect(seg_bg, 12.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+        }
         let tab_controls = rect_f(seg_bg.left + 2.0, seg_bg.top + 2.0, 64.0, 20.0);
         let tab_dev = rect_f(seg_bg.left + 68.0, seg_bg.top + 2.0, 64.0, 20.0);
         for (r, label, kind) in [
@@ -772,19 +788,24 @@ impl AudioPopupView {
             let hov = self.is_hovered(r);
             if active {
                 self.surface
-                    .fill_rounded_rect(r, 10.0, (1.0, 1.0, 1.0, 0.18));
+                    .fill_rounded_rect(r, 10.0, tokens.active_pill_fill);
+                if tokens.is_liquid {
+                    self.surface
+                        .stroke_rounded_rect(r, 10.0, 0.8, tokens.active_pill_rim);
+                }
             } else if hov {
                 self.surface
-                    .fill_rounded_rect(r, 10.0, (1.0, 1.0, 1.0, 0.07));
+                    .fill_rounded_rect(r, 10.0, tokens.hover_fill);
             }
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 label,
                 &self.fmt_tab,
                 r,
                 if active {
-                    (1.0, 1.0, 1.0, 1.0)
+                    tokens.text_primary
                 } else {
-                    (0.70, 0.74, 0.82, 0.9)
+                    tokens.text_secondary
                 },
             );
             self.hits.push((r, HitAction::SwitchTab(kind)));
@@ -793,10 +814,12 @@ impl AudioPopupView {
 
     fn draw_controls_tab(
         &mut self,
+        cfg: &AppConfig,
         state: AudioState,
         brightness_pct: Option<u8>,
         qc: &QuickControlsSnapshot,
     ) {
+        let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
         let tile_w = (self.w - 24.0 - TILE_GAP * 2.0) / 3.0;
         let mut y = CONTENT_TOP_Y;
@@ -820,6 +843,7 @@ impl AudioPopupView {
         };
 
         self.draw_split_tile(
+            cfg,
             12.0,
             y,
             tile_w,
@@ -830,6 +854,7 @@ impl AudioPopupView {
             HitAction::OpenWifiPicker,
         );
         self.draw_split_tile(
+            cfg,
             12.0 + tile_w + TILE_GAP,
             y,
             tile_w,
@@ -840,6 +865,7 @@ impl AudioPopupView {
             HitAction::OpenBluetoothPicker,
         );
         self.draw_single_tile(
+            cfg,
             12.0 + (tile_w + TILE_GAP) * 2.0,
             y,
             tile_w,
@@ -855,6 +881,7 @@ impl AudioPopupView {
 
         // Row 2: Energy saver (toggle), Live captions (action), Accessibility (shortcut)
         self.draw_single_tile(
+            cfg,
             12.0,
             y,
             tile_w,
@@ -867,6 +894,7 @@ impl AudioPopupView {
             HitAction::ToggleEnergySaver,
         );
         self.draw_single_tile(
+            cfg,
             12.0 + tile_w + TILE_GAP,
             y,
             tile_w,
@@ -879,6 +907,7 @@ impl AudioPopupView {
             HitAction::TriggerLiveCaptions,
         );
         self.draw_single_tile(
+            cfg,
             12.0 + (tile_w + TILE_GAP) * 2.0,
             y,
             tile_w,
@@ -892,39 +921,12 @@ impl AudioPopupView {
         );
         y += TILE_ROW_STRIDE + 4.0;
 
-        // Cohesive Frosted Bento Card for Display, Output, and Input capsule sliders
-        let card_h = SLIDER_CARD_PAD_Y * 2.0 + SLIDER_ROW_STRIDE * 3.0 - 10.0;
-        let card_r = rect_f(12.0, y, self.w - 24.0, card_h);
-        self.surface
-            .fill_rounded_rect(card_r, 12.0, (1.0, 1.0, 1.0, 0.045));
-        self.surface
-            .stroke_rounded_rect(card_r, 12.0, 1.0, (1.0, 1.0, 1.0, 0.08));
-
-        let mut sy = y + SLIDER_CARD_PAD_Y;
-        let inner_x = 22.0;
-        let inner_w = self.w - 44.0;
-
-        // 1. Display Brightness
         let bri_supported = brightness_pct.is_some();
         let bri_pct_txt = brightness_pct
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| "N/A".to_string());
         let bri_level = brightness_pct.map(|p| f32::from(p) / 100.0).unwrap_or(0.0);
-        self.draw_capsule_slider_section(
-            inner_x,
-            sy,
-            inner_w,
-            "DISPLAY",
-            "Brightness",
-            &bri_pct_txt,
-            bri_level,
-            !bri_supported,
-            0,
-            DragTarget::Brightness,
-        );
-        sy += SLIDER_ROW_STRIDE;
 
-        // 2. Master Output Volume
         let def_out = self
             .outputs
             .iter()
@@ -936,21 +938,7 @@ impl AudioPopupView {
         } else {
             format!("{}%", (state.volume * 100.0).round() as i32)
         };
-        self.draw_capsule_slider_section(
-            inner_x,
-            sy,
-            inner_w,
-            "OUTPUT",
-            &def_out,
-            &out_pct_txt,
-            state.volume,
-            state.muted,
-            1,
-            DragTarget::Output,
-        );
-        sy += SLIDER_ROW_STRIDE;
 
-        // 3. Input / Microphone
         let def_in = self
             .inputs
             .iter()
@@ -964,38 +952,127 @@ impl AudioPopupView {
         } else {
             format!("{}%", (mic_level * 100.0).round() as i32)
         };
-        self.draw_capsule_slider_section(
-            inner_x,
-            sy,
-            inner_w,
-            "INPUT",
-            &def_in,
-            &mic_pct_txt,
-            mic_level,
-            mic_muted,
-            2,
-            DragTarget::Mic,
-        );
 
-        y += card_h + 10.0;
+        if cfg.is_liquid_glass() {
+            // 3 individual floating glass capsules (16px radius, 6px gap)
+            let cap_h = 50.0;
+            let cap_gap = 6.0;
+            let cap_w = self.w - 24.0;
+            let inner_x = 22.0;
+            let inner_w = self.w - 44.0;
+            let slider_rows = [
+                ("DISPLAY", "Brightness", bri_pct_txt.as_str(), bri_level, !bri_supported, 0u8, DragTarget::Brightness),
+                ("OUTPUT", def_out.as_str(), out_pct_txt.as_str(), state.volume, state.muted, 1u8, DragTarget::Output),
+                ("INPUT", def_in.as_str(), mic_pct_txt.as_str(), mic_level, mic_muted, 2u8, DragTarget::Mic),
+            ];
+            for (i, (sec_lbl, sub_lbl, pct_lbl, val, muted_flag, icon_k, drag_t)) in
+                slider_rows.into_iter().enumerate()
+            {
+                let row_y = y + i as f32 * (cap_h + cap_gap);
+                let cap_r = rect_f(12.0, row_y, cap_w, cap_h);
+                let track_hint = rect_f(inner_x, row_y + 18.0, inner_w, SLIDER_CAPSULE_H);
+                let cap_hov = self.dragging == Some(drag_t)
+                    || self.is_hovered(cap_r)
+                    || self.is_hovered(track_hint);
+                self.surface.draw_themed_card(cfg, cap_r, 16.0, cap_hov);
+                self.draw_capsule_slider_section(
+                    cfg,
+                    inner_x,
+                    row_y + 3.0,
+                    inner_w,
+                    sec_lbl,
+                    sub_lbl,
+                    pct_lbl,
+                    val,
+                    muted_flag,
+                    icon_k,
+                    drag_t,
+                );
+            }
+            y += cap_h * 3.0 + cap_gap * 2.0 + 10.0;
+        } else {
+            // Cohesive Frosted Bento Card for Display, Output, and Input capsule sliders
+            let card_h = SLIDER_CARD_PAD_Y * 2.0 + SLIDER_ROW_STRIDE * 3.0 - 10.0;
+            let card_r = rect_f(12.0, y, self.w - 24.0, card_h);
+            self.surface
+                .fill_rounded_rect(card_r, 12.0, (1.0, 1.0, 1.0, 0.045));
+            self.surface
+                .stroke_rounded_rect(card_r, 12.0, 1.0, (1.0, 1.0, 1.0, 0.08));
+
+            let mut sy = y + SLIDER_CARD_PAD_Y;
+            let inner_x = 22.0;
+            let inner_w = self.w - 44.0;
+
+            self.draw_capsule_slider_section(
+                cfg,
+                inner_x,
+                sy,
+                inner_w,
+                "DISPLAY",
+                "Brightness",
+                &bri_pct_txt,
+                bri_level,
+                !bri_supported,
+                0,
+                DragTarget::Brightness,
+            );
+            sy += SLIDER_ROW_STRIDE;
+
+            self.draw_capsule_slider_section(
+                cfg,
+                inner_x,
+                sy,
+                inner_w,
+                "OUTPUT",
+                &def_out,
+                &out_pct_txt,
+                state.volume,
+                state.muted,
+                1,
+                DragTarget::Output,
+            );
+            sy += SLIDER_ROW_STRIDE;
+
+            self.draw_capsule_slider_section(
+                cfg,
+                inner_x,
+                sy,
+                inner_w,
+                "INPUT",
+                &def_in,
+                &mic_pct_txt,
+                mic_level,
+                mic_muted,
+                2,
+                DragTarget::Mic,
+            );
+
+            y += card_h + 10.0;
+        }
 
         // Per-App Volume Mixer (strictly bounded above footer_y - 8.0)
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "APP VOLUME MIXER",
             &self.fmt_sec,
             rect_f(16.0, y, 160.0, 15.0),
-            (0.65, 0.70, 0.78, 0.9),
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                (0.65, 0.70, 0.78, 0.9)
+            },
         );
         y += 20.0;
 
         let max_bottom = footer_y - 8.0;
         if self.sessions.is_empty() {
             if y + 20.0 <= max_bottom {
-                self.surface.draw_text(
+                self.surface.draw_text_themed(
+                    cfg,
                     "No active audio apps right now",
                     &self.fmt_sub,
                     rect_f(16.0, y + 6.0, self.w - 32.0, 20.0),
-                    (0.60, 0.65, 0.74, 0.9),
+                    tokens.text_muted,
                 );
             }
             return;
@@ -1011,10 +1088,15 @@ impl AudioPopupView {
             };
 
             let row_bg = rect_f(12.0, y, self.w - 24.0, APP_ROW_H);
-            self.surface
-                .fill_rounded_rect(row_bg, 11.0, (1.0, 1.0, 1.0, 0.05));
-            self.surface
-                .stroke_rounded_rect(row_bg, 11.0, 0.8, (1.0, 1.0, 1.0, 0.07));
+            if tokens.is_liquid {
+                let row_hov = self.is_hovered(row_bg);
+                self.surface.draw_themed_card(cfg, row_bg, 12.0, row_hov);
+            } else {
+                self.surface
+                    .fill_rounded_rect(row_bg, 11.0, (1.0, 1.0, 1.0, 0.05));
+                self.surface
+                    .stroke_rounded_rect(row_bg, 11.0, 0.8, (1.0, 1.0, 1.0, 0.07));
+            }
 
             let icon_r = rect_f(row_bg.left + 9.0, row_bg.top + 9.0, 26.0, 26.0);
             if let Some(bmp) = self.gpu_icons.get(&id) {
@@ -1023,23 +1105,25 @@ impl AudioPopupView {
             } else {
                 self.surface
                     .fill_rounded_rect(icon_r, 7.0, (1.0, 1.0, 1.0, 0.12));
-                self.surface.draw_text(
+                self.surface.draw_text_themed(
+                    cfg,
                     &name.chars().next().unwrap_or('A').to_string(),
                     &self.fmt_tab,
                     icon_r,
-                    (0.95, 0.96, 1.0, 1.0),
+                    tokens.text_primary,
                 );
             }
             self.hits.push((icon_r, HitAction::ToggleAppMute(idx)));
 
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &name,
                 &self.fmt_name,
                 rect_f(row_bg.left + 43.0, row_bg.top + 4.0, 196.0, 17.0),
                 if muted {
-                    (0.62, 0.65, 0.72, 0.85)
+                    tokens.text_muted
                 } else {
-                    (0.96, 0.97, 1.0, 1.0)
+                    tokens.text_primary
                 },
             );
             let pct_txt = if muted {
@@ -1047,14 +1131,15 @@ impl AudioPopupView {
             } else {
                 format!("{}%", (vol * 100.0).round() as i32)
             };
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &pct_txt,
                 &self.fmt_pct,
                 rect_f(row_bg.right - 56.0, row_bg.top + 4.0, 46.0, 17.0),
                 if muted {
                     (0.95, 0.45, 0.45, 1.0)
                 } else {
-                    (0.86, 0.90, 0.96, 0.95)
+                    tokens.text_secondary
                 },
             );
 
@@ -1064,7 +1149,7 @@ impl AudioPopupView {
                 row_bg.right - row_bg.left - 55.0,
                 APP_CAPSULE_H,
             );
-            self.draw_compact_capsule_slider(track, vol, muted, DragTarget::App(idx));
+            self.draw_compact_capsule_slider(cfg, track, vol, muted, DragTarget::App(idx));
 
             y += APP_ROW_STRIDE;
         }
@@ -1073,6 +1158,7 @@ impl AudioPopupView {
     #[allow(clippy::too_many_arguments)]
     fn draw_split_tile(
         &mut self,
+        cfg: &AppConfig,
         x: f32,
         y: f32,
         w: f32,
@@ -1088,49 +1174,68 @@ impl AudioPopupView {
         let right_r = rect_f(split_x, y, x + w - split_x, TILE_BOX_H);
         let hov_l = self.is_hovered(left_r);
         let hov_r = self.is_hovered(right_r);
+        let hov_any = hov_l || hov_r;
+        let is_liquid = cfg.is_liquid_glass();
 
-        let base_fill = if active {
-            if hov_l || hov_r {
-                (0.28, 0.72, 1.0, 0.96)
+        if is_liquid {
+            if active {
+                self.surface.fill_rounded_rect(
+                    box_r,
+                    19.0,
+                    (0.18, 0.54, 0.94, if hov_any { 0.90 } else { 0.82 }),
+                );
+                self.surface.stroke_lg_rim(box_r, 19.0, 1.25, 0.6, 1.0);
             } else {
-                (0.24, 0.68, 0.98, 0.92)
+                self.surface.draw_themed_card(cfg, box_r, 19.0, hov_any);
             }
-        } else if hov_l || hov_r {
-            (1.0, 1.0, 1.0, 0.12)
         } else {
-            (1.0, 1.0, 1.0, 0.065)
-        };
-        self.surface.fill_rounded_rect(box_r, 12.0, base_fill);
-        self.surface.stroke_rounded_rect(
-            box_r,
-            12.0,
-            0.9,
-            if active {
-                (1.0, 1.0, 1.0, 0.26)
+            let base_fill = if active {
+                if hov_any {
+                    (0.28, 0.72, 1.0, 0.96)
+                } else {
+                    (0.24, 0.68, 0.98, 0.92)
+                }
+            } else if hov_any {
+                (1.0, 1.0, 1.0, 0.12)
             } else {
-                (1.0, 1.0, 1.0, 0.10)
-            },
-        );
-        // Subtle top-edge glass sheen
-        self.surface.draw_line(
-            x + 10.0,
-            y + 1.0,
-            x + w - 10.0,
-            y + 1.0,
-            0.9,
-            if active {
-                (1.0, 1.0, 1.0, 0.34)
-            } else {
-                (1.0, 1.0, 1.0, 0.14)
-            },
-        );
+                (1.0, 1.0, 1.0, 0.065)
+            };
+            self.surface.fill_rounded_rect(box_r, 12.0, base_fill);
+            self.surface.stroke_rounded_rect(
+                box_r,
+                12.0,
+                0.9,
+                if active {
+                    (1.0, 1.0, 1.0, 0.26)
+                } else {
+                    (1.0, 1.0, 1.0, 0.10)
+                },
+            );
+            // Subtle top-edge glass sheen
+            self.surface.draw_line(
+                x + 10.0,
+                y + 1.0,
+                x + w - 10.0,
+                y + 1.0,
+                0.9,
+                if active {
+                    (1.0, 1.0, 1.0, 0.34)
+                } else {
+                    (1.0, 1.0, 1.0, 0.14)
+                },
+            );
+        }
 
-        let ink = if active {
+        let ink = if is_liquid {
+            (1.0, 1.0, 1.0, 0.98)
+        } else if active {
             (0.05, 0.08, 0.12, 0.98)
         } else {
             (0.94, 0.96, 1.0, 0.96)
         };
-        let div_col = if active {
+        let div_col = if is_liquid {
+            (1.0, 1.0, 1.0, if active { 0.28 } else { 0.18 })
+        } else if active {
             (0.05, 0.08, 0.12, 0.20)
         } else {
             (1.0, 1.0, 1.0, 0.12)
@@ -1155,11 +1260,17 @@ impl AudioPopupView {
         self.surface
             .draw_line(chx + 4.0, icy, chx, icy + 4.0, 1.45, ink);
 
-        self.surface.draw_text(
+        let cap_col = if is_liquid {
+            (1.0, 1.0, 1.0, 0.96)
+        } else {
+            (0.86, 0.90, 0.96, 0.94)
+        };
+        self.surface.draw_text_themed(
+            cfg,
             caption,
             &self.fmt_cap,
             rect_f(x + 2.0, y + TILE_BOX_H + TILE_CAP_GAP, w - 4.0, TILE_CAP_H),
-            (0.86, 0.90, 0.96, 0.94),
+            cap_col,
         );
 
         self.hits.push((left_r, left_act));
@@ -1169,6 +1280,7 @@ impl AudioPopupView {
     #[allow(clippy::too_many_arguments)]
     fn draw_single_tile(
         &mut self,
+        cfg: &AppConfig,
         x: f32,
         y: f32,
         w: f32,
@@ -1182,55 +1294,75 @@ impl AudioPopupView {
     ) {
         let box_r = rect_f(x, y, w, TILE_BOX_H);
         let hov = self.is_hovered(box_r);
-        let fill = if active {
-            if warm_amber {
-                if hov {
-                    (0.99, 0.76, 0.32, 0.96)
+        let is_liquid = cfg.is_liquid_glass();
+
+        if is_liquid {
+            if active {
+                let fill = if warm_amber {
+                    (0.92, 0.62, 0.18, if hov { 0.90 } else { 0.82 })
+                } else if emerald {
+                    (0.20, 0.72, 0.48, if hov { 0.90 } else { 0.82 })
                 } else {
-                    (0.96, 0.72, 0.26, 0.92)
-                }
-            } else if emerald {
-                if hov {
-                    (0.32, 0.84, 0.58, 0.96)
+                    (0.18, 0.54, 0.94, if hov { 0.90 } else { 0.82 })
+                };
+                self.surface.fill_rounded_rect(box_r, 19.0, fill);
+                self.surface.stroke_lg_rim(box_r, 19.0, 1.25, 0.6, 1.0);
+            } else {
+                self.surface.draw_themed_card(cfg, box_r, 19.0, hov);
+            }
+        } else {
+            let fill = if active {
+                if warm_amber {
+                    if hov {
+                        (0.99, 0.76, 0.32, 0.96)
+                    } else {
+                        (0.96, 0.72, 0.26, 0.92)
+                    }
+                } else if emerald {
+                    if hov {
+                        (0.32, 0.84, 0.58, 0.96)
+                    } else {
+                        (0.28, 0.80, 0.54, 0.92)
+                    }
+                } else if hov {
+                    (0.28, 0.72, 1.0, 0.96)
                 } else {
-                    (0.28, 0.80, 0.54, 0.92)
+                    (0.24, 0.68, 0.98, 0.92)
                 }
             } else if hov {
-                (0.28, 0.72, 1.0, 0.96)
+                (1.0, 1.0, 1.0, 0.12)
             } else {
-                (0.24, 0.68, 0.98, 0.92)
-            }
-        } else if hov {
-            (1.0, 1.0, 1.0, 0.12)
-        } else {
-            (1.0, 1.0, 1.0, 0.065)
-        };
-        self.surface.fill_rounded_rect(box_r, 12.0, fill);
-        self.surface.stroke_rounded_rect(
-            box_r,
-            12.0,
-            0.9,
-            if active {
-                (1.0, 1.0, 1.0, 0.26)
-            } else {
-                (1.0, 1.0, 1.0, 0.10)
-            },
-        );
-        // Subtle top-edge glass sheen
-        self.surface.draw_line(
-            x + 10.0,
-            y + 1.0,
-            x + w - 10.0,
-            y + 1.0,
-            0.9,
-            if active {
-                (1.0, 1.0, 1.0, 0.34)
-            } else {
-                (1.0, 1.0, 1.0, 0.14)
-            },
-        );
+                (1.0, 1.0, 1.0, 0.065)
+            };
+            self.surface.fill_rounded_rect(box_r, 12.0, fill);
+            self.surface.stroke_rounded_rect(
+                box_r,
+                12.0,
+                0.9,
+                if active {
+                    (1.0, 1.0, 1.0, 0.26)
+                } else {
+                    (1.0, 1.0, 1.0, 0.10)
+                },
+            );
+            // Subtle top-edge glass sheen
+            self.surface.draw_line(
+                x + 10.0,
+                y + 1.0,
+                x + w - 10.0,
+                y + 1.0,
+                0.9,
+                if active {
+                    (1.0, 1.0, 1.0, 0.34)
+                } else {
+                    (1.0, 1.0, 1.0, 0.14)
+                },
+            );
+        }
 
-        let ink = if active {
+        let ink = if is_liquid {
+            (1.0, 1.0, 1.0, 0.98)
+        } else if active {
             (0.05, 0.08, 0.12, 0.98)
         } else {
             (0.94, 0.96, 1.0, 0.96)
@@ -1252,11 +1384,17 @@ impl AudioPopupView {
                 .draw_line(chx + 3.6, icy, chx, icy + 3.6, 1.4, ink);
         }
 
-        self.surface.draw_text(
+        let cap_col = if is_liquid {
+            (1.0, 1.0, 1.0, 0.96)
+        } else {
+            (0.86, 0.90, 0.96, 0.94)
+        };
+        self.surface.draw_text_themed(
+            cfg,
             caption,
             &self.fmt_cap,
             rect_f(x + 2.0, y + TILE_BOX_H + TILE_CAP_GAP, w - 4.0, TILE_CAP_H),
-            (0.86, 0.90, 0.96, 0.94),
+            cap_col,
         );
 
         self.hits.push((box_r, act));
@@ -1341,7 +1479,8 @@ impl AudioPopupView {
         }
     }
 
-    fn draw_wifi_picker(&mut self, qc: &QuickControlsSnapshot) {
+    fn draw_wifi_picker(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
+        let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
         let max_bottom = footer_y - 8.0;
         let mut y = CONTENT_TOP_Y;
@@ -1350,7 +1489,8 @@ impl AudioPopupView {
             let banner = rect_f(12.0, y, self.w - 24.0, 24.0);
             self.surface
                 .fill_rounded_rect(banner, 8.0, (0.26, 0.70, 0.98, 0.20));
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &format!("Connecting to {ssid}..."),
                 &self.fmt_sub,
                 rect_f(banner.left + 10.0, banner.top + 3.0, banner.right - banner.left - 20.0, 18.0),
@@ -1361,22 +1501,24 @@ impl AudioPopupView {
             let banner = rect_f(12.0, y, self.w - 24.0, 24.0);
             self.surface
                 .fill_rounded_rect(banner, 8.0, (1.0, 1.0, 1.0, 0.08));
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 note,
                 &self.fmt_sub,
                 rect_f(banner.left + 10.0, banner.top + 3.0, banner.right - banner.left - 20.0, 18.0),
-                (0.86, 0.90, 0.96, 0.95),
+                tokens.text_secondary,
             );
             y += 30.0;
         }
 
         if !qc.wifi_on {
             let empty_y = y + 36.0;
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 "Wi-Fi is turned off",
                 &self.fmt_name,
                 rect_f(24.0, empty_y, self.w - 48.0, 20.0),
-                (0.86, 0.90, 0.96, 0.92),
+                tokens.text_secondary,
             );
             let btn = rect_f(24.0, empty_y + 28.0, 136.0, 32.0);
             let hov = self.is_hovered(btn);
@@ -1568,21 +1710,25 @@ impl AudioPopupView {
             }
             let r = rect_f(12.0, y, self.w - 24.0, WIFI_ROW_H);
             let hov = self.is_hovered(r);
-            let bg = if net.connected {
-                if hov {
-                    (0.26, 0.70, 0.98, 0.24)
-                } else {
-                    (0.26, 0.70, 0.98, 0.18)
-                }
-            } else if hov {
-                (1.0, 1.0, 1.0, 0.10)
+            if tokens.is_liquid && !net.connected {
+                self.surface.draw_themed_card(cfg, r, 12.0, hov);
             } else {
-                (1.0, 1.0, 1.0, 0.05)
-            };
-            self.surface.fill_rounded_rect(r, 10.0, bg);
-            if net.connected {
-                self.surface
-                    .stroke_rounded_rect(r, 10.0, 0.9, (0.26, 0.70, 0.98, 0.55));
+                let bg = if net.connected {
+                    if hov {
+                        (0.26, 0.70, 0.98, 0.24)
+                    } else {
+                        (0.26, 0.70, 0.98, 0.18)
+                    }
+                } else if hov {
+                    (1.0, 1.0, 1.0, 0.10)
+                } else {
+                    (1.0, 1.0, 1.0, 0.05)
+                };
+                self.surface.fill_rounded_rect(r, 10.0, bg);
+                if net.connected {
+                    self.surface
+                        .stroke_rounded_rect(r, 10.0, 0.9, (0.26, 0.70, 0.98, 0.55));
+                }
             }
 
             // Signal strength arcs (1-3 arcs by signal_pct)
@@ -1682,18 +1828,20 @@ impl AudioPopupView {
         }
     }
 
-    fn draw_bluetooth_picker(&mut self, qc: &QuickControlsSnapshot) {
+    fn draw_bluetooth_picker(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
+        let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
         let max_bottom = footer_y - 8.0;
         let mut y = CONTENT_TOP_Y;
 
         if !qc.bt_on {
             let empty_y = y + 36.0;
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 "Bluetooth is turned off",
                 &self.fmt_name,
                 rect_f(24.0, empty_y, self.w - 48.0, 20.0),
-                (0.86, 0.90, 0.96, 0.92),
+                tokens.text_secondary,
             );
             let btn = rect_f(24.0, empty_y + 28.0, 158.0, 32.0);
             let hov = self.is_hovered(btn);
@@ -1732,21 +1880,25 @@ impl AudioPopupView {
             }
             let r = rect_f(12.0, y, self.w - 24.0, BT_ROW_H);
             let hov = self.is_hovered(r);
-            let bg = if dev.connected {
-                if hov {
-                    (0.26, 0.70, 0.98, 0.24)
-                } else {
-                    (0.26, 0.70, 0.98, 0.17)
-                }
-            } else if hov {
-                (1.0, 1.0, 1.0, 0.10)
+            if tokens.is_liquid && !dev.connected {
+                self.surface.draw_themed_card(cfg, r, 12.0, hov);
             } else {
-                (1.0, 1.0, 1.0, 0.05)
-            };
-            self.surface.fill_rounded_rect(r, 10.0, bg);
-            if dev.connected {
-                self.surface
-                    .stroke_rounded_rect(r, 10.0, 0.9, (0.26, 0.70, 0.98, 0.55));
+                let bg = if dev.connected {
+                    if hov {
+                        (0.26, 0.70, 0.98, 0.24)
+                    } else {
+                        (0.26, 0.70, 0.98, 0.17)
+                    }
+                } else if hov {
+                    (1.0, 1.0, 1.0, 0.10)
+                } else {
+                    (1.0, 1.0, 1.0, 0.05)
+                };
+                self.surface.fill_rounded_rect(r, 10.0, bg);
+                if dev.connected {
+                    self.surface
+                        .stroke_rounded_rect(r, 10.0, 0.9, (0.26, 0.70, 0.98, 0.55));
+                }
             }
 
             let icx = r.left + 20.0;
@@ -1798,27 +1950,37 @@ impl AudioPopupView {
         }
     }
 
-    fn draw_footer(&mut self, qc: &QuickControlsSnapshot) {
+    fn draw_footer(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
+        let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
-        self.surface.draw_line(
-            14.0,
-            footer_y,
-            self.w - 14.0,
-            footer_y,
-            1.0,
-            (1.0, 1.0, 1.0, 0.10),
-        );
+        if !tokens.is_liquid {
+            self.surface.draw_line(
+                14.0,
+                footer_y,
+                self.w - 14.0,
+                footer_y,
+                1.0,
+                (1.0, 1.0, 1.0, 0.10),
+            );
+        }
 
         let btn_y = footer_y + 6.0;
         // Right-side Sound Settings icon + Windows Settings gear
         let gear_r = rect_f(self.w - 42.0, btn_y, 28.0, 28.0);
-        if self.is_hovered(gear_r) {
+        let gear_hov = self.is_hovered(gear_r);
+        if tokens.is_liquid {
+            self.surface.draw_themed_card(cfg, gear_r, 14.0, gear_hov);
+        } else if gear_hov {
             self.surface
                 .fill_rounded_rect(gear_r, 8.0, (1.0, 1.0, 1.0, 0.11));
         }
         let gcx = gear_r.left + 14.0;
         let gcy = gear_r.top + 14.0;
-        let gcol = (0.86, 0.90, 0.96, 0.95);
+        let gcol = if tokens.is_liquid {
+            (1.0, 1.0, 1.0, 0.98)
+        } else {
+            (0.86, 0.90, 0.96, 0.95)
+        };
         self.surface.stroke_ellipse(gcx, gcy, 4.1, 4.1, 1.45, gcol);
         for i in 0..8 {
             let a = (i as f32 * 45.0).to_radians();
@@ -1834,7 +1996,10 @@ impl AudioPopupView {
         self.hits.push((gear_r, HitAction::OpenWindowsSettings));
 
         let snd_r = rect_f(self.w - 76.0, btn_y, 28.0, 28.0);
-        if self.is_hovered(snd_r) {
+        let snd_hov = self.is_hovered(snd_r);
+        if tokens.is_liquid {
+            self.surface.draw_themed_card(cfg, snd_r, 14.0, snd_hov);
+        } else if snd_hov {
             self.surface
                 .fill_rounded_rect(snd_r, 8.0, (1.0, 1.0, 1.0, 0.11));
         }
@@ -1853,15 +2018,19 @@ impl AudioPopupView {
 
         if self.tab == AudioTab::Controls && self.page == ControlPage::WifiPicker {
             let link_r = rect_f(12.0, btn_y, self.w - 94.0, 28.0);
-            if self.is_hovered(link_r) {
+            let link_hov = self.is_hovered(link_r);
+            if tokens.is_liquid {
+                self.surface.draw_themed_card(cfg, link_r, 14.0, link_hov);
+            } else if link_hov {
                 self.surface
                     .fill_rounded_rect(link_r, 8.0, (1.0, 1.0, 1.0, 0.10));
             }
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 "More Wi-Fi Settings  ↗",
                 &self.fmt_sub,
                 rect_f(link_r.left + 8.0, link_r.top + 4.0, link_r.right - link_r.left - 16.0, 20.0),
-                (0.80, 0.84, 0.92, 0.95),
+                tokens.text_secondary,
             );
             self.hits.push((link_r, HitAction::OpenWifiSettings));
             return;
@@ -1869,15 +2038,19 @@ impl AudioPopupView {
 
         if self.tab == AudioTab::Controls && self.page == ControlPage::BluetoothPicker {
             let link_r = rect_f(12.0, btn_y, self.w - 94.0, 28.0);
-            if self.is_hovered(link_r) {
+            let link_hov = self.is_hovered(link_r);
+            if tokens.is_liquid {
+                self.surface.draw_themed_card(cfg, link_r, 14.0, link_hov);
+            } else if link_hov {
                 self.surface
                     .fill_rounded_rect(link_r, 8.0, (1.0, 1.0, 1.0, 0.10));
             }
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 "Manage Bluetooth Devices  ↗",
                 &self.fmt_sub,
                 rect_f(link_r.left + 8.0, link_r.top + 4.0, link_r.right - link_r.left - 16.0, 20.0),
-                (0.80, 0.84, 0.92, 0.95),
+                tokens.text_secondary,
             );
             self.hits.push((link_r, HitAction::OpenBluetoothSettings));
             return;
@@ -1885,13 +2058,20 @@ impl AudioPopupView {
 
         if let Some(pct) = qc.battery_pct {
             let bat_r = rect_f(12.0, btn_y, 82.0, 28.0);
-            if self.is_hovered(bat_r) {
+            let bat_hov = self.is_hovered(bat_r);
+            if tokens.is_liquid {
+                self.surface.draw_themed_card(cfg, bat_r, 14.0, bat_hov);
+            } else if bat_hov {
                 self.surface
                     .fill_rounded_rect(bat_r, 8.0, (1.0, 1.0, 1.0, 0.10));
             }
             let bx = bat_r.left + 8.0;
             let by = bat_r.top + 8.5;
-            let b_col = (0.90, 0.93, 0.98, 0.95);
+            let b_col = if tokens.is_liquid {
+                (1.0, 1.0, 1.0, 0.98)
+            } else {
+                (0.90, 0.93, 0.98, 0.95)
+            };
             self.surface
                 .stroke_rounded_rect(rect_f(bx, by, 19.0, 11.0), 2.5, 1.2, b_col);
             self.surface
@@ -1919,7 +2099,8 @@ impl AudioPopupView {
                     .draw_line(lx + 1.2, ly + 0.3, lx - 1.2, ly + 3.5, 1.3, bolt);
             }
 
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &format!("{pct}%"),
                 &self.fmt_name,
                 rect_f(bx + 25.0, bat_r.top + 4.0, 46.0, 20.0),
@@ -1931,24 +2112,29 @@ impl AudioPopupView {
                 let note_r = rect_f(98.0, btn_y + 2.0, (self.w - 82.0) - 98.0, 24.0);
                 self.surface
                     .fill_rounded_rect(note_r, 8.0, (1.0, 1.0, 1.0, 0.06));
-                self.surface.draw_text(
+                self.surface.draw_text_themed(
+                    cfg,
                     note,
                     &self.fmt_sub,
                     rect_f(note_r.left + 8.0, note_r.top + 3.0, note_r.right - note_r.left - 16.0, 18.0),
-                    (0.76, 0.80, 0.88, 0.92),
+                    tokens.text_secondary,
                 );
             }
         } else {
             let link_r = rect_f(12.0, btn_y, 138.0, 28.0);
-            if self.is_hovered(link_r) {
+            let link_hov = self.is_hovered(link_r);
+            if tokens.is_liquid {
+                self.surface.draw_themed_card(cfg, link_r, 14.0, link_hov);
+            } else if link_hov {
                 self.surface
                     .fill_rounded_rect(link_r, 8.0, (1.0, 1.0, 1.0, 0.10));
             }
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 "Sound Settings  ↗",
                 &self.fmt_sub,
                 rect_f(link_r.left + 8.0, link_r.top + 4.0, 124.0, 20.0),
-                (0.78, 0.82, 0.90, 0.95),
+                tokens.text_secondary,
             );
             self.hits.push((link_r, HitAction::OpenSoundSettings));
 
@@ -1956,11 +2142,12 @@ impl AudioPopupView {
                 let note_r = rect_f(154.0, btn_y + 2.0, (self.w - 82.0) - 154.0, 24.0);
                 self.surface
                     .fill_rounded_rect(note_r, 8.0, (1.0, 1.0, 1.0, 0.06));
-                self.surface.draw_text(
+                self.surface.draw_text_themed(
+                    cfg,
                     note,
                     &self.fmt_sub,
                     rect_f(note_r.left + 8.0, note_r.top + 3.0, note_r.right - note_r.left - 16.0, 18.0),
-                    (0.76, 0.80, 0.88, 0.92),
+                    tokens.text_secondary,
                 );
             }
         }
@@ -1969,6 +2156,7 @@ impl AudioPopupView {
     #[allow(clippy::too_many_arguments)]
     fn draw_capsule_slider_section(
         &mut self,
+        cfg: &AppConfig,
         x: f32,
         y: f32,
         w: f32,
@@ -1980,44 +2168,73 @@ impl AudioPopupView {
         icon_kind: u8,
         target: DragTarget,
     ) {
+        let tokens = ThemeTokens::from_config(cfg);
         let sec_w = sec_label.len() as f32 * 6.8 + 10.0;
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             sec_label,
             &self.fmt_sec,
             rect_f(x + 2.0, y, sec_w, SLIDER_HEADER_H),
-            (0.65, 0.70, 0.78, 0.92),
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                (0.65, 0.70, 0.78, 0.92)
+            },
         );
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             &format!("·  {sub_label}"),
             &self.fmt_sub,
             rect_f(x + 2.0 + sec_w, y, w - sec_w - 52.0, SLIDER_HEADER_H),
-            (0.76, 0.80, 0.88, 0.90),
+            if tokens.is_liquid {
+                tokens.text_primary
+            } else {
+                (0.76, 0.80, 0.88, 0.90)
+            },
         );
         let pct_col = if muted_or_unsupported && icon_kind != 0 {
             (0.95, 0.45, 0.45, 0.96)
         } else if muted_or_unsupported {
             (0.62, 0.66, 0.74, 0.60)
         } else {
-            (0.90, 0.93, 0.98, 0.95)
+            tokens.text_primary
         };
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             pct_txt,
             &self.fmt_pct,
             rect_f(x + w - 48.0, y - 0.5, 46.0, SLIDER_HEADER_H + 1.0),
             pct_col,
         );
 
-        let track = rect_f(x, y + SLIDER_HEADER_H + SLIDER_SEC_GAP, w, SLIDER_CAPSULE_H);
+        let track_top = if tokens.is_liquid {
+            y + 15.0
+        } else {
+            y + SLIDER_HEADER_H + SLIDER_SEC_GAP
+        };
+        let track = rect_f(x, track_top, w, SLIDER_CAPSULE_H);
         let r = SLIDER_CAPSULE_H * 0.5;
         let is_active_drag = self.dragging == Some(target) && self.drag_moved;
         let is_hov = self.is_hovered(track);
 
-        let track_fill = if is_active_drag || is_hov {
+        let track_fill = if tokens.is_liquid {
+            if is_active_drag || is_hov {
+                (0.05, 0.08, 0.14, 0.52)
+            } else {
+                (0.05, 0.08, 0.14, 0.44)
+            }
+        } else if is_active_drag || is_hov {
             (1.0, 1.0, 1.0, 0.13)
         } else {
             (1.0, 1.0, 1.0, 0.085)
         };
-        let track_border = if is_active_drag {
+        let track_border = if tokens.is_liquid {
+            if is_active_drag {
+                (1.0, 1.0, 1.0, 0.34)
+            } else {
+                (1.0, 1.0, 1.0, 0.18)
+            }
+        } else if is_active_drag {
             (1.0, 1.0, 1.0, 0.26)
         } else {
             (1.0, 1.0, 1.0, 0.14)
@@ -2034,6 +2251,12 @@ impl AudioPopupView {
         if fill_w > 0.0 {
             let fill_col = if muted_or_unsupported {
                 (1.0, 1.0, 1.0, 0.24)
+            } else if tokens.is_liquid {
+                if is_active_drag {
+                    (0.99, 1.0, 1.0, 0.98)
+                } else {
+                    (0.97, 0.99, 1.0, 0.94)
+                }
             } else if is_active_drag {
                 (1.0, 1.0, 1.0, 0.99)
             } else {
@@ -2048,7 +2271,13 @@ impl AudioPopupView {
 
         let covered = !muted_or_unsupported && fill_w >= 26.0;
         let icon_col = if covered {
-            (0.07, 0.09, 0.13, 0.95)
+            if tokens.is_liquid {
+                (0.039, 0.059, 0.094, 0.98) // #0A0F18
+            } else {
+                (0.07, 0.09, 0.13, 0.95)
+            }
+        } else if tokens.is_liquid {
+            (0.96, 0.98, 1.0, 0.96)
         } else {
             (0.90, 0.93, 0.98, 0.92)
         };
@@ -2109,11 +2338,13 @@ impl AudioPopupView {
 
     fn draw_compact_capsule_slider(
         &mut self,
+        cfg: &AppConfig,
         track: D2D_RECT_F,
         val: f32,
         muted: bool,
         target: DragTarget,
     ) {
+        let is_liquid = cfg.is_liquid_glass();
         let w = track.right - track.left;
         let h = track.bottom - track.top;
         let r = h * 0.5;
@@ -2124,7 +2355,13 @@ impl AudioPopupView {
         self.surface.fill_rounded_rect(
             track,
             r,
-            if is_active_drag || is_hov {
+            if is_liquid {
+                if is_active_drag || is_hov {
+                    (0.05, 0.08, 0.14, 0.52)
+                } else {
+                    (0.05, 0.08, 0.14, 0.44)
+                }
+            } else if is_active_drag || is_hov {
                 (1.0, 1.0, 1.0, 0.13)
             } else {
                 (1.0, 1.0, 1.0, 0.085)
@@ -2134,7 +2371,13 @@ impl AudioPopupView {
             track,
             r,
             0.9,
-            if is_active_drag {
+            if is_liquid {
+                if is_active_drag {
+                    (1.0, 1.0, 1.0, 0.34)
+                } else {
+                    (1.0, 1.0, 1.0, 0.18)
+                }
+            } else if is_active_drag {
                 (1.0, 1.0, 1.0, 0.26)
             } else {
                 (1.0, 1.0, 1.0, 0.13)
@@ -2148,6 +2391,12 @@ impl AudioPopupView {
                 r,
                 if muted {
                     (1.0, 1.0, 1.0, 0.24)
+                } else if is_liquid {
+                    if is_active_drag {
+                        (0.99, 1.0, 1.0, 0.98)
+                    } else {
+                        (0.97, 0.99, 1.0, 0.94)
+                    }
                 } else if is_active_drag {
                     (1.0, 1.0, 1.0, 0.98)
                 } else {
@@ -2158,15 +2407,21 @@ impl AudioPopupView {
         self.sliders.push(SliderTrack { rect: track, target });
     }
 
-    fn draw_devices_tab(&mut self) {
+    fn draw_devices_tab(&mut self, cfg: &AppConfig) {
+        let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
         let max_bottom = footer_y - 8.0;
         let mut y = CONTENT_TOP_Y + 2.0;
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "OUTPUT DEVICES (SPEAKERS / HEADPHONES)",
             &self.fmt_sec,
             rect_f(16.0, y, self.w - 32.0, 16.0),
-            (0.65, 0.70, 0.78, 0.9),
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                (0.65, 0.70, 0.78, 0.9)
+            },
         );
         y += 22.0;
 
@@ -2175,20 +2430,27 @@ impl AudioPopupView {
             if y + 34.0 > max_bottom {
                 break;
             }
-            y = self.draw_device_row(y, dev);
+            y = self.draw_device_row(cfg, y, dev);
         }
 
         y += 10.0;
         if y + 30.0 > max_bottom {
             return;
         }
-        self.surface
-            .draw_line(14.0, y - 4.0, self.w - 14.0, y - 4.0, 1.0, (1.0, 1.0, 1.0, 0.10));
-        self.surface.draw_text(
+        if !tokens.is_liquid {
+            self.surface
+                .draw_line(14.0, y - 4.0, self.w - 14.0, y - 4.0, 1.0, (1.0, 1.0, 1.0, 0.10));
+        }
+        self.surface.draw_text_themed(
+            cfg,
             "INPUT DEVICES (MICROPHONES)",
             &self.fmt_sec,
             rect_f(16.0, y + 4.0, self.w - 32.0, 16.0),
-            (0.65, 0.70, 0.78, 0.9),
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                (0.65, 0.70, 0.78, 0.9)
+            },
         );
         y += 26.0;
 
@@ -2197,24 +2459,36 @@ impl AudioPopupView {
             if y + 34.0 > max_bottom {
                 break;
             }
-            y = self.draw_device_row(y, dev);
+            y = self.draw_device_row(cfg, y, dev);
         }
     }
 
-    fn draw_device_row(&mut self, y: f32, dev: &AudioDeviceInfo) -> f32 {
+    fn draw_device_row(&mut self, cfg: &AppConfig, y: f32, dev: &AudioDeviceInfo) -> f32 {
+        let tokens = ThemeTokens::from_config(cfg);
         let r = rect_f(12.0, y, self.w - 24.0, 34.0);
         let hov = self.is_hovered(r);
-        let bg = if dev.is_default {
-            (1.0, 1.0, 1.0, 0.16)
-        } else if hov {
-            (1.0, 1.0, 1.0, 0.10)
+        if tokens.is_liquid {
+            if dev.is_default {
+                self.surface.fill_rounded_rect(r, 12.0, (0.18, 0.54, 0.94, 0.34));
+                self.surface.stroke_lg_rim(r, 12.0, 1.15, 0.55, 0.95);
+            } else {
+                self.surface.draw_themed_card(cfg, r, 12.0, hov);
+            }
         } else {
-            (1.0, 1.0, 1.0, 0.04)
-        };
-        self.surface.fill_rounded_rect(r, 9.0, bg);
+            let bg = if dev.is_default {
+                (1.0, 1.0, 1.0, 0.16)
+            } else if hov {
+                (1.0, 1.0, 1.0, 0.10)
+            } else {
+                (1.0, 1.0, 1.0, 0.04)
+            };
+            self.surface.fill_rounded_rect(r, 9.0, bg);
+            if dev.is_default {
+                self.surface
+                    .stroke_rounded_rect(r, 9.0, 1.0, (1.0, 1.0, 1.0, 0.22));
+            }
+        }
         if dev.is_default {
-            self.surface
-                .stroke_rounded_rect(r, 9.0, 1.0, (1.0, 1.0, 1.0, 0.22));
             self.surface.fill_rounded_rect(
                 rect_f(r.left + 10.0, r.top + 13.0, 8.0, 8.0),
                 4.0,
@@ -2228,14 +2502,15 @@ impl AudioPopupView {
                 (1.0, 1.0, 1.0, 0.35),
             );
         }
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             &dev.name,
             &self.fmt_name,
             rect_f(r.left + 26.0, r.top + 7.0, r.right - r.left - 36.0, 20.0),
             if dev.is_default {
                 (1.0, 1.0, 1.0, 1.0)
             } else {
-                (0.84, 0.87, 0.92, 0.95)
+                tokens.text_secondary
             },
         );
         self.hits.push((r, HitAction::SelectDevice(dev.id.clone())));

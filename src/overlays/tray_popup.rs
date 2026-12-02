@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
+    SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::shell::tray::{enumerate_running_tray_apps, TrayAppItem};
 use std::collections::HashMap;
@@ -178,6 +179,7 @@ impl TrayPopupView {
 
         let layout = TrayLayout::new(self.w, self.h, self.apps.len());
 
+        let tokens = ThemeTokens::from_config(cfg);
         let alpha = if cfg.acrylic_backdrop {
             0.22
         } else {
@@ -185,48 +187,60 @@ impl TrayPopupView {
         };
         let radius = if cfg.acrylic_backdrop { 10.0 } else { 14.0 };
         let y0 = layout.card_rect.top;
-        self.surface
-            .draw_smoked_glass(layout.card_rect, radius, alpha, false);
+        self.surface.draw_themed_glass(
+            cfg,
+            SurfaceRole::DenseOverlay,
+            layout.card_rect,
+            radius,
+            alpha,
+            false,
+        );
 
         // Minimalist header: "Tray" + count pill on left, icon-only native overflow on right
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "Tray",
             &self.fmt_hdr,
             layout.title_rect,
-            (0.94, 0.95, 0.99, 0.96),
+            tokens.text_primary,
         );
         if !self.apps.is_empty() {
             self.surface
-                .fill_rounded_rect(layout.count_pill, 8.0, (1.0, 1.0, 1.0, 0.08));
-            self.surface.draw_text(
+                .fill_rounded_rect(layout.count_pill, 8.0, (1.0, 1.0, 1.0, if tokens.is_liquid { 0.16 } else { 0.08 }));
+            self.surface.draw_text_themed(
+                cfg,
                 &format!("{}", self.apps.len()),
                 &self.fmt_badge,
                 layout.count_pill,
-                (0.84, 0.87, 0.93, 0.92),
+                tokens.text_secondary,
             );
         }
 
         let ov_hov = self
             .mouse_pos
             .is_some_and(|(mx, my)| point_in_rect(mx, my, layout.overflow_btn));
-        self.surface.fill_rounded_rect(
-            layout.overflow_btn,
-            7.0,
-            (1.0, 1.0, 1.0, if ov_hov { 0.14 } else { 0.06 }),
-        );
-        self.surface.stroke_rounded_rect(
-            layout.overflow_btn,
-            7.0,
-            0.8,
-            (1.0, 1.0, 1.0, if ov_hov { 0.18 } else { 0.09 }),
-        );
+        if tokens.is_liquid {
+            self.surface.draw_themed_card(cfg, layout.overflow_btn, 7.0, ov_hov);
+        } else {
+            self.surface.fill_rounded_rect(
+                layout.overflow_btn,
+                7.0,
+                (1.0, 1.0, 1.0, if ov_hov { 0.14 } else { 0.06 }),
+            );
+            self.surface.stroke_rounded_rect(
+                layout.overflow_btn,
+                7.0,
+                0.8,
+                (1.0, 1.0, 1.0, if ov_hov { 0.18 } else { 0.09 }),
+            );
+        }
         self.draw_overflow_grid_icon(
             (layout.overflow_btn.left + layout.overflow_btn.right) * 0.5,
             (layout.overflow_btn.top + layout.overflow_btn.bottom) * 0.5,
             if ov_hov {
-                (0.96, 0.97, 1.0, 0.98)
+                tokens.text_primary
             } else {
-                (0.80, 0.84, 0.91, 0.90)
+                tokens.text_secondary
             },
         );
         self.hits
@@ -238,17 +252,18 @@ impl TrayPopupView {
             self.w - 12.0,
             y0 + HEADER_H,
             1.0,
-            (1.0, 1.0, 1.0, 0.08),
+            tokens.divider,
         );
 
         let mut hovered_app_name: Option<String> = None;
 
         if self.apps.is_empty() {
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 "No background apps",
                 &self.fmt_muted,
                 layout.grid_empty,
-                (0.70, 0.74, 0.82, 0.88),
+                tokens.text_muted,
             );
         } else {
             let start = self.scroll_row * GRID_COLS;
@@ -272,6 +287,8 @@ impl TrayPopupView {
                         .fill_rounded_rect(tile_r, 11.0, (0.90, 0.25, 0.27, 0.18));
                     self.surface
                         .stroke_rounded_rect(tile_r, 11.0, 1.0, (0.96, 0.40, 0.42, 0.46));
+                } else if tokens.is_liquid {
+                    self.surface.draw_themed_card(cfg, tile_r, 11.0, hov);
                 } else {
                     self.surface.fill_rounded_rect(
                         tile_r,

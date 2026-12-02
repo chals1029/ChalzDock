@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
+    SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::sys::power::BatteryHealth;
 use crate::sys::stats::{sample_top_processes, ProcessMemoryRow, SystemSnapshot};
@@ -185,32 +186,50 @@ impl StatsPopupView {
         } else {
             cfg.dock_opacity.clamp(0.42, 0.90)
         };
-        self.surface
-            .draw_smoked_glass(rect_f(0.0, 0.0, self.w, self.h), 16.0, alpha, false);
+        let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
+        self.surface.draw_themed_glass(
+            cfg,
+            SurfaceRole::DenseOverlay,
+            rect_f(0.0, 0.0, self.w, self.h),
+            radius,
+            alpha,
+            false,
+        );
 
         let header = HeaderLayout::new(self.w);
-        self.render_header(&header);
+        self.render_header(cfg, &header);
 
         match self.tab {
-            StatsTab::Monitor => self.render_monitor(snap, battery),
-            StatsTab::Storage => self.render_storage(storage),
+            StatsTab::Monitor => self.render_monitor(cfg, snap, battery),
+            StatsTab::Storage => self.render_storage(cfg, storage),
         }
 
         self.surface.end_draw();
     }
 
-    fn render_header(&mut self, header: &HeaderLayout) {
-        self.surface.draw_text(
+    fn render_header(&mut self, cfg: &AppConfig, header: &HeaderLayout) {
+        let tokens = ThemeTokens::from_config(cfg);
+        self.surface.draw_text_themed(
+            cfg,
             "System Monitor",
             &self.fmt_hdr,
             header.title,
-            INK_PRIMARY,
+            if tokens.is_liquid {
+                tokens.text_primary
+            } else {
+                INK_PRIMARY
+            },
         );
 
-        self.surface
-            .fill_rounded_rect(header.switcher_track, 12.0, (1.0, 1.0, 1.0, 0.06));
-        self.surface
-            .stroke_rounded_rect(header.switcher_track, 12.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+        if tokens.is_liquid {
+            self.surface
+                .draw_themed_card(cfg, header.switcher_track, 12.0, false);
+        } else {
+            self.surface
+                .fill_rounded_rect(header.switcher_track, 12.0, (1.0, 1.0, 1.0, 0.06));
+            self.surface
+                .stroke_rounded_rect(header.switcher_track, 12.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+        }
 
         for (tab, pill, label) in [
             (StatsTab::Monitor, header.tab_monitor, "Monitor"),
@@ -220,20 +239,22 @@ impl StatsPopupView {
             let hov = self.is_hovered(pill);
             if active {
                 self.surface
-                    .fill_rounded_rect(pill, 10.0, (1.0, 1.0, 1.0, 0.17));
+                    .fill_rounded_rect(pill, 10.0, tokens.active_pill_fill);
+                if tokens.is_liquid {
+                    self.surface
+                        .stroke_rounded_rect(pill, 10.0, 0.8, tokens.active_pill_rim);
+                }
             } else if hov {
                 self.surface
-                    .fill_rounded_rect(pill, 10.0, (1.0, 1.0, 1.0, 0.08));
+                    .fill_rounded_rect(pill, 10.0, tokens.hover_fill);
             }
-            let text_col = if active {
-                (0.97, 0.98, 1.0, 0.98)
-            } else if hov {
-                (0.92, 0.94, 0.98, 0.95)
+            let text_col = if active || hov {
+                tokens.text_primary
             } else {
-                (0.74, 0.78, 0.85, 0.90)
+                tokens.text_secondary
             };
             self.surface
-                .draw_text(label, &self.fmt_center, pill, text_col);
+                .draw_text_themed(cfg, label, &self.fmt_center, pill, text_col);
             self.hits.push((pill, StatsAction::SelectTab(tab)));
         }
 
@@ -243,11 +264,17 @@ impl StatsPopupView {
             self.w - 14.0,
             HEADER_DIVIDER_Y,
             1.0,
-            (1.0, 1.0, 1.0, 0.10),
+            tokens.divider,
         );
     }
 
-    fn render_monitor(&mut self, snap: &SystemSnapshot, battery: &BatteryHealth) {
+    fn render_monitor(
+        &mut self,
+        cfg: &AppConfig,
+        snap: &SystemSnapshot,
+        battery: &BatteryHealth,
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
         let layout = MonitorLayout::new(self.w, self.h);
 
         // Row 1: 3 Grounded Bento Metric Cards (CPU, MEMORY, GPU)
@@ -257,27 +284,37 @@ impl StatsPopupView {
             "Memory".to_string()
         };
 
-        self.draw_sparkline_card(layout.cpu_card, "CPU", snap.cpu_pct, &snap.cpu_history);
-        self.draw_memory_card(layout.mem_card, "MEMORY", snap.ram_pct, &ram_detail);
-        self.draw_sparkline_card(layout.gpu_card, "GPU", snap.gpu_pct, &snap.gpu_history);
+        self.draw_sparkline_card(cfg, layout.cpu_card, "CPU", snap.cpu_pct, &snap.cpu_history);
+        self.draw_memory_card(cfg, layout.mem_card, "MEMORY", snap.ram_pct, &ram_detail);
+        self.draw_sparkline_card(cfg, layout.gpu_card, "GPU", snap.gpu_pct, &snap.gpu_history);
 
         // Row 2: Power & System Bento Strip
-        self.draw_power_card(layout.power_card, battery, &snap.uptime_text);
+        self.draw_power_card(cfg, layout.power_card, battery, &snap.uptime_text);
 
         // Row 3: Top Memory Bento Card
-        self.draw_bento_card(layout.proc_card);
-        self.surface.draw_text(
+        self.draw_bento_card(cfg, layout.proc_card);
+        self.surface.draw_text_themed(
+            cfg,
             "Top Memory",
             &self.fmt_lbl,
             layout.proc_title,
-            INK_PRIMARY,
+            if tokens.is_liquid {
+                tokens.text_primary
+            } else {
+                INK_PRIMARY
+            },
         );
         if !snap.uptime_text.is_empty() {
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &snap.uptime_text,
                 &self.fmt_sub,
                 layout.proc_uptime,
-                INK_SECONDARY,
+                if tokens.is_liquid {
+                    tokens.text_secondary
+                } else {
+                    INK_SECONDARY
+                },
             );
         }
         self.surface.draw_line(
@@ -286,7 +323,7 @@ impl StatsPopupView {
             layout.proc_card.right - 12.0,
             layout.proc_divider_y,
             1.0,
-            (1.0, 1.0, 1.0, 0.06),
+            tokens.divider,
         );
 
         let max_mem = self
@@ -301,22 +338,24 @@ impl StatsPopupView {
         let row_inner_w = (layout.proc_card.right - layout.proc_card.left) - 24.0;
         for (i, proc) in self.top_procs.iter().take(5).enumerate() {
             let ry = layout.proc_rows_top + i as f32 * row_h;
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &proc.name,
                 &self.fmt_proc,
                 rect_f(layout.proc_card.left + 12.0, ry + 2.0, row_inner_w - 86.0, 22.0),
-                (0.94, 0.95, 0.99, 0.96),
+                tokens.text_primary,
             );
             let mem_lbl = if proc.mem_mb >= 1024 {
                 format!("{:.2} GB", proc.mem_mb as f32 / 1024.0)
             } else {
                 format!("{} MB", proc.mem_mb)
             };
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &mem_lbl,
                 &self.fmt_sub,
                 rect_f(layout.proc_card.right - 88.0, ry + 2.0, 76.0, 22.0),
-                (0.76, 0.80, 0.88, 0.94),
+                tokens.text_secondary,
             );
 
             // Whisper-soft 3px proportional accent bar tucked along bottom edge of each row
@@ -387,23 +426,41 @@ impl StatsPopupView {
         }
     }
 
-    fn draw_bento_card(&self, card: D2D_RECT_F) {
-        self.surface
-            .fill_rounded_rect(card, CARD_RADIUS, CARD_FILL);
-        self.surface
-            .stroke_rounded_rect(card, CARD_RADIUS, 0.85, CARD_BORDER);
+    fn draw_bento_card(&self, cfg: &AppConfig, card: D2D_RECT_F) {
+        if cfg.is_liquid_glass() {
+            self.surface.draw_themed_card(cfg, card, CARD_RADIUS, false);
+        } else {
+            self.surface
+                .fill_rounded_rect(card, CARD_RADIUS, CARD_FILL);
+            self.surface
+                .stroke_rounded_rect(card, CARD_RADIUS, 0.85, CARD_BORDER);
+        }
     }
 
-    fn draw_sparkline_card(&self, card: D2D_RECT_F, title: &str, pct: u32, history: &[u32]) {
-        self.draw_bento_card(card);
+    fn draw_sparkline_card(
+        &self,
+        cfg: &AppConfig,
+        card: D2D_RECT_F,
+        title: &str,
+        pct: u32,
+        history: &[u32],
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
+        self.draw_bento_card(cfg, card);
         let inner_w = (card.right - card.left) - 20.0;
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             title,
             &self.fmt_micro,
             rect_f(card.left + 10.0, card.top + 9.0, inner_w, 14.0),
-            INK_SECONDARY,
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                INK_SECONDARY
+            },
         );
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             &format!("{pct}%"),
             &self.fmt_metric,
             rect_f(card.left + 10.0, card.top + 24.0, inner_w, 28.0),
@@ -434,16 +491,30 @@ impl StatsPopupView {
         }
     }
 
-    fn draw_memory_card(&self, card: D2D_RECT_F, title: &str, pct: u32, detail: &str) {
-        self.draw_bento_card(card);
+    fn draw_memory_card(
+        &self,
+        cfg: &AppConfig,
+        card: D2D_RECT_F,
+        title: &str,
+        pct: u32,
+        detail: &str,
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
+        self.draw_bento_card(cfg, card);
         let inner_w = (card.right - card.left) - 20.0;
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             title,
             &self.fmt_micro,
             rect_f(card.left + 10.0, card.top + 9.0, inner_w, 14.0),
-            INK_SECONDARY,
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                INK_SECONDARY
+            },
         );
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             &format!("{pct}%"),
             &self.fmt_metric,
             rect_f(card.left + 10.0, card.top + 24.0, inner_w, 28.0),
@@ -452,11 +523,16 @@ impl StatsPopupView {
 
         let bar_h = 6.0f32;
         let bar_y = card.bottom - 10.0 - bar_h;
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             detail,
             &self.fmt_tiny_left,
             rect_f(card.left + 10.0, bar_y - 17.0, inner_w, 14.0),
-            INK_SECONDARY,
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                INK_SECONDARY
+            },
         );
 
         let track = rect_f(card.left + 10.0, bar_y, inner_w, bar_h);
@@ -472,29 +548,46 @@ impl StatsPopupView {
         }
     }
 
-    fn draw_power_card(&self, card: D2D_RECT_F, battery: &BatteryHealth, uptime_text: &str) {
-        self.draw_bento_card(card);
+    fn draw_power_card(
+        &self,
+        cfg: &AppConfig,
+        card: D2D_RECT_F,
+        battery: &BatteryHealth,
+        uptime_text: &str,
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
+        self.draw_bento_card(cfg, card);
 
         if !battery.has_battery {
             let mid_y = (card.top + card.bottom) * 0.5;
             self.draw_ac_plug_icon(card.left + 18.0, mid_y, ACCENT_PLATINUM);
             let (ac_rect, uptime_rect) = ac_power_label_rects(card);
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 "AC Power",
                 &self.fmt_lbl,
                 ac_rect,
-                INK_PRIMARY,
+                if tokens.is_liquid {
+                    tokens.text_primary
+                } else {
+                    INK_PRIMARY
+                },
             );
             let right_label = if uptime_text.is_empty() {
                 "System Uptime".to_string()
             } else {
                 format!("System Uptime · {uptime_text}")
             };
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &right_label,
                 &self.fmt_sub,
                 uptime_rect,
-                INK_SECONDARY,
+                if tokens.is_liquid {
+                    tokens.text_secondary
+                } else {
+                    INK_SECONDARY
+                },
             );
             return;
         }
@@ -597,18 +690,24 @@ impl StatsPopupView {
             .fill_rounded_rect(rect_f(bar_x, bar_y, fill_w, 4.5), 2.25, bar_col);
     }
 
-    fn render_storage(&mut self, storage: &StorageSnapshot) {
+    fn render_storage(&mut self, cfg: &AppConfig, storage: &StorageSnapshot) {
+        let tokens = ThemeTokens::from_config(cfg);
         let drive_count = storage.drives.len().min(3);
         let cat_count = storage.categories.len().min(5);
         let layout = StorageLayout::new(self.w, self.h, drive_count, cat_count);
 
         // Card 1: Drives Bento Card
-        self.draw_bento_card(layout.drives_card);
-        self.surface.draw_text(
+        self.draw_bento_card(cfg, layout.drives_card);
+        self.surface.draw_text_themed(
+            cfg,
             "Drives",
             &self.fmt_lbl,
             layout.drives_title,
-            INK_PRIMARY,
+            if tokens.is_liquid {
+                tokens.text_primary
+            } else {
+                INK_PRIMARY
+            },
         );
 
         let refresh_hov = self.is_hovered(layout.refresh_btn);
@@ -699,12 +798,17 @@ impl StatsPopupView {
         }
 
         // Card 2: Safe Caches Bento Card
-        self.draw_bento_card(layout.caches_card);
-        self.surface.draw_text(
+        self.draw_bento_card(cfg, layout.caches_card);
+        self.surface.draw_text_themed(
+            cfg,
             "Safe Caches",
             &self.fmt_lbl,
             layout.caches_title,
-            INK_PRIMARY,
+            if tokens.is_liquid {
+                tokens.text_primary
+            } else {
+                INK_PRIMARY
+            },
         );
 
         let badge_text = if storage.scanning {

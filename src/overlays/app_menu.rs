@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
+    SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::shell::windows::DockAppItem;
 use windows::Win32::Foundation::HWND;
@@ -85,8 +86,31 @@ impl AppMenuPopupView {
         self.visible = true;
     }
 
-    pub fn card_rect(&self) -> D2D_RECT_F {
-        self.card_rect
+    pub fn card_height(&self) -> f32 {
+        let Some(item) = self.item.as_ref() else {
+            return APP_MENU_H as f32;
+        };
+        let win_count = item.window_titles.len().min(4);
+        let has_windows = win_count > 0;
+        let mut card_h = 38.0 + 10.0; // header + bottom padding
+        if has_windows {
+            card_h += win_count as f32 * 30.0 + 10.0;
+        }
+        card_h += 34.0; // Open / New Window
+        card_h += 34.0; // Pin / Unpin
+        if item.is_running {
+            card_h += 38.0; // hairline + Quit
+        }
+        card_h.min(APP_MENU_H as f32)
+    }
+
+    pub fn sync_surface_height(&mut self, dpi_scale: f32) -> f32 {
+        let target_h = self.card_height();
+        self.h = target_h;
+        let pw = (self.w * dpi_scale).round() as u32;
+        let ph = (target_h * dpi_scale).round() as u32;
+        let _ = self.surface.resize(pw, ph, dpi_scale);
+        target_h
     }
 
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) {
@@ -114,21 +138,12 @@ impl AppMenuPopupView {
             return;
         };
 
+        let tokens = ThemeTokens::from_config(cfg);
         let win_count = item.window_titles.len().min(4);
         let has_windows = win_count > 0;
 
-        // Compute exact content-hugging height (zero dead empty space!)
-        let mut card_h = 38.0 + 10.0; // header + bottom padding
-        if has_windows {
-            card_h += win_count as f32 * 30.0 + 10.0;
-        }
-        card_h += 34.0; // Open / New Window
-        card_h += 34.0; // Pin / Unpin
-        if item.is_running {
-            card_h += 38.0; // hairline + Quit
-        }
-        card_h = card_h.min(self.h);
-        let y0 = self.h - card_h;
+        let card_h = self.card_height().min(self.h);
+        let y0 = 0.0;
         self.card_rect = rect_f(0.0, y0, self.w, card_h);
 
         let alpha = if cfg.acrylic_backdrop {
@@ -136,8 +151,15 @@ impl AppMenuPopupView {
         } else {
             cfg.dock_opacity.clamp(0.46, 0.90)
         };
-        self.surface
-            .draw_smoked_glass(self.card_rect, 14.0, alpha, false);
+        let radius = if cfg.acrylic_backdrop { 10.0 } else { 14.0 };
+        self.surface.draw_themed_glass(
+            cfg,
+            SurfaceRole::DenseOverlay,
+            self.card_rect,
+            radius,
+            alpha,
+            false,
+        );
 
         // Header: crisp icon + app name + subtle window count
         let mut hx = 13.0;
@@ -146,21 +168,23 @@ impl AppMenuPopupView {
                 .draw_bitmap(bmp, rect_f(hx, y0 + 10.0, 18.0, 18.0), 1.0);
             hx += 26.0;
         }
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             &item.name,
             &self.fmt_hdr,
             rect_f(hx, y0 + 9.0, self.w - hx - 36.0, 20.0),
-            (0.96, 0.97, 1.0, 0.98),
+            tokens.text_primary,
         );
         if item.window_titles.len() > 1 {
             let badge = rect_f(self.w - 32.0, y0 + 10.0, 20.0, 18.0);
             self.surface
-                .fill_rounded_rect(badge, 6.0, (1.0, 1.0, 1.0, 0.12));
-            self.surface.draw_text(
+                .fill_rounded_rect(badge, 6.0, (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.12 }));
+            self.surface.draw_text_themed(
+                cfg,
                 &format!("{}", item.window_titles.len()),
                 &self.fmt_center,
                 badge,
-                (0.84, 0.88, 0.95, 0.95),
+                tokens.text_secondary,
             );
         }
         self.surface.draw_line(
@@ -169,7 +193,7 @@ impl AppMenuPopupView {
             self.w - 12.0,
             y0 + 37.0,
             1.0,
-            (1.0, 1.0, 1.0, 0.08),
+            tokens.divider,
         );
 
         let mut y = y0 + 42.0;
@@ -184,7 +208,10 @@ impl AppMenuPopupView {
                     .unwrap_or(false);
                 if hov {
                     self.surface
-                        .fill_rounded_rect(r, 8.0, (1.0, 1.0, 1.0, 0.11));
+                        .fill_rounded_rect(r, 8.0, tokens.hover_fill);
+                    if tokens.is_liquid {
+                        self.surface.stroke_rounded_rect(r, 8.0, 0.85, tokens.hover_rim);
+                    }
                 }
                 // Subtle live window dot
                 self.surface.fill_ellipse(
@@ -194,15 +221,18 @@ impl AppMenuPopupView {
                     2.6,
                     if hov {
                         (0.42, 0.88, 0.62, 0.95)
+                    } else if tokens.is_liquid {
+                        (0.84, 0.90, 0.98, 0.72)
                     } else {
                         (0.70, 0.75, 0.84, 0.55)
                     },
                 );
-                self.surface.draw_text(
+                self.surface.draw_text_themed(
+                    cfg,
                     title,
                     &self.fmt_sub,
                     rect_f(r.left + 21.0, r.top + 4.0, r.right - r.left - 28.0, 20.0),
-                    (0.90, 0.93, 0.98, 0.95),
+                    tokens.text_secondary,
                 );
                 self.hits
                     .push((r, AppMenuAction::FocusWindow(hwnd.0 as isize)));
@@ -214,7 +244,7 @@ impl AppMenuPopupView {
                 self.w - 12.0,
                 y + 3.0,
                 1.0,
-                (1.0, 1.0, 1.0, 0.08),
+                tokens.divider,
             );
             y += 9.0;
         }
@@ -222,6 +252,7 @@ impl AppMenuPopupView {
         // Open / New Window
         let launch_lbl = if item.is_running { "New Window" } else { "Open" };
         self.draw_action_row(
+            cfg,
             y,
             launch_lbl,
             RowIcon::Launch,
@@ -237,6 +268,7 @@ impl AppMenuPopupView {
             ("Pin to Dock", RowIcon::Pin)
         };
         self.draw_action_row(
+            cfg,
             y,
             pin_lbl,
             pin_icon,
@@ -253,9 +285,10 @@ impl AppMenuPopupView {
                 self.w - 12.0,
                 y + 1.0,
                 1.0,
-                (1.0, 1.0, 1.0, 0.08),
+                tokens.divider,
             );
             self.draw_action_row(
+                cfg,
                 y + 5.0,
                 "Quit",
                 RowIcon::Quit,
@@ -269,12 +302,14 @@ impl AppMenuPopupView {
 
     fn draw_action_row(
         &mut self,
+        cfg: &AppConfig,
         y: f32,
         label: &str,
         icon: RowIcon,
         danger: bool,
         action: AppMenuAction,
     ) {
+        let tokens = ThemeTokens::from_config(cfg);
         let r = rect_f(8.0, y, self.w - 16.0, 30.0);
         let hov = self
             .mouse_pos
@@ -287,30 +322,34 @@ impl AppMenuPopupView {
                 if danger {
                     (0.90, 0.24, 0.26, 0.24)
                 } else {
-                    (1.0, 1.0, 1.0, 0.11)
+                    tokens.hover_fill
                 },
             );
+            if tokens.is_liquid && !danger {
+                self.surface.stroke_rounded_rect(r, 8.0, 0.85, tokens.hover_rim);
+            }
         }
         let col = if danger {
             if hov {
                 (1.0, 0.72, 0.74, 0.98)
             } else {
-                (0.94, 0.56, 0.58, 0.92)
+                (0.96, 0.60, 0.62, 0.94)
             }
         } else {
-            (0.94, 0.96, 0.99, 0.96)
+            tokens.text_primary
         };
         let icon_col = if danger {
             col
         } else if hov {
-            (0.96, 0.98, 1.0, 0.95)
+            (0.98, 0.99, 1.0, 0.98)
         } else {
-            (0.82, 0.86, 0.93, 0.84)
+            tokens.text_secondary
         };
         let ix = r.left + 10.0;
         let iy = r.top + 8.0; // 14x14 optical box vertically centered in 30px row
         self.draw_row_icon(icon, ix, iy, icon_col);
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             label,
             &self.fmt_row,
             rect_f(r.left + 32.0, r.top, r.right - r.left - 40.0, 30.0),

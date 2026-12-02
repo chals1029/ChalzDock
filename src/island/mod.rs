@@ -3,7 +3,7 @@ use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AccountSlot, AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, SurfaceRole, TextAlign,
 };
 use crate::gfx::spring::Spring;
 use crate::shell::windows::launch_target;
@@ -864,14 +864,20 @@ impl DynamicIslandView {
             return;
         }
 
-        // Pure GPU Smoked Black Glass floating pill / top-docked MacBook peek notch
+        // Pure GPU glass floating pill / top-docked MacBook peek notch
         let glass_op = if idle_notch {
             (cfg.dynamic_island_opacity + 0.08).min(0.94)
         } else {
             cfg.dynamic_island_opacity
         };
-        self.surface
-            .draw_smoked_glass(self.pill_rect, radius, glass_op, true);
+        self.surface.draw_themed_glass(
+            cfg,
+            SurfaceRole::IslandPill,
+            self.pill_rect,
+            radius,
+            glass_op,
+            true,
+        );
 
         let clipped = self.surface.push_rounded_clip(self.pill_rect, radius);
 
@@ -930,7 +936,7 @@ impl DynamicIslandView {
                 let content_clipped = self.surface.push_rounded_clip(content_bounds, 0.0);
                 match page {
                     IslandPage::Media => {
-                        self.draw_expanded_media(x0, y0, w, h, expanded_alpha, media, audio)
+                        self.draw_expanded_media(x0, y0, w, h, expanded_alpha, cfg, media, audio)
                     }
                     IslandPage::Weather => {
                         self.draw_expanded_weather(x0, y0, w, h, expanded_alpha, weather)
@@ -1905,6 +1911,7 @@ impl DynamicIslandView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_expanded_media(
         &mut self,
         x0: f32,
@@ -1912,6 +1919,7 @@ impl DynamicIslandView {
         w: f32,
         _h: f32,
         alpha: f32,
+        cfg: &AppConfig,
         media: &MediaSnapshot,
         audio: AudioState,
     ) {
@@ -2010,8 +2018,45 @@ impl DynamicIslandView {
         let prev_r = rect_f(center_x - 68.0, ctrl_y + 4.0, 34.0, 32.0);
         let next_r = rect_f(center_x + 34.0, ctrl_y + 4.0, 34.0, 32.0);
 
-        self.surface
-            .fill_rounded_rect(play_r, 20.0, (1.0, 1.0, 1.0, 0.18 * alpha));
+        if cfg.is_liquid_glass() {
+            let play_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, play_r));
+            let prev_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, prev_r));
+            let next_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, next_r));
+            for (r, hov) in [(prev_r, prev_hov), (next_r, next_hov)] {
+                self.surface.fill_rounded_rect(
+                    r,
+                    16.0,
+                    (1.0, 1.0, 1.0, if hov { 0.16 } else { 0.08 } * alpha),
+                );
+                self.surface.stroke_rounded_rect(
+                    r,
+                    16.0,
+                    0.9,
+                    (1.0, 1.0, 1.0, if hov { 0.34 } else { 0.18 } * alpha),
+                );
+            }
+            self.surface.fill_rounded_rect(
+                play_r,
+                20.0,
+                (1.0, 1.0, 1.0, if play_hov { 0.28 } else { 0.20 } * alpha),
+            );
+            self.surface.stroke_lg_rim(
+                play_r,
+                20.0,
+                1.0,
+                0.5,
+                if play_hov { 0.92 } else { 0.68 } * alpha,
+            );
+        } else {
+            self.surface
+                .fill_rounded_rect(play_r, 20.0, (1.0, 1.0, 1.0, 0.18 * alpha));
+        }
         let white = (0.98, 0.99, 1.0, alpha);
         let soft_w = (0.92, 0.94, 0.98, 0.94 * alpha);
         let py = ctrl_y + 20.0;
@@ -2296,14 +2341,29 @@ impl DynamicIslandView {
                     (false, true) => 0.09,
                     (false, false) => 0.05,
                 };
-                self.surface
-                    .fill_rounded_rect(r, 14.0, (1.0, 1.0, 1.0, bg_a * alpha));
-                self.surface.stroke_rounded_rect(
-                    r,
-                    14.0,
-                    0.9,
-                    (1.0, 1.0, 1.0, if on { 0.15 } else { 0.07 } * alpha),
-                );
+                if cfg.is_liquid_glass() {
+                    self.surface.fill_rounded_rect(
+                        r,
+                        14.0,
+                        (1.0, 1.0, 1.0, (bg_a + 0.05) * alpha),
+                    );
+                    self.surface.stroke_lg_rim(
+                        r,
+                        14.0,
+                        1.0,
+                        0.5,
+                        if on { 0.78 } else if hov { 0.66 } else { 0.42 } * alpha,
+                    );
+                } else {
+                    self.surface
+                        .fill_rounded_rect(r, 14.0, (1.0, 1.0, 1.0, bg_a * alpha));
+                    self.surface.stroke_rounded_rect(
+                        r,
+                        14.0,
+                        0.9,
+                        (1.0, 1.0, 1.0, if on { 0.15 } else { 0.07 } * alpha),
+                    );
+                }
 
                 // Prominent centered 34x34 circular icon badge
                 let icx = r.left + tile_w * 0.5;
@@ -2375,10 +2435,17 @@ impl DynamicIslandView {
             let group_y = content_y + 2.0;
             let group_h = 152.0;
             let group_r = rect_f(x0 + pad, group_y, row_w, group_h);
-            self.surface
-                .fill_rounded_rect(group_r, 14.0, (1.0, 1.0, 1.0, 0.055 * alpha));
-            self.surface
-                .stroke_rounded_rect(group_r, 14.0, 0.9, (1.0, 1.0, 1.0, 0.085 * alpha));
+            if cfg.is_liquid_glass() {
+                self.surface
+                    .fill_rounded_rect(group_r, 14.0, (1.0, 1.0, 1.0, 0.09 * alpha));
+                self.surface
+                    .stroke_lg_rim(group_r, 14.0, 1.0, 0.5, 0.62 * alpha);
+            } else {
+                self.surface
+                    .fill_rounded_rect(group_r, 14.0, (1.0, 1.0, 1.0, 0.055 * alpha));
+                self.surface
+                    .stroke_rounded_rect(group_r, 14.0, 0.9, (1.0, 1.0, 1.0, 0.085 * alpha));
+            }
 
             let inner_l = group_r.left + 14.0;
             let inner_w = row_w - 28.0;

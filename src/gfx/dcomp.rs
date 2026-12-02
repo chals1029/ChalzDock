@@ -1,23 +1,27 @@
+use crate::config::{AppConfig, ThemePreset};
 use windows::core::{s, w, Interface, Result};
 use windows::Win32::Foundation::{BOOL, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1,
-    ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1Geometry, ID2D1Image, ID2D1LinearGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_CAP_STYLE_ROUND,
+    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB, D2D1_DASH_STYLE_SOLID,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, CLSID_D2D1GaussianBlur,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_STROKE_TRANSFORM_TYPE_NORMAL, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, CLSID_D2D1GaussianBlur,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -236,6 +240,81 @@ pub enum TextAlign {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropMode {
+    None,
+    SmokedAcrylic,
+    LiquidGlass,
+}
+
+pub fn backdrop_mode_for(cfg: &AppConfig) -> BackdropMode {
+    if !cfg.acrylic_backdrop {
+        BackdropMode::None
+    } else {
+        match cfg.theme {
+            ThemePreset::SmokedObsidian => BackdropMode::SmokedAcrylic,
+            ThemePreset::LiquidGlass => BackdropMode::LiquidGlass,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceRole {
+    DockCapsule,
+    IslandPill,
+    ControlCenterTray,
+    DenseOverlay,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeTokens {
+    pub is_liquid: bool,
+    pub text_primary: (f32, f32, f32, f32),
+    pub text_secondary: (f32, f32, f32, f32),
+    pub text_muted: (f32, f32, f32, f32),
+    pub divider: (f32, f32, f32, f32),
+    pub recessed_well: (f32, f32, f32, f32),
+    pub recessed_rim: (f32, f32, f32, f32),
+    pub hover_fill: (f32, f32, f32, f32),
+    pub hover_rim: (f32, f32, f32, f32),
+    pub active_pill_fill: (f32, f32, f32, f32),
+    pub active_pill_rim: (f32, f32, f32, f32),
+}
+
+impl ThemeTokens {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        if cfg.is_liquid_glass() {
+            Self {
+                is_liquid: true,
+                text_primary: (1.0, 1.0, 1.0, 1.0),
+                text_secondary: (0.90, 0.94, 0.99, 0.94),
+                text_muted: (0.76, 0.82, 0.90, 0.88),
+                divider: (1.0, 1.0, 1.0, 0.16),
+                recessed_well: (0.05, 0.08, 0.14, 0.44),
+                recessed_rim: (1.0, 1.0, 1.0, 0.24),
+                hover_fill: (1.0, 1.0, 1.0, 0.18),
+                hover_rim: (1.0, 1.0, 1.0, 0.36),
+                active_pill_fill: (1.0, 1.0, 1.0, 0.24),
+                active_pill_rim: (1.0, 1.0, 1.0, 0.44),
+            }
+        } else {
+            Self {
+                is_liquid: false,
+                text_primary: (0.96, 0.97, 0.99, 0.98),
+                text_secondary: (0.80, 0.84, 0.90, 0.92),
+                text_muted: (0.62, 0.66, 0.74, 0.88),
+                divider: (1.0, 1.0, 1.0, 0.10),
+                recessed_well: (0.03, 0.035, 0.05, 0.82),
+                recessed_rim: (1.0, 1.0, 1.0, 0.12),
+                hover_fill: (1.0, 1.0, 1.0, 0.10),
+                hover_rim: (1.0, 1.0, 1.0, 0.16),
+                active_pill_fill: (1.0, 1.0, 1.0, 0.17),
+                active_pill_rim: (1.0, 1.0, 1.0, 0.22),
+            }
+        }
+    }
+}
+
 /// Hardware-accelerated DirectComposition surface bound to a `WS_EX_NOREDIRECTIONBITMAP` HWND.
 pub struct CompositionSurface {
     pub width: u32,
@@ -247,6 +326,9 @@ pub struct CompositionSurface {
     d2d_factory: ID2D1Factory1,
     solid_brush: ID2D1SolidColorBrush,
     blur_brush: ID2D1SolidColorBrush,
+    lg_panel_fill: ID2D1LinearGradientBrush,
+    lg_capsule_fill: ID2D1LinearGradientBrush,
+    lg_rim_stroke: ID2D1LinearGradientBrush,
     pub _target: IDCompositionTarget,
     pub _visual: IDCompositionVisual,
     blur_effect: Option<ID2D1Effect>,
@@ -293,6 +375,32 @@ impl CompositionSurface {
             let solid_brush = dc.CreateSolidColorBrush(&white, None)?;
             let blur_brush = blur_dc.CreateSolidColorBrush(&white, None)?;
 
+            let lg_panel_fill = create_linear_gradient_brush(
+                &dc,
+                &[
+                    stop(0.00, 0.92, 0.95, 1.0, 0.16),
+                    stop(0.50, 0.14, 0.18, 0.26, 0.24),
+                    stop(1.00, 0.85, 0.92, 1.0, 0.10),
+                ],
+            )?;
+            let lg_capsule_fill = create_linear_gradient_brush(
+                &dc,
+                &[
+                    stop(0.00, 0.96, 0.98, 1.0, 0.22),
+                    stop(0.52, 0.14, 0.18, 0.26, 0.24),
+                    stop(1.00, 0.88, 0.94, 1.0, 0.14),
+                ],
+            )?;
+            let lg_rim_stroke = create_linear_gradient_brush(
+                &dc,
+                &[
+                    stop(0.00, 1.0, 1.0, 1.0, 0.65),
+                    stop(0.35, 0.94, 0.97, 1.0, 0.28),
+                    stop(0.70, 0.90, 0.95, 1.0, 0.18),
+                    stop(1.00, 0.96, 0.98, 1.0, 0.44),
+                ],
+            )?;
+
             let target = gfx.dcomp_device.CreateTargetForHwnd(hwnd, true)?;
             let visual = gfx.dcomp_device.CreateVisual()?;
             visual.SetContent(&swapchain)?;
@@ -311,6 +419,9 @@ impl CompositionSurface {
                 d2d_factory: gfx.d2d_factory.clone(),
                 solid_brush,
                 blur_brush,
+                lg_panel_fill,
+                lg_capsule_fill,
+                lg_rim_stroke,
                 _target: target,
                 _visual: visual,
                 blur_effect,
@@ -437,6 +548,212 @@ impl CompositionSurface {
         }
     }
 
+    pub fn fill_lg_panel(&self, rect: D2D_RECT_F, radius: f32, opacity: f32) {
+        unsafe {
+            self.lg_panel_fill
+                .SetStartPoint(D2D_POINT_2F { x: rect.left, y: rect.top });
+            self.lg_panel_fill
+                .SetEndPoint(D2D_POINT_2F { x: rect.left, y: rect.bottom });
+            self.lg_panel_fill.SetOpacity(opacity.clamp(0.0, 1.0));
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.FillRoundedRectangle(&rr, &self.lg_panel_fill);
+        }
+    }
+
+    pub fn fill_lg_capsule(&self, rect: D2D_RECT_F, radius: f32, opacity: f32) {
+        unsafe {
+            self.lg_capsule_fill
+                .SetStartPoint(D2D_POINT_2F { x: rect.left, y: rect.top });
+            self.lg_capsule_fill
+                .SetEndPoint(D2D_POINT_2F { x: rect.left, y: rect.bottom });
+            self.lg_capsule_fill.SetOpacity(opacity.clamp(0.0, 1.0));
+            let rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.FillRoundedRectangle(&rr, &self.lg_capsule_fill);
+        }
+    }
+
+    pub fn stroke_lg_rim(&self, rect: D2D_RECT_F, radius: f32, width: f32, inset: f32, opacity: f32) {
+        unsafe {
+            self.lg_rim_stroke
+                .SetStartPoint(D2D_POINT_2F { x: rect.left, y: rect.top });
+            self.lg_rim_stroke
+                .SetEndPoint(D2D_POINT_2F { x: rect.right, y: rect.bottom });
+            self.lg_rim_stroke.SetOpacity(opacity.clamp(0.0, 1.0));
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.left + inset,
+                    top: rect.top + inset,
+                    right: rect.right - inset,
+                    bottom: rect.bottom - inset,
+                },
+                radiusX: (radius - inset).max(0.0),
+                radiusY: (radius - inset).max(0.0),
+            };
+            self.dc.DrawRoundedRectangle(&rr, &self.lg_rim_stroke, width, None);
+        }
+    }
+
+    fn draw_soft_shadow(&self, rect: D2D_RECT_F, radius: f32, base_alpha: f32) {
+        unsafe {
+            for i in (1..=4).rev() {
+                let spread = i as f32 * 2.8;
+                let y_off = i as f32 * 1.4;
+                let alpha = base_alpha * (5 - i) as f32 / 4.0;
+                if let Some(sb) = self.brush(0.0, 0.0, 0.0, alpha) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: rect.left - spread,
+                            top: rect.top - spread * 0.4 + y_off,
+                            right: rect.right + spread,
+                            bottom: rect.bottom + spread + y_off,
+                        },
+                        radiusX: radius + spread * 0.6,
+                        radiusY: radius + spread * 0.6,
+                    };
+                    self.dc.FillRoundedRectangle(&rr, &sb);
+                }
+            }
+        }
+    }
+
+    pub fn draw_themed_glass(
+        &self,
+        cfg: &AppConfig,
+        role: SurfaceRole,
+        rect: D2D_RECT_F,
+        radius: f32,
+        opacity: f32,
+        draw_shadow: bool,
+    ) {
+        if !cfg.is_liquid_glass() {
+            self.draw_smoked_glass(
+                rect,
+                radius,
+                (opacity * cfg.glass_tint).clamp(0.15, 0.96),
+                draw_shadow,
+            );
+            return;
+        }
+
+        match role {
+            SurfaceRole::DockCapsule => {
+                if draw_shadow {
+                    self.draw_soft_shadow(rect, radius, 0.055);
+                }
+                self.fill_rounded_rect(
+                    rect,
+                    radius,
+                    (0.07, 0.10, 0.16, (0.20 * cfg.glass_tint).clamp(0.12, 0.34)),
+                );
+                self.fill_lg_capsule(
+                    rect,
+                    radius,
+                    (opacity * 1.15 * cfg.glass_tint).clamp(0.55, 1.0),
+                );
+                self.stroke_lg_rim(rect, radius, 1.25, 0.6, 1.0);
+                let lip_x0 = rect.left + radius * 0.7;
+                let lip_x1 = rect.right - radius * 0.7;
+                if lip_x1 > lip_x0 {
+                    self.draw_line(
+                        lip_x0,
+                        rect.top + 1.4,
+                        lip_x1,
+                        rect.top + 1.4,
+                        1.0,
+                        (1.0, 1.0, 1.0, 0.38),
+                    );
+                }
+            }
+            SurfaceRole::IslandPill => {
+                if draw_shadow {
+                    self.draw_soft_shadow(rect, radius, 0.070);
+                }
+                self.fill_rounded_rect(
+                    rect,
+                    radius,
+                    (0.06, 0.085, 0.135, (0.42 * cfg.glass_tint).clamp(0.32, 0.62)),
+                );
+                self.fill_lg_panel(rect, radius, 0.85);
+                self.stroke_lg_rim(rect, radius, 1.25, 0.6, 1.0);
+            }
+            SurfaceRole::ControlCenterTray => {
+                if draw_shadow {
+                    self.draw_soft_shadow(rect, radius, 0.055);
+                }
+                let base_a = if cfg.acrylic_backdrop {
+                    (0.09 * cfg.glass_tint).clamp(0.05, 0.18)
+                } else {
+                    0.30
+                };
+                self.fill_rounded_rect(rect, radius, (0.08, 0.11, 0.17, base_a));
+                self.fill_lg_panel(rect, radius, 0.45);
+                self.stroke_lg_rim(rect, radius, 1.0, 0.5, 0.50);
+            }
+            SurfaceRole::DenseOverlay => {
+                if draw_shadow {
+                    self.draw_soft_shadow(rect, radius, 0.055);
+                }
+                let base_a = if cfg.acrylic_backdrop {
+                    (0.28 * cfg.glass_tint).clamp(0.24, 0.42)
+                } else {
+                    (0.54 * cfg.glass_tint).clamp(0.42, 0.72)
+                };
+                self.fill_rounded_rect(rect, radius, (0.07, 0.10, 0.16, base_a));
+                self.fill_lg_panel(rect, radius, 0.95);
+                self.stroke_lg_rim(rect, radius, 1.25, 0.6, 0.92);
+            }
+        }
+    }
+
+    pub fn draw_themed_card(&self, cfg: &AppConfig, rect: D2D_RECT_F, radius: f32, hovered: bool) {
+        if !cfg.is_liquid_glass() {
+            self.fill_rounded_rect(
+                rect,
+                radius,
+                (0.045, 0.048, 0.058, if hovered { 0.50 } else { 0.40 }),
+            );
+            self.stroke_rounded_rect(
+                D2D_RECT_F {
+                    left: rect.left + 0.5,
+                    top: rect.top + 0.5,
+                    right: rect.right - 0.5,
+                    bottom: rect.bottom - 0.5,
+                },
+                (radius - 0.5).max(0.0),
+                1.0,
+                (1.0, 1.0, 1.0, if hovered { 0.18 } else { 0.12 }),
+            );
+            return;
+        }
+
+        // Floating luminous Liquid Glass capsule
+        self.fill_rounded_rect(
+            D2D_RECT_F {
+                left: rect.left + 0.5,
+                top: rect.top + 1.5,
+                right: rect.right - 0.5,
+                bottom: rect.bottom + 1.5,
+            },
+            radius,
+            (0.0, 0.02, 0.06, 0.16),
+        );
+        self.fill_rounded_rect(
+            rect,
+            radius,
+            (0.06, 0.09, 0.15, if hovered { 0.28 } else { 0.22 }),
+        );
+        self.fill_lg_capsule(rect, radius, if hovered { 1.0 } else { 0.85 });
+        self.stroke_lg_rim(rect, radius, 1.15, 0.55, if hovered { 1.0 } else { 0.84 });
+    }
+
     pub fn fill_rounded_rect(&self, rect: D2D_RECT_F, radius: f32, rgba: (f32, f32, f32, f32)) {
         if let Some(b) = self.brush(rgba.0, rgba.1, rgba.2, rgba.3) {
             unsafe {
@@ -494,6 +811,52 @@ impl CompositionSurface {
         }
         if let Some(b) = self.brush(rgba.0, rgba.1, rgba.2, rgba.3) {
             let wide: Vec<u16> = text.encode_utf16().collect();
+            unsafe {
+                self.dc.DrawText(
+                    &wide,
+                    fmt,
+                    &rect,
+                    &b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    pub fn draw_text_themed(
+        &self,
+        cfg: &AppConfig,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        rgba: (f32, f32, f32, f32),
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if cfg.is_liquid_glass() {
+            if let Some(shadow_b) = self.brush(0.01, 0.03, 0.08, 0.42 * rgba.3) {
+                let shadow_rect = D2D_RECT_F {
+                    left: rect.left,
+                    top: rect.top + 0.85,
+                    right: rect.right,
+                    bottom: rect.bottom + 0.85,
+                };
+                unsafe {
+                    self.dc.DrawText(
+                        &wide,
+                        fmt,
+                        &shadow_rect,
+                        &shadow_b,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+        if let Some(b) = self.brush(rgba.0, rgba.1, rgba.2, rgba.3) {
             unsafe {
                 self.dc.DrawText(
                     &wide,
@@ -932,6 +1295,34 @@ impl CompositionSurface {
     }
 }
 
+fn stop(position: f32, r: f32, g: f32, b: f32, a: f32) -> D2D1_GRADIENT_STOP {
+    D2D1_GRADIENT_STOP {
+        position,
+        color: D2D1_COLOR_F { r, g, b, a },
+    }
+}
+
+fn create_linear_gradient_brush(
+    dc: &ID2D1DeviceContext,
+    stops: &[D2D1_GRADIENT_STOP],
+) -> Result<ID2D1LinearGradientBrush> {
+    unsafe {
+        let stop_collection = dc.CreateGradientStopCollection(
+            stops,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+        )?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: D2D_POINT_2F { x: 0.0, y: 0.0 },
+            endPoint: D2D_POINT_2F { x: 0.0, y: 1.0 },
+        };
+        dc.CreateLinearGradientBrush(&props, None, &stop_collection)
+    }
+}
+
 #[repr(C)]
 struct AccentPolicy {
     accent_state: u32,
@@ -950,7 +1341,7 @@ struct WindowCompositionAttribData {
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
 
-fn set_window_composition_acrylic(hwnd: HWND, enabled: bool) {
+fn set_window_composition_acrylic(hwnd: HWND, mode: BackdropMode) {
     static SWCA: std::sync::OnceLock<Option<SetWindowCompositionAttributeFn>> =
         std::sync::OnceLock::new();
     let func = *SWCA.get_or_init(|| unsafe {
@@ -965,20 +1356,25 @@ fn set_window_composition_acrylic(hwnd: HWND, enabled: bool) {
         return;
     };
 
-    let mut policy = if enabled {
-        AccentPolicy {
+    let mut policy = match mode {
+        BackdropMode::SmokedAcrylic => AccentPolicy {
             accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
             accent_flags: 2,
             gradient_color: 0x1010_1216,
             animation_id: 0,
-        }
-    } else {
-        AccentPolicy {
+        },
+        BackdropMode::LiquidGlass => AccentPolicy {
+            accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            accent_flags: 2,
+            gradient_color: 0x12FA_F2EC, // 0xAABBGGRR crystal sheer sky-ice tint
+            animation_id: 0,
+        },
+        BackdropMode::None => AccentPolicy {
             accent_state: 0, // ACCENT_DISABLED
             accent_flags: 0,
             gradient_color: 0,
             animation_id: 0,
-        }
+        },
     };
     let mut data = WindowCompositionAttribData {
         attrib: 19, // WCA_ACCENT_POLICY
@@ -993,9 +1389,9 @@ fn set_window_composition_acrylic(hwnd: HWND, enabled: bool) {
 /// Applies or removes Windows 11 Acrylic backdrop on overlay HWNDs.
 /// Uses `ACCENT_ENABLE_ACRYLICBLURBEHIND` so blur persists cleanly across focus changes and
 /// `SW_HIDE -> SW_SHOW` transitions instead of falling back to Windows 11's solid inactive tint.
-/// When `enabled == false`, clears backdrop & corner frame completely so pure DirectComposition
-/// per-pixel alpha transparency matches the Dock and Dynamic Island identically.
-pub fn apply_dwm_acrylic(hwnd: HWND, enabled: bool) {
+/// When `mode == BackdropMode::None`, clears backdrop & corner frame completely so pure
+/// DirectComposition per-pixel alpha transparency matches the Dock and Dynamic Island identically.
+pub fn apply_dwm_backdrop(hwnd: HWND, mode: BackdropMode) {
     unsafe {
         let backdrop_auto: i32 = 0; // DWMSBT_AUTO (never let SystemBackdrop fall back to flat grey)
         let _ = DwmSetWindowAttribute(
@@ -1004,7 +1400,7 @@ pub fn apply_dwm_acrylic(hwnd: HWND, enabled: bool) {
             &backdrop_auto as *const _ as *const _,
             std::mem::size_of::<i32>() as u32,
         );
-        if enabled {
+        if mode != BackdropMode::None {
             let dark: i32 = 1;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -1026,9 +1422,9 @@ pub fn apply_dwm_acrylic(hwnd: HWND, enabled: bool) {
                 cyBottomHeight: -1,
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-            set_window_composition_acrylic(hwnd, true);
+            set_window_composition_acrylic(hwnd, mode);
         } else {
-            set_window_composition_acrylic(hwnd, false);
+            set_window_composition_acrylic(hwnd, BackdropMode::None);
             let corner = DWMWCP_DONOTROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -1045,6 +1441,18 @@ pub fn apply_dwm_acrylic(hwnd: HWND, enabled: bool) {
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn apply_dwm_acrylic(hwnd: HWND, enabled: bool) {
+    apply_dwm_backdrop(
+        hwnd,
+        if enabled {
+            BackdropMode::SmokedAcrylic
+        } else {
+            BackdropMode::None
+        },
+    );
 }
 
 pub fn rect_f(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {

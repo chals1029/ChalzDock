@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
+    SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::overlays::catalog::{AppCatalog, AppEntry};
 use std::collections::HashMap;
@@ -312,22 +313,38 @@ impl StartMenuView {
             }
         }
 
-        // Pure transparent Smoked Black Glass matching the Dock & Dynamic Island
+        let tokens = ThemeTokens::from_config(cfg);
         let alpha = if cfg.acrylic_backdrop { 0.20 } else { cfg.dock_opacity.clamp(0.42, 0.90) };
-        self.surface
-            .draw_smoked_glass(rect_f(0.0, 0.0, self.w, self.h), 16.0, alpha, false);
+        let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
+        self.surface.draw_themed_glass(
+            cfg,
+            SurfaceRole::DenseOverlay,
+            rect_f(0.0, 0.0, self.w, self.h),
+            radius,
+            alpha,
+            false,
+        );
 
         // Top search bar
         let search_r = rect_f(20.0, 18.0, self.w - 40.0, 38.0);
-        self.surface
-            .fill_rounded_rect(search_r, 11.0, (1.0, 1.0, 1.0, 0.08));
-        self.surface
-            .stroke_rounded_rect(search_r, 11.0, 1.0, (1.0, 1.0, 1.0, 0.14));
+        if tokens.is_liquid {
+            self.surface.draw_themed_card(cfg, search_r, 11.0, false);
+        } else {
+            self.surface
+                .fill_rounded_rect(search_r, 11.0, (1.0, 1.0, 1.0, 0.08));
+            self.surface
+                .stroke_rounded_rect(search_r, 11.0, 1.0, (1.0, 1.0, 1.0, 0.14));
+        }
 
         // Search magnifier glyph
-        self.surface.stroke_ellipse(36.0, 36.0, 5.5, 5.5, 1.5, (0.72, 0.76, 0.84, 0.9));
+        let glass_col = if tokens.is_liquid {
+            tokens.text_secondary
+        } else {
+            (0.72, 0.76, 0.84, 0.9)
+        };
+        self.surface.stroke_ellipse(36.0, 36.0, 5.5, 5.5, 1.5, glass_col);
         self.surface
-            .draw_line(40.2, 40.2, 44.0, 44.0, 1.6, (0.72, 0.76, 0.84, 0.9));
+            .draw_line(40.2, 40.2, 44.0, 44.0, 1.6, glass_col);
 
         let search_text = if self.query.is_empty() {
             "Search apps, settings, or tools..."
@@ -335,11 +352,12 @@ impl StartMenuView {
             &self.query
         };
         let text_col = if self.query.is_empty() {
-            (0.55, 0.59, 0.66, 0.9)
+            tokens.text_muted
         } else {
-            (0.96, 0.97, 0.99, 1.0)
+            tokens.text_primary
         };
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             search_text,
             &self.fmt_search,
             rect_f(54.0, 18.0, self.w - 82.0, 38.0),
@@ -349,10 +367,14 @@ impl StartMenuView {
         // Unified pill segmented switcher (Pinned | All Apps) matching Settings & Audio
         let tab_y = 66.0;
         let seg = rect_f(20.0, tab_y, 166.0, 26.0);
-        self.surface
-            .fill_rounded_rect(seg, 13.0, (1.0, 1.0, 1.0, 0.06));
-        self.surface
-            .stroke_rounded_rect(seg, 13.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+        if tokens.is_liquid {
+            self.surface.draw_themed_card(cfg, seg, 13.0, false);
+        } else {
+            self.surface
+                .fill_rounded_rect(seg, 13.0, (1.0, 1.0, 1.0, 0.06));
+            self.surface
+                .stroke_rounded_rect(seg, 13.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+        }
         let pinned_r = rect_f(seg.left + 2.0, seg.top + 2.0, 79.0, 22.0);
         let all_r = rect_f(seg.left + 85.0, seg.top + 2.0, 79.0, 22.0);
         for (r, label, tab_kind) in [
@@ -365,19 +387,24 @@ impl StartMenuView {
                 .unwrap_or(false);
             if active {
                 self.surface
-                    .fill_rounded_rect(r, 11.0, (1.0, 1.0, 1.0, 0.18));
+                    .fill_rounded_rect(r, 11.0, tokens.active_pill_fill);
+                if tokens.is_liquid {
+                    self.surface
+                        .stroke_rounded_rect(r, 11.0, 0.8, tokens.active_pill_rim);
+                }
             } else if hov {
                 self.surface
-                    .fill_rounded_rect(r, 11.0, (1.0, 1.0, 1.0, 0.08));
+                    .fill_rounded_rect(r, 11.0, tokens.hover_fill);
             }
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 label,
                 &self.fmt_tab,
                 r,
                 if active {
-                    (0.98, 0.99, 1.0, 1.0)
+                    tokens.text_primary
                 } else {
-                    (0.68, 0.72, 0.78, 0.9)
+                    tokens.text_secondary
                 },
             );
             self.tab_hits.push((r, tab_kind));
@@ -403,10 +430,14 @@ impl StartMenuView {
                 .map(|(mx, my)| point_in_rect(mx, my, tile) && my >= grid_y && my <= viewport_bottom)
                 .unwrap_or(false);
             if hovered {
-                self.surface
-                    .fill_rounded_rect(tile, 12.0, (1.0, 1.0, 1.0, 0.11));
-                self.surface
-                    .stroke_rounded_rect(tile, 12.0, 1.0, (1.0, 1.0, 1.0, 0.14));
+                if tokens.is_liquid {
+                    self.surface.draw_themed_card(cfg, tile, 12.0, true);
+                } else {
+                    self.surface
+                        .fill_rounded_rect(tile, 12.0, (1.0, 1.0, 1.0, 0.11));
+                    self.surface
+                        .stroke_rounded_rect(tile, 12.0, 1.0, (1.0, 1.0, 1.0, 0.14));
+                }
             }
 
             let icon_s = 36.0;
@@ -422,19 +453,25 @@ impl StartMenuView {
                     (1.0, 1.0, 1.0, 0.12),
                 );
                 let first = item.name.chars().next().unwrap_or('A').to_string();
-                self.surface.draw_text(
+                self.surface.draw_text_themed(
+                    cfg,
                     &first,
                     &self.fmt_tab,
                     rect_f(ix, iy, icon_s, icon_s),
-                    (0.95, 0.96, 0.99, 1.0),
+                    tokens.text_primary,
                 );
             }
 
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &item.name,
                 &self.fmt_app,
                 rect_f(tile.left + 4.0, iy + icon_s + 6.0, tile.right - tile.left - 8.0, 22.0),
-                (0.90, 0.92, 0.96, 0.96),
+                if tokens.is_liquid {
+                    tokens.text_primary
+                } else {
+                    (0.90, 0.92, 0.96, 0.96)
+                },
             );
 
             let hit_top = tile.top.max(grid_y);
@@ -470,7 +507,7 @@ impl StartMenuView {
 
         // Bottom user & power footer
         self.surface
-            .draw_line(18.0, foot_y, self.w - 18.0, foot_y, 1.0, (1.0, 1.0, 1.0, 0.10));
+            .draw_line(18.0, foot_y, self.w - 18.0, foot_y, 1.0, tokens.divider);
 
         // User avatar badge
         let av = rect_f(22.0, foot_y + 12.0, 28.0, 28.0);
@@ -484,12 +521,13 @@ impl StartMenuView {
             .to_ascii_uppercase()
             .to_string();
         self.surface
-            .draw_text(&init, &self.fmt_tab, av, (0.96, 0.98, 1.0, 1.0));
-        self.surface.draw_text(
+            .draw_text_themed(cfg, &init, &self.fmt_tab, av, tokens.text_primary);
+        self.surface.draw_text_themed(
+            cfg,
             &self.username,
             &self.fmt_user,
             rect_f(58.0, foot_y + 12.0, 150.0, 28.0),
-            (0.94, 0.95, 0.98, 0.96),
+            tokens.text_primary,
         );
 
         let footer_btns: [(&'static str, u8, StartMenuAction); 6] = [

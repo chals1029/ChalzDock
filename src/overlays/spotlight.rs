@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
+    SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::overlays::catalog::{evaluate_math, AppCatalog};
 use std::collections::HashMap;
@@ -270,15 +271,27 @@ impl SpotlightView {
             }
         }
 
-        // Pure transparent Smoked Black Glass matching the Dock & Dynamic Island
+        let tokens = ThemeTokens::from_config(cfg);
         let alpha = if cfg.acrylic_backdrop { 0.20 } else { cfg.dock_opacity.clamp(0.42, 0.90) };
-        self.surface
-            .draw_smoked_glass(rect_f(0.0, 0.0, self.w, self.h), 16.0, alpha, false);
+        let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
+        self.surface.draw_themed_glass(
+            cfg,
+            SurfaceRole::DenseOverlay,
+            rect_f(0.0, 0.0, self.w, self.h),
+            radius,
+            alpha,
+            false,
+        );
 
         // Spotlight input row
-        self.surface.stroke_ellipse(30.0, 29.0, 7.0, 7.0, 1.8, (0.86, 0.89, 0.96, 0.95));
+        let search_col = if tokens.is_liquid {
+            tokens.text_primary
+        } else {
+            (0.86, 0.89, 0.96, 0.95)
+        };
+        self.surface.stroke_ellipse(30.0, 29.0, 7.0, 7.0, 1.8, search_col);
         self.surface
-            .draw_line(35.2, 34.2, 40.5, 39.5, 1.9, (0.86, 0.89, 0.96, 0.95));
+            .draw_line(35.2, 34.2, 40.5, 39.5, 1.9, search_col);
 
         let placeholder = self.query.is_empty();
         let display_q = if placeholder {
@@ -286,29 +299,31 @@ impl SpotlightView {
         } else {
             &self.query
         };
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             display_q,
             &self.fmt_input,
             rect_f(52.0, 10.0, self.w - 110.0, 42.0),
             if placeholder {
-                (0.54, 0.58, 0.65, 0.9)
+                tokens.text_muted
             } else {
-                (0.97, 0.98, 1.0, 1.0)
+                tokens.text_primary
             },
         );
 
         // Esc hint chip
         self.surface
-            .fill_rounded_rect(rect_f(self.w - 54.0, 19.0, 38.0, 22.0), 6.0, (1.0, 1.0, 1.0, 0.08));
-        self.surface.draw_text(
+            .fill_rounded_rect(rect_f(self.w - 54.0, 19.0, 38.0, 22.0), 6.0, (1.0, 1.0, 1.0, if tokens.is_liquid { 0.14 } else { 0.08 }));
+        self.surface.draw_text_themed(
+            cfg,
             "ESC",
             &self.fmt_badge,
             rect_f(self.w - 58.0, 19.0, 36.0, 22.0),
-            (0.65, 0.70, 0.78, 0.9),
+            tokens.text_secondary,
         );
 
         self.surface
-            .draw_line(16.0, 58.0, self.w - 16.0, 58.0, 1.0, (1.0, 1.0, 1.0, 0.10));
+            .draw_line(16.0, 58.0, self.w - 16.0, 58.0, 1.0, tokens.divider);
 
         // Results list
         let mut y = 66.0;
@@ -321,10 +336,14 @@ impl SpotlightView {
             let active = i == self.selected || hovered;
 
             if active {
-                self.surface
-                    .fill_rounded_rect(r, 10.0, (1.0, 1.0, 1.0, 0.12));
-                self.surface
-                    .stroke_rounded_rect(r, 10.0, 1.0, (1.0, 1.0, 1.0, 0.14));
+                if tokens.is_liquid {
+                    self.surface.draw_themed_card(cfg, r, 10.0, hovered);
+                } else {
+                    self.surface
+                        .fill_rounded_rect(r, 10.0, (1.0, 1.0, 1.0, 0.12));
+                    self.surface
+                        .stroke_rounded_rect(r, 10.0, 1.0, (1.0, 1.0, 1.0, 0.14));
+                }
             }
 
             let icon_r = rect_f(r.left + 10.0, r.top + 7.0, 28.0, 28.0);
@@ -344,31 +363,35 @@ impl SpotlightView {
                         .map(|c| c.to_ascii_uppercase().to_string())
                         .unwrap_or_else(|| "•".to_string())
                 };
-                self.surface.draw_text(
+                self.surface.draw_text_themed(
+                    cfg,
                     &glyph,
                     &self.fmt_title,
                     rect_f(icon_r.left + 9.0, icon_r.top, 20.0, 28.0),
-                    (0.95, 0.97, 1.0, 1.0),
+                    tokens.text_primary,
                 );
             }
 
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &row.title,
                 &self.fmt_title,
                 rect_f(r.left + 48.0, r.top + 4.0, r.right - r.left - 120.0, 18.0),
-                (0.96, 0.97, 0.99, 1.0),
+                tokens.text_primary,
             );
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &row.subtitle,
                 &self.fmt_sub,
                 rect_f(r.left + 48.0, r.top + 22.0, r.right - r.left - 120.0, 16.0),
-                (0.64, 0.68, 0.76, 0.9),
+                tokens.text_secondary,
             );
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &row.badge,
                 &self.fmt_badge,
                 rect_f(r.right - 70.0, r.top + 12.0, 58.0, 18.0),
-                (0.56, 0.62, 0.72, 0.85),
+                tokens.text_muted,
             );
 
             self.row_rects.push(r);
@@ -383,13 +406,14 @@ impl SpotlightView {
             self.w - 16.0,
             foot_y - 4.0,
             1.0,
-            (1.0, 1.0, 1.0, 0.07),
+            tokens.divider,
         );
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "↑↓ Navigate    ↵ Open    ESC Dismiss",
             &self.fmt_sub,
             rect_f(18.0, foot_y, self.w - 36.0, 18.0),
-            (0.56, 0.60, 0.68, 0.85),
+            tokens.text_muted,
         );
 
         if animating_open {

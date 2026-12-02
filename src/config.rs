@@ -10,6 +10,18 @@ pub enum SpotlightHotkey {
     CtrlSpace,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    SmokedObsidian,
+    LiquidGlass,
+}
+
+fn default_glass_tint() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -32,6 +44,10 @@ pub struct AppConfig {
     pub intercept_win_key: bool,
     pub intercept_win_r: bool,
     pub spotlight_hotkey: SpotlightHotkey,
+    #[serde(default)]
+    pub theme: ThemePreset,
+    #[serde(default = "default_glass_tint")]
+    pub glass_tint: f32,
 }
 
 impl Default for AppConfig {
@@ -56,11 +72,30 @@ impl Default for AppConfig {
             intercept_win_key: true,
             intercept_win_r: true,
             spotlight_hotkey: SpotlightHotkey::AltSpace,
+            theme: ThemePreset::SmokedObsidian,
+            glass_tint: 1.0,
         }
     }
 }
 
 impl AppConfig {
+    pub fn is_liquid_glass(&self) -> bool {
+        self.theme == ThemePreset::LiquidGlass
+    }
+
+    pub fn select_theme(&mut self, preset: ThemePreset) {
+        self.theme = preset;
+        self.glass_tint = 1.0;
+        self.acrylic_backdrop = matches!(preset, ThemePreset::LiquidGlass);
+    }
+
+    pub fn reset_theme_glass(&mut self) {
+        self.glass_tint = 1.0;
+        self.dock_opacity = 0.76;
+        self.dynamic_island_opacity = 0.84;
+        self.acrylic_backdrop = matches!(self.theme, ThemePreset::LiquidGlass);
+    }
+
     pub fn clamped(&self) -> Self {
         let mut config = self.clone();
         config.clamp_in_place();
@@ -97,6 +132,7 @@ impl AppConfig {
             0.80,
             1.25,
         );
+        self.glass_tint = clamp_finite(self.glass_tint, defaults.glass_tint, 0.50, 1.35);
     }
 
     pub fn config_path() -> PathBuf {
@@ -277,6 +313,100 @@ mod tests {
         assert!(!first_run_2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_json_defaults_theme_and_glass_tint() {
+        let config: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+
+        assert_eq!(config.theme, ThemePreset::SmokedObsidian);
+        assert_eq!(config.glass_tint, 1.0);
+        assert!(!config.is_liquid_glass());
+    }
+
+    #[test]
+    fn theme_preset_serde_round_trip() {
+        for (preset, expected_str) in [
+            (ThemePreset::SmokedObsidian, "smoked_obsidian"),
+            (ThemePreset::LiquidGlass, "liquid_glass"),
+        ] {
+            let config = AppConfig {
+                theme: preset,
+                glass_tint: 1.15,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(config).unwrap();
+            assert_eq!(json["theme"], expected_str);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.theme, preset);
+            assert!((restored.glass_tint - 1.15).abs() < 1e-6);
+            assert_eq!(restored.is_liquid_glass(), preset == ThemePreset::LiquidGlass);
+        }
+    }
+
+    #[test]
+    fn glass_tint_clamping_limits_and_non_finite_defaults() {
+        let low = AppConfig {
+            glass_tint: 0.10,
+            ..AppConfig::default()
+        }
+        .clamped();
+        assert_eq!(low.glass_tint, 0.50);
+
+        let high = AppConfig {
+            glass_tint: 2.50,
+            ..AppConfig::default()
+        }
+        .clamped();
+        assert_eq!(high.glass_tint, 1.35);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let fixed = AppConfig {
+                glass_tint: bad,
+                ..AppConfig::default()
+            }
+            .clamped();
+            assert_eq!(fixed.glass_tint, 1.0);
+        }
+    }
+
+    #[test]
+    fn select_theme_and_reset_theme_glass_update_expected_fields() {
+        let mut cfg = AppConfig {
+            dock_opacity: 0.50,
+            dynamic_island_opacity: 0.55,
+            glass_tint: 1.30,
+            ..AppConfig::default()
+        };
+
+        cfg.select_theme(ThemePreset::LiquidGlass);
+        assert_eq!(cfg.theme, ThemePreset::LiquidGlass);
+        assert!(cfg.is_liquid_glass());
+        assert_eq!(cfg.glass_tint, 1.0);
+        assert!(cfg.acrylic_backdrop);
+
+        cfg.glass_tint = 0.72;
+        cfg.dock_opacity = 0.45;
+        cfg.dynamic_island_opacity = 0.60;
+        cfg.acrylic_backdrop = false;
+        cfg.reset_theme_glass();
+        assert_eq!(cfg.theme, ThemePreset::LiquidGlass);
+        assert_eq!(cfg.glass_tint, 1.0);
+        assert_eq!(cfg.dock_opacity, 0.76);
+        assert_eq!(cfg.dynamic_island_opacity, 0.84);
+        assert!(cfg.acrylic_backdrop);
+
+        cfg.select_theme(ThemePreset::SmokedObsidian);
+        assert_eq!(cfg.theme, ThemePreset::SmokedObsidian);
+        assert!(!cfg.is_liquid_glass());
+        assert_eq!(cfg.glass_tint, 1.0);
+        assert!(!cfg.acrylic_backdrop);
+
+        cfg.acrylic_backdrop = true;
+        cfg.glass_tint = 1.25;
+        cfg.reset_theme_glass();
+        assert_eq!(cfg.glass_tint, 1.0);
+        assert!(!cfg.acrylic_backdrop);
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {

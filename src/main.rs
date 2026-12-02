@@ -14,7 +14,7 @@ use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AiAccountStore, MAX_SLOTS_PER_PROVIDER};
 use crate::config::{AppConfig, SpotlightHotkey};
 use crate::dock::{DockAction, DockView};
-use crate::gfx::dcomp::{apply_dwm_acrylic, wide_null, GfxContext};
+use crate::gfx::dcomp::{apply_dwm_backdrop, backdrop_mode_for, wide_null, BackdropMode, GfxContext};
 use crate::island::{DynamicIslandView, IslandAction, IslandPage, ISLAND_HOST_H, ISLAND_HOST_W};
 use crate::overlays::app_menu::{AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W};
 use crate::overlays::audio_popup::{AudioPopupOutcome, AudioPopupView, AUDIO_H, AUDIO_W};
@@ -1255,13 +1255,20 @@ fn shutdown_pc() {
     let _ = Command::new("shutdown.exe").args(["/s", "/t", "0"]).spawn();
 }
 
-fn show_overlay(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, acrylic: bool) {
+fn show_overlay(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, backdrop: BackdropMode) {
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        apply_dwm_acrylic(hwnd, acrylic);
+        apply_dwm_backdrop(hwnd, backdrop);
         let _ = AllowSetForegroundWindow(std::process::id());
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn sync_all_popup_backdrops(cfg: &AppConfig, popup_hwnds: &[HWND]) {
+    let mode = backdrop_mode_for(cfg);
+    for &hwnd in popup_hwnds {
+        apply_dwm_backdrop(hwnd, mode);
     }
 }
 
@@ -1397,17 +1404,42 @@ fn apply_window_hit_rgn(
     }
 }
 
-fn apply_app_menu_hit_rgn(
-    hwnd: HWND,
-    card: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+#[allow(clippy::too_many_arguments)]
+fn show_sized_app_menu_popup(
+    app_menu_hwnd: HWND,
+    amv: &mut AppMenuPopupView,
+    mon_bounds: RECT,
+    dock_view: &DockView,
+    app_idx: usize,
+    fallback_x: f32,
+    cfg: &AppConfig,
     dpi_scale: f32,
+    app_menu_w_px: i32,
 ) {
-    let x1 = (card.left * dpi_scale).floor().max(0.0) as i32;
-    let y1 = (card.top * dpi_scale).floor().max(0.0) as i32;
-    let x2 = (card.right * dpi_scale).ceil() as i32;
-    let y2 = (card.bottom * dpi_scale).ceil() as i32;
-    let diam = (14.0 * 2.0 * dpi_scale).round() as i32;
-    apply_window_hit_rgn(hwnd, (x1, y1, x2, y2, diam), None);
+    let card_h_px = (amv.sync_surface_height(dpi_scale) * dpi_scale).round() as i32;
+    let anchor_x = dock_view
+        .hit_center_x(DockAction::ActivateApp(app_idx))
+        .unwrap_or(fallback_x);
+    let mx = safe_clamp(
+        mon_bounds.left + (anchor_x * dpi_scale) as i32 - app_menu_w_px / 2,
+        mon_bounds.left + 8,
+        mon_bounds.right - app_menu_w_px - 8,
+    );
+    let my = safe_clamp(
+        mon_bounds.bottom
+            - ((cfg.dock_height + cfg.dock_bottom_gap + 12.0) * dpi_scale) as i32
+            - card_h_px,
+        mon_bounds.top + 8,
+        mon_bounds.bottom - card_h_px - 8,
+    );
+    show_overlay(
+        app_menu_hwnd,
+        mx,
+        my,
+        app_menu_w_px,
+        card_h_px,
+        backdrop_mode_for(cfg),
+    );
 }
 
 fn show_sized_tray_popup(
@@ -1435,7 +1467,7 @@ fn show_sized_tray_popup(
         mon_bounds.top + 8,
         mon_bounds.bottom - card_h_px - 8,
     );
-    show_overlay(tray_hwnd, tx, ty, tray_w_px, card_h_px, cfg.acrylic_backdrop);
+    show_overlay(tray_hwnd, tx, ty, tray_w_px, card_h_px, backdrop_mode_for(cfg));
 }
 
 fn install_panic_log() {
@@ -1936,7 +1968,7 @@ fn main() {
     let mut stats_w_px = (STATS_W as f32 * stats_scale).round() as i32;
     let mut stats_h_px = (STATS_H as f32 * stats_scale).round() as i32;
     let mut app_menu_w_px = (APP_MENU_W as f32 * dpi_scale).round() as i32;
-    let mut app_menu_h_px = (APP_MENU_H as f32 * dpi_scale).round() as i32;
+    let app_menu_h_px = (APP_MENU_H as f32 * dpi_scale).round() as i32;
 
     register_class(w!("ChalzDock_Bar"), dock_wnd_proc);
     register_class(w!("ChalzDock_Island"), island_wnd_proc);
@@ -2163,6 +2195,19 @@ fn main() {
         )
         .unwrap_or_default()
     };
+
+    // All 9 popup HWNDs (never apply HWND-wide DWM Acrylic to dock_hwnd or island_hwnd)
+    let popup_hwnds = [
+        settings_hwnd,
+        audio_hwnd,
+        start_hwnd,
+        spot_hwnd,
+        stats_hwnd,
+        clock_hwnd,
+        run_hwnd,
+        tray_hwnd,
+        app_menu_hwnd,
+    ];
 
     let mut suppressed_fullscreen = is_any_true_fullscreen_on_primary();
     let mut win_key_hook = if cfg.intercept_win_key || cfg.intercept_win_r {
@@ -2552,9 +2597,13 @@ fn main() {
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                                     close_stats_popup(&mut stats_pop, stats_hwnd);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                                    let was_none = audio_pop.view.is_none();
                                     if let Some(av) = audio_pop.get_or_init(|| {
                                         AudioPopupView::new(&gfx, audio_hwnd, audio_scale, cfg.acrylic_backdrop)
                                     }) {
+                                        if was_none {
+                                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                                        }
                                         av.refresh(&mut audio);
                                         av.reset_page();
                                         brightness.request_refresh();
@@ -2587,7 +2636,7 @@ fn main() {
                                             ay,
                                             audio_w_px,
                                             audio_h_px,
-                                            cfg.acrylic_backdrop,
+                                            backdrop_mode_for(&cfg),
                                         );
                                         av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
                                     }
@@ -2604,9 +2653,13 @@ fn main() {
                                     close_audio_popup(&mut audio_pop, audio_hwnd);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                                    let was_none = stats_pop.view.is_none();
                                     if let Some(sv) = stats_pop.get_or_init(|| {
                                         StatsPopupView::new(&gfx, stats_hwnd, stats_scale, cfg.acrylic_backdrop)
                                     }) {
+                                        if was_none {
+                                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                                        }
                                         stats_snap = stats_mon.sample(true);
                                         battery_health = power_mon.health();
                                         if sv.current_tab() == StatsTab::Storage
@@ -2638,7 +2691,7 @@ fn main() {
                                             sy,
                                             stats_w_px,
                                             stats_h_px,
-                                            cfg.acrylic_backdrop,
+                                            backdrop_mode_for(&cfg),
                                         );
                                         sv.render(&cfg, &stats_snap, &battery_health, &storage_snap);
                                     }
@@ -2655,6 +2708,7 @@ fn main() {
                                     close_audio_popup(&mut audio_pop, audio_hwnd);
                                     close_stats_popup(&mut stats_pop, stats_hwnd);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                                    let was_none = clock_pop.view.is_none();
                                     if let Some(cv) = clock_pop.get_or_init(|| {
                                         ClockPopupView::new(
                                             &gfx,
@@ -2663,6 +2717,9 @@ fn main() {
                                             cfg.acrylic_backdrop,
                                         )
                                     }) {
+                                        if was_none {
+                                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                                        }
                                         cv.reset_to_today();
                                         cv.visible = true;
                                         overlay_opened_at = Instant::now();
@@ -2687,7 +2744,7 @@ fn main() {
                                             cy,
                                             clock_w_px,
                                             clock_h_px,
-                                            cfg.acrylic_backdrop,
+                                            backdrop_mode_for(&cfg),
                                         );
                                         let is_active = unsafe {
                                             GetForegroundWindow() == clock_hwnd
@@ -2708,9 +2765,13 @@ fn main() {
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                                     close_stats_popup(&mut stats_pop, stats_hwnd);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                                    let was_none = tray_pop.view.is_none();
                                     if let Some(tv) = tray_pop.get_or_init(|| {
                                         TrayPopupView::new(&gfx, tray_hwnd, dpi_scale, cfg.acrylic_backdrop)
                                     }) {
+                                        if was_none {
+                                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                                        }
                                         tv.refresh();
                                         tv.visible = true;
                                         overlay_opened_at = Instant::now();
@@ -2776,6 +2837,7 @@ fn main() {
                             close_audio_popup(&mut audio_pop, audio_hwnd);
                             clock_pop.close(clock_hwnd, |v| v.visible = false);
                             close_stats_popup(&mut stats_pop, stats_hwnd);
+                            let was_none = app_menu_pop.view.is_none();
                             if let Some(amv) = app_menu_pop.get_or_init(|| {
                                 AppMenuPopupView::new(
                                     &gfx,
@@ -2784,35 +2846,23 @@ fn main() {
                                     cfg.acrylic_backdrop,
                                 )
                             }) {
+                                if was_none {
+                                    sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                                }
                                 amv.open_for(&gfx, item);
                                 overlay_opened_at = Instant::now();
-                                let anchor_x = dock_view
-                                    .hit_center_x(DockAction::ActivateApp(idx))
-                                    .unwrap_or(x);
-                                let mx = safe_clamp(
-                                    mon.bounds.left + (anchor_x * dpi_scale) as i32
-                                        - app_menu_w_px / 2,
-                                    mon.bounds.left + 8,
-                                    mon.bounds.right - app_menu_w_px - 8,
-                                );
-                                let my = safe_clamp(
-                                    mon.bounds.bottom
-                                        - ((cfg.dock_height + cfg.dock_bottom_gap + 12.0) * dpi_scale)
-                                            as i32
-                                        - app_menu_h_px,
-                                    mon.bounds.top + 8,
-                                    mon.bounds.bottom - app_menu_h_px - 8,
-                                );
-                                show_overlay(
+                                show_sized_app_menu_popup(
                                     app_menu_hwnd,
-                                    mx,
-                                    my,
+                                    amv,
+                                    mon.bounds,
+                                    &dock_view,
+                                    idx,
+                                    x,
+                                    &cfg,
+                                    dpi_scale,
                                     app_menu_w_px,
-                                    app_menu_h_px,
-                                    cfg.acrylic_backdrop,
                                 );
                                 amv.render(&cfg);
-                                apply_app_menu_hit_rgn(app_menu_hwnd, amv.card_rect(), dpi_scale);
                             }
                         }
                     }
@@ -2898,14 +2948,7 @@ fn main() {
                             IslandAction::ToggleAcrylic => {
                                 cfg.acrylic_backdrop = !cfg.acrylic_backdrop;
                                 cfg.save();
-                                apply_dwm_acrylic(start_hwnd, cfg.acrylic_backdrop);
-                                apply_dwm_acrylic(spot_hwnd, cfg.acrylic_backdrop);
-                                apply_dwm_acrylic(tray_hwnd, cfg.acrylic_backdrop);
-                                apply_dwm_acrylic(audio_hwnd, cfg.acrylic_backdrop);
-                                apply_dwm_acrylic(clock_hwnd, cfg.acrylic_backdrop);
-                                apply_dwm_acrylic(stats_hwnd, cfg.acrylic_backdrop);
-                                apply_dwm_acrylic(app_menu_hwnd, cfg.acrylic_backdrop);
-                                apply_dwm_acrylic(settings_hwnd, cfg.acrylic_backdrop);
+                                sync_all_popup_backdrops(&cfg, &popup_hwnds);
                                 settings_dirty = true;
                             }
                             IslandAction::ToggleMagnification => {
@@ -3076,6 +3119,7 @@ fn main() {
                             settings_scale = scale;
                             HIT_STATE.with(|h| h.borrow_mut().settings_scale = scale);
                         }
+                        let was_none = settings_pop.view.is_none();
                         if settings_pop
                             .get_or_init(|| {
                                 SettingsWindowView::new(
@@ -3087,6 +3131,9 @@ fn main() {
                             })
                             .is_some()
                         {
+                            if was_none {
+                                sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                            }
                             let sx = safe_clamp(
                                 work.left + (work.right - work.left - settings_w_px) / 2,
                                 work.left,
@@ -3103,7 +3150,7 @@ fn main() {
                                 sy,
                                 settings_w_px,
                                 settings_h_px,
-                                cfg.acrylic_backdrop,
+                                backdrop_mode_for(&cfg),
                             );
                             settings_visible = true;
                         }
@@ -3228,8 +3275,18 @@ fn main() {
                         }
                         SettingsAction::ToggleAcrylic => {
                             cfg.acrylic_backdrop = !cfg.acrylic_backdrop;
-                            apply_dwm_acrylic(settings_hwnd, cfg.acrylic_backdrop);
-                            apply_dwm_acrylic(clock_hwnd, cfg.acrylic_backdrop);
+                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                        }
+                        SettingsAction::SetTheme(preset) => {
+                            cfg.select_theme(preset);
+                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                        }
+                        SettingsAction::SetGlassTint(v) => {
+                            cfg.glass_tint = v;
+                        }
+                        SettingsAction::ResetThemeGlass => {
+                            cfg.reset_theme_glass();
+                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
                         }
                         SettingsAction::ToggleIslandEnabled => {
                             cfg.dynamic_island_enabled = !cfg.dynamic_island_enabled;
@@ -3418,8 +3475,7 @@ fn main() {
                         SettingsAction::ResetDefaults => {
                             let prev_hotkey = cfg.spotlight_hotkey;
                             cfg = AppConfig::default();
-                            apply_dwm_acrylic(settings_hwnd, cfg.acrylic_backdrop);
-                            apply_dwm_acrylic(clock_hwnd, cfg.acrylic_backdrop);
+                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
                             AiAccountStore::set_blur_enabled(true);
                             ai_blur_enabled = AiAccountStore::is_blur_enabled();
                             if (cfg.intercept_win_key || cfg.intercept_win_r) && win_key_hook.is_none() {
@@ -3483,15 +3539,57 @@ fn main() {
                     }
 
                     if cfg.acrylic_backdrop != old_acrylic {
-                        for hwnd in [
-                            start_hwnd,
-                            spot_hwnd,
-                            tray_hwnd,
-                            audio_hwnd,
-                            stats_hwnd,
-                            app_menu_hwnd,
-                        ] {
-                            apply_dwm_acrylic(hwnd, cfg.acrylic_backdrop);
+                        sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                    }
+                    if matches!(
+                        action,
+                        SettingsAction::SetTheme(_)
+                            | SettingsAction::SetGlassTint(_)
+                            | SettingsAction::ResetThemeGlass
+                            | SettingsAction::ToggleAcrylic
+                            | SettingsAction::ResetDefaults
+                    ) {
+                        settings_dirty = true;
+                        if let Some(av) = audio_pop.as_mut() {
+                            if av.visible {
+                                let qc_snap = quick_controls.snapshot();
+                                av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                            }
+                        }
+                        if let Some(sv) = stats_pop.as_mut() {
+                            if sv.visible {
+                                sv.render(&cfg, &stats_snap, &battery_health, &storage_snap);
+                            }
+                        }
+                        if let Some(cv) = clock_pop.as_mut() {
+                            if cv.visible {
+                                cv.render(&cfg);
+                            }
+                        }
+                        if let Some(sv) = start_pop.as_mut() {
+                            if sv.visible {
+                                sv.render(&gfx, &cfg, &mut catalog);
+                            }
+                        }
+                        if let Some(sv) = spot_pop.as_mut() {
+                            if sv.visible {
+                                sv.render(&gfx, &cfg, &mut catalog);
+                            }
+                        }
+                        if let Some(rv) = run_pop.as_mut() {
+                            if rv.visible {
+                                rv.render(&gfx, &cfg);
+                            }
+                        }
+                        if let Some(tv) = tray_pop.as_mut() {
+                            if tv.visible {
+                                tv.render(&gfx, &cfg);
+                            }
+                        }
+                        if let Some(amv) = app_menu_pop.as_mut() {
+                            if amv.visible {
+                                amv.render(&cfg);
+                            }
                         }
                     }
                     if cfg.smart_auto_hide != old_auto_hide {
@@ -4289,7 +4387,6 @@ fn main() {
                     if let Some(amv) = app_menu_pop.as_mut() {
                         if amv.visible {
                             amv.render(&cfg);
-                            apply_app_menu_hit_rgn(app_menu_hwnd, amv.card_rect(), dpi_scale);
                         }
                     }
                 }
@@ -4327,7 +4424,6 @@ fn main() {
                     stats_w_px = (STATS_W as f32 * stats_scale).round() as i32;
                     stats_h_px = (STATS_H as f32 * stats_scale).round() as i32;
                     app_menu_w_px = (APP_MENU_W as f32 * dpi_scale).round() as i32;
-                    app_menu_h_px = (APP_MENU_H as f32 * dpi_scale).round() as i32;
                     unsafe {
                         let _ = SetWindowPos(
                             dock_hwnd,
@@ -4469,14 +4565,18 @@ fn main() {
                         mon.bounds.top + 8,
                         mon.bounds.bottom - run_h_px - 8,
                     );
+                    let was_none = run_pop.view.is_none();
                     if let Some(rv) = run_pop.get_or_init(|| {
                         RunPopupView::new(&gfx, run_hwnd, run_scale, cfg.acrylic_backdrop)
                     }) {
+                        if was_none {
+                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                        }
                         RUN_HIGH_SURROGATE.store(0, Ordering::Relaxed);
                         browse_generation = browse_generation.wrapping_add(1);
                         let mru = load_run_mru();
                         rv.reset_open(mru);
-                        show_overlay(run_hwnd, rx, ry, run_w_px, run_h_px, cfg.acrylic_backdrop);
+                        show_overlay(run_hwnd, rx, ry, run_w_px, run_h_px, backdrop_mode_for(&cfg));
                         rv.render(&gfx, &cfg);
                     }
                 }
@@ -5381,7 +5481,7 @@ fn toggle_start_menu(
                 sy,
                 start_w_px,
                 start_h_px,
-                cfg.acrylic_backdrop,
+                backdrop_mode_for(cfg),
             );
             sv.render(gfx, cfg, catalog);
         }
@@ -5414,7 +5514,7 @@ fn toggle_spotlight(
             SpotlightView::new(gfx, spot_hwnd, dpi_scale, cfg.acrylic_backdrop)
         }) {
             sv.reset_open();
-            show_overlay(spot_hwnd, x, y, w, h, cfg.acrylic_backdrop);
+            show_overlay(spot_hwnd, x, y, w, h, backdrop_mode_for(cfg));
             sv.render(gfx, cfg, catalog);
         }
     }

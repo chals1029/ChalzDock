@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    apply_dwm_acrylic, point_in_rect, rect_f, wide_null, CompositionSurface, FontWeight, GfxContext,
-    TextAlign,
+    apply_dwm_acrylic, point_in_rect, rect_f, wide_null, CompositionSurface, FontWeight,
+    GfxContext, SurfaceRole, TextAlign, ThemeTokens,
 };
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
@@ -502,13 +502,21 @@ impl RunPopupView {
             }
         }
 
+        let tokens = ThemeTokens::from_config(cfg);
         let alpha = if cfg.acrylic_backdrop {
             0.20
         } else {
             cfg.dock_opacity.clamp(0.42, 0.90)
         };
-        self.surface
-            .draw_smoked_glass(rect_f(0.0, 0.0, self.w, self.h), 16.0, alpha, false);
+        let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
+        self.surface.draw_themed_glass(
+            cfg,
+            SurfaceRole::DenseOverlay,
+            rect_f(0.0, 0.0, self.w, self.h),
+            radius,
+            alpha,
+            false,
+        );
 
         // 1. Header Input Bar (y = 14..58)
         let prompt_col = if self.state.as_admin {
@@ -524,11 +532,12 @@ impl RunPopupView {
         let input_w = self.measure_text_width(gfx, &self.state.input);
 
         if self.state.input.is_empty() {
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 "Type a program, folder, document, or URL...",
                 &self.fmt_input,
                 text_rect,
-                (0.54, 0.58, 0.65, 0.88),
+                tokens.text_muted,
             );
             // Caret at start
             self.surface.draw_line(
@@ -537,7 +546,7 @@ impl RunPopupView {
                 text_x + 1.0,
                 HEADER_Y + HEADER_H - 11.0,
                 1.5,
-                (0.92, 0.95, 1.0, 0.90),
+                tokens.text_primary,
             );
         } else {
             if self.state.select_all {
@@ -548,11 +557,12 @@ impl RunPopupView {
                     (0.35, 0.65, 0.98, 0.26),
                 );
             }
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &self.state.input,
                 &self.fmt_input,
                 text_rect,
-                (0.97, 0.98, 1.0, 1.0),
+                tokens.text_primary,
             );
 
             // Ghost autocomplete suffix
@@ -601,13 +611,14 @@ impl RunPopupView {
 
         // 2. Hairline divider + Recent History (y = 64..284)
         self.surface
-            .draw_line(16.0, DIVIDER_1_Y, self.w - 16.0, DIVIDER_1_Y, 1.0, (1.0, 1.0, 1.0, 0.09));
+            .draw_line(16.0, DIVIDER_1_Y, self.w - 16.0, DIVIDER_1_Y, 1.0, tokens.divider);
 
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "RECENT COMMANDS",
             &self.fmt_section,
             rect_f(18.0, SECTION_Y, 160.0, 16.0),
-            (0.58, 0.62, 0.70, 0.85),
+            tokens.text_muted,
         );
 
         if let Some(ref err) = self.state.error_msg {
@@ -632,11 +643,12 @@ impl RunPopupView {
             } else {
                 "No matching recent commands — press Enter to run"
             };
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 empty_msg,
                 &self.fmt_hint,
                 rect_f(18.0, ROW_START_Y + 64.0, self.w - 36.0, 24.0),
-                (0.56, 0.60, 0.68, 0.82),
+                tokens.text_muted,
             );
         } else {
             for (row_idx, &mru_idx) in self.state.filtered_indices.iter().enumerate() {
@@ -647,11 +659,15 @@ impl RunPopupView {
                 );
                 let selected = self.state.selected == Some(row_idx);
                 if selected || hovered {
-                    let fill_a = if selected { 0.13 } else { 0.085 };
-                    self.surface
-                        .fill_rounded_rect(r, 9.0, (1.0, 1.0, 1.0, fill_a));
-                    self.surface
-                        .stroke_rounded_rect(r, 9.0, 1.0, (1.0, 1.0, 1.0, 0.12));
+                    if tokens.is_liquid {
+                        self.surface.draw_themed_card(cfg, r, 9.0, hovered);
+                    } else {
+                        let fill_a = if selected { 0.13 } else { 0.085 };
+                        self.surface
+                            .fill_rounded_rect(r, 9.0, (1.0, 1.0, 1.0, fill_a));
+                        self.surface
+                            .stroke_rounded_rect(r, 9.0, 1.0, (1.0, 1.0, 1.0, 0.12));
+                    }
                 }
 
                 // Subtle command icon pill
@@ -662,21 +678,22 @@ impl RunPopupView {
                     icon_box.left + 6.0,
                     icon_box.top + 6.5,
                     if selected {
-                        (0.94, 0.96, 1.0, 0.95)
+                        tokens.text_primary
                     } else {
-                        (0.66, 0.70, 0.78, 0.88)
+                        tokens.text_secondary
                     },
                 );
 
                 if let Some(cmd) = self.state.mru.get(mru_idx) {
-                    self.surface.draw_text(
+                    self.surface.draw_text_themed(
+                        cfg,
                         cmd,
                         &self.fmt_row,
                         rect_f(r.left + 40.0, r.top, r.right - r.left - 52.0, r.bottom - r.top),
                         if selected || hovered {
-                            (0.97, 0.98, 1.0, 1.0)
+                            tokens.text_primary
                         } else {
-                            (0.84, 0.87, 0.92, 0.95)
+                            tokens.text_secondary
                         },
                     );
                 }

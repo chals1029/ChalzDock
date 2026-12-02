@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
+    SurfaceRole, TextAlign, ThemeTokens,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -543,15 +544,21 @@ impl ClockPopupView {
         self.state.hits.clear();
         self.surface.begin_draw();
 
-        // Pure transparent Smoked Black Glass matching System Monitor
+        let tokens = ThemeTokens::from_config(cfg);
         let alpha = if cfg.acrylic_backdrop {
             0.20
         } else {
             cfg.dock_opacity.clamp(0.42, 0.90)
         };
         let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
-        self.surface
-            .draw_smoked_glass(rect_f(0.0, 0.0, self.w, self.h), radius, alpha, false);
+        self.surface.draw_themed_glass(
+            cfg,
+            SurfaceRole::DenseOverlay,
+            rect_f(0.0, 0.0, self.w, self.h),
+            radius,
+            alpha,
+            false,
+        );
 
         // =====================================================================
         // LEFT PANE (x: 16..336, width 320px) — Tactile Month Calendar
@@ -568,11 +575,12 @@ impl ClockPopupView {
             month_name(self.state.view_month as usize),
             self.state.view_year
         );
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             &m_title,
             &self.fmt_month,
             rect_f(grid_x, 20.0, 178.0, 28.0),
-            (0.97, 0.98, 1.0, 1.0),
+            tokens.text_primary,
         );
 
         // Header controls: sleek "Today" pill + 26x26 circular vector < and > buttons
@@ -724,40 +732,48 @@ impl ClockPopupView {
             let is_selected = (slot_y, slot_m, slot_d) == self.state.selected_date;
             let hov = self.is_hovered(cell_r);
 
-            // Subtle translucent smoked fill so wallpaper stays clear and numerals stay crisp
-            let base_fill = if in_month || is_selected {
-                (0.04, 0.045, 0.06, 0.22)
+            // Subtle translucent glass fill so wallpaper stays clear and numerals stay crisp
+            if tokens.is_liquid && (in_month || is_selected) {
+                self.surface.draw_themed_card(cfg, cell_r, 9.0, hov);
+                if is_selected {
+                    self.surface
+                        .stroke_rounded_rect(cell_r, 9.0, 1.35, (1.0, 1.0, 1.0, 0.90));
+                }
             } else {
-                (0.04, 0.045, 0.06, 0.10)
-            };
-            self.surface.fill_rounded_rect(cell_r, 9.0, base_fill);
+                let base_fill = if in_month || is_selected {
+                    (0.04, 0.045, 0.06, 0.22)
+                } else {
+                    (0.04, 0.045, 0.06, 0.10)
+                };
+                self.surface.fill_rounded_rect(cell_r, 9.0, base_fill);
 
-            // Raised brushed-platinum sheen for selected or hovered tiles
-            if is_selected {
-                self.surface.fill_rounded_rect(
-                    cell_r,
-                    9.0,
-                    if hov {
-                        (1.0, 1.0, 1.0, 0.19)
-                    } else {
-                        (1.0, 1.0, 1.0, 0.14)
-                    },
-                );
-            } else if hov {
-                self.surface
-                    .fill_rounded_rect(cell_r, 9.0, (1.0, 1.0, 1.0, 0.10));
-            }
+                // Raised brushed-platinum sheen for selected or hovered tiles
+                if is_selected {
+                    self.surface.fill_rounded_rect(
+                        cell_r,
+                        9.0,
+                        if hov {
+                            (1.0, 1.0, 1.0, 0.19)
+                        } else {
+                            (1.0, 1.0, 1.0, 0.14)
+                        },
+                    );
+                } else if hov {
+                    self.surface
+                        .fill_rounded_rect(cell_r, 9.0, (1.0, 1.0, 1.0, 0.10));
+                }
 
-            // Tile border
-            if is_selected {
-                self.surface
-                    .stroke_rounded_rect(cell_r, 9.0, 1.3, (0.92, 0.93, 0.96, 0.82));
-            } else if hov {
-                self.surface
-                    .stroke_rounded_rect(cell_r, 9.0, 0.9, (1.0, 1.0, 1.0, 0.22));
-            } else if in_month {
-                self.surface
-                    .stroke_rounded_rect(cell_r, 9.0, 0.8, (1.0, 1.0, 1.0, 0.12));
+                // Tile border
+                if is_selected {
+                    self.surface
+                        .stroke_rounded_rect(cell_r, 9.0, 1.3, (0.92, 0.93, 0.96, 0.82));
+                } else if hov {
+                    self.surface
+                        .stroke_rounded_rect(cell_r, 9.0, 0.9, (1.0, 1.0, 1.0, 0.22));
+                } else if in_month {
+                    self.surface
+                        .stroke_rounded_rect(cell_r, 9.0, 0.8, (1.0, 1.0, 1.0, 0.12));
+                }
             }
 
             // Today brushed-platinum circular badge behind numeral
@@ -826,7 +842,7 @@ impl ClockPopupView {
         // VERTICAL HAIRLINE DIVIDER (x = 344.0)
         // =====================================================================
         self.surface
-            .draw_line(344.0, 18.0, 344.0, self.h - 18.0, 1.0, (1.0, 1.0, 1.0, 0.10));
+            .draw_line(344.0, 18.0, 344.0, self.h - 18.0, 1.0, tokens.divider);
 
         // =====================================================================
         // RIGHT PANE (x: 356..540, width 184px) — Live Clock + Day Notes/Agenda
@@ -835,17 +851,19 @@ impl ClockPopupView {
         let rw = RIGHT_PANE_W;
 
         // Live digital clock block
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             &time_main,
             &self.fmt_time,
             rect_f(rx, 18.0, 144.0, 30.0),
-            (0.98, 0.99, 1.0, 1.0),
+            tokens.text_primary,
         );
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             &time_sec,
             &self.fmt_sec,
             rect_f(rx + 136.0, 26.0, 48.0, 20.0),
-            (0.80, 0.84, 0.90, 0.92),
+            tokens.text_secondary,
         );
 
         // Selected-day heading + note count
@@ -861,11 +879,12 @@ impl ClockPopupView {
                 sd
             )
         };
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             &sel_heading,
             &self.fmt_sel_date,
             rect_f(rx, 52.0, 124.0, 20.0),
-            (0.94, 0.95, 0.98, 0.98),
+            tokens.text_primary,
         );
 
         let day_notes: Vec<String> = self.state.notes.notes_for(sy, sm, sd).to_vec();
@@ -875,24 +894,29 @@ impl ClockPopupView {
             } else {
                 format!("{} notes", day_notes.len())
             };
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &count_lbl,
                 &self.fmt_count,
                 rect_f(rx + 120.0, 52.0, 64.0, 20.0),
-                (0.80, 0.84, 0.90, 0.92),
+                tokens.text_secondary,
             );
         }
 
         // Hairline divider below clock header
         self.surface
-            .draw_line(rx, 80.0, rx + rw, 80.0, 1.0, (1.0, 1.0, 1.0, 0.10));
+            .draw_line(rx, 80.0, rx + rw, 80.0, 1.0, tokens.divider);
 
-        // Subtle smoked glass inset Notes container (y = 88..292, height = 204px)
+        // Subtle glass inset Notes container (y = 88..292, height = 204px)
         let notes_card = rect_f(rx, 88.0, rw, 204.0);
-        self.surface
-            .fill_rounded_rect(notes_card, 11.0, (0.04, 0.045, 0.06, 0.20));
-        self.surface
-            .stroke_rounded_rect(notes_card, 11.0, 1.0, (1.0, 1.0, 1.0, 0.12));
+        if tokens.is_liquid {
+            self.surface.draw_themed_card(cfg, notes_card, 11.0, false);
+        } else {
+            self.surface
+                .fill_rounded_rect(notes_card, 11.0, (0.04, 0.045, 0.06, 0.20));
+            self.surface
+                .stroke_rounded_rect(notes_card, 11.0, 1.0, (1.0, 1.0, 1.0, 0.12));
+        }
 
         // Agenda / Notes list (scrollable window of up to 5 notes cleanly inside 88..292)
         let max_scroll = day_notes.len().saturating_sub(MAX_VISIBLE_NOTES);

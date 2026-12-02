@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, SurfaceRole, TextAlign,
+    ThemeTokens,
 };
 use crate::gfx::spring::{fisheye_scale, Spring};
 use crate::shell::icons::{extract_icon, RawIcon, RECYCLE_BIN_SHELL};
@@ -584,8 +585,16 @@ impl DockView {
 
         // Don't waste GPU drawing when fully slid off-screen
         if self.hide_spring.value < 0.99 {
-            self.surface
-                .draw_smoked_glass(self.dock_rect, cfg.dock_corner_radius, cfg.dock_opacity, true);
+            let tokens = ThemeTokens::from_config(cfg);
+            let is_liquid = cfg.is_liquid_glass();
+            self.surface.draw_themed_glass(
+                cfg,
+                SurfaceRole::DockCapsule,
+                self.dock_rect,
+                cfg.dock_corner_radius,
+                cfg.dock_opacity,
+                true,
+            );
 
             let mut cx = x0 + pad_x;
             let mid_y = y0 + dock_h * 0.5;
@@ -594,8 +603,7 @@ impl DockView {
             let start_rect = rect_f(cx, y0 + 5.0, 36.0, dock_h - 10.0);
             let start_hit = rect_f(cx - 4.0, y0, 42.0, self.host_height - y0);
             if self.is_hovered(start_hit) {
-                self.surface
-                    .fill_rounded_rect(start_rect, 9.0, (1.0, 1.0, 1.0, 0.10));
+                self.draw_hover_pill(cfg, start_rect, 9.0);
                 self.hovered_tooltip = Some(("Start".into(), start_rect.left + 18.0));
             }
             let wx = start_rect.left + 9.0;
@@ -616,16 +624,20 @@ impl DockView {
             let search_rect = rect_f(cx, y0 + 5.0, 34.0, dock_h - 10.0);
             let search_hit = rect_f(cx, y0, 38.0, self.host_height - y0);
             if self.is_hovered(search_hit) {
-                self.surface
-                    .fill_rounded_rect(search_rect, 9.0, (1.0, 1.0, 1.0, 0.10));
+                self.draw_hover_pill(cfg, search_rect, 9.0);
                 self.hovered_tooltip = Some(("Search (Alt+Space)".into(), search_rect.left + 17.0));
             }
             let sx = search_rect.left + 10.0;
             let sy = mid_y - 7.0;
+            let glyph_col = if is_liquid {
+                (1.0, 1.0, 1.0, 0.96)
+            } else {
+                (0.94, 0.95, 0.97, 0.92)
+            };
             self.surface
-                .stroke_rounded_rect(rect_f(sx, sy, 11.5, 11.5), 5.75, 1.8, (0.94, 0.95, 0.97, 0.92));
+                .stroke_rounded_rect(rect_f(sx, sy, 11.5, 11.5), 5.75, 1.8, glyph_col);
             self.surface
-                .draw_line(sx + 10.0, sy + 10.0, sx + 14.5, sy + 14.5, 1.9, (0.94, 0.95, 0.97, 0.92));
+                .draw_line(sx + 10.0, sy + 10.0, sx + 14.5, sy + 14.5, 1.9, glyph_col);
             self.hits.push(HitZone {
                 rect: search_hit,
                 action: DockAction::ToggleSpotlight,
@@ -634,8 +646,18 @@ impl DockView {
             cx += 38.0;
 
             // Hairline divider
-            self.surface
-                .draw_line(cx + 4.0, y0 + 13.0, cx + 4.0, y0 + dock_h - 13.0, 1.0, (1.0, 1.0, 1.0, 0.18));
+            self.surface.draw_line(
+                cx + 4.0,
+                y0 + 13.0,
+                cx + 4.0,
+                y0 + dock_h - 13.0,
+                1.0,
+                if is_liquid {
+                    (1.0, 1.0, 1.0, 0.28)
+                } else {
+                    (1.0, 1.0, 1.0, 0.18)
+                },
+            );
             cx += 12.0;
 
             self.apps_start_x = cx;
@@ -725,7 +747,13 @@ impl DockView {
 
                     // Active / running indicator (paired pills when multiple windows are open!)
                     if item.is_running {
-                        let dot_a = if item.is_active { 0.96 } else { 0.54 };
+                        let dot_a = if is_liquid {
+                            if item.is_active { 1.0 } else { 0.72 }
+                        } else if item.is_active {
+                            0.96
+                        } else {
+                            0.54
+                        };
                         let dot_y = y0 + dock_h - 5.5;
                         if item.hwnds.len() > 1 {
                             let pw = if item.is_active { 6.5 } else { 4.2 };
@@ -740,7 +768,7 @@ impl DockView {
                             self.surface.fill_rounded_rect(
                                 rect_f(sx + pw + gap, dot_y, pw, 3.2),
                                 1.6,
-                                (1.0, 1.0, 1.0, dot_a * 0.78),
+                                (1.0, 1.0, 1.0, dot_a * 0.82),
                             );
                         } else {
                             let dot_w = if item.is_active { 10.0 } else { 4.5 };
@@ -768,8 +796,7 @@ impl DockView {
             let audio_hit = rect_f(cx - 2.0, y0, 34.0, self.host_height - y0);
             let vol_pct = (audio.volume * 100.0).round() as i32;
             if self.is_hovered(audio_hit) {
-                self.surface
-                    .fill_rounded_rect(audio_rect, 9.0, (1.0, 1.0, 1.0, 0.10));
+                self.draw_hover_pill(cfg, audio_rect, 9.0);
                 let tip = if audio.muted {
                     "Control Center · Muted".to_string()
                 } else {
@@ -782,8 +809,16 @@ impl DockView {
             let track_x = ctrl_cx - track_w * 0.5;
             let top_y = mid_y - 3.25;
             let bot_y = mid_y + 3.25;
-            let track_col = (0.95, 0.96, 0.99, 0.38);
-            let knob_col = (0.95, 0.96, 0.99, 0.96);
+            let track_col = if is_liquid {
+                (1.0, 1.0, 1.0, 0.52)
+            } else {
+                (0.95, 0.96, 0.99, 0.38)
+            };
+            let knob_col = if is_liquid {
+                (1.0, 1.0, 1.0, 1.0)
+            } else {
+                (0.95, 0.96, 0.99, 0.96)
+            };
 
             // Top slider track + left-positioned circular knob
             self.surface
@@ -817,8 +852,7 @@ impl DockView {
             let stats_rect = rect_f(cx - 4.0, y0 + 5.0, stats_w + 4.0, dock_h - 10.0);
             let stats_hit = rect_f(cx - 4.0, y0, stats_w + 4.0, self.host_height - y0);
             if self.is_hovered(stats_hit) {
-                self.surface
-                    .fill_rounded_rect(stats_rect, 9.0, (1.0, 1.0, 1.0, 0.10));
+                self.draw_hover_pill(cfg, stats_rect, 9.0);
                 self.hovered_tooltip = Some(("System Monitor".into(), stats_rect.left + (stats_w + 4.0) * 0.5));
             }
             let cols = [
@@ -826,21 +860,30 @@ impl DockView {
                 ("RAM", stats.ram_pct),
                 ("GPU", stats.gpu_pct),
             ];
+            let lbl_col = if is_liquid {
+                tokens.text_secondary
+            } else {
+                (0.65, 0.68, 0.73, 0.85)
+            };
             for (lbl, pct) in cols {
                 let val_col = if pct >= 85 {
                     (0.96, 0.40, 0.38, 1.0)
                 } else if pct >= 70 {
                     (0.96, 0.76, 0.30, 1.0)
+                } else if is_liquid {
+                    (1.0, 1.0, 1.0, 1.0)
                 } else {
                     (0.95, 0.96, 0.98, 0.96)
                 };
-                self.surface.draw_text(
+                self.surface.draw_text_themed(
+                    cfg,
                     lbl,
                     &self.fmt_label,
                     rect_f(cx, y0 + 7.0, 36.0, 13.0),
-                    (0.65, 0.68, 0.73, 0.85),
+                    lbl_col,
                 );
-                self.surface.draw_text(
+                self.surface.draw_text_themed(
+                    cfg,
                     &format!("{pct}%"),
                     &self.fmt_value,
                     rect_f(cx, y0 + 21.0, 36.0, 18.0),
@@ -859,20 +902,28 @@ impl DockView {
             let clock_rect = rect_f(cx, y0 + 5.0, clock_w - 4.0, dock_h - 10.0);
             let clock_hit = rect_f(cx, y0, clock_w - 4.0, self.host_height - y0);
             if self.is_hovered(clock_hit) {
-                self.surface
-                    .fill_rounded_rect(clock_rect, 9.0, (1.0, 1.0, 1.0, 0.10));
+                self.draw_hover_pill(cfg, clock_rect, 9.0);
                 self.hovered_tooltip = Some(("Clock & Calendar".into(), clock_rect.left + (clock_w - 4.0) * 0.5));
             }
             let cl_cx = cx + 12.0;
-            let cl_col = (0.88, 0.91, 0.96, 0.90);
+            let cl_col = if is_liquid {
+                (1.0, 1.0, 1.0, 0.96)
+            } else {
+                (0.88, 0.91, 0.96, 0.90)
+            };
             self.surface.stroke_ellipse(cl_cx, mid_y, 5.8, 5.8, 1.35, cl_col);
             self.surface.draw_line(cl_cx, mid_y, cl_cx, mid_y - 3.3, 1.3, cl_col);
             self.surface.draw_line(cl_cx, mid_y, cl_cx + 2.6, mid_y + 1.4, 1.3, cl_col);
-            self.surface.draw_text(
+            self.surface.draw_text_themed(
+                cfg,
                 &stats.clock_text,
                 &self.fmt_clock,
                 rect_f(cx + 21.0, y0, clock_w - 25.0, dock_h),
-                (0.97, 0.97, 0.99, 0.98),
+                if is_liquid {
+                    (1.0, 1.0, 1.0, 1.0)
+                } else {
+                    (0.97, 0.97, 0.99, 0.98)
+                },
             );
             self.hits.push(HitZone {
                 rect: clock_hit,
@@ -882,21 +933,30 @@ impl DockView {
             cx += clock_w;
 
             // Divider
-            self.surface
-                .draw_line(cx + 2.0, y0 + 13.0, cx + 2.0, y0 + dock_h - 13.0, 1.0, (1.0, 1.0, 1.0, 0.18));
+            self.surface.draw_line(
+                cx + 2.0,
+                y0 + 13.0,
+                cx + 2.0,
+                y0 + dock_h - 13.0,
+                1.0,
+                if is_liquid {
+                    (1.0, 1.0, 1.0, 0.28)
+                } else {
+                    (1.0, 1.0, 1.0, 0.18)
+                },
+            );
             cx += 10.0;
 
             // 7. System Tray chevron (^)
             let tray_rect = rect_f(cx, y0 + 5.0, 28.0, dock_h - 10.0);
             let tray_hit = rect_f(cx, y0, 30.0, self.host_height - y0);
             if self.is_hovered(tray_hit) {
-                self.surface
-                    .fill_rounded_rect(tray_rect, 8.0, (1.0, 1.0, 1.0, 0.10));
+                self.draw_hover_pill(cfg, tray_rect, 8.0);
                 self.hovered_tooltip = Some(("System Tray".into(), tray_rect.left + 14.0));
             }
             let tx = tray_rect.left + 9.0;
-            self.surface.draw_line(tx, mid_y + 2.5, tx + 5.0, mid_y - 2.5, 1.8, (0.94, 0.95, 0.97, 0.92));
-            self.surface.draw_line(tx + 5.0, mid_y - 2.5, tx + 10.0, mid_y + 2.5, 1.8, (0.94, 0.95, 0.97, 0.92));
+            self.surface.draw_line(tx, mid_y + 2.5, tx + 5.0, mid_y - 2.5, 1.8, glyph_col);
+            self.surface.draw_line(tx + 5.0, mid_y - 2.5, tx + 10.0, mid_y + 2.5, 1.8, glyph_col);
             self.hits.push(HitZone {
                 rect: tray_hit,
                 action: DockAction::ToggleTrayPopup,
@@ -908,8 +968,7 @@ impl DockView {
             let bin_rect = rect_f(cx, y0 + 5.0, 34.0, dock_h - 10.0);
             let bin_hit = rect_f(cx, y0, 38.0, self.host_height - y0);
             if self.is_hovered(bin_hit) {
-                self.surface
-                    .fill_rounded_rect(bin_rect, 8.0, (1.0, 1.0, 1.0, 0.10));
+                self.draw_hover_pill(cfg, bin_rect, 8.0);
                 self.hovered_tooltip = Some(("Recycle Bin".into(), bin_rect.left + 17.0));
             }
             if let Some(bmp) = &self.recycle_bmp {
@@ -980,15 +1039,45 @@ impl DockView {
                     let tip_y = (y0 - 34.0).max(2.0);
                     let tip_r = rect_f(tip_x, tip_y, tip_w, 24.0);
                     self.tooltip_rect = Some(tip_r);
-                    self.surface.fill_rounded_rect(tip_r, 8.0, (0.06, 0.065, 0.075, 0.92));
-                    self.surface.stroke_rounded_rect(tip_r, 8.0, 1.0, (1.0, 1.0, 1.0, 0.15));
-                    self.surface
-                        .draw_text(tip, &self.fmt_tip, tip_r, (0.97, 0.98, 1.0, 0.98));
+                    if cfg.is_liquid_glass() {
+                        self.surface.draw_themed_glass(
+                            cfg,
+                            SurfaceRole::DenseOverlay,
+                            tip_r,
+                            8.0,
+                            0.92,
+                            false,
+                        );
+                    } else {
+                        self.surface
+                            .fill_rounded_rect(tip_r, 8.0, (0.06, 0.065, 0.075, 0.92));
+                        self.surface
+                            .stroke_rounded_rect(tip_r, 8.0, 1.0, (1.0, 1.0, 1.0, 0.15));
+                    }
+                    self.surface.draw_text_themed(
+                        cfg,
+                        tip,
+                        &self.fmt_tip,
+                        tip_r,
+                        (0.98, 0.99, 1.0, 1.0),
+                    );
                 }
             }
         }
 
         self.surface.end_draw();
+    }
+
+    fn draw_hover_pill(&self, cfg: &AppConfig, rect: D2D_RECT_F, radius: f32) {
+        if cfg.is_liquid_glass() {
+            self.surface
+                .fill_rounded_rect(rect, radius, (1.0, 1.0, 1.0, 0.18));
+            self.surface
+                .stroke_rounded_rect(rect, radius, 0.8, (1.0, 1.0, 1.0, 0.34));
+        } else {
+            self.surface
+                .fill_rounded_rect(rect, radius, (1.0, 1.0, 1.0, 0.10));
+        }
     }
 
     fn is_hovered(&self, r: D2D_RECT_F) -> bool {

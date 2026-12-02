@@ -1,6 +1,7 @@
-use crate::config::{AppConfig, SpotlightHotkey};
+use crate::config::{AppConfig, SpotlightHotkey, ThemePreset};
 use crate::gfx::dcomp::{
-    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign,
+    apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
+    TextAlign, ThemeTokens,
 };
 use crate::shell::scanner::{ScanCategory, ScannedApp, MAX_SCAN_RESULTS};
 use crate::sys::updater::UpdateStatus;
@@ -63,7 +64,6 @@ const ICON_GLYPH: (f32, f32, f32, f32) = (0.659, 0.675, 0.722, 1.0); // #A8ACB8
 const PLATINUM_FILL: (f32, f32, f32, f32) = (0.90, 0.91, 0.94, 0.96);
 const PLATINUM_HOVER: (f32, f32, f32, f32) = (0.96, 0.97, 0.99, 1.0);
 const OBSIDIAN_INK: (f32, f32, f32, f32) = (0.08, 0.09, 0.11, 1.0);
-const RECESSED_TRACK: (f32, f32, f32, f32) = (0.03, 0.035, 0.05, 0.82);
 
 // Slider horizontal layout inside card (CONTENT_X..CONTENT_X + CONTENT_W)
 const SLIDER_TRACK_X: f32 = CONTENT_X + 162.0; // 374.0
@@ -119,6 +119,9 @@ pub enum SettingsAction {
     ToggleSmartAutoHide,
     ToggleIconWiggle,
     ToggleAcrylic,
+    SetTheme(ThemePreset),
+    SetGlassTint(f32),
+    ResetThemeGlass,
     ToggleIslandEnabled,
     ToggleIslandHideFullscreen,
     ToggleIslandNotifications,
@@ -151,15 +154,17 @@ pub enum SettingsAction {
 enum SettingsTab {
     Dock,
     Island,
+    Themes,
     Surface,
     Scan,
     General,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Dock,
         Self::Island,
+        Self::Themes,
         Self::Surface,
         Self::Scan,
         Self::General,
@@ -169,6 +174,7 @@ impl SettingsTab {
         match self {
             Self::Dock => "Dock",
             Self::Island => "Island",
+            Self::Themes => "Themes",
             Self::Surface => "Surface",
             Self::Scan => "Scan",
             Self::General => "General",
@@ -179,6 +185,7 @@ impl SettingsTab {
         match self {
             Self::Dock => "Dock",
             Self::Island => "Dynamic Island",
+            Self::Themes => "Themes",
             Self::Surface => "Surface",
             Self::Scan => "Auto-Scan",
             Self::General => "General",
@@ -195,6 +202,7 @@ enum SliderKind {
     MagnificationScale,
     IslandScale,
     IslandOpacity,
+    GlassTint,
 }
 
 impl SliderKind {
@@ -207,6 +215,7 @@ impl SliderKind {
             Self::MagnificationScale => (1.10, 1.80),
             Self::IslandScale => (0.80, 1.25),
             Self::IslandOpacity => (0.45, 0.95),
+            Self::GlassTint => (0.50, 1.35),
         }
     }
 
@@ -226,7 +235,8 @@ impl SliderKind {
             Self::DockOpacity
             | Self::IslandOpacity
             | Self::MagnificationScale
-            | Self::IslandScale => (raw * 100.0).round() / 100.0,
+            | Self::IslandScale
+            | Self::GlassTint => (raw * 100.0).round() / 100.0,
         }
     }
 
@@ -239,6 +249,7 @@ impl SliderKind {
             Self::MagnificationScale => SettingsAction::SetMagnificationScale(value),
             Self::IslandScale => SettingsAction::SetIslandScale(value),
             Self::IslandOpacity => SettingsAction::SetIslandOpacity(value),
+            Self::GlassTint => SettingsAction::SetGlassTint(value),
         }
     }
 }
@@ -291,6 +302,15 @@ pub fn is_header_drag_point(lx: f32, ly: f32) -> bool {
     (0.0..HEADER_H).contains(&ly) && !point_in_rect(lx, ly, close_button_rect())
 }
 
+const THEMES_SECTION_Y: f32 = 56.0;
+const THEMES_CARD_Y: f32 = 76.0;
+const THEMES_CARD_W: f32 = 207.0;
+const THEMES_CARD_H: f32 = 196.0;
+const THEMES_CARD_GAP: f32 = 12.0;
+const THEMES_TUNING_LABEL_Y: f32 = 286.0;
+const THEMES_TUNING_CARD_Y: f32 = 306.0;
+const THEMES_TUNING_ROW_H: f32 = 38.0;
+
 pub struct SettingsWindowView {
     pub surface: CompositionSurface,
     pub w: f32,
@@ -298,6 +318,7 @@ pub struct SettingsWindowView {
     tab: SettingsTab,
     icon_dock: Option<ID2D1Bitmap1>,
     icon_island: Option<ID2D1Bitmap1>,
+    icon_themes: Option<ID2D1Bitmap1>,
     icon_surface: Option<ID2D1Bitmap1>,
     icon_scan: Option<ID2D1Bitmap1>,
     icon_general: Option<ID2D1Bitmap1>,
@@ -352,6 +373,12 @@ impl SettingsWindowView {
                 include_bytes!("../../assets/chalzdock-icon-island.png"),
             )
             .ok();
+        let icon_themes = gfx
+            .load_bitmap_from_bytes(
+                &surface.dc,
+                include_bytes!("../../assets/chalzdock-icon-themes.png"),
+            )
+            .ok();
         let icon_surface = gfx
             .load_bitmap_from_bytes(
                 &surface.dc,
@@ -378,6 +405,7 @@ impl SettingsWindowView {
             tab: SettingsTab::Dock,
             icon_dock,
             icon_island,
+            icon_themes,
             icon_surface,
             icon_scan,
             icon_general,
@@ -552,15 +580,17 @@ impl SettingsWindowView {
         self.surface.begin_draw();
 
         self.draw_glass_shell(cfg);
-        self.draw_sidebar();
-        self.draw_content_header();
+        self.draw_sidebar(cfg);
+        self.draw_content_header(cfg);
 
         match self.tab {
             SettingsTab::Dock => self.draw_dock_tab(cfg),
             SettingsTab::Island => self.draw_island_tab(cfg),
+            SettingsTab::Themes => self.draw_themes_tab(cfg),
             SettingsTab::Surface => self.draw_surface_tab(cfg),
-            SettingsTab::Scan => self.draw_scan_tab(scan),
+            SettingsTab::Scan => self.draw_scan_tab(cfg, scan),
             SettingsTab::General => self.draw_general_tab(
+                cfg,
                 startup_enabled,
                 ai_blur_enabled,
                 cfg.intercept_win_key,
@@ -578,6 +608,7 @@ impl SettingsWindowView {
         match tab {
             SettingsTab::Dock => self.icon_dock.as_ref(),
             SettingsTab::Island => self.icon_island.as_ref(),
+            SettingsTab::Themes => self.icon_themes.as_ref(),
             SettingsTab::Surface => self.icon_surface.as_ref(),
             SettingsTab::Scan => self.icon_scan.as_ref(),
             SettingsTab::General => self.icon_general.as_ref(),
@@ -585,62 +616,93 @@ impl SettingsWindowView {
     }
 
     fn draw_glass_shell(&self, cfg: &AppConfig) {
-        let alpha = if cfg.acrylic_backdrop {
-            0.22
-        } else {
-            cfg.dock_opacity.clamp(0.42, 0.90)
-        };
         let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
-
         let full = rect_f(0.0, 0.0, self.w, self.h);
         let clipped = self.surface.push_rounded_clip(full, radius);
 
-        // Two distinct neutral smoked glass layers separated by a crisp full-height 1px hairline.
-        let sidebar_glass = (0.038, 0.042, 0.050, (alpha * 1.15).clamp(0.46, 0.92));
-        let canvas_glass = (0.055, 0.058, 0.064, alpha);
-        self.surface
-            .fill_rounded_rect(rect_f(0.0, 0.0, SIDEBAR_W, self.h), 0.0, sidebar_glass);
-        self.surface.fill_rounded_rect(
-            rect_f(SIDEBAR_W, 0.0, self.w - SIDEBAR_W, self.h),
-            0.0,
-            canvas_glass,
-        );
+        if cfg.is_liquid_glass() {
+            let sidebar_r = rect_f(0.0, 0.0, SIDEBAR_W, self.h);
+            let canvas_r = rect_f(SIDEBAR_W, 0.0, self.w - SIDEBAR_W, self.h);
+            let sb_a = (0.34 * cfg.glass_tint).clamp(0.26, 0.48);
+            let cv_a = (0.25 * cfg.glass_tint).clamp(0.22, 0.38);
 
-        // Whisper-soft top bevel specular highlight across the glass rim
-        self.surface
-            .draw_line(0.0, 0.5, self.w, 0.5, 1.0, (1.0, 1.0, 1.0, 0.055));
+            self.surface
+                .fill_rounded_rect(sidebar_r, 0.0, (0.05, 0.08, 0.14, sb_a));
+            self.surface.fill_lg_panel(sidebar_r, 0.0, 0.75);
 
-        // Full-height structural 1px divider between sidebar and content canvas
-        self.surface
-            .draw_line(SIDEBAR_W, 0.0, SIDEBAR_W, self.h, 1.0, PANE_DIVIDER);
+            self.surface
+                .fill_rounded_rect(canvas_r, 0.0, (0.08, 0.11, 0.18, cv_a));
+            self.surface.fill_lg_panel(canvas_r, 0.0, 1.0);
 
-        if clipped {
-            self.surface.pop_rounded_clip();
+            self.surface
+                .draw_line(0.0, 0.5, self.w, 0.5, 1.0, (1.0, 1.0, 1.0, 0.16));
+            self.surface
+                .draw_line(SIDEBAR_W, 0.0, SIDEBAR_W, self.h, 1.0, (1.0, 1.0, 1.0, 0.16));
+
+            if clipped {
+                self.surface.pop_rounded_clip();
+            }
+            self.surface.stroke_lg_rim(full, radius, 1.25, 0.6, 1.0);
+        } else {
+            let alpha = if cfg.acrylic_backdrop {
+                0.22
+            } else {
+                cfg.dock_opacity.clamp(0.42, 0.90)
+            };
+
+            // Two distinct neutral smoked glass layers separated by a crisp full-height 1px hairline.
+            let sidebar_glass = (0.038, 0.042, 0.050, (alpha * 1.15).clamp(0.46, 0.92));
+            let canvas_glass = (0.055, 0.058, 0.064, alpha);
+            self.surface
+                .fill_rounded_rect(rect_f(0.0, 0.0, SIDEBAR_W, self.h), 0.0, sidebar_glass);
+            self.surface.fill_rounded_rect(
+                rect_f(SIDEBAR_W, 0.0, self.w - SIDEBAR_W, self.h),
+                0.0,
+                canvas_glass,
+            );
+
+            // Whisper-soft top bevel specular highlight across the glass rim
+            self.surface
+                .draw_line(0.0, 0.5, self.w, 0.5, 1.0, (1.0, 1.0, 1.0, 0.055));
+
+            // Full-height structural 1px divider between sidebar and content canvas
+            self.surface
+                .draw_line(SIDEBAR_W, 0.0, SIDEBAR_W, self.h, 1.0, PANE_DIVIDER);
+
+            if clipped {
+                self.surface.pop_rounded_clip();
+            }
+
+            // Crisp 1px specular silver-white glass rim around the rounded window
+            self.surface.stroke_rounded_rect(
+                rect_f(0.5, 0.5, self.w - 1.0, self.h - 1.0),
+                radius - 0.5,
+                1.0,
+                OUTER_SPECULAR,
+            );
         }
-
-        // Crisp 1px specular silver-white glass rim around the rounded window
-        self.surface.stroke_rounded_rect(
-            rect_f(0.5, 0.5, self.w - 1.0, self.h - 1.0),
-            radius - 0.5,
-            1.0,
-            OUTER_SPECULAR,
-        );
     }
 
-    fn draw_sidebar(&mut self) {
+    fn draw_sidebar(&mut self, cfg: &AppConfig) {
+        let tokens = ThemeTokens::from_config(cfg);
         // Brand header (y: 14..52, draggable)
         if let Some(bmp) = &self.icon_general {
             self.surface
                 .draw_bitmap(bmp, rect_f(16.0, 15.0, 24.0, 24.0), 1.0);
         }
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "ChalzDock",
             &self.fmt_brand,
             rect_f(48.0, 14.0, 128.0, 26.0),
-            TEXT_BRAND,
+            if tokens.is_liquid {
+                tokens.text_primary
+            } else {
+                TEXT_BRAND
+            },
         );
 
-        // 5 navigation tabs (no one-sided accent bars; raised frosted zinc pill when active)
+        // 6 navigation tabs (no one-sided accent bars; raised pill when active)
         for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
             let y = NAV_START_Y + idx as f32 * (NAV_ITEM_H + NAV_ITEM_GAP);
             let r = rect_f(NAV_X, y, NAV_W, NAV_ITEM_H);
@@ -648,17 +710,21 @@ impl SettingsWindowView {
             let hovered = self.is_hovered(r);
 
             if active {
-                self.surface
-                    .fill_rounded_rect(r, 10.0, (0.20, 0.21, 0.25, 0.86));
-                self.surface.stroke_rounded_rect(
-                    rect_f(r.left + 0.5, r.top + 0.5, NAV_W - 1.0, NAV_ITEM_H - 1.0),
-                    9.5,
-                    1.0,
-                    (1.0, 1.0, 1.0, 0.13),
-                );
+                if tokens.is_liquid {
+                    self.surface.draw_themed_card(cfg, r, 10.0, true);
+                } else {
+                    self.surface
+                        .fill_rounded_rect(r, 10.0, (0.20, 0.21, 0.25, 0.86));
+                    self.surface.stroke_rounded_rect(
+                        rect_f(r.left + 0.5, r.top + 0.5, NAV_W - 1.0, NAV_ITEM_H - 1.0),
+                        9.5,
+                        1.0,
+                        (1.0, 1.0, 1.0, 0.13),
+                    );
+                }
             } else if hovered {
                 self.surface
-                    .fill_rounded_rect(r, 10.0, (1.0, 1.0, 1.0, 0.055));
+                    .fill_rounded_rect(r, 10.0, tokens.hover_fill);
             }
 
             let icon_opacity = if active {
@@ -674,26 +740,52 @@ impl SettingsWindowView {
             }
 
             let (fg, fmt) = if active {
-                (TEXT_HERO, &self.fmt_tab_active)
+                (
+                    if tokens.is_liquid {
+                        tokens.text_primary
+                    } else {
+                        TEXT_HERO
+                    },
+                    &self.fmt_tab_active,
+                )
             } else if hovered {
-                (TEXT_HOVER, &self.fmt_tab)
+                (
+                    if tokens.is_liquid {
+                        tokens.text_primary
+                    } else {
+                        TEXT_HOVER
+                    },
+                    &self.fmt_tab,
+                )
             } else {
-                (TEXT_MUTED, &self.fmt_tab)
+                (
+                    if tokens.is_liquid {
+                        tokens.text_secondary
+                    } else {
+                        TEXT_MUTED
+                    },
+                    &self.fmt_tab,
+                )
             };
-            self.surface
-                .draw_text(tab.nav_label(), fmt, rect_f(54.0, y, 114.0, NAV_ITEM_H), fg);
+            self.surface.draw_text_themed(
+                cfg,
+                tab.nav_label(),
+                fmt,
+                rect_f(54.0, y, 114.0, NAV_ITEM_H),
+                fg,
+            );
 
             self.hits.push((r, HitTarget::Tab(tab)));
         }
 
-        // Quiet bottom sidebar footer divider + compact Reset / Quit pills
+        // Quiet bottom sidebar footer divider + compact icon-only Reset / Quit pills
         self.surface.draw_line(
             16.0,
             SIDEBAR_FOOTER_Y - 12.0,
             SIDEBAR_W - 16.0,
             SIDEBAR_FOOTER_Y - 12.0,
             1.0,
-            (1.0, 1.0, 1.0, 0.06),
+            tokens.divider,
         );
 
         let btn_w = (NAV_W - SIDEBAR_FOOTER_GAP) * 0.5;
@@ -704,18 +796,37 @@ impl SettingsWindowView {
             btn_w,
             SIDEBAR_FOOTER_H,
         );
-        self.draw_sidebar_footer_btn(reset_r, RowIcon::Reset, false, SettingsAction::ResetDefaults);
-        self.draw_sidebar_footer_btn(quit_r, RowIcon::Quit, true, SettingsAction::ExitChalzDock);
+        self.draw_sidebar_footer_btn(cfg, reset_r, RowIcon::Reset, false, SettingsAction::ResetDefaults);
+        self.draw_sidebar_footer_btn(cfg, quit_r, RowIcon::Quit, true, SettingsAction::ExitChalzDock);
     }
 
     fn draw_sidebar_footer_btn(
         &mut self,
+        cfg: &AppConfig,
         rect: D2D_RECT_F,
         icon: RowIcon,
         danger: bool,
         action: SettingsAction,
     ) {
         let hovered = self.is_hovered(rect);
+        let tokens = ThemeTokens::from_config(cfg);
+        if tokens.is_liquid && !danger {
+            self.surface.draw_themed_card(cfg, rect, 9.0, hovered);
+            let ix = (rect.left + rect.right) * 0.5 - 7.5;
+            let iy = (rect.top + rect.bottom) * 0.5 - 7.5;
+            self.draw_row_icon(
+                icon,
+                ix,
+                iy,
+                if hovered {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                },
+            );
+            self.hits.push((rect, HitTarget::Action(action)));
+            return;
+        }
         let (fill, border, fg) = if danger && hovered {
             (
                 (0.86, 0.22, 0.28, 0.22),
@@ -732,7 +843,11 @@ impl SettingsWindowView {
             (
                 (1.0, 1.0, 1.0, 0.045),
                 (1.0, 1.0, 1.0, 0.08),
-                TEXT_MUTED,
+                if tokens.is_liquid {
+                    tokens.text_secondary
+                } else {
+                    TEXT_MUTED
+                },
             )
         };
 
@@ -754,16 +869,22 @@ impl SettingsWindowView {
         self.hits.push((rect, HitTarget::Action(action)));
     }
 
-    fn draw_content_header(&mut self) {
+    fn draw_content_header(&mut self, cfg: &AppConfig) {
+        let tokens = ThemeTokens::from_config(cfg);
         if let Some(bmp) = self.tab_icon(self.tab) {
             self.surface
                 .draw_bitmap(bmp, rect_f(CONTENT_X, 13.0, 26.0, 26.0), 1.0);
         }
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             self.tab.header_title(),
             &self.fmt_header,
             rect_f(CONTENT_X + 35.0, 12.0, 320.0, 28.0),
-            TEXT_HERO,
+            if tokens.is_liquid {
+                tokens.text_primary
+            } else {
+                TEXT_HERO
+            },
         );
 
         // Refined circular close button (26x26 at x: 618, y: 14)
@@ -1195,9 +1316,9 @@ impl SettingsWindowView {
 
         // DIMENSIONS card (y: 170..278, 3 x 36px)
         let dim_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
-        self.draw_section_label("DIMENSIONS", dim_label_y);
+        self.draw_section_label(cfg, "DIMENSIONS", dim_label_y);
         let dim_card_y = dim_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
-        self.draw_card(rect_f(CONTENT_X, dim_card_y, CONTENT_W, 3.0 * dock_row_h));
+        self.draw_card(cfg, rect_f(CONTENT_X, dim_card_y, CONTENT_W, 3.0 * dock_row_h));
 
         let dim_rows = [
             (
@@ -1225,18 +1346,19 @@ impl SettingsWindowView {
         for (i, (icon, label, kind, val, val_text)) in dim_rows.into_iter().enumerate() {
             let ry = dim_card_y + i as f32 * dock_row_h;
             if i > 0 {
-                self.draw_row_divider(ry);
+                self.draw_row_divider(cfg, ry);
             }
-            self.draw_slider_row(ry, dock_row_h, icon, label, kind, val, &val_text, true, 1.0);
+            self.draw_slider_row(cfg, ry, dock_row_h, icon, label, kind, val, &val_text, true, 1.0);
         }
 
         // BEHAVIOR card (y: 312..456, 4 x 36px)
         let beh_label_y = dim_card_y + 3.0 * dock_row_h + GROUP_GAP; // 292.0
-        self.draw_section_label("BEHAVIOR", beh_label_y);
+        self.draw_section_label(cfg, "BEHAVIOR", beh_label_y);
         let beh_card_y = beh_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 312.0
-        self.draw_card(rect_f(CONTENT_X, beh_card_y, CONTENT_W, 4.0 * dock_row_h));
+        self.draw_card(cfg, rect_f(CONTENT_X, beh_card_y, CONTENT_W, 4.0 * dock_row_h));
 
         self.draw_toggle_row(
+            cfg,
             beh_card_y,
             dock_row_h,
             RowIcon::Magnify,
@@ -1244,9 +1366,10 @@ impl SettingsWindowView {
             cfg.magnification_enabled,
             SettingsAction::ToggleMagnification,
         );
-        self.draw_row_divider(beh_card_y + dock_row_h);
+        self.draw_row_divider(cfg, beh_card_y + dock_row_h);
         let zoom_alpha = if cfg.magnification_enabled { 1.0 } else { 0.36 };
         self.draw_slider_row(
+            cfg,
             beh_card_y + dock_row_h,
             dock_row_h,
             RowIcon::Zoom,
@@ -1257,8 +1380,9 @@ impl SettingsWindowView {
             cfg.magnification_enabled,
             zoom_alpha,
         );
-        self.draw_row_divider(beh_card_y + 2.0 * dock_row_h);
+        self.draw_row_divider(cfg, beh_card_y + 2.0 * dock_row_h);
         self.draw_toggle_row(
+            cfg,
             beh_card_y + 2.0 * dock_row_h,
             dock_row_h,
             RowIcon::AutoHide,
@@ -1266,8 +1390,9 @@ impl SettingsWindowView {
             cfg.smart_auto_hide,
             SettingsAction::ToggleSmartAutoHide,
         );
-        self.draw_row_divider(beh_card_y + 3.0 * dock_row_h);
+        self.draw_row_divider(cfg, beh_card_y + 3.0 * dock_row_h);
         self.draw_toggle_row(
+            cfg,
             beh_card_y + 3.0 * dock_row_h,
             dock_row_h,
             RowIcon::Wiggle,
@@ -1285,16 +1410,20 @@ impl SettingsWindowView {
 
         // BEHAVIOR card (y: 170..322, 4 x 38px)
         let behavior_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
-        self.draw_section_label("BEHAVIOR", behavior_label_y);
+        self.draw_section_label(cfg, "BEHAVIOR", behavior_label_y);
         let behavior_card_y = behavior_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
-        self.draw_card(rect_f(
-            CONTENT_X,
-            behavior_card_y,
-            CONTENT_W,
-            4.0 * island_row_h,
-        ));
+        self.draw_card(
+            cfg,
+            rect_f(
+                CONTENT_X,
+                behavior_card_y,
+                CONTENT_W,
+                4.0 * island_row_h,
+            ),
+        );
 
         self.draw_toggle_row(
+            cfg,
             behavior_card_y,
             island_row_h,
             RowIcon::ShowIsland,
@@ -1302,8 +1431,9 @@ impl SettingsWindowView {
             cfg.dynamic_island_enabled,
             SettingsAction::ToggleIslandEnabled,
         );
-        self.draw_row_divider(behavior_card_y + island_row_h);
+        self.draw_row_divider(cfg, behavior_card_y + island_row_h);
         self.draw_toggle_row(
+            cfg,
             behavior_card_y + island_row_h,
             island_row_h,
             RowIcon::HideFullscreen,
@@ -1311,8 +1441,9 @@ impl SettingsWindowView {
             cfg.dynamic_island_hide_in_fullscreen,
             SettingsAction::ToggleIslandHideFullscreen,
         );
-        self.draw_row_divider(behavior_card_y + 2.0 * island_row_h);
+        self.draw_row_divider(cfg, behavior_card_y + 2.0 * island_row_h);
         self.draw_toggle_row(
+            cfg,
             behavior_card_y + 2.0 * island_row_h,
             island_row_h,
             RowIcon::Notifications,
@@ -1320,10 +1451,11 @@ impl SettingsWindowView {
             cfg.island_notifications_enabled,
             SettingsAction::ToggleIslandNotifications,
         );
-        self.draw_row_divider(behavior_card_y + 3.0 * island_row_h);
+        self.draw_row_divider(cfg, behavior_card_y + 3.0 * island_row_h);
         let suppress_interactive =
             cfg.dynamic_island_enabled && cfg.island_notifications_enabled;
         self.draw_toggle_row_state(
+            cfg,
             behavior_card_y + 3.0 * island_row_h,
             island_row_h,
             RowIcon::SuppressToasts,
@@ -1335,19 +1467,23 @@ impl SettingsWindowView {
 
         // SIZE card (y: 356..436, Size slider 38px + Presets segmented row 42px)
         let size_label_y = behavior_card_y + 4.0 * island_row_h + GROUP_GAP; // 336.0
-        self.draw_section_label("SIZE", size_label_y);
+        self.draw_section_label(cfg, "SIZE", size_label_y);
         let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 356.0
-        self.draw_card(rect_f(
-            CONTENT_X,
-            size_card_y,
-            CONTENT_W,
-            island_row_h + preset_row_h,
-        ));
+        self.draw_card(
+            cfg,
+            rect_f(
+                CONTENT_X,
+                size_card_y,
+                CONTENT_W,
+                island_row_h + preset_row_h,
+            ),
+        );
 
         let interactive = cfg.dynamic_island_enabled;
         let dim = if interactive { 1.0 } else { 0.38 };
 
         self.draw_slider_row(
+            cfg,
             size_card_y,
             island_row_h,
             RowIcon::IslandSize,
@@ -1358,22 +1494,31 @@ impl SettingsWindowView {
             interactive,
             dim,
         );
-        self.draw_row_divider(size_card_y + island_row_h);
+        self.draw_row_divider(cfg, size_card_y + island_row_h);
 
         // Monochrome platinum segmented preset control inside recessed obsidian trough
         let py = size_card_y + island_row_h;
         let cy = py + preset_row_h * 0.5;
+        let tokens = ThemeTokens::from_config(cfg);
         self.draw_row_icon(
             RowIcon::Presets,
             CONTENT_X + 14.0,
             cy - 7.5,
-            scale_alpha(ICON_GLYPH, dim),
+            scale_alpha(
+                if tokens.is_liquid {
+                    tokens.text_secondary
+                } else {
+                    ICON_GLYPH
+                },
+                dim,
+            ),
         );
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "Presets",
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, py, 110.0, preset_row_h),
-            scale_alpha(TEXT_PRIMARY, dim),
+            scale_alpha(tokens.text_primary, dim),
         );
 
         let trough_w = 210.0;
@@ -1384,13 +1529,13 @@ impl SettingsWindowView {
         self.surface.fill_rounded_rect(
             trough,
             8.0,
-            scale_alpha(RECESSED_TRACK, if interactive { 1.0 } else { 0.65 }),
+            scale_alpha(tokens.recessed_well, if interactive { 1.0 } else { 0.65 }),
         );
         self.surface.stroke_rounded_rect(
             rect_f(trough_x + 0.5, trough_y + 0.5, trough_w - 1.0, trough_h - 1.0),
             7.5,
             1.0,
-            (1.0, 1.0, 1.0, 0.10 * dim),
+            (1.0, 1.0, 1.0, (if tokens.is_liquid { 0.18 } else { 0.10 }) * dim),
         );
 
         let pad = 3.0;
@@ -1421,7 +1566,7 @@ impl SettingsWindowView {
             } else if hovered {
                 scale_alpha(TEXT_HERO, dim)
             } else {
-                scale_alpha(TEXT_MUTED, dim)
+                scale_alpha(tokens.text_secondary, dim)
             };
             self.surface.draw_text(label, &self.fmt_chip, sr, fg);
             if interactive {
@@ -1431,16 +1576,368 @@ impl SettingsWindowView {
         }
     }
 
+    fn draw_themes_tab(&mut self, cfg: &AppConfig) {
+        self.draw_section_label(cfg, "THEME PRESETS", THEMES_SECTION_Y);
+
+        let left_card = rect_f(CONTENT_X, THEMES_CARD_Y, THEMES_CARD_W, THEMES_CARD_H);
+        let right_card = rect_f(
+            CONTENT_X + THEMES_CARD_W + THEMES_CARD_GAP,
+            THEMES_CARD_Y,
+            THEMES_CARD_W,
+            THEMES_CARD_H,
+        );
+        self.draw_theme_preset_card(
+            cfg,
+            left_card,
+            ThemePreset::SmokedObsidian,
+            "Smoked Obsidian",
+            "Signature dark smoked glass",
+        );
+        self.draw_theme_preset_card(
+            cfg,
+            right_card,
+            ThemePreset::LiquidGlass,
+            "Liquid Glass",
+            "Translucent frosted glass capsules",
+        );
+
+        // GLASS TUNING card (y: 306..420, 3 x 38px)
+        self.draw_section_label(cfg, "GLASS TUNING", THEMES_TUNING_LABEL_Y);
+        self.draw_card(
+            cfg,
+            rect_f(
+                CONTENT_X,
+                THEMES_TUNING_CARD_Y,
+                CONTENT_W,
+                3.0 * THEMES_TUNING_ROW_H,
+            ),
+        );
+
+        self.draw_toggle_row(
+            cfg,
+            THEMES_TUNING_CARD_Y,
+            THEMES_TUNING_ROW_H,
+            RowIcon::Acrylic,
+            "Frosted Backdrop Blur",
+            cfg.acrylic_backdrop,
+            SettingsAction::ToggleAcrylic,
+        );
+        self.draw_row_divider(cfg, THEMES_TUNING_CARD_Y + THEMES_TUNING_ROW_H);
+        self.draw_slider_row(
+            cfg,
+            THEMES_TUNING_CARD_Y + THEMES_TUNING_ROW_H,
+            THEMES_TUNING_ROW_H,
+            RowIcon::Opacity,
+            "Glass Tint Intensity",
+            SliderKind::GlassTint,
+            cfg.glass_tint,
+            &format!("{:.0}%", (cfg.glass_tint * 100.0).round()),
+            true,
+            1.0,
+        );
+        self.draw_row_divider(cfg, THEMES_TUNING_CARD_Y + 2.0 * THEMES_TUNING_ROW_H);
+        self.draw_action_row(
+            cfg,
+            THEMES_TUNING_CARD_Y + 2.0 * THEMES_TUNING_ROW_H,
+            THEMES_TUNING_ROW_H,
+            RowIcon::Reset,
+            "Reset Theme Defaults",
+            "",
+            false,
+            SettingsAction::ResetThemeGlass,
+        );
+    }
+
+    fn draw_theme_preset_card(
+        &mut self,
+        cfg: &AppConfig,
+        card: D2D_RECT_F,
+        preset: ThemePreset,
+        title: &str,
+        subtitle: &str,
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
+        let active = cfg.theme == preset;
+        let hovered = self.is_hovered(card);
+
+        if cfg.is_liquid_glass() {
+            self.surface.draw_themed_card(cfg, card, 14.0, hovered || active);
+        } else {
+            self.surface.fill_rounded_rect(
+                card,
+                14.0,
+                if active {
+                    (0.06, 0.065, 0.08, 0.56)
+                } else if hovered {
+                    (0.055, 0.06, 0.072, 0.50)
+                } else {
+                    CARD_FILL
+                },
+            );
+        }
+
+        // Miniature visual desktop scene inside the card
+        let stage = rect_f(card.left + 10.0, card.top + 10.0, THEMES_CARD_W - 20.0, 118.0);
+        let clipped = self.surface.push_rounded_clip(stage, 10.0);
+
+        match preset {
+            ThemePreset::SmokedObsidian => {
+                // Dark dusk horizon backdrop
+                self.surface
+                    .fill_rounded_rect(stage, 0.0, (0.035, 0.040, 0.055, 0.96));
+                self.surface.fill_ellipse(
+                    stage.left + 94.0,
+                    stage.top + 96.0,
+                    86.0,
+                    38.0,
+                    (0.36, 0.40, 0.52, 0.14),
+                );
+                self.surface.fill_ellipse(
+                    stage.left + 94.0,
+                    stage.top + 46.0,
+                    66.0,
+                    28.0,
+                    (0.56, 0.60, 0.72, 0.08),
+                );
+
+                // Smoked Dynamic Island
+                let isl = rect_f(stage.left + 58.0, stage.top + 8.0, 72.0, 11.0);
+                self.surface
+                    .fill_rounded_rect(isl, 5.5, (0.03, 0.035, 0.045, 0.94));
+                self.surface
+                    .stroke_rounded_rect(isl, 5.5, 0.8, (1.0, 1.0, 1.0, 0.16));
+                self.surface
+                    .fill_ellipse(isl.left + 8.0, isl.top + 5.5, 2.5, 2.5, (0.86, 0.88, 0.92, 0.85));
+
+                // Dark Bento widgets
+                let b1 = rect_f(stage.left + 16.0, stage.top + 32.0, 74.0, 46.0);
+                let b2 = rect_f(stage.left + 96.0, stage.top + 32.0, 75.0, 46.0);
+                for b in [b1, b2] {
+                    self.surface
+                        .fill_rounded_rect(b, 7.0, (0.06, 0.065, 0.08, 0.82));
+                    self.surface
+                        .stroke_rounded_rect(b, 7.0, 0.8, (1.0, 1.0, 1.0, 0.10));
+                }
+                self.surface.fill_rounded_rect(
+                    rect_f(b1.left + 8.0, b1.top + 10.0, 34.0, 6.0),
+                    3.0,
+                    (0.86, 0.88, 0.92, 0.72),
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(b1.left + 8.0, b1.top + 24.0, 56.0, 8.0),
+                    4.0,
+                    (1.0, 1.0, 1.0, 0.14),
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(b2.left + 8.0, b2.top + 10.0, 44.0, 6.0),
+                    3.0,
+                    (0.70, 0.74, 0.82, 0.50),
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(b2.left + 8.0, b2.top + 24.0, 38.0, 8.0),
+                    4.0,
+                    (0.88, 0.90, 0.94, 0.84),
+                );
+
+                // Smoked Dock
+                let dk = rect_f(stage.left + 32.0, stage.bottom - 24.0, 124.0, 18.0);
+                self.surface
+                    .fill_rounded_rect(dk, 6.5, (0.07, 0.075, 0.09, 0.90));
+                self.surface
+                    .stroke_rounded_rect(dk, 6.5, 0.8, (1.0, 1.0, 1.0, 0.15));
+                for i in 0..5 {
+                    let shade = 0.46 + (2.0 - (i as f32 - 2.0).abs()) * 0.18;
+                    self.surface.fill_rounded_rect(
+                        rect_f(dk.left + 13.0 + i as f32 * 21.0, dk.top + 4.0, 10.0, 10.0),
+                        2.5,
+                        (shade, shade + 0.02, shade + 0.04, 0.92),
+                    );
+                }
+            }
+            ThemePreset::LiquidGlass => {
+                // Bright sky + warm-dawn wallpaper orbs glowing behind frosted capsules
+                self.surface
+                    .fill_rounded_rect(stage, 0.0, (0.08, 0.14, 0.24, 0.95));
+                self.surface.fill_ellipse(
+                    stage.left + 44.0,
+                    stage.top + 34.0,
+                    64.0,
+                    44.0,
+                    (0.28, 0.66, 0.98, 0.52),
+                );
+                self.surface.fill_ellipse(
+                    stage.left + 142.0,
+                    stage.top + 78.0,
+                    66.0,
+                    44.0,
+                    (0.96, 0.58, 0.40, 0.42),
+                );
+                self.surface.fill_ellipse(
+                    stage.left + 102.0,
+                    stage.top + 26.0,
+                    48.0,
+                    28.0,
+                    (0.58, 0.88, 1.0, 0.34),
+                );
+
+                // Dark-crystal Dynamic Island
+                let isl = rect_f(stage.left + 58.0, stage.top + 8.0, 72.0, 11.0);
+                self.surface
+                    .fill_rounded_rect(isl, 5.5, (0.06, 0.085, 0.135, 0.58));
+                self.surface.fill_lg_panel(isl, 5.5, 0.85);
+                self.surface.stroke_lg_rim(isl, 5.5, 0.9, 0.45, 1.0);
+                self.surface
+                    .fill_ellipse(isl.left + 8.0, isl.top + 5.5, 2.5, 2.5, (1.0, 1.0, 1.0, 0.95));
+
+                // Floating Tahoe capsules + pure-white glass slider
+                let pill_a = rect_f(stage.left + 16.0, stage.top + 30.0, 48.0, 20.0);
+                self.surface
+                    .fill_rounded_rect(pill_a, 10.0, (0.18, 0.54, 0.94, 0.86));
+                self.surface.stroke_lg_rim(pill_a, 10.0, 0.9, 0.45, 1.0);
+                self.surface.fill_ellipse(
+                    pill_a.left + 14.0,
+                    pill_a.top + 10.0,
+                    4.0,
+                    4.0,
+                    (1.0, 1.0, 1.0, 0.96),
+                );
+
+                let pill_b = rect_f(stage.left + 70.0, stage.top + 30.0, 101.0, 20.0);
+                self.surface
+                    .fill_rounded_rect(pill_b, 10.0, (0.06, 0.09, 0.15, 0.24));
+                self.surface.fill_lg_capsule(pill_b, 10.0, 0.85);
+                self.surface.stroke_lg_rim(pill_b, 10.0, 0.9, 0.45, 0.90);
+
+                // Luminous white glass slider capsule
+                let sl_cap = rect_f(stage.left + 16.0, stage.top + 55.0, 155.0, 24.0);
+                self.surface
+                    .fill_rounded_rect(sl_cap, 12.0, (0.06, 0.09, 0.15, 0.22));
+                self.surface.fill_lg_capsule(sl_cap, 12.0, 0.88);
+                self.surface.stroke_lg_rim(sl_cap, 12.0, 0.9, 0.45, 0.92);
+                let sl_tr = rect_f(sl_cap.left + 6.0, sl_cap.top + 6.0, 143.0, 12.0);
+                self.surface
+                    .fill_rounded_rect(sl_tr, 6.0, (0.05, 0.08, 0.14, 0.44));
+                self.surface.fill_rounded_rect(
+                    rect_f(sl_tr.left, sl_tr.top, 96.0, 12.0),
+                    6.0,
+                    (0.97, 0.99, 1.0, 0.95),
+                );
+
+                // Luminous Liquid Glass Dock
+                let dk = rect_f(stage.left + 32.0, stage.bottom - 24.0, 124.0, 18.0);
+                self.surface
+                    .fill_rounded_rect(dk, 6.5, (0.07, 0.10, 0.16, 0.26));
+                self.surface.fill_lg_capsule(dk, 6.5, 0.92);
+                self.surface.stroke_lg_rim(dk, 6.5, 1.0, 0.5, 1.0);
+                for i in 0..5 {
+                    self.surface.fill_rounded_rect(
+                        rect_f(dk.left + 13.0 + i as f32 * 21.0, dk.top + 4.0, 10.0, 10.0),
+                        2.5,
+                        (0.94, 0.97, 1.0, 0.92),
+                    );
+                }
+            }
+        }
+
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.surface.stroke_rounded_rect(
+            stage,
+            10.0,
+            0.85,
+            (1.0, 1.0, 1.0, if preset == ThemePreset::LiquidGlass { 0.28 } else { 0.12 }),
+        );
+
+        // Top-right Active / Apply pill inside card
+        let badge_r = rect_f(card.right - 64.0, card.top + 16.0, 48.0, 18.0);
+        if active {
+            self.surface.fill_rounded_rect(badge_r, 9.0, PLATINUM_FILL);
+            self.surface
+                .draw_text("Active", &self.fmt_stage_tag, badge_r, OBSIDIAN_INK);
+        } else if hovered {
+            self.surface
+                .fill_rounded_rect(badge_r, 9.0, (1.0, 1.0, 1.0, 0.16));
+            self.surface
+                .stroke_rounded_rect(badge_r, 9.0, 0.85, (1.0, 1.0, 1.0, 0.34));
+            self.surface
+                .draw_text_themed(cfg, "Apply", &self.fmt_stage_tag, badge_r, tokens.text_primary);
+        }
+
+        // Card title + subtitle
+        self.surface.draw_text_themed(
+            cfg,
+            title,
+            &self.fmt_tab_active,
+            rect_f(card.left + 14.0, card.top + 138.0, THEMES_CARD_W - 28.0, 20.0),
+            if tokens.is_liquid {
+                tokens.text_primary
+            } else {
+                TEXT_HERO
+            },
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            subtitle,
+            &self.fmt_meta,
+            rect_f(card.left + 14.0, card.top + 160.0, THEMES_CARD_W - 28.0, 20.0),
+            tokens.text_secondary,
+        );
+
+        // Outer selection / hover border
+        if active {
+            self.surface.stroke_rounded_rect(
+                rect_f(
+                    card.left + 0.75,
+                    card.top + 0.75,
+                    THEMES_CARD_W - 1.5,
+                    THEMES_CARD_H - 1.5,
+                ),
+                13.25,
+                1.5,
+                (0.94, 0.96, 1.0, 0.72),
+            );
+        } else if hovered {
+            self.surface.stroke_rounded_rect(
+                rect_f(
+                    card.left + 0.5,
+                    card.top + 0.5,
+                    THEMES_CARD_W - 1.0,
+                    THEMES_CARD_H - 1.0,
+                ),
+                13.5,
+                1.0,
+                (1.0, 1.0, 1.0, 0.28),
+            );
+        } else if !cfg.is_liquid_glass() {
+            self.surface.stroke_rounded_rect(
+                rect_f(
+                    card.left + 0.5,
+                    card.top + 0.5,
+                    THEMES_CARD_W - 1.0,
+                    THEMES_CARD_H - 1.0,
+                ),
+                13.5,
+                1.0,
+                CARD_BORDER,
+            );
+        }
+
+        self.hits
+            .push((card, HitTarget::Action(SettingsAction::SetTheme(preset))));
+    }
+
     fn draw_surface_tab(&mut self, cfg: &AppConfig) {
         self.draw_surface_preview(cfg);
 
         // TRANSLUCENCY card (y: 170..250, 2 x 40px)
         let tr_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
-        self.draw_section_label("TRANSLUCENCY", tr_label_y);
+        self.draw_section_label(cfg, "TRANSLUCENCY", tr_label_y);
         let tr_card_y = tr_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
-        self.draw_card(rect_f(CONTENT_X, tr_card_y, CONTENT_W, 2.0 * ROW_H));
+        self.draw_card(cfg, rect_f(CONTENT_X, tr_card_y, CONTENT_W, 2.0 * ROW_H));
 
         self.draw_slider_row(
+            cfg,
             tr_card_y,
             ROW_H,
             RowIcon::Opacity,
@@ -1451,8 +1948,9 @@ impl SettingsWindowView {
             true,
             1.0,
         );
-        self.draw_row_divider(tr_card_y + ROW_H);
+        self.draw_row_divider(cfg, tr_card_y + ROW_H);
         self.draw_slider_row(
+            cfg,
             tr_card_y + ROW_H,
             ROW_H,
             RowIcon::Opacity,
@@ -1466,11 +1964,12 @@ impl SettingsWindowView {
 
         // MATERIAL card (y: 284..324, 1 x 40px)
         let mat_label_y = tr_card_y + 2.0 * ROW_H + GROUP_GAP; // 264.0
-        self.draw_section_label("MATERIAL", mat_label_y);
+        self.draw_section_label(cfg, "MATERIAL", mat_label_y);
         let mat_card_y = mat_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 284.0
-        self.draw_card(rect_f(CONTENT_X, mat_card_y, CONTENT_W, ROW_H));
+        self.draw_card(cfg, rect_f(CONTENT_X, mat_card_y, CONTENT_W, ROW_H));
 
         self.draw_toggle_row(
+            cfg,
             mat_card_y,
             ROW_H,
             RowIcon::Acrylic,
@@ -1480,9 +1979,9 @@ impl SettingsWindowView {
         );
     }
 
-    fn draw_scan_tab(&mut self, scan: &ScanUiState<'_>) {
+    fn draw_scan_tab(&mut self, cfg: &AppConfig, scan: &ScanUiState<'_>) {
         // Section 1: CATEGORIES (y: 56..140)
-        self.draw_section_label("CATEGORIES", SCAN_CAT_LABEL_Y);
+        self.draw_section_label(cfg, "CATEGORIES", SCAN_CAT_LABEL_Y);
 
         let chip_w = (CONTENT_W - 2.0 * SCAN_CHIP_GAP) / 3.0; // 138.0
         for (idx, cat) in ScanCategory::ALL.into_iter().enumerate() {
@@ -1693,14 +2192,14 @@ impl SettingsWindowView {
         // Section 2: MATCHES (y: 190..388)
         let visible = &scan.results[..scan.results.len().min(MAX_SCAN_RESULTS)];
         if visible.is_empty() {
-            self.draw_section_label("MATCHES", SCAN_MATCH_LABEL_Y);
+            self.draw_section_label(cfg, "MATCHES", SCAN_MATCH_LABEL_Y);
         } else {
             let heading = format!("MATCHES · {} / {}", visible.len(), MAX_SCAN_RESULTS);
-            self.draw_section_label(&heading, SCAN_MATCH_LABEL_Y);
+            self.draw_section_label(cfg, &heading, SCAN_MATCH_LABEL_Y);
         }
 
         let card_r = rect_f(CONTENT_X, SCAN_CARD_Y, CONTENT_W, SCAN_CARD_H);
-        self.draw_card(card_r);
+        self.draw_card(cfg, card_r);
 
         if scan.scanning {
             let cx = CONTENT_X + CONTENT_W * 0.5;
@@ -2004,8 +2503,10 @@ impl SettingsWindowView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_general_tab(
         &mut self,
+        cfg: &AppConfig,
         startup_enabled: bool,
         ai_blur_enabled: bool,
         intercept_win_key: bool,
@@ -2014,10 +2515,11 @@ impl SettingsWindowView {
         auto_check_updates: bool,
         update_status: &UpdateStatus,
     ) {
+        let tokens = ThemeTokens::from_config(cfg);
         // Brand summary card (y: 60..114, h = 54px)
         let brand_card_h = 54.0;
         let brand_card = rect_f(CONTENT_X, PREVIEW_Y, CONTENT_W, brand_card_h);
-        self.draw_card(brand_card);
+        self.draw_card(cfg, brand_card);
 
         if let Some(bmp) = &self.icon_general {
             self.surface.draw_bitmap(
@@ -2026,17 +2528,19 @@ impl SettingsWindowView {
                 1.0,
             );
         }
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "ChalzDock",
             &self.fmt_brand,
             rect_f(CONTENT_X + 64.0, PREVIEW_Y + 8.0, 260.0, 20.0),
-            TEXT_HERO,
+            tokens.text_primary,
         );
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             "Native Desktop Dock & Dynamic Island",
             &self.fmt_meta,
             rect_f(CONTENT_X + 64.0, PREVIEW_Y + 29.0, 286.0, 18.0),
-            TEXT_MUTED,
+            tokens.text_secondary,
         );
 
         // True crate version badge from Cargo.toml
@@ -2050,22 +2554,24 @@ impl SettingsWindowView {
             .fill_rounded_rect(ver_badge, 6.0, (1.0, 1.0, 1.0, 0.065));
         self.surface
             .stroke_rounded_rect(ver_badge, 6.0, 0.8, (1.0, 1.0, 1.0, 0.08));
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             concat!("v", env!("CARGO_PKG_VERSION")),
             &self.fmt_stage_tag,
             ver_badge,
-            TEXT_MUTED,
+            tokens.text_secondary,
         );
 
         let row_h = 31.0;
 
         // SYSTEM card (y: 148..334, 6 x 31px)
         let sys_label_y = PREVIEW_Y + brand_card_h + GROUP_GAP; // 128.0
-        self.draw_section_label("SYSTEM", sys_label_y);
+        self.draw_section_label(cfg, "SYSTEM", sys_label_y);
         let sys_card_y = sys_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 148.0
-        self.draw_card(rect_f(CONTENT_X, sys_card_y, CONTENT_W, 6.0 * row_h));
+        self.draw_card(cfg, rect_f(CONTENT_X, sys_card_y, CONTENT_W, 6.0 * row_h));
 
         self.draw_toggle_row(
+            cfg,
             sys_card_y,
             row_h,
             RowIcon::Startup,
@@ -2073,8 +2579,9 @@ impl SettingsWindowView {
             startup_enabled,
             SettingsAction::ToggleStartWithWindows,
         );
-        self.draw_row_divider(sys_card_y + row_h);
+        self.draw_row_divider(cfg, sys_card_y + row_h);
         self.draw_toggle_row(
+            cfg,
             sys_card_y + row_h,
             row_h,
             RowIcon::AiBlur,
@@ -2082,8 +2589,9 @@ impl SettingsWindowView {
             ai_blur_enabled,
             SettingsAction::ToggleAiBlur,
         );
-        self.draw_row_divider(sys_card_y + 2.0 * row_h);
+        self.draw_row_divider(cfg, sys_card_y + 2.0 * row_h);
         self.draw_toggle_row(
+            cfg,
             sys_card_y + 2.0 * row_h,
             row_h,
             RowIcon::WinKey,
@@ -2091,8 +2599,9 @@ impl SettingsWindowView {
             intercept_win_key,
             SettingsAction::ToggleInterceptWinKey,
         );
-        self.draw_row_divider(sys_card_y + 3.0 * row_h);
+        self.draw_row_divider(cfg, sys_card_y + 3.0 * row_h);
         self.draw_toggle_row(
+            cfg,
             sys_card_y + 3.0 * row_h,
             row_h,
             RowIcon::Run,
@@ -2100,10 +2609,11 @@ impl SettingsWindowView {
             intercept_win_r,
             SettingsAction::ToggleInterceptWinR,
         );
-        self.draw_row_divider(sys_card_y + 4.0 * row_h);
-        self.draw_spotlight_hotkey_row(sys_card_y + 4.0 * row_h, row_h, spotlight_hotkey);
-        self.draw_row_divider(sys_card_y + 5.0 * row_h);
+        self.draw_row_divider(cfg, sys_card_y + 4.0 * row_h);
+        self.draw_spotlight_hotkey_row(cfg, sys_card_y + 4.0 * row_h, row_h, spotlight_hotkey);
+        self.draw_row_divider(cfg, sys_card_y + 5.0 * row_h);
         self.draw_toggle_row(
+            cfg,
             sys_card_y + 5.0 * row_h,
             row_h,
             RowIcon::Update,
@@ -2114,41 +2624,60 @@ impl SettingsWindowView {
 
         // MAINTENANCE card (y: 368..461, 3 x 31px)
         let maint_label_y = sys_card_y + 6.0 * row_h + GROUP_GAP; // 348.0
-        self.draw_section_label("MAINTENANCE", maint_label_y);
+        self.draw_section_label(cfg, "MAINTENANCE", maint_label_y);
         let maint_card_y = maint_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 352.0
-        self.draw_card(rect_f(CONTENT_X, maint_card_y, CONTENT_W, 3.0 * row_h));
+        self.draw_card(cfg, rect_f(CONTENT_X, maint_card_y, CONTENT_W, 3.0 * row_h));
 
-        self.draw_updates_row(maint_card_y, row_h, update_status);
-        self.draw_row_divider(maint_card_y + row_h);
+        self.draw_updates_row(cfg, maint_card_y, row_h, update_status);
+        self.draw_row_divider(cfg, maint_card_y + row_h);
         self.draw_action_row(
+            cfg,
             maint_card_y + row_h,
             row_h,
             RowIcon::Reset,
             "Reset Defaults",
-            "Reset",
+            "",
             false,
             SettingsAction::ResetDefaults,
         );
-        self.draw_row_divider(maint_card_y + 2.0 * row_h);
+        self.draw_row_divider(cfg, maint_card_y + 2.0 * row_h);
         self.draw_action_row(
+            cfg,
             maint_card_y + 2.0 * row_h,
             row_h,
             RowIcon::Quit,
             "Quit ChalzDock",
-            "Quit",
+            "",
             true,
             SettingsAction::ExitChalzDock,
         );
     }
 
-    fn draw_spotlight_hotkey_row(&mut self, y: f32, h: f32, active_hotkey: SpotlightHotkey) {
+    fn draw_spotlight_hotkey_row(
+        &mut self,
+        cfg: &AppConfig,
+        y: f32,
+        h: f32,
+        active_hotkey: SpotlightHotkey,
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
         let cy = y + h * 0.5;
-        self.draw_row_icon(RowIcon::Shortcut, CONTENT_X + 14.0, cy - 7.5, ICON_GLYPH);
-        self.surface.draw_text(
+        self.draw_row_icon(
+            RowIcon::Shortcut,
+            CONTENT_X + 14.0,
+            cy - 7.5,
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                ICON_GLYPH
+            },
+        );
+        self.surface.draw_text_themed(
+            cfg,
             "Search Shortcut",
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, y, 180.0, h),
-            TEXT_PRIMARY,
+            tokens.text_primary,
         );
 
         let trough_w = 166.0;
@@ -2157,12 +2686,12 @@ impl SettingsWindowView {
         let trough_y = cy - trough_h * 0.5;
         let trough = rect_f(trough_x, trough_y, trough_w, trough_h);
         self.surface
-            .fill_rounded_rect(trough, 7.5, RECESSED_TRACK);
+            .fill_rounded_rect(trough, 7.5, tokens.recessed_well);
         self.surface.stroke_rounded_rect(
             rect_f(trough_x + 0.5, trough_y + 0.5, trough_w - 1.0, trough_h - 1.0),
             7.0,
             1.0,
-            (1.0, 1.0, 1.0, 0.10),
+            tokens.recessed_rim,
         );
 
         let pad = 2.5;
@@ -2193,7 +2722,7 @@ impl SettingsWindowView {
             } else if hovered {
                 TEXT_HERO
             } else {
-                TEXT_MUTED
+                tokens.text_secondary
             };
             self.surface.draw_text(label, &self.fmt_chip, sr, fg);
             self.hits
@@ -2201,15 +2730,26 @@ impl SettingsWindowView {
         }
     }
 
-    fn draw_updates_row(&mut self, y: f32, h: f32, update_status: &UpdateStatus) {
+    fn draw_updates_row(&mut self, cfg: &AppConfig, y: f32, h: f32, update_status: &UpdateStatus) {
+        let tokens = ThemeTokens::from_config(cfg);
         let row_r = rect_f(CONTENT_X + 3.0, y + 3.0, CONTENT_W - 6.0, h - 6.0);
         let cy = y + h * 0.5;
-        self.draw_row_icon(RowIcon::Update, CONTENT_X + 14.0, cy - 7.5, ICON_GLYPH);
-        self.surface.draw_text(
+        self.draw_row_icon(
+            RowIcon::Update,
+            CONTENT_X + 14.0,
+            cy - 7.5,
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                ICON_GLYPH
+            },
+        );
+        self.surface.draw_text_themed(
+            cfg,
             "Updates",
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, y, 90.0, h),
-            TEXT_PRIMARY,
+            tokens.text_primary,
         );
 
         let (status_text, status_col, btn_label, btn_action, is_available) = match update_status {
@@ -2285,45 +2825,44 @@ impl SettingsWindowView {
     // Reusable Precision Controls
     // -------------------------------------------------------------------------
 
-    fn draw_section_label(&self, title: &str, y: f32) {
-        self.surface.draw_text(
+    fn draw_section_label(&self, cfg: &AppConfig, title: &str, y: f32) {
+        let tokens = ThemeTokens::from_config(cfg);
+        self.surface.draw_text_themed(
+            cfg,
             title,
             &self.fmt_section,
             rect_f(CONTENT_X + 4.0, y, CONTENT_W - 8.0, SECTION_LABEL_H),
-            TEXT_SECTION,
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                TEXT_SECTION
+            },
         );
     }
 
-    fn draw_card(&self, rect: D2D_RECT_F) {
-        self.surface
-            .fill_rounded_rect(rect, CARD_RADIUS, CARD_FILL);
-        self.surface.stroke_rounded_rect(
-            rect_f(
-                rect.left + 0.5,
-                rect.top + 0.5,
-                rect.right - rect.left - 1.0,
-                rect.bottom - rect.top - 1.0,
-            ),
-            CARD_RADIUS - 0.5,
-            1.0,
-            CARD_BORDER,
-        );
+    fn draw_card(&self, cfg: &AppConfig, rect: D2D_RECT_F) {
+        self.surface.draw_themed_card(cfg, rect, CARD_RADIUS, false);
     }
 
-    fn draw_row_divider(&self, y: f32) {
+    fn draw_row_divider(&self, cfg: &AppConfig, y: f32) {
         self.surface.draw_line(
             CONTENT_X + 14.0,
             y,
             CONTENT_X + CONTENT_W - 14.0,
             y,
             1.0,
-            ROW_DIVIDER,
+            if cfg.is_liquid_glass() {
+                (1.0, 1.0, 1.0, 0.11)
+            } else {
+                ROW_DIVIDER
+            },
         );
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_slider_row(
         &mut self,
+        cfg: &AppConfig,
         y: f32,
         h: f32,
         icon: RowIcon,
@@ -2334,11 +2873,20 @@ impl SettingsWindowView {
         enabled: bool,
         alpha_mul: f32,
     ) {
+        let tokens = ThemeTokens::from_config(cfg);
         let cy = y + h * 0.5;
-        let fg = scale_alpha(TEXT_PRIMARY, alpha_mul);
-        let icon_col = scale_alpha(ICON_GLYPH, alpha_mul);
+        let fg = scale_alpha(tokens.text_primary, alpha_mul);
+        let icon_col = scale_alpha(
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                ICON_GLYPH
+            },
+            alpha_mul,
+        );
         self.draw_row_icon(icon, CONTENT_X + 14.0, cy - 7.5, icon_col);
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             label,
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, y, 120.0, h),
@@ -2361,18 +2909,18 @@ impl SettingsWindowView {
         let active_drag = self.dragging_slider == Some(kind);
         let hovered = enabled && (active_drag || self.is_hovered(hit));
 
-        // Slim 4.5px recessed obsidian track with subtle rim
+        // Slim 4.5px recessed track with subtle rim
         let track_r = SLIDER_TRACK_H * 0.5;
         self.surface.fill_rounded_rect(
             track,
             track_r,
-            scale_alpha(RECESSED_TRACK, if enabled { 1.0 } else { 0.65 }),
+            scale_alpha(tokens.recessed_well, if enabled { 1.0 } else { 0.65 }),
         );
         self.surface.stroke_rounded_rect(
             track,
             track_r,
             1.0,
-            (1.0, 1.0, 1.0, if enabled { 0.16 } else { 0.08 }),
+            (1.0, 1.0, 1.0, if enabled { 0.18 } else { 0.08 }),
         );
 
         // Luminous brushed-platinum active fill
@@ -2422,16 +2970,17 @@ impl SettingsWindowView {
                 1.0,
                 1.0,
                 1.0,
-                if active_drag { 0.12 } else { 0.075 } * alpha_mul,
+                if active_drag { 0.14 } else if tokens.is_liquid { 0.10 } else { 0.075 } * alpha_mul,
             ),
         );
         self.surface
-            .stroke_rounded_rect(pill_r, 6.0, 0.8, (1.0, 1.0, 1.0, 0.08 * alpha_mul));
-        self.surface.draw_text(
+            .stroke_rounded_rect(pill_r, 6.0, 0.8, (1.0, 1.0, 1.0, (if tokens.is_liquid { 0.16 } else { 0.08 }) * alpha_mul));
+        self.surface.draw_text_themed(
+            cfg,
             value_text,
             &self.fmt_value,
             pill_r,
-            scale_alpha(TEXT_VALUE, alpha_mul),
+            scale_alpha(tokens.text_primary, alpha_mul),
         );
 
         if enabled {
@@ -2439,8 +2988,10 @@ impl SettingsWindowView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_toggle_row(
         &mut self,
+        cfg: &AppConfig,
         y: f32,
         h: f32,
         icon: RowIcon,
@@ -2448,12 +2999,13 @@ impl SettingsWindowView {
         on: bool,
         action: SettingsAction,
     ) {
-        self.draw_toggle_row_state(y, h, icon, label, on, true, action);
+        self.draw_toggle_row_state(cfg, y, h, icon, label, on, true, action);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_toggle_row_state(
         &mut self,
+        cfg: &AppConfig,
         y: f32,
         h: f32,
         icon: RowIcon,
@@ -2462,20 +3014,34 @@ impl SettingsWindowView {
         enabled: bool,
         action: SettingsAction,
     ) {
+        let tokens = ThemeTokens::from_config(cfg);
         let dim = if enabled { 1.0 } else { 0.38 };
         let row_r = rect_f(CONTENT_X + 3.0, y + 3.0, CONTENT_W - 6.0, h - 6.0);
         if enabled && self.is_hovered(row_r) {
             self.surface
-                .fill_rounded_rect(row_r, 8.5, (1.0, 1.0, 1.0, 0.045));
+                .fill_rounded_rect(row_r, 8.5, (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.045 }));
         }
 
         let cy = y + h * 0.5;
-        self.draw_row_icon(icon, CONTENT_X + 14.0, cy - 7.5, scale_alpha(ICON_GLYPH, dim));
-        self.surface.draw_text(
+        self.draw_row_icon(
+            icon,
+            CONTENT_X + 14.0,
+            cy - 7.5,
+            scale_alpha(
+                if tokens.is_liquid {
+                    tokens.text_secondary
+                } else {
+                    ICON_GLYPH
+                },
+                dim,
+            ),
+        );
+        self.surface.draw_text_themed(
+            cfg,
             label,
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, y, 250.0, h),
-            scale_alpha(TEXT_PRIMARY, dim),
+            scale_alpha(tokens.text_primary, dim),
         );
 
         self.draw_pill_switch(CONTENT_X + CONTENT_W - 14.0 - 36.0, cy - 10.0, on, dim);
@@ -2521,6 +3087,7 @@ impl SettingsWindowView {
     #[allow(clippy::too_many_arguments)]
     fn draw_action_row(
         &mut self,
+        cfg: &AppConfig,
         y: f32,
         h: f32,
         icon: RowIcon,
@@ -2529,6 +3096,7 @@ impl SettingsWindowView {
         danger: bool,
         action: SettingsAction,
     ) {
+        let tokens = ThemeTokens::from_config(cfg);
         let row_r = rect_f(CONTENT_X + 3.0, y + 3.0, CONTENT_W - 6.0, h - 6.0);
         let hovered = self.is_hovered(row_r);
 
@@ -2539,7 +3107,7 @@ impl SettingsWindowView {
                 if danger {
                     (0.86, 0.22, 0.28, 0.14)
                 } else {
-                    (1.0, 1.0, 1.0, 0.05)
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.05 })
                 },
             );
         }
@@ -2547,17 +3115,20 @@ impl SettingsWindowView {
         let cy = y + h * 0.5;
         let icon_col = if danger && hovered {
             (0.98, 0.64, 0.68, 1.0)
+        } else if tokens.is_liquid {
+            tokens.text_secondary
         } else {
             ICON_GLYPH
         };
         let label_col = if danger && hovered {
             (0.99, 0.86, 0.88, 1.0)
         } else {
-            TEXT_PRIMARY
+            tokens.text_primary
         };
 
         self.draw_row_icon(icon, CONTENT_X + 14.0, cy - 7.5, icon_col);
-        self.surface.draw_text(
+        self.surface.draw_text_themed(
+            cfg,
             label,
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, y, 240.0, h),
@@ -2581,15 +3152,15 @@ impl SettingsWindowView {
             )
         } else if hovered {
             (
-                (1.0, 1.0, 1.0, 0.12),
-                (1.0, 1.0, 1.0, 0.18),
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.12 }),
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.30 } else { 0.18 }),
                 TEXT_HERO,
             )
         } else {
             (
-                (1.0, 1.0, 1.0, 0.06),
-                (1.0, 1.0, 1.0, 0.10),
-                TEXT_MUTED,
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.06 }),
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.10 }),
+                tokens.text_secondary,
             )
         };
         let _ = chip_label;
@@ -2979,6 +3550,12 @@ mod tests {
         assert_eq!(SliderKind::MagnificationScale.value_to_frac(2.20), 1.0);
         assert_eq!(SliderKind::MagnificationScale.frac_to_value(0.0), 1.10);
         assert_eq!(SliderKind::MagnificationScale.frac_to_value(1.0), 1.80);
+
+        // Glass Tint Intensity (0.50..=1.35)
+        assert_eq!(SliderKind::GlassTint.value_to_frac(0.20), 0.0);
+        assert_eq!(SliderKind::GlassTint.value_to_frac(1.80), 1.0);
+        assert_eq!(SliderKind::GlassTint.frac_to_value(0.0), 0.50);
+        assert_eq!(SliderKind::GlassTint.frac_to_value(1.0), 1.35);
     }
 
     #[test]
@@ -3018,6 +3595,20 @@ mod tests {
         assert!(island_card2_bottom <= 462.0);
         assert!(island_card2_bottom <= max_bottom);
 
+        // Themes tab: THEME PRESETS (56..272) + GLASS TUNING (286..420)
+        const {
+            assert!(THEMES_SECTION_Y + SECTION_LABEL_H < THEMES_CARD_Y);
+            assert!(THEMES_CARD_Y + THEMES_CARD_H < THEMES_TUNING_LABEL_Y);
+        }
+        assert_eq!(THEMES_CARD_W * 2.0 + THEMES_CARD_GAP, CONTENT_W);
+        assert_eq!(
+            THEMES_TUNING_LABEL_Y + SECTION_LABEL_H + LABEL_TO_CARD_GAP,
+            THEMES_TUNING_CARD_Y
+        );
+        let themes_tuning_bottom = THEMES_TUNING_CARD_Y + 3.0 * THEMES_TUNING_ROW_H;
+        assert!(themes_tuning_bottom <= 462.0);
+        assert!(themes_tuning_bottom <= max_bottom);
+
         // Surface tab: Preview (60..136) + TRANSLUCENCY (2x40) + MATERIAL (1x40)
         let surface_card1_bottom =
             PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 2.0 * ROW_H;
@@ -3054,8 +3645,8 @@ mod tests {
         assert!(general_card2_bottom <= 462.0);
         assert!(general_card2_bottom <= max_bottom);
 
-        // Left sidebar: 5 nav tabs + bottom footer buttons
-        assert_eq!(SettingsTab::ALL.len(), 5);
+        // Left sidebar: 6 nav tabs + bottom footer buttons
+        assert_eq!(SettingsTab::ALL.len(), 6);
         let nav_bottom = NAV_START_Y
             + (SettingsTab::ALL.len() as f32 - 1.0) * (NAV_ITEM_H + NAV_ITEM_GAP)
             + NAV_ITEM_H;
