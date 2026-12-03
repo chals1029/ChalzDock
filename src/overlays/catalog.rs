@@ -10,8 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem,
+    KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
     QS_ALLINPUT, WM_QUIT,
@@ -136,7 +142,7 @@ impl AppCatalog {
             recent: load_recent(),
             ..Self::default()
         };
-        catalog.spawn_scan(scan_start_menu_shortcuts);
+        catalog.spawn_scan(scan_installed_apps);
         catalog
     }
 
@@ -410,6 +416,130 @@ fn builtin_entries() -> Vec<AppEntry> {
         .collect()
 }
 
+fn is_noise_app_name(lower: &str) -> bool {
+    lower.is_empty()
+        || lower.contains("uninstall")
+        || lower.contains("readme")
+        || lower.contains("help")
+        || lower.contains("manual")
+        || lower.contains("license")
+}
+
+struct ComApartmentGuard(bool);
+
+impl ComApartmentGuard {
+    fn enter() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn shell_item_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
+    unsafe {
+        let name = item.GetDisplayName(kind).ok()?;
+        let result = name.to_string().ok();
+        CoTaskMemFree(Some(name.0.cast()));
+        result
+    }
+}
+
+fn is_packaged_aumid(aumid: &str) -> bool {
+    let Some((family, app_id)) = aumid.split_once('!') else {
+        return false;
+    };
+    family.contains('_')
+        && !app_id.is_empty()
+        && aumid
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "._-!".contains(ch))
+}
+
+fn scan_installed_apps() -> Vec<AppEntry> {
+    let mut out = scan_start_menu_shortcuts();
+    let mut seen_names: HashSet<String> = out.iter().map(|e| e.name_lower.clone()).collect();
+    let mut seen_targets: HashSet<String> =
+        out.iter().map(|e| e.target.to_ascii_lowercase()).collect();
+
+    for entry in scan_apps_folder() {
+        let target_lower = entry.target.to_ascii_lowercase();
+        if !seen_names.contains(&entry.name_lower) && !seen_targets.contains(&target_lower) {
+            seen_names.insert(entry.name_lower.clone());
+            seen_targets.insert(target_lower);
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn scan_apps_folder() -> Vec<AppEntry> {
+    let _com = ComApartmentGuard::enter();
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(folder): windows::core::Result<IShellItem> =
+            SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, HANDLE::default())
+        else {
+            return out;
+        };
+        let Ok(items): windows::core::Result<IEnumShellItems> =
+            folder.BindToHandler(None, &BHID_EnumItems)
+        else {
+            return out;
+        };
+        loop {
+            let mut slot = [None];
+            let mut fetched = 0;
+            if items.Next(&mut slot, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = slot[0].take() else {
+                break;
+            };
+            let Some(aumid) = shell_item_name(&item, SIGDN_PARENTRELATIVEPARSING) else {
+                continue;
+            };
+            let aumid = aumid.trim();
+            if aumid.is_empty()
+                || aumid
+                    .chars()
+                    .any(|c| matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | ';' | '"' | '\r' | '\n' | '\0'))
+            {
+                continue;
+            }
+            let Some(name) = shell_item_name(&item, SIGDN_NORMALDISPLAY) else {
+                continue;
+            };
+            let name = name.trim().to_string();
+            let lower = name.to_ascii_lowercase();
+            if is_noise_app_name(&lower) {
+                continue;
+            }
+            let subtitle = if is_packaged_aumid(aumid) {
+                "Microsoft Store app"
+            } else {
+                "Application"
+            };
+            out.push(AppEntry {
+                id: format!("apps:{}", aumid.to_ascii_lowercase()),
+                name,
+                subtitle: subtitle.to_string(),
+                target: format!("shell:AppsFolder\\{aumid}"),
+                is_pinned: false,
+                is_system: false,
+                name_lower: lower,
+                subtitle_lower: subtitle.to_ascii_lowercase(),
+            });
+        }
+    }
+    out
+}
+
 fn scan_start_menu_shortcuts() -> Vec<AppEntry> {
     let mut roots = Vec::new();
     if let Some(pd) = std::env::var_os("ProgramData") {
@@ -460,13 +590,7 @@ fn walk_links(dir: &Path, out: &mut Vec<AppEntry>, depth: usize) {
                 .trim()
                 .to_string();
             let lower = name.to_ascii_lowercase();
-            if name.is_empty()
-                || lower.contains("uninstall")
-                || lower.contains("readme")
-                || lower.contains("help")
-                || lower.contains("manual")
-                || lower.contains("license")
-            {
+            if is_noise_app_name(&lower) {
                 continue;
             }
             let target = path.to_string_lossy().to_string();
@@ -883,5 +1007,84 @@ mod tests {
         assert!(fuzzy_score("spo", "Spotify") > fuzzy_score("sft", "Spotify"));
         assert_eq!(fuzzy_score("discord", "Discord"), 100);
         assert_eq!(fuzzy_score("xyz", "Spotify"), 0);
+    }
+
+    #[test]
+    fn apps_folder_scan_finds_store_apps_and_extracts_icon() {
+        let _com = ComApartmentGuard::enter();
+        let apps = scan_apps_folder();
+        assert!(!apps.is_empty(), "FOLDERID_AppsFolder should enumerate apps");
+        for entry in &apps {
+            assert!(entry.target.starts_with("shell:AppsFolder\\"));
+            assert!(entry.target.len() > "shell:AppsFolder\\".len());
+            assert!(
+                !entry
+                    .target
+                    .chars()
+                    .any(|c| matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | ';' | '"' | '\r' | '\n')),
+                "unsafe cmd metacharacter in target: {}",
+                entry.target
+            );
+        }
+        if let Some(store) = apps
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case("Microsoft Store"))
+        {
+            let icon = extract_icon(&store.target, 48).expect("Microsoft Store icon should extract");
+            assert!(icon.width > 0 && icon.height > 0);
+            assert_eq!(icon.bgra.len(), (icon.width * icon.height * 4) as usize);
+        }
+    }
+
+    #[test]
+    fn store_search_ranks_microsoft_store_above_subsequence_matches() {
+        let catalog = AppCatalog::default();
+        let entries = vec![
+            AppEntry {
+                id: "lnk:steps recorder".into(),
+                name: "Steps Recorder".into(),
+                subtitle: "Application".into(),
+                target: "psr.exe".into(),
+                is_pinned: false,
+                is_system: false,
+                name_lower: "steps recorder".into(),
+                subtitle_lower: "application".into(),
+            },
+            AppEntry {
+                id: "lnk:install additional".into(),
+                name: "Install Additional...".into(),
+                subtitle: "Application".into(),
+                target: "setup.exe".into(),
+                is_pinned: false,
+                is_system: false,
+                name_lower: "install additional...".into(),
+                subtitle_lower: "application".into(),
+            },
+            AppEntry {
+                id: "apps:yappity".into(),
+                name: "Yappity".into(),
+                subtitle: "Microsoft Store app".into(),
+                target: "shell:AppsFolder\\Yappity_example!App".into(),
+                is_pinned: false,
+                is_system: false,
+                name_lower: "yappity".into(),
+                subtitle_lower: "microsoft store app".into(),
+            },
+            AppEntry {
+                id: "apps:microsoft.windowsstore".into(),
+                name: "Microsoft Store".into(),
+                subtitle: "Microsoft Store app".into(),
+                target: "shell:AppsFolder\\Microsoft.WindowsStore_8wekyb3d8bbwe!App".into(),
+                is_pinned: false,
+                is_system: false,
+                name_lower: "microsoft store".into(),
+                subtitle_lower: "microsoft store app".into(),
+            },
+        ];
+        *catalog.entries.lock().unwrap() = entries;
+
+        let results = catalog.search("store", 6);
+        assert!(!results.is_empty());
+        assert_eq!(results[0].name, "Microsoft Store");
     }
 }
