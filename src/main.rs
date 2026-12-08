@@ -12,9 +12,11 @@ mod sys;
 use crate::ai::oauth::AuthToastEvent;
 use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AiAccountStore, MAX_SLOTS_PER_PROVIDER};
-use crate::config::{AppConfig, SpotlightHotkey};
+use crate::config::{AppConfig, DockPosition, SpotlightHotkey};
 use crate::dock::{DockAction, DockView};
-use crate::gfx::dcomp::{apply_dwm_backdrop, backdrop_mode_for, wide_null, BackdropMode, GfxContext};
+use crate::gfx::dcomp::{
+    apply_dwm_backdrop, backdrop_mode_for, set_window_capture_excluded, wide_null, GfxContext,
+};
 use crate::island::{DynamicIslandView, IslandAction, IslandPage, ISLAND_HOST_H, ISLAND_HOST_W};
 use crate::overlays::app_menu::{AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W};
 use crate::overlays::audio_popup::{AudioPopupOutcome, AudioPopupView, AUDIO_H, AUDIO_W};
@@ -114,12 +116,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, HTCAPTION, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MB_ICONWARNING,
     MB_OK, MB_SETFOREGROUND, MSG, PM_REMOVE,
-    QS_ALLINPUT, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    QS_ALLINPUT, SMTO_ABORTIFHUNG, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -127,6 +129,7 @@ const HOTKEY_SPOTLIGHT_ALT: i32 = 101;
 const HOTKEY_REVEAL_DOCK: i32 = 102;
 const HOTKEY_SPOTLIGHT_CTRL: i32 = 103;
 const DOCK_HOST_H: u32 = 136;
+const DOCK_HOST_SIDE_W: u32 = 240;
 const SETTINGS_TOP_CLEARANCE: i32 = 56;
 const MAX_PENDING_NOTIFICATIONS: usize = 8;
 const STARTUP_RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -221,6 +224,7 @@ enum UiEvent {
     SettingsDpiChanged(f32, RECT),
     SettingsMoveCompleted,
     DisplayChanged,
+    WallpaperChanged,
     HotkeySpotlight,
     HotkeyRevealDock,
     WinKeyPressed,
@@ -232,8 +236,10 @@ enum UiEvent {
 struct HitState {
     dock_hwnd: HWND,
     island_hwnd: HWND,
+    dock_pos: DockPosition,
     dock_hit_rect: (f32, f32, f32, f32),
     dock_hidden: bool,
+    dock_host_w: f32,
     dock_host_h: f32,
     island_hit_rect: (f32, f32, f32, f32),
     island_hidden: bool,
@@ -253,8 +259,10 @@ impl Default for HitState {
         Self {
             dock_hwnd: HWND::default(),
             island_hwnd: HWND::default(),
+            dock_pos: DockPosition::Bottom,
             dock_hit_rect: (0.0, 0.0, 0.0, 0.0),
             dock_hidden: false,
+            dock_host_w: 1366.0,
             dock_host_h: DOCK_HOST_H as f32,
             island_hit_rect: (0.0, 0.0, 0.0, 0.0),
             island_hidden: false,
@@ -323,6 +331,210 @@ fn unpack_wheel(wp: WPARAM) -> i32 {
     ((wp.0 >> 16) & 0xFFFF) as i16 as i32
 }
 
+fn dock_nchittest_hit(lx: f32, ly: f32, st: &HitState) -> bool {
+    if st.dock_hidden {
+        match st.dock_pos {
+            DockPosition::Bottom => {
+                ly >= st.dock_host_h - 6.0
+                    && lx >= st.dock_hit_rect.0 - 40.0
+                    && lx <= st.dock_hit_rect.2 + 40.0
+            }
+            DockPosition::Top => {
+                ly <= 6.0
+                    && lx >= st.dock_hit_rect.0 - 40.0
+                    && lx <= st.dock_hit_rect.2 + 40.0
+            }
+            DockPosition::Left => {
+                lx <= 6.0
+                    && ly >= st.dock_hit_rect.1 - 40.0
+                    && ly <= st.dock_hit_rect.3 + 40.0
+            }
+            DockPosition::Right => {
+                lx >= st.dock_host_w - 6.0
+                    && ly >= st.dock_hit_rect.1 - 40.0
+                    && ly <= st.dock_hit_rect.3 + 40.0
+            }
+        }
+    } else {
+        match st.dock_pos {
+            DockPosition::Bottom => {
+                lx >= st.dock_hit_rect.0 - 8.0
+                    && lx <= st.dock_hit_rect.2 + 8.0
+                    && ly >= st.dock_hit_rect.1 - 18.0
+                    && ly <= st.dock_host_h
+            }
+            DockPosition::Top => {
+                lx >= st.dock_hit_rect.0 - 8.0
+                    && lx <= st.dock_hit_rect.2 + 8.0
+                    && ly >= 0.0
+                    && ly <= st.dock_hit_rect.3 + 18.0
+            }
+            DockPosition::Left => {
+                lx >= 0.0
+                    && lx <= st.dock_hit_rect.2 + 18.0
+                    && ly >= st.dock_hit_rect.1 - 8.0
+                    && ly <= st.dock_hit_rect.3 + 8.0
+            }
+            DockPosition::Right => {
+                lx >= st.dock_hit_rect.0 - 18.0
+                    && lx <= st.dock_host_w
+                    && ly >= st.dock_hit_rect.1 - 8.0
+                    && ly <= st.dock_hit_rect.3 + 8.0
+            }
+        }
+    }
+}
+
+fn dock_host_rect(bounds: RECT, pos: DockPosition, dpi_scale: f32) -> (i32, i32, u32, u32) {
+    let screen_w = (bounds.right - bounds.left).max(1) as u32;
+    let screen_h = (bounds.bottom - bounds.top).max(1) as u32;
+    match pos {
+        DockPosition::Bottom => {
+            let h_px = (DOCK_HOST_H as f32 * dpi_scale).round().max(1.0) as u32;
+            (bounds.left, bounds.bottom - h_px as i32, screen_w, h_px)
+        }
+        DockPosition::Top => {
+            let h_px = (DOCK_HOST_H as f32 * dpi_scale).round().max(1.0) as u32;
+            (bounds.left, bounds.top, screen_w, h_px)
+        }
+        DockPosition::Left => {
+            let w_px = (DOCK_HOST_SIDE_W as f32 * dpi_scale).round().max(1.0) as u32;
+            (bounds.left, bounds.top, w_px, screen_h)
+        }
+        DockPosition::Right => {
+            let w_px = (DOCK_HOST_SIDE_W as f32 * dpi_scale).round().max(1.0) as u32;
+            (bounds.right - w_px as i32, bounds.top, w_px, screen_h)
+        }
+    }
+}
+
+fn cursor_at_dock_edge(pt: POINT, bounds: RECT, pos: DockPosition) -> bool {
+    match pos {
+        DockPosition::Bottom => {
+            pt.y >= bounds.bottom - 3 && pt.x >= bounds.left && pt.x <= bounds.right
+        }
+        DockPosition::Top => pt.y <= bounds.top + 3 && pt.x >= bounds.left && pt.x <= bounds.right,
+        DockPosition::Left => {
+            pt.x <= bounds.left + 3 && pt.y >= bounds.top && pt.y <= bounds.bottom
+        }
+        DockPosition::Right => {
+            pt.x >= bounds.right - 3 && pt.y >= bounds.top && pt.y <= bounds.bottom
+        }
+    }
+}
+
+fn reposition_dock_for_edge(
+    dock_hwnd: HWND,
+    dock_view: &mut DockView,
+    bounds: RECT,
+    pos: DockPosition,
+    dpi_scale: f32,
+) -> (i32, i32, u32, u32) {
+    let (x, y, w_px, h_px) = dock_host_rect(bounds, pos, dpi_scale);
+    unsafe {
+        let _ = SetWindowPos(
+            dock_hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w_px as i32,
+            h_px as i32,
+            SWP_NOACTIVATE,
+        );
+    }
+    dock_view.resize_host(w_px, h_px, dpi_scale);
+    dock_view.reset_for_edge_change();
+    HIT_STATE.with(|h| {
+        let mut st = h.borrow_mut();
+        st.dock_pos = pos;
+        st.dock_host_w = w_px as f32 / dpi_scale;
+        st.dock_host_h = h_px as f32 / dpi_scale;
+        st.dock_hit_rect = (0.0, 0.0, 0.0, 0.0);
+    });
+    (x, y, w_px, h_px)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn anchor_popup_to_dock(
+    work: RECT,
+    bounds: RECT,
+    pos: DockPosition,
+    dock_thickness_dip: f32,
+    dock_gap_dip: f32,
+    margin_dip: f32,
+    anchor_screen_px: (i32, i32),
+    popup_w_px: i32,
+    popup_h_px: i32,
+    dpi_scale: f32,
+) -> (i32, i32) {
+    let clearance = ((dock_thickness_dip + dock_gap_dip + margin_dip) * dpi_scale).round() as i32;
+    let pad = 8;
+    match pos {
+        DockPosition::Bottom => (
+            safe_clamp(
+                anchor_screen_px.0 - popup_w_px / 2,
+                work.left + pad,
+                work.right - popup_w_px - pad,
+            ),
+            safe_clamp(
+                bounds.bottom - clearance - popup_h_px,
+                work.top + pad,
+                work.bottom - popup_h_px - pad,
+            ),
+        ),
+        DockPosition::Top => (
+            safe_clamp(
+                anchor_screen_px.0 - popup_w_px / 2,
+                work.left + pad,
+                work.right - popup_w_px - pad,
+            ),
+            safe_clamp(
+                bounds.top + clearance,
+                work.top + pad,
+                work.bottom - popup_h_px - pad,
+            ),
+        ),
+        DockPosition::Left => (
+            safe_clamp(
+                bounds.left + clearance,
+                work.left + pad,
+                work.right - popup_w_px - pad,
+            ),
+            safe_clamp(
+                anchor_screen_px.1 - popup_h_px / 2,
+                work.top + pad,
+                work.bottom - popup_h_px - pad,
+            ),
+        ),
+        DockPosition::Right => (
+            safe_clamp(
+                bounds.right - clearance - popup_w_px,
+                work.left + pad,
+                work.right - popup_w_px - pad,
+            ),
+            safe_clamp(
+                anchor_screen_px.1 - popup_h_px / 2,
+                work.top + pad,
+                work.bottom - popup_h_px - pad,
+            ),
+        ),
+    }
+}
+
+fn dock_action_anchor_screen(
+    dock_origin: (i32, i32),
+    dock_view: &DockView,
+    target: DockAction,
+    fallback_local: (f32, f32),
+    dpi_scale: f32,
+) -> (i32, i32) {
+    let (lx, ly) = dock_view.hit_center(target).unwrap_or(fallback_local);
+    (
+        dock_origin.0 + (lx * dpi_scale).round() as i32,
+        dock_origin.1 + (ly * dpi_scale).round() as i32,
+    )
+}
+
 unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let open_settings_msg = OPEN_SETTINGS_MSG.load(Ordering::Relaxed);
     if open_settings_msg != 0 && msg == open_settings_msg {
@@ -348,16 +560,7 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 let st = h.borrow();
                 let lx = pt.x as f32 / st.dpi_scale;
                 let ly = pt.y as f32 / st.dpi_scale;
-                if st.dock_hidden {
-                    ly >= st.dock_host_h - 6.0
-                        && lx >= st.dock_hit_rect.0 - 40.0
-                        && lx <= st.dock_hit_rect.2 + 40.0
-                } else {
-                    lx >= st.dock_hit_rect.0 - 8.0
-                        && lx <= st.dock_hit_rect.2 + 8.0
-                        && ly >= st.dock_hit_rect.1 - 18.0
-                        && ly <= st.dock_host_h
-                }
+                dock_nchittest_hit(lx, ly, &st)
             });
             return LRESULT(if hit { HTCLIENT as isize } else { HTTRANSPARENT as isize });
         }
@@ -430,6 +633,12 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             push_event(UiEvent::DisplayChanged);
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            if wp.0 == 0 || wp.0 == SPI_SETDESKWALLPAPER.0 as usize {
+                push_event(UiEvent::WallpaperChanged);
+            }
             return LRESULT(0);
         }
         WM_CLOSE | WM_DESTROY => {
@@ -540,6 +749,7 @@ unsafe extern "system" fn settings_wnd_proc(
             position_settings(hwnd, rect);
             UiEvent::SettingsDpiChanged(new_dpi_scale, rect)
         }
+        WM_MOVE => UiEvent::SettingsPaint,
         WM_EXITSIZEMOVE => UiEvent::SettingsMoveCompleted,
         WM_KEYDOWN => UiEvent::SettingsKey(wp.0 as u16),
         WM_PAINT => {
@@ -1255,11 +1465,13 @@ fn shutdown_pc() {
     let _ = Command::new("shutdown.exe").args(["/s", "/t", "0"]).spawn();
 }
 
-fn show_overlay(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, backdrop: BackdropMode) {
+fn show_overlay(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, cfg: &AppConfig) {
+    let exclude = cfg.is_liquid_glass() && cfg.glass_live_refraction;
+    let _ = set_window_capture_excluded(hwnd, exclude);
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        apply_dwm_backdrop(hwnd, backdrop);
+        apply_dwm_backdrop(hwnd, backdrop_mode_for(cfg));
         let _ = AllowSetForegroundWindow(std::process::id());
         let _ = SetForegroundWindow(hwnd);
     }
@@ -1270,6 +1482,32 @@ fn sync_all_popup_backdrops(cfg: &AppConfig, popup_hwnds: &[HWND]) {
     for &hwnd in popup_hwnds {
         apply_dwm_backdrop(hwnd, mode);
     }
+}
+
+/// Applies or clears `WDA_EXCLUDEFROMCAPTURE` on the Dock, Dynamic Island, and all popups.
+/// Returns `true` when capture exclusion is safe for live DXGI Desktop Duplication (or disabled).
+fn sync_all_capture_affinities(
+    cfg: &AppConfig,
+    dock_hwnd: HWND,
+    island_hwnd: HWND,
+    popup_hwnds: &[HWND],
+) -> bool {
+    let exclude = cfg.is_liquid_glass() && cfg.glass_live_refraction;
+    let mut all_ok = set_window_capture_excluded(dock_hwnd, exclude);
+    all_ok &= set_window_capture_excluded(island_hwnd, exclude);
+    for &hwnd in popup_hwnds {
+        all_ok &= set_window_capture_excluded(hwnd, exclude);
+    }
+    if exclude && !all_ok {
+        // Older Windows builds that reject WDA_EXCLUDEFROMCAPTURE must not loop-capture themselves
+        let _ = set_window_capture_excluded(dock_hwnd, false);
+        let _ = set_window_capture_excluded(island_hwnd, false);
+        for &hwnd in popup_hwnds {
+            let _ = set_window_capture_excluded(hwnd, false);
+        }
+        return false;
+    }
+    true
 }
 
 fn should_close_clock_on_deactivate(elapsed_since_open: Duration, clock_is_foreground: bool) -> bool {
@@ -1408,29 +1646,35 @@ fn apply_window_hit_rgn(
 fn show_sized_app_menu_popup(
     app_menu_hwnd: HWND,
     amv: &mut AppMenuPopupView,
+    mon_work: RECT,
     mon_bounds: RECT,
+    dock_origin: (i32, i32),
     dock_view: &DockView,
     app_idx: usize,
-    fallback_x: f32,
+    fallback_local: (f32, f32),
     cfg: &AppConfig,
     dpi_scale: f32,
     app_menu_w_px: i32,
 ) {
     let card_h_px = (amv.sync_surface_height(dpi_scale) * dpi_scale).round() as i32;
-    let anchor_x = dock_view
-        .hit_center_x(DockAction::ActivateApp(app_idx))
-        .unwrap_or(fallback_x);
-    let mx = safe_clamp(
-        mon_bounds.left + (anchor_x * dpi_scale) as i32 - app_menu_w_px / 2,
-        mon_bounds.left + 8,
-        mon_bounds.right - app_menu_w_px - 8,
+    let anchor = dock_action_anchor_screen(
+        dock_origin,
+        dock_view,
+        DockAction::ActivateApp(app_idx),
+        fallback_local,
+        dpi_scale,
     );
-    let my = safe_clamp(
-        mon_bounds.bottom
-            - ((cfg.dock_height + cfg.dock_bottom_gap + 12.0) * dpi_scale) as i32
-            - card_h_px,
-        mon_bounds.top + 8,
-        mon_bounds.bottom - card_h_px - 8,
+    let (mx, my) = anchor_popup_to_dock(
+        mon_work,
+        mon_bounds,
+        cfg.dock_position,
+        cfg.dock_height,
+        cfg.dock_bottom_gap,
+        12.0,
+        anchor,
+        app_menu_w_px,
+        card_h_px,
+        dpi_scale,
     );
     show_overlay(
         app_menu_hwnd,
@@ -1438,36 +1682,47 @@ fn show_sized_app_menu_popup(
         my,
         app_menu_w_px,
         card_h_px,
-        backdrop_mode_for(cfg),
+        cfg,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_sized_tray_popup(
     tray_hwnd: HWND,
     tv: &mut TrayPopupView,
+    mon_work: RECT,
     mon_bounds: RECT,
+    dock_origin: (i32, i32),
     dock_view: &DockView,
     cfg: &AppConfig,
     dpi_scale: f32,
     tray_w_px: i32,
 ) {
     let card_h_px = (tv.sync_surface_height(dpi_scale) * dpi_scale).round() as i32;
-    let anchor_x = dock_view
-        .hit_center_x(DockAction::ToggleTrayPopup)
-        .unwrap_or(dock_view.dock_rect.right - 50.0);
-    let tx = safe_clamp(
-        mon_bounds.left + (anchor_x * dpi_scale) as i32 - tray_w_px / 2,
-        mon_bounds.left + 8,
-        mon_bounds.right - tray_w_px - 8,
+    let fallback = (
+        dock_view.dock_rect.right - 50.0,
+        dock_view.dock_rect.bottom - 50.0,
     );
-    let ty = safe_clamp(
-        mon_bounds.bottom
-            - ((cfg.dock_height + cfg.dock_bottom_gap + 12.0) * dpi_scale) as i32
-            - card_h_px,
-        mon_bounds.top + 8,
-        mon_bounds.bottom - card_h_px - 8,
+    let anchor = dock_action_anchor_screen(
+        dock_origin,
+        dock_view,
+        DockAction::ToggleTrayPopup,
+        fallback,
+        dpi_scale,
     );
-    show_overlay(tray_hwnd, tx, ty, tray_w_px, card_h_px, backdrop_mode_for(cfg));
+    let (tx, ty) = anchor_popup_to_dock(
+        mon_work,
+        mon_bounds,
+        cfg.dock_position,
+        cfg.dock_height,
+        cfg.dock_bottom_gap,
+        12.0,
+        anchor,
+        tray_w_px,
+        card_h_px,
+        dpi_scale,
+    );
+    show_overlay(tray_hwnd, tx, ty, tray_w_px, card_h_px, cfg);
 }
 
 fn install_panic_log() {
@@ -1747,10 +2002,15 @@ fn release_settings_capture(hwnd: HWND) {
     }
 }
 
-fn island_notifications_visible(cfg: &AppConfig, suppressed_fullscreen: bool) -> bool {
+fn dynamic_island_effectively_visible(cfg: &AppConfig, suppressed_fullscreen: bool) -> bool {
     cfg.dynamic_island_enabled
-        && cfg.island_notifications_enabled
+        && !cfg.dock_position.is_top()
         && !(suppressed_fullscreen && cfg.dynamic_island_hide_in_fullscreen)
+}
+
+fn island_notifications_visible(cfg: &AppConfig, suppressed_fullscreen: bool) -> bool {
+    dynamic_island_effectively_visible(cfg, suppressed_fullscreen)
+        && cfg.island_notifications_enabled
 }
 
 fn should_suppress_native_toasts(
@@ -1933,8 +2193,8 @@ fn main() {
 
     let mut mon = primary_monitor();
     let mut dpi_scale = primary_dpi_scale();
-    let mut screen_w = (mon.bounds.right - mon.bounds.left).max(1) as u32;
-    let mut dock_h_px = (DOCK_HOST_H as f32 * dpi_scale).round() as u32;
+    let (mut dock_origin_x, mut dock_origin_y, mut dock_w_px, mut dock_h_px) =
+        dock_host_rect(mon.bounds, cfg.dock_position, dpi_scale);
     let avail_w = (mon.bounds.right - mon.bounds.left - 16).max(1);
     let avail_h = (mon.bounds.bottom - mon.bounds.top - 16).max(1);
     let mut start_scale = fitted_popup_scale(START_W, START_H, dpi_scale, avail_w, avail_h);
@@ -1992,9 +2252,9 @@ fn main() {
             w!("ChalzDock_Bar"),
             w!("ChalzDock"),
             WS_POPUP,
-            mon.bounds.left,
-            mon.bounds.bottom - dock_h_px as i32,
-            screen_w as i32,
+            dock_origin_x,
+            dock_origin_y,
+            dock_w_px as i32,
             dock_h_px as i32,
             None,
             None,
@@ -2208,6 +2468,9 @@ fn main() {
         tray_hwnd,
         app_menu_hwnd,
     ];
+    let mut live_capture_ok =
+        sync_all_capture_affinities(&cfg, dock_hwnd, island_hwnd, &popup_hwnds);
+    gfx.set_live_capture_allowed(live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction);
 
     let mut suppressed_fullscreen = is_any_true_fullscreen_on_primary();
     let mut win_key_hook = if cfg.intercept_win_key || cfg.intercept_win_r {
@@ -2226,9 +2489,7 @@ fn main() {
     };
     unsafe {
         let _ = ShowWindow(dock_hwnd, SW_SHOWNOACTIVATE);
-        if cfg.dynamic_island_enabled
-            && !(suppressed_fullscreen && cfg.dynamic_island_hide_in_fullscreen)
-        {
+        if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
             let _ = ShowWindow(island_hwnd, SW_SHOWNOACTIVATE);
         }
         let _ = RegisterHotKey(
@@ -2239,7 +2500,7 @@ fn main() {
         );
     }
 
-    let mut dock_view = match DockView::new(&gfx, dock_hwnd, screen_w, dock_h_px, dpi_scale) {
+    let mut dock_view = match DockView::new(&gfx, dock_hwnd, dock_w_px, dock_h_px, dpi_scale) {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -2269,7 +2530,9 @@ fn main() {
         let mut st = h.borrow_mut();
         st.dock_hwnd = dock_hwnd;
         st.island_hwnd = island_hwnd;
-        st.dock_host_h = DOCK_HOST_H as f32;
+        st.dock_pos = cfg.dock_position;
+        st.dock_host_w = dock_w_px as f32 / dpi_scale;
+        st.dock_host_h = dock_h_px as f32 / dpi_scale;
         st.dpi_scale = dpi_scale;
         st.island_scale = island_scale;
         st.settings_scale = settings_scale;
@@ -2297,15 +2560,20 @@ fn main() {
     let mut last_qc_version = quick_controls.version();
     let mut last_qc_poll = Instant::now();
     let mut update_status = if just_updated
-        && (!cfg.dynamic_island_enabled || !cfg.island_notifications_enabled)
+        && (!cfg.dynamic_island_enabled
+            || cfg.dock_position.is_top()
+            || !cfg.island_notifications_enabled)
     {
         UpdateStatus::UpToDate
     } else {
         UpdateStatus::Idle
     };
     let mut manual_update_toast = false;
-    let mut pending_manual_update_toast: Option<SystemNotification> =
-        if just_updated && cfg.dynamic_island_enabled && cfg.island_notifications_enabled {
+    let mut pending_manual_update_toast: Option<SystemNotification> = if just_updated
+        && cfg.dynamic_island_enabled
+        && !cfg.dock_position.is_top()
+        && cfg.island_notifications_enabled
+    {
             Some(SystemNotification {
                 id: -1001,
                 app_name: "ChalzDock".into(),
@@ -2349,7 +2617,8 @@ fn main() {
     let mut last_media_version: u64 = u64::MAX;
     let ai_mgr = AiQuotaManager::start();
     let mut last_ai_version: u64 = 0;
-    let mut weather_svc = WeatherService::start_if(cfg.dynamic_island_enabled);
+    let mut weather_svc =
+        WeatherService::start_if(cfg.dynamic_island_enabled && !cfg.dock_position.is_top());
     let mut last_weather_version: u64 = u64::MAX;
     let mut pending_notifs: VecDeque<SystemNotification> =
         VecDeque::with_capacity(MAX_PENDING_NOTIFICATIONS);
@@ -2361,7 +2630,7 @@ fn main() {
     );
     let mut last_notif_suppress = want_notif_suppress;
     let notif_svc = NotificationService::start(
-        cfg.dynamic_island_enabled && cfg.island_notifications_enabled,
+        cfg.dynamic_island_enabled && !cfg.dock_position.is_top() && cfg.island_notifications_enabled,
         want_notif_suppress,
     );
     let mut active_notif: Option<SystemNotification> = None;
@@ -2389,6 +2658,7 @@ fn main() {
     let mut last_fs_poll = Instant::now();
     let mut last_topmost_pulse = Instant::now();
     let mut last_reap_poll = Instant::now();
+    let mut last_backdrop_poll = Instant::now() - Duration::from_secs(1);
     let mut overlay_opened_at = Instant::now() - Duration::from_secs(5);
     let mut running = true;
     let mut force_dock_render = true;
@@ -2473,6 +2743,7 @@ fn main() {
         let previous_island_scale = cfg.dynamic_island_scale;
         let mut display_changed = false;
         let mut settings_dirty = false;
+        let mut audio_dirty = false;
         let mut scan_pins_changed = false;
         let mut scan_requested = false;
         let drained: Vec<UiEvent> = EVENTS.with(|q| q.borrow_mut().drain(..).collect());
@@ -2502,7 +2773,7 @@ fn main() {
                     force_dock_render = true;
                 }
                 UiEvent::DockMouseDown(x, y) => {
-                    if dock_view.on_mouse_down(x, y, &dock_items) {
+                    if dock_view.on_mouse_down(x, y, cfg.dock_position.is_vertical(), &dock_items) {
                         force_dock_render = true;
                     }
                 }
@@ -2540,7 +2811,10 @@ fn main() {
                                     clock_hwnd,
                                     stats_hwnd,
                                     app_menu_hwnd,
+                                    mon.work,
                                     mon.bounds,
+                                    (dock_origin_x, dock_origin_y),
+                                    &dock_view,
                                     start_w_px,
                                     start_h_px,
                                     start_scale,
@@ -2615,20 +2889,24 @@ fn main() {
                                         last_qc_poll = Instant::now();
                                         av.visible = true;
                                         overlay_opened_at = Instant::now();
-                                        let anchor_x = dock_view
-                                            .hit_center_x(DockAction::ToggleAudioPopup)
-                                            .unwrap_or(x);
-                                        let ax = safe_clamp(
-                                            mon.bounds.left + (anchor_x * dpi_scale) as i32 - audio_w_px / 2,
-                                            mon.bounds.left + 8,
-                                            mon.bounds.right - audio_w_px - 8,
+                                        let anchor = dock_action_anchor_screen(
+                                            (dock_origin_x, dock_origin_y),
+                                            &dock_view,
+                                            DockAction::ToggleAudioPopup,
+                                            (x, y),
+                                            dpi_scale,
                                         );
-                                        let ay = safe_clamp(
-                                            mon.bounds.bottom
-                                                - ((cfg.dock_height + cfg.dock_bottom_gap + 12.0) * dpi_scale) as i32
-                                                - audio_h_px,
-                                            mon.bounds.top + 8,
-                                            mon.bounds.bottom - audio_h_px - 8,
+                                        let (ax, ay) = anchor_popup_to_dock(
+                                            mon.work,
+                                            mon.bounds,
+                                            cfg.dock_position,
+                                            cfg.dock_height,
+                                            cfg.dock_bottom_gap,
+                                            12.0,
+                                            anchor,
+                                            audio_w_px,
+                                            audio_h_px,
+                                            dpi_scale,
                                         );
                                         show_overlay(
                                             audio_hwnd,
@@ -2636,7 +2914,7 @@ fn main() {
                                             ay,
                                             audio_w_px,
                                             audio_h_px,
-                                            backdrop_mode_for(&cfg),
+                                            &cfg,
                                         );
                                         av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
                                     }
@@ -2670,20 +2948,24 @@ fn main() {
                                         sv.refresh_processes(true);
                                         sv.visible = true;
                                         overlay_opened_at = Instant::now();
-                                        let anchor_x = dock_view
-                                            .hit_center_x(DockAction::ToggleStatsPopup)
-                                            .unwrap_or(x);
-                                        let sx = safe_clamp(
-                                            mon.bounds.left + (anchor_x * dpi_scale) as i32 - stats_w_px / 2,
-                                            mon.bounds.left + 8,
-                                            mon.bounds.right - stats_w_px - 8,
+                                        let anchor = dock_action_anchor_screen(
+                                            (dock_origin_x, dock_origin_y),
+                                            &dock_view,
+                                            DockAction::ToggleStatsPopup,
+                                            (x, y),
+                                            dpi_scale,
                                         );
-                                        let sy = safe_clamp(
-                                            mon.bounds.bottom
-                                                - ((cfg.dock_height + cfg.dock_bottom_gap + 12.0) * dpi_scale) as i32
-                                                - stats_h_px,
-                                            mon.bounds.top + 8,
-                                            mon.bounds.bottom - stats_h_px - 8,
+                                        let (sx, sy) = anchor_popup_to_dock(
+                                            mon.work,
+                                            mon.bounds,
+                                            cfg.dock_position,
+                                            cfg.dock_height,
+                                            cfg.dock_bottom_gap,
+                                            12.0,
+                                            anchor,
+                                            stats_w_px,
+                                            stats_h_px,
+                                            dpi_scale,
                                         );
                                         show_overlay(
                                             stats_hwnd,
@@ -2691,7 +2973,7 @@ fn main() {
                                             sy,
                                             stats_w_px,
                                             stats_h_px,
-                                            backdrop_mode_for(&cfg),
+                                            &cfg,
                                         );
                                         sv.render(&cfg, &stats_snap, &battery_health, &storage_snap);
                                     }
@@ -2723,20 +3005,24 @@ fn main() {
                                         cv.reset_to_today();
                                         cv.visible = true;
                                         overlay_opened_at = Instant::now();
-                                        let anchor_x = dock_view
-                                            .hit_center_x(DockAction::ToggleClockPopup)
-                                            .unwrap_or(x);
-                                        let cx = safe_clamp(
-                                            mon.bounds.left + (anchor_x * dpi_scale) as i32 - clock_w_px / 2,
-                                            mon.bounds.left + 8,
-                                            mon.bounds.right - clock_w_px - 8,
+                                        let anchor = dock_action_anchor_screen(
+                                            (dock_origin_x, dock_origin_y),
+                                            &dock_view,
+                                            DockAction::ToggleClockPopup,
+                                            (x, y),
+                                            dpi_scale,
                                         );
-                                        let cy = safe_clamp(
-                                            mon.bounds.bottom
-                                                - ((cfg.dock_height + cfg.dock_bottom_gap + 12.0) * dpi_scale) as i32
-                                                - clock_h_px,
-                                            mon.bounds.top + 8,
-                                            mon.bounds.bottom - clock_h_px - 8,
+                                        let (cx, cy) = anchor_popup_to_dock(
+                                            mon.work,
+                                            mon.bounds,
+                                            cfg.dock_position,
+                                            cfg.dock_height,
+                                            cfg.dock_bottom_gap,
+                                            12.0,
+                                            anchor,
+                                            clock_w_px,
+                                            clock_h_px,
+                                            dpi_scale,
                                         );
                                         show_overlay(
                                             clock_hwnd,
@@ -2744,7 +3030,7 @@ fn main() {
                                             cy,
                                             clock_w_px,
                                             clock_h_px,
-                                            backdrop_mode_for(&cfg),
+                                            &cfg,
                                         );
                                         let is_active = unsafe {
                                             GetForegroundWindow() == clock_hwnd
@@ -2778,7 +3064,9 @@ fn main() {
                                         show_sized_tray_popup(
                                             tray_hwnd,
                                             tv,
+                                            mon.work,
                                             mon.bounds,
+                                            (dock_origin_x, dock_origin_y),
                                             &dock_view,
                                             &cfg,
                                             dpi_scale,
@@ -2806,7 +3094,7 @@ fn main() {
                             }
                             DockAction::ActivateApp(idx) => {
                                 if let Some(item) = dock_items.get(idx) {
-                                    dock_view.trigger_wiggle(&item.id, &cfg);
+                                    dock_view.trigger_droplet_pulse(&cfg);
                                     force_dock_render = true;
                                     activate_or_launch(item);
                                 }
@@ -2854,10 +3142,12 @@ fn main() {
                                 show_sized_app_menu_popup(
                                     app_menu_hwnd,
                                     amv,
+                                    mon.work,
                                     mon.bounds,
+                                    (dock_origin_x, dock_origin_y),
                                     &dock_view,
                                     idx,
-                                    x,
+                                    (x, y),
                                     &cfg,
                                     dpi_scale,
                                     app_menu_w_px,
@@ -3139,9 +3429,17 @@ fn main() {
                                 work.left,
                                 work.right - settings_w_px,
                             );
+                            let top_clearance = if cfg.dock_position.is_top() {
+                                SETTINGS_TOP_CLEARANCE.max(
+                                    ((cfg.dock_height + cfg.dock_bottom_gap + 12.0) * dpi_scale)
+                                        .round() as i32,
+                                )
+                            } else {
+                                SETTINGS_TOP_CLEARANCE
+                            };
                             let sy = safe_clamp(
                                 work.top + (work.bottom - work.top - settings_h_px) / 2,
-                                work.top + SETTINGS_TOP_CLEARANCE,
+                                work.top + top_clearance,
                                 work.bottom - settings_h_px,
                             );
                             show_overlay(
@@ -3150,7 +3448,7 @@ fn main() {
                                 sy,
                                 settings_w_px,
                                 settings_h_px,
-                                backdrop_mode_for(&cfg),
+                                &cfg,
                             );
                             settings_visible = true;
                         }
@@ -3245,8 +3543,9 @@ fn main() {
                     };
                     let old_acrylic = cfg.acrylic_backdrop;
                     let old_auto_hide = cfg.smart_auto_hide;
-                    let old_island_visible = cfg.dynamic_island_enabled
-                        && !(suppressed_fullscreen && cfg.dynamic_island_hide_in_fullscreen);
+                    let old_dock_position = cfg.dock_position;
+                    let old_island_visible =
+                        dynamic_island_effectively_visible(&cfg, suppressed_fullscreen);
 
                     match action {
                         SettingsAction::Close => {
@@ -3259,6 +3558,7 @@ fn main() {
                             running = false;
                             break;
                         }
+                        SettingsAction::SetDockPosition(pos) => cfg.dock_position = pos,
                         SettingsAction::SetDockHeight(v) => cfg.dock_height = v,
                         SettingsAction::SetDockRadius(v) => cfg.dock_corner_radius = v,
                         SettingsAction::SetDockBottomGap(v) => cfg.dock_bottom_gap = v,
@@ -3270,8 +3570,8 @@ fn main() {
                         SettingsAction::ToggleSmartAutoHide => {
                             cfg.smart_auto_hide = !cfg.smart_auto_hide
                         }
-                        SettingsAction::ToggleIconWiggle => {
-                            cfg.icon_wiggle_enabled = !cfg.icon_wiggle_enabled;
+                        SettingsAction::ToggleLiquidLens => {
+                            cfg.liquid_lens_enabled = !cfg.liquid_lens_enabled;
                         }
                         SettingsAction::ToggleAcrylic => {
                             cfg.acrylic_backdrop = !cfg.acrylic_backdrop;
@@ -3280,6 +3580,42 @@ fn main() {
                         SettingsAction::SetTheme(preset) => {
                             cfg.select_theme(preset);
                             sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                            live_capture_ok = sync_all_capture_affinities(
+                                &cfg,
+                                dock_hwnd,
+                                island_hwnd,
+                                &popup_hwnds,
+                            );
+                            let want_live =
+                                live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
+                            gfx.set_live_capture_allowed(want_live);
+                            if want_live {
+                                let _ = gfx.poll_live_backdrop();
+                            }
+                        }
+                        SettingsAction::ToggleGlassLiveRefraction => {
+                            cfg.glass_live_refraction = !cfg.glass_live_refraction;
+                            live_capture_ok = sync_all_capture_affinities(
+                                &cfg,
+                                dock_hwnd,
+                                island_hwnd,
+                                &popup_hwnds,
+                            );
+                            let want_live =
+                                live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
+                            gfx.set_live_capture_allowed(want_live);
+                            if want_live {
+                                let _ = gfx.poll_live_backdrop();
+                            }
+                        }
+                        SettingsAction::SetGlassRefraction(v) => {
+                            cfg.glass_refraction = v;
+                        }
+                        SettingsAction::SetGlassDispersion(v) => {
+                            cfg.glass_dispersion = v;
+                        }
+                        SettingsAction::SetGlassFrost(v) => {
+                            cfg.glass_frost = v;
                         }
                         SettingsAction::SetGlassTint(v) => {
                             cfg.glass_tint = v;
@@ -3287,6 +3623,18 @@ fn main() {
                         SettingsAction::ResetThemeGlass => {
                             cfg.reset_theme_glass();
                             sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                            live_capture_ok = sync_all_capture_affinities(
+                                &cfg,
+                                dock_hwnd,
+                                island_hwnd,
+                                &popup_hwnds,
+                            );
+                            let want_live =
+                                live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
+                            gfx.set_live_capture_allowed(want_live);
+                            if want_live {
+                                let _ = gfx.poll_live_backdrop();
+                            }
                         }
                         SettingsAction::ToggleIslandEnabled => {
                             cfg.dynamic_island_enabled = !cfg.dynamic_island_enabled;
@@ -3476,6 +3824,15 @@ fn main() {
                             let prev_hotkey = cfg.spotlight_hotkey;
                             cfg = AppConfig::default();
                             sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                            live_capture_ok = sync_all_capture_affinities(
+                                &cfg,
+                                dock_hwnd,
+                                island_hwnd,
+                                &popup_hwnds,
+                            );
+                            gfx.set_live_capture_allowed(
+                                live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction,
+                            );
                             AiAccountStore::set_blur_enabled(true);
                             ai_blur_enabled = AiAccountStore::is_blur_enabled();
                             if (cfg.intercept_win_key || cfg.intercept_win_r) && win_key_hook.is_none() {
@@ -3522,13 +3879,37 @@ fn main() {
                     cfg.clamp_in_place();
                     cfg.save();
                     force_island_render = true;
+                    if cfg.dock_position != old_dock_position {
+                        start_pop.close(start_hwnd, |v| v.visible = false);
+                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        close_audio_popup(&mut audio_pop, audio_hwnd);
+                        clock_pop.close(clock_hwnd, |v| v.visible = false);
+                        close_stats_popup(&mut stats_pop, stats_hwnd);
+                        app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                        (dock_origin_x, dock_origin_y, dock_w_px, dock_h_px) =
+                            reposition_dock_for_edge(
+                                dock_hwnd,
+                                &mut dock_view,
+                                mon.bounds,
+                                cfg.dock_position,
+                                dpi_scale,
+                            );
+                        last_dock_rgn = None;
+                        if cfg.dock_position.is_top() {
+                            island_view.expanded = false;
+                            last_island_rgn = None;
+                        }
+                    }
                     if matches!(
                         action,
                         SettingsAction::ToggleIslandEnabled
                             | SettingsAction::ToggleIslandNotifications
+                            | SettingsAction::SetDockPosition(_)
                             | SettingsAction::ResetDefaults
                     ) {
-                        let enabled = cfg.dynamic_island_enabled && cfg.island_notifications_enabled;
+                        let enabled = cfg.dynamic_island_enabled
+                            && !cfg.dock_position.is_top()
+                            && cfg.island_notifications_enabled;
                         notif_svc.set_enabled(enabled);
                         if !enabled {
                             pending_notifs.clear();
@@ -3544,6 +3925,10 @@ fn main() {
                     if matches!(
                         action,
                         SettingsAction::SetTheme(_)
+                            | SettingsAction::ToggleGlassLiveRefraction
+                            | SettingsAction::SetGlassRefraction(_)
+                            | SettingsAction::SetGlassDispersion(_)
+                            | SettingsAction::SetGlassFrost(_)
                             | SettingsAction::SetGlassTint(_)
                             | SettingsAction::ResetThemeGlass
                             | SettingsAction::ToggleAcrylic
@@ -3595,8 +3980,8 @@ fn main() {
                     if cfg.smart_auto_hide != old_auto_hide {
                         taskbar_guard.hide_native(cfg.smart_auto_hide);
                     }
-                    let island_visible = cfg.dynamic_island_enabled
-                        && !(suppressed_fullscreen && cfg.dynamic_island_hide_in_fullscreen);
+                    let island_visible =
+                        dynamic_island_effectively_visible(&cfg, suppressed_fullscreen);
                     if island_visible != old_island_visible {
                         unsafe {
                             let _ = ShowWindow(
@@ -3608,8 +3993,15 @@ fn main() {
                                 },
                             );
                         }
+                        last_island_rgn = None;
+                        if island_visible {
+                            force_island_render = true;
+                        }
                     }
-                    if cfg.dynamic_island_enabled && weather_svc.version() == 0 {
+                    if cfg.dynamic_island_enabled
+                        && !cfg.dock_position.is_top()
+                        && weather_svc.version() == 0
+                    {
                         weather_svc = WeatherService::start();
                     }
                     force_dock_render = true;
@@ -3920,7 +4312,9 @@ fn main() {
                                         show_sized_tray_popup(
                                             tray_hwnd,
                                             tv,
+                                            mon.work,
                                             mon.bounds,
+                                            (dock_origin_x, dock_origin_y),
                                             &dock_view,
                                             &cfg,
                                             dpi_scale,
@@ -3993,18 +4387,14 @@ fn main() {
                             last_audio_brightness = brightness.percent();
                             force_dock_render = true;
                         }
-                        let qc_snap = quick_controls.snapshot();
-                        last_qc_version = qc_snap.version;
-                        av.render(&gfx, &cfg, audio_state, brightness.percent(), &qc_snap);
+                        audio_dirty = true;
                     }
                 }
                 UiEvent::AudioMouseLeave => {
                     if let Some(av) = audio_pop.as_mut() {
                         av.on_mouse_leave();
                         if av.visible {
-                            let qc_snap = quick_controls.snapshot();
-                            last_qc_version = qc_snap.version;
-                            av.render(&gfx, &cfg, audio_state, brightness.percent(), &qc_snap);
+                            audio_dirty = true;
                         }
                     }
                 }
@@ -4015,9 +4405,7 @@ fn main() {
                             last_audio_brightness = brightness.percent();
                             force_dock_render = true;
                         }
-                        let qc_snap = quick_controls.snapshot();
-                        last_qc_version = qc_snap.version;
-                        av.render(&gfx, &cfg, audio_state, brightness.percent(), &qc_snap);
+                        audio_dirty = true;
                     }
                 }
                 UiEvent::AudioMouseUp(x, y) => {
@@ -4034,10 +4422,8 @@ fn main() {
                             launch_target("ms-settings:sound");
                         }
                         AudioPopupOutcome::None => {
-                            if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
-                                let qc_snap = quick_controls.snapshot();
-                                last_qc_version = qc_snap.version;
-                                av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                            if audio_pop.is_visible(|v| v.visible) {
+                                audio_dirty = true;
                             }
                         }
                     }
@@ -4045,6 +4431,9 @@ fn main() {
                 UiEvent::AudioCancelDrag => {
                     if let Some(av) = audio_pop.as_mut() {
                         av.cancel_drag();
+                        if av.visible {
+                            audio_dirty = true;
+                        }
                     }
                 }
                 UiEvent::AudioChar(ch) => {
@@ -4053,9 +4442,7 @@ fn main() {
                         .filter(|v| v.visible && v.has_password_prompt())
                     {
                         if av.on_char(ch) {
-                            let qc_snap = quick_controls.snapshot();
-                            last_qc_version = qc_snap.version;
-                            av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                            audio_dirty = true;
                         }
                     }
                 }
@@ -4066,17 +4453,13 @@ fn main() {
                     {
                         if vk == VK_RETURN.0 {
                             if av.submit_password(&quick_controls) {
-                                let qc_snap = quick_controls.snapshot();
-                                last_qc_version = qc_snap.version;
-                                av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                                audio_dirty = true;
                             }
                             continue;
                         }
                         if vk == VK_ESCAPE.0 {
                             if av.cancel_password() {
-                                let qc_snap = quick_controls.snapshot();
-                                last_qc_version = qc_snap.version;
-                                av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                                audio_dirty = true;
                             }
                             continue;
                         }
@@ -4086,13 +4469,9 @@ fn main() {
                     }
                 }
                 UiEvent::AudioPaint => {
-                    if let Some(av) = audio_pop.as_mut() {
-                        if av.visible {
-                            last_audio_brightness = brightness.percent();
-                            let qc_snap = quick_controls.snapshot();
-                            last_qc_version = qc_snap.version;
-                            av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
-                        }
+                    if audio_pop.is_visible(|v| v.visible) {
+                        last_audio_brightness = brightness.percent();
+                        audio_dirty = true;
                     }
                 }
                 UiEvent::AudioDeactivate => {
@@ -4398,8 +4777,6 @@ fn main() {
                 UiEvent::DisplayChanged => {
                     mon = primary_monitor();
                     dpi_scale = primary_dpi_scale();
-                    screen_w = (mon.bounds.right - mon.bounds.left).max(1) as u32;
-                    dock_h_px = (DOCK_HOST_H as f32 * dpi_scale).round() as u32;
                     display_changed = true;
                     let avail_w = (mon.bounds.right - mon.bounds.left - 16).max(1);
                     let avail_h = (mon.bounds.bottom - mon.bounds.top - 16).max(1);
@@ -4424,18 +4801,14 @@ fn main() {
                     stats_w_px = (STATS_W as f32 * stats_scale).round() as i32;
                     stats_h_px = (STATS_H as f32 * stats_scale).round() as i32;
                     app_menu_w_px = (APP_MENU_W as f32 * dpi_scale).round() as i32;
-                    unsafe {
-                        let _ = SetWindowPos(
+                    (dock_origin_x, dock_origin_y, dock_w_px, dock_h_px) =
+                        reposition_dock_for_edge(
                             dock_hwnd,
-                            HWND_TOPMOST,
-                            mon.bounds.left,
-                            mon.bounds.bottom - dock_h_px as i32,
-                            screen_w as i32,
-                            dock_h_px as i32,
-                            SWP_NOACTIVATE,
+                            &mut dock_view,
+                            mon.bounds,
+                            cfg.dock_position,
+                            dpi_scale,
                         );
-                    }
-                    dock_view.resize_host(screen_w, dock_h_px, dpi_scale);
                     release_settings_capture(settings_hwnd);
                     hide_overlay(settings_hwnd);
                     settings_visible = false;
@@ -4469,10 +4842,44 @@ fn main() {
                         st.stats_scale = stats_scale;
                     });
                     taskbar_guard.keep_hidden();
+                    gfx.on_display_changed(mon.bounds);
                     last_dock_rgn = None;
                     last_island_rgn = None;
                     force_dock_render = true;
                     force_island_render = true;
+                }
+                UiEvent::WallpaperChanged => {
+                    gfx.refresh_wallpaper(mon.bounds);
+                    if cfg.is_liquid_glass() {
+                        force_dock_render = true;
+                        force_island_render = true;
+                        settings_dirty = true;
+                        if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
+                            let qc_snap = quick_controls.snapshot();
+                            av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                        }
+                        if let Some(sv) = stats_pop.as_mut().filter(|v| v.visible) {
+                            sv.render(&cfg, &stats_snap, &battery_health, &storage_snap);
+                        }
+                        if let Some(cv) = clock_pop.as_mut().filter(|v| v.visible) {
+                            cv.render(&cfg);
+                        }
+                        if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
+                            sv.render(&gfx, &cfg, &mut catalog);
+                        }
+                        if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
+                            sv.render(&gfx, &cfg, &mut catalog);
+                        }
+                        if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+                            rv.render(&gfx, &cfg);
+                        }
+                        if let Some(tv) = tray_pop.as_mut().filter(|v| v.visible) {
+                            tv.render(&gfx, &cfg);
+                        }
+                        if let Some(amv) = app_menu_pop.as_mut().filter(|v| v.visible) {
+                            amv.render(&cfg);
+                        }
+                    }
                 }
                 UiEvent::HotkeySpotlight => {
                     close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
@@ -4530,7 +4937,10 @@ fn main() {
                         clock_hwnd,
                         stats_hwnd,
                         app_menu_hwnd,
+                        mon.work,
                         mon.bounds,
+                        (dock_origin_x, dock_origin_y),
+                        &dock_view,
                         start_w_px,
                         start_h_px,
                         start_scale,
@@ -4576,7 +4986,7 @@ fn main() {
                         browse_generation = browse_generation.wrapping_add(1);
                         let mru = load_run_mru();
                         rv.reset_open(mru);
-                        show_overlay(run_hwnd, rx, ry, run_w_px, run_h_px, backdrop_mode_for(&cfg));
+                        show_overlay(run_hwnd, rx, ry, run_w_px, run_h_px, &cfg);
                         rv.render(&gfx, &cfg);
                     }
                 }
@@ -4766,29 +5176,6 @@ fn main() {
         if !running {
             break;
         }
-        if settings_visible && settings_dirty {
-            if let Some(sv) = settings_pop.as_mut() {
-                if sv.surface.dpi_scale != settings_scale {
-                    let _ = sv.resize_scale(settings_scale);
-                }
-                let scan_state = ScanUiState {
-                    version: scan_version,
-                    scanning: app_scanner.is_scanning(),
-                    results: &scan_results,
-                    checked_ids: &scan_checked,
-                    can_undo: scan_undo_backup.is_some(),
-                    status_note: scan_status_note.as_deref(),
-                };
-                sv.render(
-                    &gfx,
-                    &cfg,
-                    startup_enabled,
-                    ai_blur_enabled,
-                    &update_status,
-                    &scan_state,
-                );
-            }
-        }
         if let Some(av) = audio_pop.as_mut() {
             if av.visible {
                 if last_qc_poll.elapsed() >= Duration::from_millis(2500) {
@@ -4800,8 +5187,7 @@ fn main() {
                 if current_brightness != last_audio_brightness || qc_ver != last_qc_version {
                     last_audio_brightness = current_brightness;
                     last_qc_version = qc_ver;
-                    let qc_snap = quick_controls.snapshot();
-                    av.render(&gfx, &cfg, audio_state, current_brightness, &qc_snap);
+                    audio_dirty = true;
                 }
             }
         }
@@ -4976,22 +5362,23 @@ fn main() {
                 suppressed_fullscreen = fs_now;
                 WinKeyHook::set_suppressed(suppressed_fullscreen);
                 unsafe {
-                    if cfg.dynamic_island_enabled {
-                        let _ = ShowWindow(
-                            island_hwnd,
-                            if suppressed_fullscreen && cfg.dynamic_island_hide_in_fullscreen {
-                                SW_HIDE
-                            } else {
-                                SW_SHOWNOACTIVATE
-                            },
-                        );
-                    }
+                    let _ = ShowWindow(
+                        island_hwnd,
+                        if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
+                            SW_SHOWNOACTIVATE
+                        } else {
+                            SW_HIDE
+                        },
+                    );
                 }
+                last_island_rgn = None;
                 force_dock_render = true;
             }
         }
 
         let notifications_visible = island_notifications_visible(&cfg, suppressed_fullscreen);
+        let island_effectively_visible =
+            dynamic_island_effectively_visible(&cfg, suppressed_fullscreen);
 
         // Keep Dock & Dynamic Island cleanly above borderless maximized apps (Spotify, Chrome, Zeron)
         if last_topmost_pulse.elapsed() >= Duration::from_millis(1800) {
@@ -5006,9 +5393,7 @@ fn main() {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
-                if cfg.dynamic_island_enabled
-                    && !(suppressed_fullscreen && cfg.dynamic_island_hide_in_fullscreen)
-                {
+                if island_effectively_visible {
                     let _ = SetWindowPos(
                         island_hwnd,
                         HWND_TOPMOST,
@@ -5022,14 +5407,15 @@ fn main() {
             }
         }
 
-        // Cursor bottom-edge & top-center-edge checks for synchronized Smart Auto-Hide reveal
-        let mut cursor_at_bottom = false;
+        // Cursor edge checks for synchronized Smart Auto-Hide reveal across all 4 Dock edges
+        let mut cursor_at_edge = false;
         let mut cursor_at_top_center = false;
         unsafe {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
-                cursor_at_bottom = pt.y >= mon.bounds.bottom - 3;
-                cursor_at_top_center = pt.y <= mon.bounds.top + 4
+                cursor_at_edge = cursor_at_dock_edge(pt, mon.bounds, cfg.dock_position);
+                cursor_at_top_center = !cfg.dock_position.is_top()
+                    && pt.y <= mon.bounds.top + 4
                     && pt.x >= island_x + 40
                     && pt.x <= island_x + island_w_px as i32 - 40;
             }
@@ -5055,7 +5441,7 @@ fn main() {
         }
 
         let now = Instant::now();
-        let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.004, 0.05);
+        let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.001, 0.05);
         last_frame = now;
 
         let popup_open = start_pop.is_visible(|v| v.visible)
@@ -5066,12 +5452,64 @@ fn main() {
             || clock_pop.is_visible(|v| v.visible)
             || stats_pop.is_visible(|v| v.visible)
             || app_menu_pop.is_visible(|v| v.visible);
+
+        // Non-blocking DXGI live desktop refraction poll (~30–60 Hz only when Liquid Glass + Live is on).
+        // Triggers surface repaints ONLY when a fresh desktop frame actually arrived (idle GPU ~0%).
+        let live_glass_active = cfg.is_liquid_glass()
+            && cfg.glass_live_refraction
+            && live_capture_ok
+            && (!dock_view.is_fully_hidden()
+                || (island_effectively_visible && !island_view.is_fully_hidden())
+                || settings_visible
+                || popup_open);
+        if live_glass_active {
+            if last_backdrop_poll.elapsed() >= Duration::from_millis(24) {
+                last_backdrop_poll = Instant::now();
+                if gfx.poll_live_backdrop() {
+                    if !dock_view.is_fully_hidden() {
+                        force_dock_render = true;
+                    }
+                    if island_effectively_visible && !island_view.is_fully_hidden() {
+                        force_island_render = true;
+                    }
+                    if settings_visible {
+                        settings_dirty = true;
+                    }
+                    if audio_pop.is_visible(|v| v.visible) {
+                        audio_dirty = true;
+                    }
+                    if let Some(sv) = stats_pop.as_mut().filter(|v| v.visible) {
+                        sv.render(&cfg, &stats_snap, &battery_health, &storage_snap);
+                    }
+                    if let Some(cv) = clock_pop.as_mut().filter(|v| v.visible) {
+                        cv.render(&cfg);
+                    }
+                    if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
+                        sv.render(&gfx, &cfg, &mut catalog);
+                    }
+                    if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
+                        sv.render(&gfx, &cfg, &mut catalog);
+                    }
+                    if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
+                        rv.render(&gfx, &cfg);
+                    }
+                    if let Some(tv) = tray_pop.as_mut().filter(|v| v.visible) {
+                        tv.render(&gfx, &cfg);
+                    }
+                    if let Some(amv) = app_menu_pop.as_mut().filter(|v| v.visible) {
+                        amv.render(&cfg);
+                    }
+                }
+            }
+        } else if !cfg.is_liquid_glass() || !cfg.glass_live_refraction {
+            gfx.release_live_backdrop();
+        }
         let dock_dragging = dock_view.is_dragging();
         let dock_anim = dock_view.tick(
             dt,
             &cfg,
             &dock_items,
-            cursor_at_bottom,
+            cursor_at_edge,
             popup_open || dock_dragging,
             suppressed_fullscreen,
         );
@@ -5186,8 +5624,7 @@ fn main() {
             );
             force_dock_render = false;
         }
-        if cfg.dynamic_island_enabled
-            && !(suppressed_fullscreen && cfg.dynamic_island_hide_in_fullscreen)
+        if island_effectively_visible
             && (island_spring || island_wave || island_timer_tick || force_island_render)
         {
             let weather_snap = weather_svc.snapshot();
@@ -5206,6 +5643,9 @@ fn main() {
 
         HIT_STATE.with(|h| {
             let mut st = h.borrow_mut();
+            st.dock_pos = cfg.dock_position;
+            st.dock_host_w = dock_view.host_width;
+            st.dock_host_h = dock_view.host_height;
             st.dock_hit_rect = (
                 dock_view.dock_rect.left,
                 dock_view.dock_rect.top,
@@ -5224,30 +5664,66 @@ fn main() {
                 island_view.pill_rect.right,
                 island_view.pill_rect.bottom,
             );
-            st.island_hidden = island_view.is_hidden;
+            st.island_hidden = island_view.is_hidden || !island_effectively_visible;
         });
 
         // Update Win32 kernel hit-test regions so transparent margins pass clicks natively
         // through to foreign/elevated processes (Task Manager, browsers, etc.) without clipping
-        // slide-out animations, tooltips, or active controls.
+        // slide-out animations, tooltips, or active controls across all 4 Dock edges.
         let want_dock_rgn = if dock_view.is_fully_hidden()
             || dock_view.dock_rect.right <= dock_view.dock_rect.left + 1.0
-            || dock_view.dock_rect.top >= DOCK_HOST_H as f32
+            || dock_view.dock_rect.bottom <= dock_view.dock_rect.top + 1.0
+            || dock_view.dock_rect.right <= 0.0
+            || dock_view.dock_rect.bottom <= 0.0
+            || dock_view.dock_rect.left >= dock_view.host_width
+            || dock_view.dock_rect.top >= dock_view.host_height
         {
             ((0, 0, 0, 0, 0), None)
         } else {
-            let x1 = ((dock_view.dock_rect.left - 8.0).max(0.0) * dpi_scale).floor() as i32;
-            let y1 = ((dock_view.dock_rect.top - 20.0).max(0.0) * dpi_scale).floor() as i32;
-            let x2 = ((dock_view.dock_rect.right + 8.0) * dpi_scale)
-                .ceil()
-                .min(screen_w as f32) as i32;
-            let y2 = dock_h_px as i32;
+            let (x1, y1, x2, y2) = match cfg.dock_position {
+                DockPosition::Bottom => (
+                    ((dock_view.dock_rect.left - 8.0).max(0.0) * dpi_scale).floor() as i32,
+                    ((dock_view.dock_rect.top - 20.0).max(0.0) * dpi_scale).floor() as i32,
+                    ((dock_view.dock_rect.right + 8.0) * dpi_scale)
+                        .ceil()
+                        .min(dock_w_px as f32) as i32,
+                    dock_h_px as i32,
+                ),
+                DockPosition::Top => (
+                    ((dock_view.dock_rect.left - 8.0).max(0.0) * dpi_scale).floor() as i32,
+                    0,
+                    ((dock_view.dock_rect.right + 8.0) * dpi_scale)
+                        .ceil()
+                        .min(dock_w_px as f32) as i32,
+                    ((dock_view.dock_rect.bottom + 20.0) * dpi_scale)
+                        .ceil()
+                        .min(dock_h_px as f32) as i32,
+                ),
+                DockPosition::Left => (
+                    0,
+                    ((dock_view.dock_rect.top - 8.0).max(0.0) * dpi_scale).floor() as i32,
+                    ((dock_view.dock_rect.right + 20.0) * dpi_scale)
+                        .ceil()
+                        .min(dock_w_px as f32) as i32,
+                    ((dock_view.dock_rect.bottom + 8.0) * dpi_scale)
+                        .ceil()
+                        .min(dock_h_px as f32) as i32,
+                ),
+                DockPosition::Right => (
+                    ((dock_view.dock_rect.left - 20.0).max(0.0) * dpi_scale).floor() as i32,
+                    ((dock_view.dock_rect.top - 8.0).max(0.0) * dpi_scale).floor() as i32,
+                    dock_w_px as i32,
+                    ((dock_view.dock_rect.bottom + 8.0) * dpi_scale)
+                        .ceil()
+                        .min(dock_h_px as f32) as i32,
+                ),
+            };
             let tip_rgn = dock_view.tooltip_rect.map(|tr| {
                 let tx1 = ((tr.left - 3.0).max(0.0) * dpi_scale).floor() as i32;
                 let ty1 = ((tr.top - 3.0).max(0.0) * dpi_scale).floor() as i32;
                 let tx2 = ((tr.right + 3.0) * dpi_scale)
                     .ceil()
-                    .min(screen_w as f32) as i32;
+                    .min(dock_w_px as f32) as i32;
                 let ty2 = ((tr.bottom + 3.0) * dpi_scale)
                     .ceil()
                     .min(dock_h_px as f32) as i32;
@@ -5261,9 +5737,8 @@ fn main() {
             last_dock_rgn = Some(want_dock_rgn);
         }
 
-        let want_island_rgn = if !cfg.dynamic_island_enabled
+        let want_island_rgn = if !island_effectively_visible
             || island_view.is_fully_hidden()
-            || (suppressed_fullscreen && cfg.dynamic_island_hide_in_fullscreen)
             || island_view.pill_rect.bottom <= 0.0
             || island_view.pill_rect.bottom <= island_view.pill_rect.top + 1.0
         {
@@ -5329,14 +5804,68 @@ fn main() {
         } else {
             false
         };
+        let settings_anim = if settings_visible {
+            if let Some(sv) = settings_pop.as_mut() {
+                let stepped = sv.step_animations(dt);
+                if settings_dirty || stepped {
+                    if sv.surface.dpi_scale != settings_scale {
+                        let _ = sv.resize_scale(settings_scale);
+                    }
+                    let scan_state = ScanUiState {
+                        version: scan_version,
+                        scanning: app_scanner.is_scanning(),
+                        results: &scan_results,
+                        checked_ids: &scan_checked,
+                        can_undo: scan_undo_backup.is_some(),
+                        status_note: scan_status_note.as_deref(),
+                    };
+                    sv.render(
+                        &gfx,
+                        &cfg,
+                        startup_enabled,
+                        ai_blur_enabled,
+                        &update_status,
+                        &scan_state,
+                    );
+                }
+                stepped || sv.has_active_animations()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let audio_anim = if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
+            let stepped = av.step_animations(dt);
+            if audio_dirty || stepped {
+                let qc_snap = quick_controls.snapshot();
+                last_qc_version = qc_snap.version;
+                av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+            }
+            stepped || av.has_active_animations()
+        } else {
+            false
+        };
 
-        // Adaptive pacing: 60fps VSync for springs/drag/smooth scroll, ~18fps for media equalizer, 100ms deep idle sleep
+        // Adaptive pacing: 60/120Hz VSync for springs/drag/smooth scroll, ~18fps for media equalizer, 100ms deep idle sleep
         if EVENTS.with(|q| !q.borrow().is_empty()) {
             continue;
         }
-        if dock_anim || dock_dragging || island_spring || start_anim || spot_anim || run_anim {
+        if dock_anim
+            || dock_dragging
+            || island_spring
+            || start_anim
+            || spot_anim
+            || run_anim
+            || settings_anim
+            || audio_anim
+        {
             unsafe {
                 let _ = DwmFlush();
+            }
+        } else if live_glass_active {
+            unsafe {
+                let _ = MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
             }
         } else if island_wave {
             unsafe {
@@ -5439,7 +5968,10 @@ fn toggle_start_menu(
     clock_hwnd: HWND,
     stats_hwnd: HWND,
     app_menu_hwnd: HWND,
+    mon_work: RECT,
     mon_bounds: RECT,
+    dock_origin: (i32, i32),
+    dock_view: &DockView,
     start_w_px: i32,
     start_h_px: i32,
     start_scale: f32,
@@ -5463,17 +5995,35 @@ fn toggle_start_menu(
         }) {
             sv.reset_open();
             *overlay_opened_at = Instant::now();
-            let sx = safe_clamp(
-                mon_bounds.left + (((mon_bounds.right - mon_bounds.left) - start_w_px) / 2),
-                mon_bounds.left + 8,
-                mon_bounds.right - start_w_px - 8,
-            );
-            let sy = safe_clamp(
-                mon_bounds.bottom
-                    - ((cfg.dock_height + cfg.dock_bottom_gap + 14.0) * dpi_scale) as i32
-                    - start_h_px,
-                mon_bounds.top + 8,
-                mon_bounds.bottom - start_h_px - 8,
+            let anchor = if cfg.dock_position.is_vertical() {
+                let fallback = (
+                    dock_view.dock_rect.left + cfg.dock_height * 0.5,
+                    dock_view.dock_rect.top + 28.0,
+                );
+                dock_action_anchor_screen(
+                    dock_origin,
+                    dock_view,
+                    DockAction::ToggleStartMenu,
+                    fallback,
+                    dpi_scale,
+                )
+            } else {
+                (
+                    mon_bounds.left + (mon_bounds.right - mon_bounds.left) / 2,
+                    mon_bounds.top + (mon_bounds.bottom - mon_bounds.top) / 2,
+                )
+            };
+            let (sx, sy) = anchor_popup_to_dock(
+                mon_work,
+                mon_bounds,
+                cfg.dock_position,
+                cfg.dock_height,
+                cfg.dock_bottom_gap,
+                14.0,
+                anchor,
+                start_w_px,
+                start_h_px,
+                dpi_scale,
             );
             show_overlay(
                 start_hwnd,
@@ -5481,7 +6031,7 @@ fn toggle_start_menu(
                 sy,
                 start_w_px,
                 start_h_px,
-                backdrop_mode_for(cfg),
+                cfg,
             );
             sv.render(gfx, cfg, catalog);
         }
@@ -5514,7 +6064,7 @@ fn toggle_spotlight(
             SpotlightView::new(gfx, spot_hwnd, dpi_scale, cfg.acrylic_backdrop)
         }) {
             sv.reset_open();
-            show_overlay(spot_hwnd, x, y, w, h, backdrop_mode_for(cfg));
+            show_overlay(spot_hwnd, x, y, w, h, cfg);
             sv.render(gfx, cfg, catalog);
         }
     }
@@ -6181,5 +6731,210 @@ mod tests {
 
         // Extreme tiny viewport clamps cleanly at 0.5 floor
         assert_eq!(fitted_popup_scale(CLOCK_W, CLOCK_H, 2.0, 100, 100), 0.5);
+    }
+
+    #[test]
+    fn dock_host_rect_places_window_on_all_four_edges() {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(
+            dock_host_rect(bounds, DockPosition::Bottom, 1.0),
+            (0, 1080 - DOCK_HOST_H as i32, 1920, DOCK_HOST_H)
+        );
+        assert_eq!(
+            dock_host_rect(bounds, DockPosition::Top, 1.0),
+            (0, 0, 1920, DOCK_HOST_H)
+        );
+        assert_eq!(
+            dock_host_rect(bounds, DockPosition::Left, 1.0),
+            (0, 0, DOCK_HOST_SIDE_W, 1080)
+        );
+        assert_eq!(
+            dock_host_rect(bounds, DockPosition::Right, 1.0),
+            (1920 - DOCK_HOST_SIDE_W as i32, 0, DOCK_HOST_SIDE_W, 1080)
+        );
+    }
+
+    #[test]
+    fn dock_nchittest_hits_tight_bounds_and_reveal_strip_on_all_four_edges() {
+        // Left dock: transparent area past dock_hit_rect.2 + 18 must pass clicks through
+        let left_vis = HitState {
+            dock_pos: DockPosition::Left,
+            dock_hit_rect: (8.0, 200.0, 56.0, 880.0),
+            dock_hidden: false,
+            dock_host_w: DOCK_HOST_SIDE_W as f32,
+            dock_host_h: 1080.0,
+            ..HitState::default()
+        };
+        assert!(dock_nchittest_hit(30.0, 500.0, &left_vis));
+        assert!(!dock_nchittest_hit(140.0, 500.0, &left_vis));
+        assert!(!dock_nchittest_hit(30.0, 50.0, &left_vis));
+
+        // Left dock hidden: only narrow 6px left edge strip hits
+        let left_hid = HitState {
+            dock_hidden: true,
+            ..left_vis
+        };
+        assert!(dock_nchittest_hit(2.0, 500.0, &left_hid));
+        assert!(!dock_nchittest_hit(10.0, 500.0, &left_hid));
+
+        // Right dock visible & hidden
+        let right_vis = HitState {
+            dock_pos: DockPosition::Right,
+            dock_hit_rect: (184.0, 200.0, 232.0, 880.0),
+            dock_hidden: false,
+            dock_host_w: DOCK_HOST_SIDE_W as f32,
+            dock_host_h: 1080.0,
+            ..HitState::default()
+        };
+        assert!(dock_nchittest_hit(210.0, 500.0, &right_vis));
+        assert!(!dock_nchittest_hit(100.0, 500.0, &right_vis));
+        let right_hid = HitState {
+            dock_hidden: true,
+            ..right_vis
+        };
+        assert!(dock_nchittest_hit(238.0, 500.0, &right_hid));
+        assert!(!dock_nchittest_hit(220.0, 500.0, &right_hid));
+
+        // Top dock visible & hidden
+        let top_vis = HitState {
+            dock_pos: DockPosition::Top,
+            dock_hit_rect: (500.0, 8.0, 1400.0, 56.0),
+            dock_hidden: false,
+            dock_host_w: 1920.0,
+            dock_host_h: DOCK_HOST_H as f32,
+            ..HitState::default()
+        };
+        assert!(dock_nchittest_hit(900.0, 30.0, &top_vis));
+        assert!(!dock_nchittest_hit(900.0, 100.0, &top_vis));
+        let top_hid = HitState {
+            dock_hidden: true,
+            ..top_vis
+        };
+        assert!(dock_nchittest_hit(900.0, 3.0, &top_hid));
+        assert!(!dock_nchittest_hit(900.0, 12.0, &top_hid));
+    }
+
+    #[test]
+    fn cursor_at_dock_edge_detects_active_edge_only() {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(cursor_at_dock_edge(POINT { x: 960, y: 1079 }, bounds, DockPosition::Bottom));
+        assert!(!cursor_at_dock_edge(POINT { x: 960, y: 0 }, bounds, DockPosition::Bottom));
+        assert!(cursor_at_dock_edge(POINT { x: 960, y: 1 }, bounds, DockPosition::Top));
+        assert!(cursor_at_dock_edge(POINT { x: 1, y: 540 }, bounds, DockPosition::Left));
+        assert!(!cursor_at_dock_edge(POINT { x: 1919, y: 540 }, bounds, DockPosition::Left));
+        assert!(cursor_at_dock_edge(POINT { x: 1919, y: 540 }, bounds, DockPosition::Right));
+    }
+
+    #[test]
+    fn top_dock_hides_dynamic_island_and_gates_notifications_and_toast_suppression() {
+        let mut cfg = AppConfig {
+            dynamic_island_enabled: true,
+            island_notifications_enabled: true,
+            island_suppress_native_toasts: true,
+            dock_position: DockPosition::Top,
+            ..AppConfig::default()
+        };
+
+        assert!(!dynamic_island_effectively_visible(&cfg, false));
+        assert!(!island_notifications_visible(&cfg, false));
+        assert!(!should_suppress_native_toasts(&cfg, false, false, 0));
+
+        for pos in [DockPosition::Bottom, DockPosition::Left, DockPosition::Right] {
+            cfg.dock_position = pos;
+            assert!(dynamic_island_effectively_visible(&cfg, false));
+            assert!(island_notifications_visible(&cfg, false));
+            assert!(should_suppress_native_toasts(&cfg, false, false, 0));
+        }
+    }
+
+    #[test]
+    fn anchor_popup_to_dock_opens_inward_without_clipping_on_all_four_edges() {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work = bounds;
+        let pw = 360;
+        let ph = 420;
+
+        // Bottom: opens above dock, clamped inside work
+        let (bx, by) = anchor_popup_to_dock(
+            work,
+            bounds,
+            DockPosition::Bottom,
+            48.0,
+            8.0,
+            12.0,
+            (960, 1048),
+            pw,
+            ph,
+            1.0,
+        );
+        assert_eq!(bx, 960 - pw / 2);
+        assert_eq!(by, 1080 - 68 - ph);
+        assert!(by >= work.top + 8 && by + ph <= work.bottom - 8);
+
+        // Top: opens below dock
+        let (tx, ty) = anchor_popup_to_dock(
+            work,
+            bounds,
+            DockPosition::Top,
+            48.0,
+            8.0,
+            12.0,
+            (960, 32),
+            pw,
+            ph,
+            1.0,
+        );
+        assert_eq!(tx, 960 - pw / 2);
+        assert_eq!(ty, 68);
+        assert!(ty >= work.top + 8 && ty + ph <= work.bottom - 8);
+
+        // Left: opens to the right of left dock, even near top corner clamps within work
+        let (lx, ly) = anchor_popup_to_dock(
+            work,
+            bounds,
+            DockPosition::Left,
+            48.0,
+            8.0,
+            12.0,
+            (32, 40),
+            pw,
+            ph,
+            1.0,
+        );
+        assert_eq!(lx, 68);
+        assert_eq!(ly, 8);
+        assert!(lx + pw <= work.right - 8 && ly + ph <= work.bottom - 8);
+
+        // Right: opens to the left of right dock, near bottom clamps cleanly
+        let (rx, ry) = anchor_popup_to_dock(
+            work,
+            bounds,
+            DockPosition::Right,
+            48.0,
+            8.0,
+            12.0,
+            (1888, 1060),
+            pw,
+            ph,
+            1.0,
+        );
+        assert_eq!(rx, 1920 - 68 - pw);
+        assert_eq!(ry, 1080 - ph - 8);
+        assert!(rx >= work.left + 8 && ry >= work.top + 8);
     }
 }

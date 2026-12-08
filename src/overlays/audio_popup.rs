@@ -1,8 +1,9 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
-    SurfaceRole, TextAlign, ThemeTokens,
+    LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
 };
+use crate::gfx::spring::Spring;
 use crate::sys::audio::{AppAudioSession, AudioController, AudioDeviceInfo, AudioState};
 use crate::sys::brightness::BrightnessController;
 use crate::sys::quick_controls::{
@@ -105,12 +106,24 @@ enum HitAction {
     OpenSoundSettings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DragTarget {
     Brightness,
     Output,
     Mic,
     App(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SliderAnimState {
+    pos: Spring,
+    active: Spring,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ToggleAnimState {
+    pos: Spring,
+    morph: Spring,
 }
 
 struct SliderTrack {
@@ -235,6 +248,8 @@ pub struct AudioPopupView {
     dragging: Option<DragTarget>,
     drag_start_pos: Option<(f32, f32)>,
     drag_moved: bool,
+    slider_anims: HashMap<DragTarget, SliderAnimState>,
+    toggle_anims: HashMap<&'static str, ToggleAnimState>,
     pressed_action: Option<HitAction>,
     mouse_pos: Option<(f32, f32)>,
     fmt_hdr: IDWriteTextFormat,
@@ -279,6 +294,8 @@ impl AudioPopupView {
             dragging: None,
             drag_start_pos: None,
             drag_moved: false,
+            slider_anims: HashMap::new(),
+            toggle_anims: HashMap::new(),
             pressed_action: None,
             mouse_pos: None,
             fmt_hdr: gfx.create_text_format(13.5, FontWeight::SemiBold, TextAlign::Left, false)?,
@@ -343,6 +360,46 @@ impl AudioPopupView {
         true
     }
 
+    pub fn step_animations(&mut self, dt: f32) -> bool {
+        let mut animating = false;
+        let active_drag = if self.drag_moved { self.dragging } else { None };
+        for (target, anim) in &mut self.slider_anims {
+            anim.active.target = if active_drag == Some(*target) {
+                1.0
+            } else {
+                0.0
+            };
+            if anim.pos.step(dt) {
+                animating = true;
+            }
+            if anim.active.step(dt) {
+                animating = true;
+            }
+        }
+        for anim in self.toggle_anims.values_mut() {
+            if anim.pos.step(dt) {
+                animating = true;
+            }
+            let in_flight =
+                (anim.pos.value - anim.pos.target).abs() > 0.045 || anim.pos.velocity.abs() > 0.35;
+            anim.morph.target = if in_flight { 1.0 } else { 0.0 };
+            if anim.morph.step(dt) {
+                animating = true;
+            }
+        }
+        animating
+    }
+
+    pub fn has_active_animations(&self) -> bool {
+        self.slider_anims
+            .values()
+            .any(|a| !a.pos.is_settled() || !a.active.is_settled())
+            || self
+                .toggle_anims
+                .values()
+                .any(|a| !a.pos.is_settled() || !a.morph.is_settled())
+    }
+
     pub fn refresh(&mut self, audio: &mut AudioController) {
         self.outputs = audio.list_devices(false);
         self.inputs = audio.list_devices(true);
@@ -350,6 +407,9 @@ impl AudioPopupView {
         self.dragging = None;
         self.drag_start_pos = None;
         self.drag_moved = false;
+        for anim in self.slider_anims.values_mut() {
+            anim.active.target = 0.0;
+        }
         self.pressed_action = None;
     }
 
@@ -375,6 +435,15 @@ impl AudioPopupView {
             for sl in &self.sliders {
                 if sl.target == target {
                     let frac = slider_x_to_frac(x, sl.rect);
+                    let anim = self
+                        .slider_anims
+                        .entry(target)
+                        .or_insert_with(|| SliderAnimState {
+                            pos: Spring::liquid_thumb(frac),
+                            active: Spring::liquid_morph(0.0),
+                        });
+                    anim.pos.target = frac;
+                    anim.active.target = 1.0;
                     self.apply_slider(target, frac, audio, brightness);
                     return true;
                 }
@@ -391,6 +460,9 @@ impl AudioPopupView {
         self.dragging = None;
         self.drag_start_pos = None;
         self.drag_moved = false;
+        for anim in self.slider_anims.values_mut() {
+            anim.active.target = 0.0;
+        }
         self.pressed_action = None;
     }
 
@@ -425,6 +497,15 @@ impl AudioPopupView {
                     }
                     self.drag_moved = true;
                     let frac = slider_x_to_frac(x, sl.rect);
+                    let anim = self
+                        .slider_anims
+                        .entry(sl.target)
+                        .or_insert_with(|| SliderAnimState {
+                            pos: Spring::liquid_thumb(frac),
+                            active: Spring::liquid_morph(0.0),
+                        });
+                    anim.pos.target = frac;
+                    anim.active.target = 1.0;
                     self.apply_slider(sl.target, frac, audio, brightness);
                     return true;
                 }
@@ -452,6 +533,9 @@ impl AudioPopupView {
             let moved = self.drag_moved;
             let start_pos = self.drag_start_pos.take();
             self.drag_moved = false;
+            if let Some(anim) = self.slider_anims.get_mut(&target) {
+                anim.active.target = 0.0;
+            }
             if should_toggle_slider_icon_mute(target, moved, start_pos, x, y, &self.sliders) {
                 match target {
                     DragTarget::Output => audio.toggle_mute(),
@@ -724,32 +808,82 @@ impl AudioPopupView {
                 },
             ));
 
-            // Right-side On/Off toggle pill
-            let toggle_r = rect_f(self.w - 66.0, 14.0, 50.0, 24.0);
+            // Right-side On/Off spring toggle switch with Liquid Glass knob morph
+            let toggle_r = rect_f(self.w - 58.0, 15.0, 42.0, 22.0);
             let is_on = if is_wifi { qc.wifi_on } else { qc.bt_on };
+            let toggle_key = if is_wifi { "sub_wifi" } else { "sub_bt" };
+            let target = if is_on { 1.0 } else { 0.0 };
+            let anim = self
+                .toggle_anims
+                .entry(toggle_key)
+                .or_insert_with(|| ToggleAnimState {
+                    pos: Spring::liquid_thumb(target),
+                    morph: Spring::liquid_morph(0.0),
+                });
+            if (anim.pos.target - target).abs() > 0.5 {
+                anim.morph.target = 1.0;
+            }
+            anim.pos.target = target;
+            let t = anim.pos.value.clamp(0.0, 1.0);
+            let morph = anim.morph.value.clamp(0.0, 1.0);
+            let stretch_x = ((anim.pos.velocity * 20.0).abs() / 320.0).clamp(0.0, 0.30);
+
             let toggle_hov = self.is_hovered(toggle_r);
-            let fill = if is_on {
-                if toggle_hov {
-                    (0.32, 0.74, 1.0, 0.96)
-                } else {
-                    (0.26, 0.70, 0.98, 0.90)
-                }
-            } else if toggle_hov {
+            let off_col = if toggle_hov {
                 (1.0, 1.0, 1.0, 0.14)
             } else {
-                (1.0, 1.0, 1.0, 0.07)
+                (1.0, 1.0, 1.0, 0.08)
             };
-            self.surface.fill_rounded_rect(toggle_r, 10.0, fill);
-            self.surface.draw_text(
-                if is_on { "On" } else { "Off" },
-                &self.fmt_tab,
-                toggle_r,
-                if is_on {
-                    (0.05, 0.08, 0.12, 0.98)
-                } else {
-                    (0.84, 0.88, 0.94, 0.95)
-                },
+            let on_col = if toggle_hov {
+                (0.32, 0.74, 1.0, 0.96)
+            } else {
+                (0.26, 0.70, 0.98, 0.90)
+            };
+            let swell = morph * 1.1;
+            let pill = rect_f(
+                toggle_r.left - swell * 0.5,
+                toggle_r.top - swell * 0.5,
+                42.0 + swell,
+                22.0 + swell,
             );
+            let pill_r = (22.0 + swell) * 0.5;
+            self.surface
+                .fill_rounded_rect(pill, pill_r, lerp_rgba(off_col, on_col, t));
+            self.surface.stroke_rounded_rect(
+                pill,
+                pill_r,
+                1.0,
+                (1.0, 1.0, 1.0, 0.18 + 0.18 * morph),
+            );
+
+            let knob_cx = toggle_r.left + 11.0 + t * 20.0;
+            let knob_cy = toggle_r.top + 11.0;
+            let disc_a = (1.0 - morph).powf(1.25);
+            if disc_a > 0.01 {
+                self.surface.fill_ellipse(
+                    knob_cx,
+                    knob_cy,
+                    7.8,
+                    7.8,
+                    (0.98, 0.99, 1.0, 0.96 * disc_a),
+                );
+            }
+            if morph > 0.01 {
+                let rx = (8.0 + morph * 3.8) * (1.0 + stretch_x);
+                let ry = (8.0 + morph * 2.2) / (1.0 + stretch_x * 0.58);
+                let drop_rect = rect_f(knob_cx - rx, knob_cy - ry, rx * 2.0, ry * 2.0);
+                self.surface.draw_liquid_droplet(
+                    cfg,
+                    LiquidDropletParams {
+                        rect: drop_rect,
+                        radius: ry.min(rx),
+                        opacity: morph,
+                        accent_rgb: (0.45, 0.82, 1.0),
+                        accent_strength: 0.55 * morph,
+                        sheer_center: 1.0,
+                    },
+                );
+            }
             self.hits.push((
                 toggle_r,
                 if is_wifi {
@@ -1177,39 +1311,56 @@ impl AudioPopupView {
         let hov_any = hov_l || hov_r;
         let is_liquid = cfg.is_liquid_glass();
 
+        let tile_key = if icon_kind == 0 {
+            "tile_wifi"
+        } else {
+            "tile_bt"
+        };
+        let target = if active { 1.0 } else { 0.0 };
+        let anim = self
+            .toggle_anims
+            .entry(tile_key)
+            .or_insert_with(|| ToggleAnimState {
+                pos: Spring::liquid_thumb(target),
+                morph: Spring::liquid_morph(0.0),
+            });
+        if (anim.pos.target - target).abs() > 0.5 {
+            anim.morph.target = 1.0;
+        }
+        anim.pos.target = target;
+        let t = anim.pos.value.clamp(0.0, 1.0);
+        let morph = anim.morph.value.clamp(0.0, 1.0);
+
         if is_liquid {
-            if active {
+            if t < 0.99 {
+                self.surface.draw_themed_card(cfg, box_r, 19.0, hov_any);
+            }
+            if t > 0.01 {
                 self.surface.fill_rounded_rect(
                     box_r,
                     19.0,
-                    (0.18, 0.54, 0.94, if hov_any { 0.90 } else { 0.82 }),
+                    (0.18, 0.54, 0.94, (if hov_any { 0.90 } else { 0.82 }) * t),
                 );
-                self.surface.stroke_lg_rim(box_r, 19.0, 1.25, 0.6, 1.0);
-            } else {
-                self.surface.draw_themed_card(cfg, box_r, 19.0, hov_any);
+                self.surface.stroke_lg_rim(box_r, 19.0, 1.25, 0.6, t);
             }
         } else {
-            let base_fill = if active {
-                if hov_any {
-                    (0.28, 0.72, 1.0, 0.96)
-                } else {
-                    (0.24, 0.68, 0.98, 0.92)
-                }
-            } else if hov_any {
+            let off_fill = if hov_any {
                 (1.0, 1.0, 1.0, 0.12)
             } else {
                 (1.0, 1.0, 1.0, 0.065)
             };
-            self.surface.fill_rounded_rect(box_r, 12.0, base_fill);
+            let on_fill = if hov_any {
+                (0.28, 0.72, 1.0, 0.96)
+            } else {
+                (0.24, 0.68, 0.98, 0.92)
+            };
+            self.surface
+                .fill_rounded_rect(box_r, 12.0, lerp_rgba(off_fill, on_fill, t));
             self.surface.stroke_rounded_rect(
                 box_r,
                 12.0,
                 0.9,
-                if active {
-                    (1.0, 1.0, 1.0, 0.26)
-                } else {
-                    (1.0, 1.0, 1.0, 0.10)
-                },
+                (1.0, 1.0, 1.0, 0.10 + 0.16 * t + 0.12 * morph),
             );
             // Subtle top-edge glass sheen
             self.surface.draw_line(
@@ -1218,10 +1369,20 @@ impl AudioPopupView {
                 x + w - 10.0,
                 y + 1.0,
                 0.9,
-                if active {
-                    (1.0, 1.0, 1.0, 0.34)
-                } else {
-                    (1.0, 1.0, 1.0, 0.14)
+                (1.0, 1.0, 1.0, 0.14 + 0.20 * t),
+            );
+        }
+        if morph > 0.02 {
+            let r = if is_liquid { 19.0 } else { 12.0 };
+            self.surface.draw_liquid_droplet(
+                cfg,
+                LiquidDropletParams {
+                    rect: box_r,
+                    radius: r,
+                    opacity: morph * 0.55,
+                    accent_rgb: (0.45, 0.82, 1.0),
+                    accent_strength: 0.65,
+                    sheer_center: 1.0,
                 },
             );
         }
@@ -1296,54 +1457,80 @@ impl AudioPopupView {
         let hov = self.is_hovered(box_r);
         let is_liquid = cfg.is_liquid_glass();
 
+        let tile_key = match icon_kind {
+            2 => "tile_night",
+            3 => "tile_energy",
+            4 => "tile_captions",
+            _ => "tile_access",
+        };
+        let target = if active { 1.0 } else { 0.0 };
+        let anim = self
+            .toggle_anims
+            .entry(tile_key)
+            .or_insert_with(|| ToggleAnimState {
+                pos: Spring::liquid_thumb(target),
+                morph: Spring::liquid_morph(0.0),
+            });
+        if (anim.pos.target - target).abs() > 0.5 {
+            anim.morph.target = 1.0;
+        }
+        anim.pos.target = target;
+        let t = anim.pos.value.clamp(0.0, 1.0);
+        let morph = anim.morph.value.clamp(0.0, 1.0);
+
+        let accent_rgb = if warm_amber {
+            (0.98, 0.72, 0.28)
+        } else if emerald {
+            (0.30, 0.82, 0.56)
+        } else {
+            (0.45, 0.82, 1.0)
+        };
+
         if is_liquid {
-            if active {
-                let fill = if warm_amber {
-                    (0.92, 0.62, 0.18, if hov { 0.90 } else { 0.82 })
-                } else if emerald {
-                    (0.20, 0.72, 0.48, if hov { 0.90 } else { 0.82 })
-                } else {
-                    (0.18, 0.54, 0.94, if hov { 0.90 } else { 0.82 })
-                };
-                self.surface.fill_rounded_rect(box_r, 19.0, fill);
-                self.surface.stroke_lg_rim(box_r, 19.0, 1.25, 0.6, 1.0);
-            } else {
+            if t < 0.99 {
                 self.surface.draw_themed_card(cfg, box_r, 19.0, hov);
             }
-        } else {
-            let fill = if active {
-                if warm_amber {
-                    if hov {
-                        (0.99, 0.76, 0.32, 0.96)
-                    } else {
-                        (0.96, 0.72, 0.26, 0.92)
-                    }
+            if t > 0.01 {
+                let on_fill = if warm_amber {
+                    (0.92, 0.62, 0.18, (if hov { 0.90 } else { 0.82 }) * t)
                 } else if emerald {
-                    if hov {
-                        (0.32, 0.84, 0.58, 0.96)
-                    } else {
-                        (0.28, 0.80, 0.54, 0.92)
-                    }
-                } else if hov {
-                    (0.28, 0.72, 1.0, 0.96)
+                    (0.20, 0.72, 0.48, (if hov { 0.90 } else { 0.82 }) * t)
                 } else {
-                    (0.24, 0.68, 0.98, 0.92)
-                }
-            } else if hov {
+                    (0.18, 0.54, 0.94, (if hov { 0.90 } else { 0.82 }) * t)
+                };
+                self.surface.fill_rounded_rect(box_r, 19.0, on_fill);
+                self.surface.stroke_lg_rim(box_r, 19.0, 1.25, 0.6, t);
+            }
+        } else {
+            let off_fill = if hov {
                 (1.0, 1.0, 1.0, 0.12)
             } else {
                 (1.0, 1.0, 1.0, 0.065)
             };
-            self.surface.fill_rounded_rect(box_r, 12.0, fill);
+            let on_fill = if warm_amber {
+                if hov {
+                    (0.99, 0.76, 0.32, 0.96)
+                } else {
+                    (0.96, 0.72, 0.26, 0.92)
+                }
+            } else if emerald {
+                if hov {
+                    (0.32, 0.84, 0.58, 0.96)
+                } else {
+                    (0.28, 0.80, 0.54, 0.92)
+                }
+            } else if hov {
+                (0.28, 0.72, 1.0, 0.96)
+            } else {
+                (0.24, 0.68, 0.98, 0.92)
+            };
+            self.surface
+                .fill_rounded_rect(box_r, 12.0, lerp_rgba(off_fill, on_fill, t));
             self.surface.stroke_rounded_rect(
                 box_r,
                 12.0,
                 0.9,
-                if active {
-                    (1.0, 1.0, 1.0, 0.26)
-                } else {
-                    (1.0, 1.0, 1.0, 0.10)
-                },
+                (1.0, 1.0, 1.0, 0.10 + 0.16 * t + 0.12 * morph),
             );
             // Subtle top-edge glass sheen
             self.surface.draw_line(
@@ -1352,10 +1539,20 @@ impl AudioPopupView {
                 x + w - 10.0,
                 y + 1.0,
                 0.9,
-                if active {
-                    (1.0, 1.0, 1.0, 0.34)
-                } else {
-                    (1.0, 1.0, 1.0, 0.14)
+                (1.0, 1.0, 1.0, 0.14 + 0.20 * t),
+            );
+        }
+        if morph > 0.02 {
+            let r = if is_liquid { 19.0 } else { 12.0 };
+            self.surface.draw_liquid_droplet(
+                cfg,
+                LiquidDropletParams {
+                    rect: box_r,
+                    radius: r,
+                    opacity: morph * 0.55,
+                    accent_rgb,
+                    accent_strength: 0.70,
+                    sheer_center: 1.0,
                 },
             );
         }
@@ -2213,9 +2410,29 @@ impl AudioPopupView {
             y + SLIDER_HEADER_H + SLIDER_SEC_GAP
         };
         let track = rect_f(x, track_top, w, SLIDER_CAPSULE_H);
-        let r = SLIDER_CAPSULE_H * 0.5;
         let is_active_drag = self.dragging == Some(target) && self.drag_moved;
         let is_hov = self.is_hovered(track);
+
+        let v = val.clamp(0.0, 1.0);
+        let anim = self
+            .slider_anims
+            .entry(target)
+            .or_insert_with(|| SliderAnimState {
+                pos: Spring::liquid_thumb(v),
+                active: Spring::liquid_morph(0.0),
+            });
+        anim.pos.target = v;
+        anim.active.target = if is_active_drag { 1.0 } else { 0.0 };
+        let vis_v = anim.pos.value.clamp(0.0, 1.0);
+        let morph = anim.active.value.clamp(0.0, 1.0);
+        let vel_px = anim.pos.velocity * w;
+        let stretch_x = (vel_px.abs() / 1200.0).clamp(0.0, 0.30);
+
+        // Subtle capsule track swell while grabbing & gliding the Liquid Glass thumb
+        let swell = morph * 1.8;
+        let dyn_h = SLIDER_CAPSULE_H + swell * 2.0;
+        let dyn_track = rect_f(track.left, track.top - swell, w, dyn_h);
+        let r = dyn_h * 0.5;
 
         let track_fill = if tokens.is_liquid {
             if is_active_drag || is_hov {
@@ -2229,22 +2446,16 @@ impl AudioPopupView {
             (1.0, 1.0, 1.0, 0.085)
         };
         let track_border = if tokens.is_liquid {
-            if is_active_drag {
-                (1.0, 1.0, 1.0, 0.34)
-            } else {
-                (1.0, 1.0, 1.0, 0.18)
-            }
-        } else if is_active_drag {
-            (1.0, 1.0, 1.0, 0.26)
+            (1.0, 1.0, 1.0, 0.18 + 0.16 * morph)
         } else {
-            (1.0, 1.0, 1.0, 0.14)
+            (1.0, 1.0, 1.0, 0.14 + 0.14 * morph)
         };
-        self.surface.fill_rounded_rect(track, r, track_fill);
-        self.surface.stroke_rounded_rect(track, r, 1.0, track_border);
+        self.surface.fill_rounded_rect(dyn_track, r, track_fill);
+        self.surface
+            .stroke_rounded_rect(dyn_track, r, 1.0, track_border);
 
-        let v = val.clamp(0.0, 1.0);
-        let fill_w = if v > 0.001 {
-            (w * v).clamp(SLIDER_CAPSULE_H, w)
+        let fill_w = if vis_v > 0.001 {
+            (w * vis_v).clamp(dyn_h, w)
         } else {
             0.0
         };
@@ -2263,9 +2474,37 @@ impl AudioPopupView {
                 (0.95, 0.96, 0.99, 0.94)
             };
             self.surface.fill_rounded_rect(
-                rect_f(track.left, track.top, fill_w, SLIDER_CAPSULE_H),
+                rect_f(dyn_track.left, dyn_track.top, fill_w, dyn_h),
                 r,
                 fill_col,
+            );
+        }
+
+        // Morphing clear refractive Liquid Glass thumb at the leading edge while dragging
+        if morph > 0.01 && !muted_or_unsupported {
+            let thumb_cx = (dyn_track.left + w * vis_v)
+                .clamp(dyn_track.left + 14.0, dyn_track.right - 14.0);
+            let thumb_cy = dyn_track.top + dyn_h * 0.5;
+            let base_rx = 14.0 + morph * 6.0;
+            let base_ry = 13.0 + morph * 3.5;
+            let rx = base_rx * (1.0 + stretch_x);
+            let ry = base_ry / (1.0 + stretch_x * 0.55);
+            let drop_rect = rect_f(thumb_cx - rx, thumb_cy - ry, rx * 2.0, ry * 2.0);
+            let accent_rgb = match icon_kind {
+                0 => (1.0, 0.88, 0.68), // subtle warm sunlight rim on Brightness
+                1 => (0.92, 0.96, 1.0), // crisp platinum crystal rim on Volume
+                _ => (0.86, 0.94, 1.0), // cool silver rim on Mic
+            };
+            self.surface.draw_liquid_droplet(
+                cfg,
+                LiquidDropletParams {
+                    rect: drop_rect,
+                    radius: ry.min(rx),
+                    opacity: morph,
+                    accent_rgb,
+                    accent_strength: 0.48 + 0.28 * morph,
+                    sheer_center: 1.0,
+                },
             );
         }
 
@@ -2347,13 +2586,30 @@ impl AudioPopupView {
         let is_liquid = cfg.is_liquid_glass();
         let w = track.right - track.left;
         let h = track.bottom - track.top;
-        let r = h * 0.5;
         let v = if muted { 0.0 } else { val.clamp(0.0, 1.0) };
         let is_active_drag = self.dragging == Some(target) && self.drag_moved;
         let is_hov = self.is_hovered(track);
 
+        let anim = self
+            .slider_anims
+            .entry(target)
+            .or_insert_with(|| SliderAnimState {
+                pos: Spring::liquid_thumb(v),
+                active: Spring::liquid_morph(0.0),
+            });
+        anim.pos.target = v;
+        anim.active.target = if is_active_drag { 1.0 } else { 0.0 };
+        let vis_v = anim.pos.value.clamp(0.0, 1.0);
+        let morph = anim.active.value.clamp(0.0, 1.0);
+        let stretch_x = ((anim.pos.velocity * w).abs() / 1200.0).clamp(0.0, 0.30);
+
+        let swell = morph * 1.2;
+        let dyn_h = h + swell * 2.0;
+        let dyn_track = rect_f(track.left, track.top - swell, w, dyn_h);
+        let r = dyn_h * 0.5;
+
         self.surface.fill_rounded_rect(
-            track,
+            dyn_track,
             r,
             if is_liquid {
                 if is_active_drag || is_hov {
@@ -2368,26 +2624,24 @@ impl AudioPopupView {
             },
         );
         self.surface.stroke_rounded_rect(
-            track,
+            dyn_track,
             r,
             0.9,
             if is_liquid {
-                if is_active_drag {
-                    (1.0, 1.0, 1.0, 0.34)
-                } else {
-                    (1.0, 1.0, 1.0, 0.18)
-                }
-            } else if is_active_drag {
-                (1.0, 1.0, 1.0, 0.26)
+                (1.0, 1.0, 1.0, 0.18 + 0.16 * morph)
             } else {
-                (1.0, 1.0, 1.0, 0.13)
+                (1.0, 1.0, 1.0, 0.13 + 0.14 * morph)
             },
         );
 
-        let fill_w = if v > 0.001 { (w * v).clamp(h, w) } else { 0.0 };
+        let fill_w = if vis_v > 0.001 {
+            (w * vis_v).clamp(dyn_h, w)
+        } else {
+            0.0
+        };
         if fill_w > 0.0 {
             self.surface.fill_rounded_rect(
-                rect_f(track.left, track.top, fill_w, h),
+                rect_f(dyn_track.left, dyn_track.top, fill_w, dyn_h),
                 r,
                 if muted {
                     (1.0, 1.0, 1.0, 0.24)
@@ -2401,6 +2655,25 @@ impl AudioPopupView {
                     (1.0, 1.0, 1.0, 0.98)
                 } else {
                     (0.95, 0.96, 0.99, 0.92)
+                },
+            );
+        }
+        if morph > 0.01 && !muted {
+            let thumb_cx = (dyn_track.left + w * vis_v)
+                .clamp(dyn_track.left + 9.0, dyn_track.right - 9.0);
+            let thumb_cy = dyn_track.top + dyn_h * 0.5;
+            let rx = (9.5 + morph * 4.0) * (1.0 + stretch_x);
+            let ry = (8.5 + morph * 2.5) / (1.0 + stretch_x * 0.55);
+            let drop_rect = rect_f(thumb_cx - rx, thumb_cy - ry, rx * 2.0, ry * 2.0);
+            self.surface.draw_liquid_droplet(
+                cfg,
+                LiquidDropletParams {
+                    rect: drop_rect,
+                    radius: ry.min(rx),
+                    opacity: morph,
+                    accent_rgb: (0.90, 0.95, 1.0),
+                    accent_strength: 0.45 + 0.25 * morph,
+                    sheer_center: 1.0,
                 },
             );
         }
@@ -2569,6 +2842,20 @@ fn should_toggle_slider_icon_mute(
 fn slider_x_to_frac(x: f32, track: D2D_RECT_F) -> f32 {
     let w = (track.right - track.left).max(1.0);
     ((x - track.left) / w).clamp(0.0, 1.0)
+}
+
+fn lerp_rgba(
+    a: (f32, f32, f32, f32),
+    b: (f32, f32, f32, f32),
+    t: f32,
+) -> (f32, f32, f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    (
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t,
+        a.2 + (b.2 - a.2) * t,
+        a.3 + (b.3 - a.3) * t,
+    )
 }
 
 fn measure_text_width(

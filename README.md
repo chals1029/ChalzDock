@@ -6,7 +6,7 @@
 
 **Hardware-accelerated macOS-inspired Dock & Dynamic Island for Windows 10 / 11 — written in pure Rust.**
 
-*Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
+*v1.0.0 · Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
 
 </div>
 
@@ -14,9 +14,9 @@
 
 ## Overview
 
-ChalzDock replaces sluggish web-wrapped Windows docks with a single **2.07 MiB (`2,168,320` bytes)** native executable rendered directly on **Direct2D**, **DirectComposition**, and **DirectWrite**.
+ChalzDock replaces sluggish web-wrapped Windows docks with a single **2.53 MiB (`2,655,232` bytes)** native executable rendered directly on **Direct3D 11 HLSL**, **Direct2D**, **DirectComposition**, and **DirectWrite**.
 
-It delivers 60/120 Hz cosine-falloff icon magnification, a morphing multi-page **Dynamic Island** (Media via Windows GSMTC including Apple Music / Spotify / browsers, Clipboard & Drag-Drop Shelf, AI Quota monitor, Focus Timer, Weather, Notifications), and compact Obsidian Smoked Glass popups — all without Electron, Chromium, WebView2, or .NET.
+It delivers **4-Edge Dock positioning** (`Bottom`, `Left`, `Right`, `Top`), 60/120 Hz cosine-falloff icon magnification, a **native D3D11 HLSL Optical Liquid Glass** engine & spring-physics **Liquid Glass Hover Droplet**, a morphing multi-page **Dynamic Island** (Media via Windows GSMTC including Apple Music / Spotify / browsers, Clipboard & Drag-Drop Shelf, AI Quota monitor, Focus Timer, Weather, Notifications), and compact Smoked Obsidian & Liquid Glass popups — all without Electron, Chromium, WebView2, or .NET.
 
 <div align="center">
   <img src="assets/chalzdock-icon-dock.png" alt="Dock" width="64" />&nbsp;&nbsp;
@@ -36,7 +36,7 @@ Sampled on Windows 11 (`ChalzDock.exe`, release build, `Cargo.toml` `0.1.0`, `Ge
 | :--- | :--- | :--- | :--- | :--- |
 | **Private Memory (5s Cold Idle)** | **35.87 MB** (`PrivateMemorySize64`) | **1.81 MB** | Managed CLR heap (~60–90 MB typical) | Multi-process Chromium (~150–300+ MB typical) |
 | **Private Memory (Active Popups)** | **51.55 MB** (`PrivateMemorySize64`) | **1.71 MB** | Retained visual tree | Persistent Chromium renderer |
-| **Executable Binary** | **2.07 MiB (`2,168,320` B, 1 EXE)** | Built into `ChalzDock.exe` | App + external .NET desktop runtime | App + bundled Chromium + Node.js runtime |
+| **Executable Binary** | **2.53 MiB (`2,655,232` B, 1 EXE)** | Built into `ChalzDock.exe` | App + external .NET desktop runtime | App + bundled Chromium + Node.js runtime |
 | **Idle Event Pacing** | **100 ms `MsgWaitForMultipleObjects`** | **Kernel `INFINITE` process wait** | Framework dispatcher ticks | Blink / Node event loop |
 
 *Note: ChalzDock figures reflect a single-machine PowerShell `PrivateMemorySize64` sample (`working set` varies with Windows memory management); .NET/WPF and Electron entries describe typical architectural footprints rather than third-party benchmark runs.*

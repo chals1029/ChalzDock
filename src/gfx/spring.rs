@@ -34,6 +34,21 @@ impl Spring {
         Self::new(initial, 240.0, 31.0)
     }
 
+    /// Silky, lightly elastic spring for the Dock Liquid Glass hover droplet glide.
+    pub const fn liquid_droplet(initial: f32) -> Self {
+        Self::new(initial, 340.0, 27.5)
+    }
+
+    /// Snappy, elastic spring for slider thumbs & toggle switch knobs.
+    pub const fn liquid_thumb(initial: f32) -> Self {
+        Self::new(initial, 480.0, 33.5)
+    }
+
+    /// Smooth organic morph spring for droplet expand / clear-glass transitions & membrane swell.
+    pub const fn liquid_morph(initial: f32) -> Self {
+        Self::new(initial, 360.0, 32.0)
+    }
+
     #[allow(dead_code)]
     pub fn snap(&mut self, value: f32) {
         self.value = value;
@@ -58,7 +73,6 @@ impl Spring {
         }
     }
 
-    #[cfg(test)]
     pub fn is_settled(&self) -> bool {
         (self.value - self.target).abs() < 0.002 && self.velocity.abs() < 0.02
     }
@@ -100,5 +114,38 @@ mod tests {
         assert_eq!(fisheye_scale(90.0, 90.0, 1.5), 1.0);
         assert_eq!(fisheye_scale(-120.0, 90.0, 1.5), 1.0);
         assert!((fisheye_scale(30.0, 90.0, 1.5) - fisheye_scale(-30.0, 90.0, 1.5)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn liquid_droplet_and_thumb_springs_glide_and_settle_cleanly() {
+        // Horizontal droplet glide across 240px at 120Hz builds real velocity and settles
+        let mut drop_x = Spring::liquid_droplet(100.0);
+        drop_x.target = 340.0;
+        let mut peak_vel = 0.0f32;
+        for _ in 0..240 {
+            drop_x.step(1.0 / 120.0);
+            peak_vel = peak_vel.max(drop_x.velocity.abs());
+        }
+        assert!(peak_vel > 500.0, "expected responsive velocity, got {peak_vel}");
+        assert!(drop_x.is_settled());
+        assert_eq!(drop_x.value, 340.0);
+
+        // Slider/toggle thumb 0 -> 1 glide at 60Hz settles cleanly
+        let mut thumb = Spring::liquid_thumb(0.0);
+        thumb.target = 1.0;
+        for _ in 0..90 {
+            thumb.step(1.0 / 60.0);
+        }
+        assert!(thumb.is_settled());
+        assert_eq!(thumb.value, 1.0);
+
+        // Morph expand 0 -> 1 -> 0 settles cleanly
+        let mut morph = Spring::liquid_morph(0.0);
+        morph.target = 1.0;
+        for _ in 0..90 {
+            morph.step(1.0 / 60.0);
+        }
+        assert!(morph.is_settled());
+        assert_eq!(morph.value, 1.0);
     }
 }

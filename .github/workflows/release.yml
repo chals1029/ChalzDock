@@ -30,6 +30,7 @@ jobs:
       - name: Build release binary
         env:
           ANTIGRAVITY_CLIENT_SECRET: ${{ secrets.ANTIGRAVITY_CLIENT_SECRET }}
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${{ env.USERPROFILE }}=/user
         run: cargo build --release --workspace
 
       - name: Upload unsigned artifact

@@ -1,31 +1,38 @@
 use crate::config::{AppConfig, ThemePreset};
+use crate::gfx::backdrop::BackdropManager;
+use crate::gfx::liquid_glass::{GlassDrawParams, LiquidGlassRenderer};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use windows::core::{s, w, Interface, Result};
-use windows::Win32::Foundation::{BOOL, HMODULE, HWND};
+use windows::Win32::Foundation::{BOOL, HMODULE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1,
     ID2D1Geometry, ID2D1Image, ID2D1LinearGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_CAP_STYLE_ROUND,
-    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB, D2D1_DASH_STYLE_SOLID,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+    D2D1_CAP_STYLE_ROUND, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB,
+    D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
     D2D1_STROKE_TRANSFORM_TYPE_NORMAL, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, CLSID_D2D1GaussianBlur,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -50,6 +57,10 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
@@ -57,22 +68,35 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
+
+/// Shared HLSL Liquid Glass renderer + GPU desktop/wallpaper backdrop state.
+pub struct LiquidGlassRuntime {
+    pub renderer: LiquidGlassRenderer,
+    pub backdrop: BackdropManager,
+    pub live_capture_allowed: bool,
+}
 
 /// Shared GPU graphics context (one per process, reused across Dock, Dynamic Island, Start, Spotlight).
 pub struct GfxContext {
     pub d3d_device: ID3D11Device,
+    pub d3d_context: ID3D11DeviceContext,
     pub dxgi_factory: IDXGIFactory2,
     pub d2d_factory: ID2D1Factory1,
     pub d2d_device: ID2D1Device,
     pub dcomp_device: IDCompositionDevice,
     pub dwrite: IDWriteFactory,
     pub wic: IWICImagingFactory,
+    pub liquid_glass: Option<Rc<RefCell<LiquidGlassRuntime>>>,
 }
 
 impl GfxContext {
     pub fn new() -> Result<Self> {
         unsafe {
             let mut d3d_device = None;
+            let mut d3d_context = None;
             let feature_levels = [D3D_FEATURE_LEVEL_11_0];
             D3D11CreateDevice(
                 None,
@@ -83,9 +107,10 @@ impl GfxContext {
                 D3D11_SDK_VERSION,
                 Some(&mut d3d_device),
                 None,
-                None,
+                Some(&mut d3d_context),
             )?;
             let d3d_device = d3d_device.unwrap();
+            let d3d_context = d3d_context.unwrap();
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
             let adapter = dxgi_device.GetAdapter()?;
             let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
@@ -98,15 +123,71 @@ impl GfxContext {
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
 
+            let primary_bounds = primary_monitor_rect();
+            let liquid_glass = LiquidGlassRenderer::new(&d3d_device).ok().map(|renderer| {
+                let backdrop = BackdropManager::new(&d3d_device, &wic, primary_bounds);
+                Rc::new(RefCell::new(LiquidGlassRuntime {
+                    renderer,
+                    backdrop,
+                    live_capture_allowed: true,
+                }))
+            });
+
             Ok(Self {
                 d3d_device,
+                d3d_context,
                 dxgi_factory,
                 d2d_factory,
                 d2d_device,
                 dcomp_device,
                 dwrite,
                 wic,
+                liquid_glass,
             })
+        }
+    }
+
+    pub fn set_live_capture_allowed(&self, allowed: bool) {
+        if let Some(lg) = &self.liquid_glass {
+            let mut rt = lg.borrow_mut();
+            rt.live_capture_allowed = allowed;
+            if !allowed {
+                rt.backdrop.release_live();
+            }
+        }
+    }
+
+    /// Non-blocking live desktop poll (returns `true` only when a fresh desktop frame arrived).
+    pub fn poll_live_backdrop(&self) -> bool {
+        let Some(lg) = &self.liquid_glass else {
+            return false;
+        };
+        let mut rt = lg.borrow_mut();
+        if !rt.live_capture_allowed {
+            return false;
+        }
+        rt.backdrop.poll_live_frame(&self.d3d_device, &self.d3d_context)
+    }
+
+    pub fn release_live_backdrop(&self) {
+        if let Some(lg) = &self.liquid_glass {
+            lg.borrow_mut().backdrop.release_live();
+        }
+    }
+
+    pub fn refresh_wallpaper(&self, mon_bounds: RECT) {
+        if let Some(lg) = &self.liquid_glass {
+            lg.borrow_mut()
+                .backdrop
+                .refresh_wallpaper(&self.d3d_device, &self.wic, mon_bounds);
+        }
+    }
+
+    pub fn on_display_changed(&self, mon_bounds: RECT) {
+        if let Some(lg) = &self.liquid_glass {
+            lg.borrow_mut()
+                .backdrop
+                .on_display_changed(&self.d3d_device, &self.wic, mon_bounds);
         }
     }
 
@@ -267,6 +348,19 @@ pub enum SurfaceRole {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct LiquidDropletParams {
+    pub rect: D2D_RECT_F,
+    pub radius: f32,
+    pub opacity: f32,
+    /// Dominant icon or neighbor accent color `(r, g, b)` bleeding onto the upper curved glass rim.
+    pub accent_rgb: (f32, f32, f32),
+    /// Accent glow intensity (`0.0..=1.0`).
+    pub accent_strength: f32,
+    /// `0.0` = Dock hover droplet (rich refraction), `1.0` = sheer slider/toggle crystal lens.
+    pub sheer_center: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
     pub is_liquid: bool,
     pub text_primary: (f32, f32, f32, f32),
@@ -315,13 +409,28 @@ impl ThemeTokens {
     }
 }
 
+struct GlassScratch {
+    w: u32,
+    h: u32,
+    _tex: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    bitmap: ID2D1Bitmap1,
+}
+
 /// Hardware-accelerated DirectComposition surface bound to a `WS_EX_NOREDIRECTIONBITMAP` HWND.
 pub struct CompositionSurface {
+    pub hwnd: HWND,
     pub width: u32,
     pub height: u32,
     pub dpi_scale: f32,
     pub swapchain: IDXGISwapChain1,
     pub dc: ID2D1DeviceContext,
+    d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    rtv: Option<ID3D11RenderTargetView>,
+    liquid_glass: Option<Rc<RefCell<LiquidGlassRuntime>>>,
+    card_scratch: RefCell<Option<GlassScratch>>,
+    clip_depth: Cell<u32>,
     blur_dc: ID2D1DeviceContext,
     d2d_factory: ID2D1Factory1,
     solid_brush: ID2D1SolidColorBrush,
@@ -410,11 +519,18 @@ impl CompositionSurface {
             let blur_effect = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok();
 
             let mut surface = Self {
+                hwnd,
                 width,
                 height,
                 dpi_scale,
                 swapchain,
                 dc,
+                d3d_device: gfx.d3d_device.clone(),
+                d3d_context: gfx.d3d_context.clone(),
+                rtv: None,
+                liquid_glass: gfx.liquid_glass.clone(),
+                card_scratch: RefCell::new(None),
+                clip_depth: Cell::new(0),
                 blur_dc,
                 d2d_factory: gfx.d2d_factory.clone(),
                 solid_brush,
@@ -433,7 +549,14 @@ impl CompositionSurface {
 
     fn bind_backbuffer(&mut self) -> Result<()> {
         unsafe {
-            let surface: IDXGISurface = self.swapchain.GetBuffer(0)?;
+            let backbuffer: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
+            let mut rtv = None;
+            let _ = self
+                .d3d_device
+                .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv));
+            self.rtv = rtv;
+
+            let surface: IDXGISurface = backbuffer.cast()?;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -458,8 +581,20 @@ impl CompositionSurface {
         }
         unsafe {
             self.dc.SetTarget(None);
-            self.swapchain
-                .ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())?;
+            self.rtv = None;
+            *self.card_scratch.borrow_mut() = None;
+            self.d3d_context.OMSetRenderTargets(None, None);
+            self.d3d_context.Flush();
+            if let Err(err) = self.swapchain.ResizeBuffers(
+                2,
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                Default::default(),
+            ) {
+                let _ = self.bind_backbuffer();
+                return Err(err);
+            }
             self.width = width;
             self.height = height;
             self.dpi_scale = dpi_scale;
@@ -624,6 +759,782 @@ impl CompositionSurface {
         }
     }
 
+    fn is_dc_transform_identity(&self) -> bool {
+        let mut m = windows::Foundation::Numerics::Matrix3x2::identity();
+        unsafe {
+            self.dc.GetTransform(&mut m);
+        }
+        (m.M11 - 1.0).abs() < 1e-4
+            && m.M12.abs() < 1e-4
+            && m.M21.abs() < 1e-4
+            && (m.M22 - 1.0).abs() < 1e-4
+            && m.M31.abs() < 1e-4
+            && m.M32.abs() < 1e-4
+    }
+
+    fn client_origin_px(&self) -> (i32, i32) {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if ClientToScreen(self.hwnd, &mut pt).as_bool() {
+                return (pt.x, pt.y);
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rc).is_ok() {
+                return (rc.left, rc.top);
+            }
+            (0, 0)
+        }
+    }
+
+    fn ensure_card_scratch(&self, min_w: u32, min_h: u32) -> bool {
+        let need_alloc = {
+            let guard = self.card_scratch.borrow();
+            match guard.as_ref() {
+                Some(s) => s.w < min_w || s.h < min_h,
+                None => true,
+            }
+        };
+        if !need_alloc {
+            return true;
+        }
+        let w = min_w.next_power_of_two().clamp(64, 2048);
+        let h = min_h.next_power_of_two().clamp(64, 2048);
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            if self
+                .d3d_device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .is_err()
+            {
+                return false;
+            }
+            let Some(tex) = tex else {
+                return false;
+            };
+            let mut rtv = None;
+            if self
+                .d3d_device
+                .CreateRenderTargetView(&tex, None, Some(&mut rtv))
+                .is_err()
+            {
+                return false;
+            }
+            let Some(rtv) = rtv else {
+                return false;
+            };
+            let Ok(dxgi_surf) = tex.cast::<IDXGISurface>() else {
+                return false;
+            };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            let Ok(bitmap) = self.dc.CreateBitmapFromDxgiSurface(&dxgi_surf, Some(&props)) else {
+                return false;
+            };
+            *self.card_scratch.borrow_mut() = Some(GlassScratch {
+                w,
+                h,
+                _tex: tex,
+                rtv,
+                bitmap,
+            });
+            true
+        }
+    }
+
+    /// Renders optical HLSL Liquid Glass for `rect`.
+    /// When `prefer_direct` is true and no D2D clip/transform is active, executes a direct
+    /// `dc.EndDraw()` -> D3D11 draw to cached swapchain RTV -> `dc.BeginDraw()` handoff.
+    /// Otherwise renders the exact same HLSL shader into a cached offscreen D3D11 texture and
+    /// composites via `dc.DrawBitmap` + `dc.Flush` so active D2D layers/clips/transforms stay valid.
+    #[allow(clippy::too_many_arguments)]
+    fn try_draw_hlsl_glass_ext(
+        &self,
+        cfg: &AppConfig,
+        rect: D2D_RECT_F,
+        radius: f32,
+        role_id: f32,
+        hovered_or_sheer: f32,
+        bulge_axis_dip: f32,
+        bulge_sigma_dip: f32,
+        bulge_amp_dip: f32,
+        bulge_vertical: bool,
+        opacity: f32,
+        accent_rgb: [f32; 3],
+        accent_strength: f32,
+        prefer_direct: bool,
+    ) -> bool {
+        if rect.right <= rect.left + 0.5 || rect.bottom <= rect.top + 0.5 || opacity <= 0.002 {
+            return false;
+        }
+        let Some(lg_rc) = &self.liquid_glass else {
+            return false;
+        };
+        let lg = lg_rc.borrow();
+
+        let dpi = self.dpi_scale.max(0.5);
+        let rect_px = [
+            rect.left * dpi,
+            rect.top * dpi,
+            rect.right * dpi,
+            rect.bottom * dpi,
+        ];
+        let bulge_axis_px = bulge_axis_dip * dpi;
+        let bulge_sigma_px = (bulge_sigma_dip * dpi).max(1.0);
+        let bulge_amp_px = (bulge_amp_dip * dpi).max(0.0);
+
+        let (origin_x, origin_y) = self.client_origin_px();
+        let center_px = (
+            origin_x + ((rect_px[0] + rect_px[2]) * 0.5).round() as i32,
+            origin_y + ((rect_px[1] + rect_px[3]) * 0.5).round() as i32,
+        );
+        let fallback_bounds = monitor_rect_for_hwnd(self.hwnd);
+        let want_live = cfg.glass_live_refraction && lg.live_capture_allowed;
+        let (backdrop_srv, monitor_bounds, use_backdrop_tex) = if want_live {
+            let live_res = lg.backdrop.active_backdrop(true, center_px, fallback_bounds);
+            let wall_res = lg.backdrop.active_backdrop(false, center_px, fallback_bounds);
+            match live_res {
+                Some((srv, bounds)) => {
+                    let is_live = match wall_res {
+                        Some((wall_srv, _)) => srv != wall_srv,
+                        None => true,
+                    };
+                    if is_live {
+                        (Some(srv), bounds, true)
+                    } else {
+                        (None, fallback_bounds, false)
+                    }
+                }
+                None => (None, fallback_bounds, false),
+            }
+        } else {
+            (None, fallback_bounds, false)
+        };
+
+        let can_direct =
+            prefer_direct && self.rtv.is_some() && self.clip_depth.get() == 0 && self.is_dc_transform_identity();
+
+        if can_direct {
+            let Some(rtv) = &self.rtv else {
+                return false;
+            };
+            let params = GlassDrawParams {
+                rect_px,
+                rt_size_px: (self.width, self.height),
+                origin_screen_px: (origin_x as f32, origin_y as f32),
+                monitor_bounds,
+                radius_px: radius * dpi,
+                dpi_scale: dpi,
+                refraction: cfg.glass_refraction,
+                dispersion: cfg.glass_dispersion,
+                frost: cfg.glass_frost,
+                tint: cfg.glass_tint,
+                role_id,
+                hovered: hovered_or_sheer,
+                bulge_x_px: bulge_axis_px,
+                bulge_sigma_px,
+                bulge_amp_px,
+                bulge_vertical,
+                opacity: opacity.clamp(0.0, 1.0),
+                accent_rgb,
+                accent_strength: accent_strength.clamp(0.0, 1.0),
+                use_backdrop_tex,
+            };
+            unsafe {
+                let mut saved_transform = windows::Foundation::Numerics::Matrix3x2::identity();
+                self.dc.GetTransform(&mut saved_transform);
+                if self.dc.EndDraw(None, None).is_err() {
+                    self.dc.BeginDraw();
+                    self.dc.SetTransform(&saved_transform);
+                    return false;
+                }
+                lg.renderer
+                    .draw(&self.d3d_context, rtv, backdrop_srv, &params);
+                self.dc.BeginDraw();
+                self.dc.SetTransform(&saved_transform);
+            }
+            return true;
+        }
+
+        // Safe clipped/transformed/card/droplet path: render HLSL into cached GPU scratch texture,
+        // then composite through Direct2D without ending the active D2D batch or layer stack.
+        let bulge_pad = bulge_amp_px.ceil() + 2.0;
+        let (pad_x, pad_y) = if bulge_vertical {
+            (bulge_pad, 2.0)
+        } else {
+            (2.0, bulge_pad)
+        };
+        let x0 = (rect_px[0] - pad_x).floor();
+        let y0 = (rect_px[1] - pad_y).floor();
+        let px_w = ((rect_px[2] + pad_x).ceil() - x0) as i32;
+        let px_h = ((rect_px[3] + pad_y).ceil() - y0) as i32;
+        let px_w = px_w.clamp(2, 2048) as u32;
+        let px_h = px_h.clamp(2, 2048) as u32;
+        if !self.ensure_card_scratch(px_w, px_h) {
+            return false;
+        }
+        let guard = self.card_scratch.borrow();
+        let Some(scratch) = guard.as_ref() else {
+            return false;
+        };
+        let local_params = GlassDrawParams {
+            rect_px: [
+                rect_px[0] - x0,
+                rect_px[1] - y0,
+                rect_px[2] - x0,
+                rect_px[3] - y0,
+            ],
+            rt_size_px: (scratch.w, scratch.h),
+            origin_screen_px: (origin_x as f32 + x0, origin_y as f32 + y0),
+            monitor_bounds,
+            radius_px: radius * dpi,
+            dpi_scale: dpi,
+            refraction: cfg.glass_refraction,
+            dispersion: cfg.glass_dispersion,
+            frost: cfg.glass_frost,
+            tint: cfg.glass_tint,
+            role_id,
+            hovered: hovered_or_sheer,
+            bulge_x_px: if bulge_vertical {
+                bulge_axis_px - y0
+            } else {
+                bulge_axis_px - x0
+            },
+            bulge_sigma_px,
+            bulge_amp_px,
+            bulge_vertical,
+            opacity: opacity.clamp(0.0, 1.0),
+            accent_rgb,
+            accent_strength: accent_strength.clamp(0.0, 1.0),
+            use_backdrop_tex,
+        };
+        unsafe {
+            self.d3d_context
+                .ClearRenderTargetView(&scratch.rtv, &[0.0, 0.0, 0.0, 0.0]);
+            lg.renderer
+                .draw(&self.d3d_context, &scratch.rtv, backdrop_srv, &local_params);
+
+            let src_rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: px_w as f32,
+                bottom: px_h as f32,
+            };
+            let dest_rect = D2D_RECT_F {
+                left: x0 / dpi,
+                top: y0 / dpi,
+                right: (x0 + px_w as f32) / dpi,
+                bottom: (y0 + px_h as f32) / dpi,
+            };
+            self.dc.DrawBitmap(
+                &scratch.bitmap,
+                Some(&dest_rect),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&src_rect),
+                None,
+            );
+            let _ = self.dc.Flush(None, None);
+        }
+        true
+    }
+
+    fn try_draw_hlsl_glass(
+        &self,
+        cfg: &AppConfig,
+        rect: D2D_RECT_F,
+        radius: f32,
+        role_id: f32,
+        hovered: bool,
+        prefer_direct: bool,
+    ) -> bool {
+        self.try_draw_hlsl_glass_ext(
+            cfg,
+            rect,
+            radius,
+            role_id,
+            if hovered { 1.0 } else { 0.0 },
+            0.0,
+            1.0,
+            0.0,
+            false,
+            1.0,
+            [1.0, 1.0, 1.0],
+            0.0,
+            prefer_direct,
+        )
+    }
+
+    /// Builds a rounded-capsule PathGeometry with subtle organic surface-tension bulges
+    /// on the top/bottom edges (`bulge_vertical == false`) or left/right edges (`bulge_vertical == true`).
+    fn create_bulged_capsule_geometry(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        bulge_axis: f32,
+        amp: f32,
+        bulge_vertical: bool,
+    ) -> Option<ID2D1Geometry> {
+        if bulge_vertical {
+            return self.create_vertical_bulged_capsule_geometry(rect, radius, bulge_axis, amp);
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 2.0 || h <= 2.0 {
+            return None;
+        }
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let straight_l = rect.left + r;
+        let straight_r = rect.right - r;
+        let half_span = 46.0_f32;
+        if straight_r - straight_l < 24.0 || amp <= 0.05 {
+            return None;
+        }
+        let bx = bulge_axis.clamp(straight_l + 6.0, straight_r - 6.0);
+        // Smoothly taper amplitude near endcaps so corners stay geometrically crisp
+        let margin_l = (bx - straight_l) / 28.0;
+        let margin_r = (straight_r - bx) / 28.0;
+        let eff_amp = amp * margin_l.min(margin_r).clamp(0.0, 1.0);
+        if eff_amp <= 0.05 {
+            return None;
+        }
+        let b0 = (bx - half_span).max(straight_l);
+        let b1 = (bx + half_span).min(straight_r);
+        let span_l = (bx - b0).max(1.0);
+        let span_r = (b1 - bx).max(1.0);
+
+        unsafe {
+            let path = self.d2d_factory.CreatePathGeometry().ok()?;
+            let sink = path.Open().ok()?;
+            sink.BeginFigure(
+                D2D_POINT_2F {
+                    x: straight_l,
+                    y: rect.top,
+                },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            if b0 > straight_l + 0.5 {
+                sink.AddLine(D2D_POINT_2F { x: b0, y: rect.top });
+            }
+            // Top edge upward swell (left half -> peak -> right half)
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: b0 + span_l * 0.48,
+                    y: rect.top,
+                },
+                point2: D2D_POINT_2F {
+                    x: bx - span_l * 0.36,
+                    y: rect.top - eff_amp,
+                },
+                point3: D2D_POINT_2F {
+                    x: bx,
+                    y: rect.top - eff_amp,
+                },
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: bx + span_r * 0.36,
+                    y: rect.top - eff_amp,
+                },
+                point2: D2D_POINT_2F {
+                    x: b1 - span_r * 0.48,
+                    y: rect.top,
+                },
+                point3: D2D_POINT_2F { x: b1, y: rect.top },
+            });
+            if b1 < straight_r - 0.5 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: straight_r,
+                    y: rect.top,
+                });
+            }
+            // Top-right corner arc
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F {
+                    x: rect.right,
+                    y: rect.top + r,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            // Right edge
+            if rect.bottom - r > rect.top + r + 0.1 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: rect.right,
+                    y: rect.bottom - r,
+                });
+            }
+            // Bottom-right corner arc
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F {
+                    x: straight_r,
+                    y: rect.bottom,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            // Bottom edge downward swell (right half -> peak -> left half)
+            if b1 < straight_r - 0.5 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: b1,
+                    y: rect.bottom,
+                });
+            }
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: b1 - span_r * 0.48,
+                    y: rect.bottom,
+                },
+                point2: D2D_POINT_2F {
+                    x: bx + span_r * 0.36,
+                    y: rect.bottom + eff_amp,
+                },
+                point3: D2D_POINT_2F {
+                    x: bx,
+                    y: rect.bottom + eff_amp,
+                },
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: bx - span_l * 0.36,
+                    y: rect.bottom + eff_amp,
+                },
+                point2: D2D_POINT_2F {
+                    x: b0 + span_l * 0.48,
+                    y: rect.bottom,
+                },
+                point3: D2D_POINT_2F {
+                    x: b0,
+                    y: rect.bottom,
+                },
+            });
+            if b0 > straight_l + 0.5 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: straight_l,
+                    y: rect.bottom,
+                });
+            }
+            // Bottom-left corner arc
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F {
+                    x: rect.left,
+                    y: rect.bottom - r,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            // Left edge
+            if rect.bottom - r > rect.top + r + 0.1 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: rect.left,
+                    y: rect.top + r,
+                });
+            }
+            // Top-left corner arc
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F {
+                    x: straight_l,
+                    y: rect.top,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            Some(path.into())
+        }
+    }
+
+    /// Builds a vertical rounded-capsule PathGeometry with cubic-Bezier surface-tension swells
+    /// on the left and right edges centered at `bulge_y`.
+    fn create_vertical_bulged_capsule_geometry(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        bulge_y: f32,
+        amp: f32,
+    ) -> Option<ID2D1Geometry> {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 2.0 || h <= 2.0 {
+            return None;
+        }
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let straight_t = rect.top + r;
+        let straight_b = rect.bottom - r;
+        let half_span = 46.0_f32;
+        if straight_b - straight_t < 24.0 || amp <= 0.05 {
+            return None;
+        }
+        let by = bulge_y.clamp(straight_t + 6.0, straight_b - 6.0);
+        let margin_t = (by - straight_t) / 28.0;
+        let margin_b = (straight_b - by) / 28.0;
+        let eff_amp = amp * margin_t.min(margin_b).clamp(0.0, 1.0);
+        if eff_amp <= 0.05 {
+            return None;
+        }
+        let b0 = (by - half_span).max(straight_t);
+        let b1 = (by + half_span).min(straight_b);
+        let span_t = (by - b0).max(1.0);
+        let span_b = (b1 - by).max(1.0);
+
+        unsafe {
+            let path = self.d2d_factory.CreatePathGeometry().ok()?;
+            let sink = path.Open().ok()?;
+            sink.BeginFigure(
+                D2D_POINT_2F {
+                    x: rect.left + r,
+                    y: rect.top,
+                },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            // Top edge
+            if rect.right - r > rect.left + r + 0.1 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: rect.right - r,
+                    y: rect.top,
+                });
+            }
+            // Top-right corner arc
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F {
+                    x: rect.right,
+                    y: straight_t,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            // Right edge outward (+X) swell
+            if b0 > straight_t + 0.5 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: rect.right,
+                    y: b0,
+                });
+            }
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: rect.right,
+                    y: b0 + span_t * 0.48,
+                },
+                point2: D2D_POINT_2F {
+                    x: rect.right + eff_amp,
+                    y: by - span_t * 0.36,
+                },
+                point3: D2D_POINT_2F {
+                    x: rect.right + eff_amp,
+                    y: by,
+                },
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: rect.right + eff_amp,
+                    y: by + span_b * 0.36,
+                },
+                point2: D2D_POINT_2F {
+                    x: rect.right,
+                    y: b1 - span_b * 0.48,
+                },
+                point3: D2D_POINT_2F {
+                    x: rect.right,
+                    y: b1,
+                },
+            });
+            if b1 < straight_b - 0.5 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: rect.right,
+                    y: straight_b,
+                });
+            }
+            // Bottom-right corner arc
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F {
+                    x: rect.right - r,
+                    y: rect.bottom,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            // Bottom edge
+            if rect.right - r > rect.left + r + 0.1 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: rect.left + r,
+                    y: rect.bottom,
+                });
+            }
+            // Bottom-left corner arc
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F {
+                    x: rect.left,
+                    y: straight_b,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            // Left edge outward (-X) swell
+            if b1 < straight_b - 0.5 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: rect.left,
+                    y: b1,
+                });
+            }
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: rect.left,
+                    y: b1 - span_b * 0.48,
+                },
+                point2: D2D_POINT_2F {
+                    x: rect.left - eff_amp,
+                    y: by + span_b * 0.36,
+                },
+                point3: D2D_POINT_2F {
+                    x: rect.left - eff_amp,
+                    y: by,
+                },
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: rect.left - eff_amp,
+                    y: by - span_t * 0.36,
+                },
+                point2: D2D_POINT_2F {
+                    x: rect.left,
+                    y: b0 + span_t * 0.48,
+                },
+                point3: D2D_POINT_2F {
+                    x: rect.left,
+                    y: b0,
+                },
+            });
+            if b0 > straight_t + 0.5 {
+                sink.AddLine(D2D_POINT_2F {
+                    x: rect.left,
+                    y: straight_t,
+                });
+            }
+            // Top-left corner arc
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F {
+                    x: rect.left + r,
+                    y: rect.top,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            Some(path.into())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_smoked_glass_with_bulge(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        opacity: f32,
+        draw_shadow: bool,
+        bulge_axis: f32,
+        bulge_strength: f32,
+        bulge_vertical: bool,
+    ) {
+        let amp = (2.6 * bulge_strength).clamp(0.0, 3.2);
+        if amp <= 0.05 {
+            self.draw_smoked_glass(rect, radius, opacity, draw_shadow);
+            return;
+        }
+        let Some(geom) =
+            self.create_bulged_capsule_geometry(rect, radius, bulge_axis, amp, bulge_vertical)
+        else {
+            self.draw_smoked_glass(rect, radius, opacity, draw_shadow);
+            return;
+        };
+        if draw_shadow {
+            self.draw_soft_shadow(rect, radius, 0.085);
+        }
+        unsafe {
+            if let Some(fill) = self.brush(0.055, 0.058, 0.064, opacity.clamp(0.15, 0.96)) {
+                self.dc.FillGeometry(&geom, &fill, None);
+            }
+            let inset_rect = D2D_RECT_F {
+                left: rect.left + 0.5,
+                top: rect.top + 0.5,
+                right: rect.right - 0.5,
+                bottom: rect.bottom - 0.5,
+            };
+            let rim_geom = self
+                .create_bulged_capsule_geometry(
+                    inset_rect,
+                    (radius - 0.5).max(0.0),
+                    bulge_axis,
+                    amp,
+                    bulge_vertical,
+                )
+                .unwrap_or(geom);
+            if let Some(rim) = self.brush(1.0, 1.0, 1.0, 0.14) {
+                self.dc.DrawGeometry(&rim_geom, &rim, 1.0, None);
+            }
+        }
+    }
+
     pub fn draw_themed_glass(
         &self,
         cfg: &AppConfig,
@@ -633,20 +1544,149 @@ impl CompositionSurface {
         opacity: f32,
         draw_shadow: bool,
     ) {
+        self.draw_themed_glass_with_bulge(
+            cfg,
+            role,
+            rect,
+            radius,
+            opacity,
+            draw_shadow,
+            0.0,
+            0.0,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_themed_glass_with_bulge(
+        &self,
+        cfg: &AppConfig,
+        role: SurfaceRole,
+        rect: D2D_RECT_F,
+        radius: f32,
+        opacity: f32,
+        draw_shadow: bool,
+        bulge_axis: f32,
+        bulge_strength: f32,
+        bulge_vertical: bool,
+    ) {
+        let bulge_strength = if role == SurfaceRole::DockCapsule {
+            bulge_strength.clamp(0.0, 1.2)
+        } else {
+            0.0
+        };
         if !cfg.is_liquid_glass() {
-            self.draw_smoked_glass(
+            self.draw_smoked_glass_with_bulge(
                 rect,
                 radius,
                 (opacity * cfg.glass_tint).clamp(0.15, 0.96),
                 draw_shadow,
+                bulge_axis,
+                bulge_strength,
+                bulge_vertical,
             );
             return;
         }
 
+        let (shadow_alpha, role_id) = match role {
+            SurfaceRole::DockCapsule => (0.060, 0.0),
+            SurfaceRole::IslandPill => (0.070, 1.0),
+            SurfaceRole::ControlCenterTray => (0.055, 2.0),
+            SurfaceRole::DenseOverlay => (0.055, 3.0),
+        };
+        if draw_shadow {
+            self.draw_soft_shadow(rect, radius, shadow_alpha);
+        }
+
+        let bulge_amp = if bulge_strength > 0.005 {
+            2.8 * bulge_strength
+        } else {
+            0.0
+        };
+        if self.try_draw_hlsl_glass_ext(
+            cfg,
+            rect,
+            radius,
+            role_id,
+            0.0,
+            bulge_axis,
+            32.0,
+            bulge_amp,
+            bulge_vertical,
+            1.0,
+            [1.0, 1.0, 1.0],
+            0.0,
+            true,
+        ) {
+            return;
+        }
+
+        // Automatic fallback to Direct2D gradient Liquid Glass if HLSL/backdrop is unavailable
         match role {
             SurfaceRole::DockCapsule => {
-                if draw_shadow {
-                    self.draw_soft_shadow(rect, radius, 0.055);
+                if let Some(geom) = (bulge_amp > 0.05)
+                    .then(|| {
+                        self.create_bulged_capsule_geometry(
+                            rect,
+                            radius,
+                            bulge_axis,
+                            bulge_amp,
+                            bulge_vertical,
+                        )
+                    })
+                    .flatten()
+                {
+                    unsafe {
+                        if let Some(b) = self.brush(
+                            0.07,
+                            0.10,
+                            0.16,
+                            (0.20 * cfg.glass_tint).clamp(0.12, 0.34),
+                        ) {
+                            self.dc.FillGeometry(&geom, &b, None);
+                        }
+                        if bulge_vertical {
+                            self.lg_capsule_fill.SetStartPoint(D2D_POINT_2F {
+                                x: rect.left - bulge_amp,
+                                y: rect.top,
+                            });
+                            self.lg_capsule_fill.SetEndPoint(D2D_POINT_2F {
+                                x: rect.right + bulge_amp,
+                                y: rect.top,
+                            });
+                            self.lg_rim_stroke.SetStartPoint(D2D_POINT_2F {
+                                x: rect.left - bulge_amp,
+                                y: rect.top,
+                            });
+                            self.lg_rim_stroke.SetEndPoint(D2D_POINT_2F {
+                                x: rect.right + bulge_amp,
+                                y: rect.bottom,
+                            });
+                        } else {
+                            self.lg_capsule_fill.SetStartPoint(D2D_POINT_2F {
+                                x: rect.left,
+                                y: rect.top - bulge_amp,
+                            });
+                            self.lg_capsule_fill.SetEndPoint(D2D_POINT_2F {
+                                x: rect.left,
+                                y: rect.bottom + bulge_amp,
+                            });
+                            self.lg_rim_stroke.SetStartPoint(D2D_POINT_2F {
+                                x: rect.left,
+                                y: rect.top - bulge_amp,
+                            });
+                            self.lg_rim_stroke.SetEndPoint(D2D_POINT_2F {
+                                x: rect.right,
+                                y: rect.bottom + bulge_amp,
+                            });
+                        }
+                        self.lg_capsule_fill
+                            .SetOpacity((opacity * 1.15 * cfg.glass_tint).clamp(0.55, 1.0));
+                        self.dc.FillGeometry(&geom, &self.lg_capsule_fill, None);
+                        self.lg_rim_stroke.SetOpacity(1.0);
+                        self.dc.DrawGeometry(&geom, &self.lg_rim_stroke, 1.25, None);
+                    }
+                    return;
                 }
                 self.fill_rounded_rect(
                     rect,
@@ -673,9 +1713,6 @@ impl CompositionSurface {
                 }
             }
             SurfaceRole::IslandPill => {
-                if draw_shadow {
-                    self.draw_soft_shadow(rect, radius, 0.070);
-                }
                 self.fill_rounded_rect(
                     rect,
                     radius,
@@ -685,9 +1722,6 @@ impl CompositionSurface {
                 self.stroke_lg_rim(rect, radius, 1.25, 0.6, 1.0);
             }
             SurfaceRole::ControlCenterTray => {
-                if draw_shadow {
-                    self.draw_soft_shadow(rect, radius, 0.055);
-                }
                 let base_a = if cfg.acrylic_backdrop {
                     (0.09 * cfg.glass_tint).clamp(0.05, 0.18)
                 } else {
@@ -698,9 +1732,6 @@ impl CompositionSurface {
                 self.stroke_lg_rim(rect, radius, 1.0, 0.5, 0.50);
             }
             SurfaceRole::DenseOverlay => {
-                if draw_shadow {
-                    self.draw_soft_shadow(rect, radius, 0.055);
-                }
                 let base_a = if cfg.acrylic_backdrop {
                     (0.28 * cfg.glass_tint).clamp(0.24, 0.42)
                 } else {
@@ -709,6 +1740,197 @@ impl CompositionSurface {
                 self.fill_rounded_rect(rect, radius, (0.07, 0.10, 0.16, base_a));
                 self.fill_lg_panel(rect, radius, 0.95);
                 self.stroke_lg_rim(rect, radius, 1.25, 0.6, 0.92);
+            }
+        }
+    }
+
+    /// Draws a clear refractive Liquid Glass Droplet (matching iOS 26 / Chalz reference):
+    /// convex dome lens, luminous specular rim, and directional neighbor/icon color bleed.
+    pub fn draw_liquid_droplet(&self, cfg: &AppConfig, params: LiquidDropletParams) {
+        let opacity = params.opacity.clamp(0.0, 1.0);
+        let w = params.rect.right - params.rect.left;
+        let h = params.rect.bottom - params.rect.top;
+        if opacity <= 0.004 || w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let radius = params.radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let accent_str = params.accent_strength.clamp(0.0, 1.0);
+        let sheer = params.sheer_center.clamp(0.0, 1.0);
+
+        // Subtle grounded contact shadow beneath the floating crystal lens
+        self.fill_rounded_rect(
+            D2D_RECT_F {
+                left: params.rect.left + 0.5,
+                top: params.rect.top + 1.6,
+                right: params.rect.right - 0.5,
+                bottom: params.rect.bottom + 2.0,
+            },
+            radius,
+            (0.0, 0.0, 0.02, 0.20 * opacity),
+        );
+
+        // Native HLSL role_id = 5 refractive LiquidDroplet pass in LiquidGlass theme
+        if cfg.is_liquid_glass()
+            && self.try_draw_hlsl_glass_ext(
+                cfg,
+                params.rect,
+                radius,
+                5.0,
+                sheer,
+                0.0,
+                1.0,
+                0.0,
+                false,
+                opacity,
+                [params.accent_rgb.0, params.accent_rgb.1, params.accent_rgb.2],
+                accent_str,
+                false,
+            )
+        {
+            return;
+        }
+
+        // Studio-grade Direct2D Liquid Glass Droplet (SmokedObsidian or backdrop fallback)
+        let clipped = self.push_rounded_clip(params.rect, radius);
+
+        // 1. Translucent smoked crystal core (sheerer in slider mode so track shines right through)
+        let core_alpha = if sheer > 0.5 { 0.14 } else { 0.24 } * opacity;
+        self.fill_rounded_rect(params.rect, radius, (0.06, 0.07, 0.095, core_alpha));
+
+        // 2. Subtle convex vertical glass meniscus scatter
+        self.fill_lg_capsule(
+            params.rect,
+            radius,
+            (if sheer > 0.5 { 0.34 } else { 0.48 }) * opacity,
+        );
+
+        // 3. Directional dominant-icon / neighbor color bleed along the upper curved rim
+        if accent_str > 0.01 {
+            let (ar, ag, ab) = params.accent_rgb;
+            let cx = (params.rect.left + params.rect.right) * 0.5;
+            let top_glow_y = params.rect.top + h * 0.04;
+            let rx = (w * 0.70).max(8.0);
+            let ry = (h * 0.72).max(8.0);
+            self.fill_radial_glow(
+                cx,
+                top_glow_y,
+                rx,
+                ry,
+                &[
+                    stop(0.00, ar, ag, ab, 0.56 * accent_str * opacity),
+                    stop(0.42, ar, ag, ab, 0.24 * accent_str * opacity),
+                    stop(0.78, ar, ag, ab, 0.06 * accent_str * opacity),
+                    stop(1.00, ar, ag, ab, 0.0),
+                ],
+            );
+        }
+
+        // 4. Inner soft lower-right caustic light bounce
+        let cx = (params.rect.left + params.rect.right) * 0.5;
+        self.fill_radial_glow(
+            cx + w * 0.12,
+            params.rect.bottom - h * 0.06,
+            (w * 0.58).max(6.0),
+            (h * 0.44).max(6.0),
+            &[
+                stop(0.0, 0.94, 0.97, 1.0, 0.22 * opacity),
+                stop(0.65, 0.88, 0.93, 1.0, 0.06 * opacity),
+                stop(1.0, 0.88, 0.93, 1.0, 0.0),
+            ],
+        );
+
+        // 5. Soft inner bezel glow ring
+        self.stroke_rounded_rect(
+            D2D_RECT_F {
+                left: params.rect.left + 1.6,
+                top: params.rect.top + 1.6,
+                right: params.rect.right - 1.6,
+                bottom: params.rect.bottom - 1.6,
+            },
+            (radius - 1.6).max(0.0),
+            2.2,
+            (0.95, 0.97, 1.0, 0.12 * opacity),
+        );
+
+        if clipped {
+            self.pop_rounded_clip();
+        }
+
+        // 6. Crisp bright glass specular border ring (tinted softly at top by dominant accent)
+        self.stroke_lg_rim(params.rect, radius, 1.35, 0.65, 0.96 * opacity);
+        if accent_str > 0.02 {
+            let (ar, ag, ab) = params.accent_rgb;
+            let tr = (ar * 0.68 + 0.32).clamp(0.0, 1.0);
+            let tg = (ag * 0.68 + 0.30).clamp(0.0, 1.0);
+            let tb = (ab * 0.68 + 0.28).clamp(0.0, 1.0);
+            if let Ok(rim_brush) = create_linear_gradient_brush(
+                &self.dc,
+                &[
+                    stop(0.00, tr, tg, tb, 0.86 * accent_str * opacity),
+                    stop(0.45, tr, tg, tb, 0.32 * accent_str * opacity),
+                    stop(1.00, 1.0, 1.0, 1.0, 0.0),
+                ],
+            ) {
+                unsafe {
+                    rim_brush.SetStartPoint(D2D_POINT_2F {
+                        x: cx,
+                        y: params.rect.top,
+                    });
+                    rim_brush.SetEndPoint(D2D_POINT_2F {
+                        x: cx,
+                        y: params.rect.top + h * 0.72,
+                    });
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: params.rect.left + 0.65,
+                            top: params.rect.top + 0.65,
+                            right: params.rect.right - 0.65,
+                            bottom: params.rect.bottom - 0.65,
+                        },
+                        radiusX: (radius - 0.65).max(0.0),
+                        radiusY: (radius - 0.65).max(0.0),
+                    };
+                    self.dc.DrawRoundedRectangle(&rr, &rim_brush, 1.35, None);
+                }
+            }
+        }
+    }
+
+    fn fill_radial_glow(
+        &self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        stops: &[D2D1_GRADIENT_STOP],
+    ) {
+        unsafe {
+            let Ok(stop_collection) = self.dc.CreateGradientStopCollection(
+                stops,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+            ) else {
+                return;
+            };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: D2D_POINT_2F { x: cx, y: cy },
+                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                radiusX: rx,
+                radiusY: ry,
+            };
+            if let Ok(brush) = self
+                .dc
+                .CreateRadialGradientBrush(&props, None, &stop_collection)
+            {
+                let el = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: rx,
+                    radiusY: ry,
+                };
+                self.dc.FillEllipse(&el, &brush);
             }
         }
     }
@@ -734,7 +1956,7 @@ impl CompositionSurface {
             return;
         }
 
-        // Floating luminous Liquid Glass capsule
+        // Subtle floating drop shadow under the optical glass capsule
         self.fill_rounded_rect(
             D2D_RECT_F {
                 left: rect.left + 0.5,
@@ -743,8 +1965,14 @@ impl CompositionSurface {
                 bottom: rect.bottom + 1.5,
             },
             radius,
-            (0.0, 0.02, 0.06, 0.16),
+            (0.0, 0.02, 0.06, 0.15),
         );
+
+        if self.try_draw_hlsl_glass(cfg, rect, radius, 4.0, hovered, false) {
+            return;
+        }
+
+        // Automatic fallback to Direct2D gradient Liquid Glass capsule
         self.fill_rounded_rect(
             rect,
             radius,
@@ -1033,6 +2261,7 @@ impl CompositionSurface {
                 };
                 self.dc.PushLayer(&params, None);
                 std::mem::ManuallyDrop::into_inner(params.geometricMask);
+                self.clip_depth.set(self.clip_depth.get().saturating_add(1));
                 return true;
             }
             false
@@ -1043,6 +2272,7 @@ impl CompositionSurface {
         unsafe {
             self.dc.PopLayer();
         }
+        self.clip_depth.set(self.clip_depth.get().saturating_sub(1));
     }
 
     pub fn draw_bitmap_rounded(
@@ -1453,6 +2683,56 @@ pub fn apply_dwm_acrylic(hwnd: HWND, enabled: bool) {
             BackdropMode::None
         },
     );
+}
+
+/// Excludes or restores a window from DXGI Desktop Duplication capture using
+/// `SetWindowDisplayAffinity` (`WDA_EXCLUDEFROMCAPTURE` / `WDA_NONE`) so live Liquid Glass
+/// refraction samples only the desktop/windows behind ChalzDock without a feedback loop.
+pub fn set_window_capture_excluded(hwnd: HWND, excluded: bool) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let affinity = if excluded {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() }
+}
+
+fn primary_monitor_rect() -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            info.rcMonitor
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        }
+    }
+}
+
+fn monitor_rect_for_hwnd(hwnd: HWND) -> RECT {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            info.rcMonitor
+        } else {
+            primary_monitor_rect()
+        }
+    }
 }
 
 pub fn rect_f(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {

@@ -18,8 +18,59 @@ pub enum ThemePreset {
     LiquidGlass,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DockPosition {
+    #[default]
+    Bottom,
+    Left,
+    Right,
+    Top,
+}
+
+impl DockPosition {
+    pub const ALL: [Self; 4] = [Self::Bottom, Self::Left, Self::Right, Self::Top];
+
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::Top)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Top => "Top",
+        }
+    }
+}
+
 fn default_glass_tint() -> f32 {
     1.0
+}
+
+fn default_glass_refraction() -> f32 {
+    1.0
+}
+
+fn default_glass_dispersion() -> f32 {
+    0.45
+}
+
+fn default_glass_frost() -> f32 {
+    0.35
+}
+
+fn default_glass_live_refraction() -> bool {
+    false
+}
+
+fn default_liquid_lens_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,8 +82,11 @@ pub struct AppConfig {
     pub dock_height: f32,
     pub dock_bottom_gap: f32,
     pub dock_opacity: f32,
+    #[serde(default)]
+    pub dock_position: DockPosition,
     pub magnification_enabled: bool,
-    pub icon_wiggle_enabled: bool,
+    #[serde(default = "default_liquid_lens_enabled")]
+    pub liquid_lens_enabled: bool,
     pub auto_check_updates: bool,
     pub magnification_max_scale: f32,
     pub dynamic_island_enabled: bool,
@@ -48,6 +102,14 @@ pub struct AppConfig {
     pub theme: ThemePreset,
     #[serde(default = "default_glass_tint")]
     pub glass_tint: f32,
+    #[serde(default = "default_glass_refraction")]
+    pub glass_refraction: f32,
+    #[serde(default = "default_glass_dispersion")]
+    pub glass_dispersion: f32,
+    #[serde(default = "default_glass_frost")]
+    pub glass_frost: f32,
+    #[serde(default = "default_glass_live_refraction")]
+    pub glass_live_refraction: bool,
 }
 
 impl Default for AppConfig {
@@ -59,8 +121,9 @@ impl Default for AppConfig {
             dock_height: 48.0,
             dock_bottom_gap: 8.0,
             dock_opacity: 0.76,
+            dock_position: DockPosition::Bottom,
             magnification_enabled: true,
-            icon_wiggle_enabled: true,
+            liquid_lens_enabled: true,
             auto_check_updates: true,
             magnification_max_scale: 1.48,
             dynamic_island_enabled: true,
@@ -74,6 +137,10 @@ impl Default for AppConfig {
             spotlight_hotkey: SpotlightHotkey::AltSpace,
             theme: ThemePreset::SmokedObsidian,
             glass_tint: 1.0,
+            glass_refraction: 1.0,
+            glass_dispersion: 0.45,
+            glass_frost: 0.35,
+            glass_live_refraction: false,
         }
     }
 }
@@ -87,10 +154,15 @@ impl AppConfig {
         self.theme = preset;
         self.glass_tint = 1.0;
         self.acrylic_backdrop = false;
+        self.glass_live_refraction = false;
     }
 
     pub fn reset_theme_glass(&mut self) {
         self.glass_tint = 1.0;
+        self.glass_refraction = 1.0;
+        self.glass_dispersion = 0.45;
+        self.glass_frost = 0.35;
+        self.glass_live_refraction = false;
         self.dock_opacity = 0.76;
         self.dynamic_island_opacity = 0.84;
         self.acrylic_backdrop = false;
@@ -133,6 +205,11 @@ impl AppConfig {
             1.25,
         );
         self.glass_tint = clamp_finite(self.glass_tint, defaults.glass_tint, 0.50, 1.35);
+        self.glass_refraction =
+            clamp_finite(self.glass_refraction, defaults.glass_refraction, 0.0, 2.0);
+        self.glass_dispersion =
+            clamp_finite(self.glass_dispersion, defaults.glass_dispersion, 0.0, 1.5);
+        self.glass_frost = clamp_finite(self.glass_frost, defaults.glass_frost, 0.0, 1.0);
     }
 
     pub fn config_path() -> PathBuf {
@@ -228,12 +305,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_json_defaults_icon_wiggle_and_update_checks_on() {
-        let config: AppConfig = serde_json::from_str(r#"{"magnification_enabled":false}"#).unwrap();
+    fn legacy_json_defaults_liquid_lens_and_update_checks_on() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{"magnification_enabled":false,"icon_wiggle_enabled":false}"#)
+                .unwrap();
 
-        assert!(config.icon_wiggle_enabled);
+        assert!(config.liquid_lens_enabled);
         assert!(config.auto_check_updates);
         assert!(!config.magnification_enabled);
+
+        let disabled: AppConfig =
+            serde_json::from_str(r#"{"liquid_lens_enabled":false}"#).unwrap();
+        assert!(!disabled.liquid_lens_enabled);
     }
 
     #[test]
@@ -321,6 +404,10 @@ mod tests {
 
         assert_eq!(config.theme, ThemePreset::SmokedObsidian);
         assert_eq!(config.glass_tint, 1.0);
+        assert_eq!(config.glass_refraction, 1.0);
+        assert_eq!(config.glass_dispersion, 0.45);
+        assert_eq!(config.glass_frost, 0.35);
+        assert!(!config.glass_live_refraction);
         assert!(!config.is_liquid_glass());
     }
 
@@ -333,6 +420,10 @@ mod tests {
             let config = AppConfig {
                 theme: preset,
                 glass_tint: 1.15,
+                glass_refraction: 1.45,
+                glass_dispersion: 0.80,
+                glass_frost: 0.62,
+                glass_live_refraction: true,
                 ..AppConfig::default()
             };
             let json = serde_json::to_value(config).unwrap();
@@ -340,6 +431,10 @@ mod tests {
             let restored: AppConfig = serde_json::from_value(json).unwrap();
             assert_eq!(restored.theme, preset);
             assert!((restored.glass_tint - 1.15).abs() < 1e-6);
+            assert!((restored.glass_refraction - 1.45).abs() < 1e-6);
+            assert!((restored.glass_dispersion - 0.80).abs() < 1e-6);
+            assert!((restored.glass_frost - 0.62).abs() < 1e-6);
+            assert!(restored.glass_live_refraction);
             assert_eq!(restored.is_liquid_glass(), preset == ThemePreset::LiquidGlass);
         }
     }
@@ -348,25 +443,43 @@ mod tests {
     fn glass_tint_clamping_limits_and_non_finite_defaults() {
         let low = AppConfig {
             glass_tint: 0.10,
+            glass_refraction: -1.0,
+            glass_dispersion: -0.5,
+            glass_frost: -0.2,
             ..AppConfig::default()
         }
         .clamped();
         assert_eq!(low.glass_tint, 0.50);
+        assert_eq!(low.glass_refraction, 0.0);
+        assert_eq!(low.glass_dispersion, 0.0);
+        assert_eq!(low.glass_frost, 0.0);
 
         let high = AppConfig {
             glass_tint: 2.50,
+            glass_refraction: 9.0,
+            glass_dispersion: 5.0,
+            glass_frost: 3.0,
             ..AppConfig::default()
         }
         .clamped();
         assert_eq!(high.glass_tint, 1.35);
+        assert_eq!(high.glass_refraction, 2.0);
+        assert_eq!(high.glass_dispersion, 1.5);
+        assert_eq!(high.glass_frost, 1.0);
 
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let fixed = AppConfig {
                 glass_tint: bad,
+                glass_refraction: bad,
+                glass_dispersion: bad,
+                glass_frost: bad,
                 ..AppConfig::default()
             }
             .clamped();
             assert_eq!(fixed.glass_tint, 1.0);
+            assert_eq!(fixed.glass_refraction, 1.0);
+            assert_eq!(fixed.glass_dispersion, 0.45);
+            assert_eq!(fixed.glass_frost, 0.35);
         }
     }
 
@@ -376,6 +489,10 @@ mod tests {
             dock_opacity: 0.50,
             dynamic_island_opacity: 0.55,
             glass_tint: 1.30,
+            glass_refraction: 1.75,
+            glass_dispersion: 1.10,
+            glass_frost: 0.85,
+            glass_live_refraction: false,
             ..AppConfig::default()
         };
 
@@ -386,12 +503,20 @@ mod tests {
         assert!(!cfg.acrylic_backdrop);
 
         cfg.glass_tint = 0.72;
+        cfg.glass_refraction = 0.30;
+        cfg.glass_dispersion = 1.25;
+        cfg.glass_frost = 0.90;
+        cfg.glass_live_refraction = true;
         cfg.dock_opacity = 0.45;
         cfg.dynamic_island_opacity = 0.60;
         cfg.acrylic_backdrop = true;
         cfg.reset_theme_glass();
         assert_eq!(cfg.theme, ThemePreset::LiquidGlass);
         assert_eq!(cfg.glass_tint, 1.0);
+        assert_eq!(cfg.glass_refraction, 1.0);
+        assert_eq!(cfg.glass_dispersion, 0.45);
+        assert_eq!(cfg.glass_frost, 0.35);
+        assert!(!cfg.glass_live_refraction);
         assert_eq!(cfg.dock_opacity, 0.76);
         assert_eq!(cfg.dynamic_island_opacity, 0.84);
         assert!(!cfg.acrylic_backdrop);
@@ -401,12 +526,51 @@ mod tests {
         assert!(!cfg.is_liquid_glass());
         assert_eq!(cfg.glass_tint, 1.0);
         assert!(!cfg.acrylic_backdrop);
+        assert!(!cfg.glass_live_refraction);
 
         cfg.acrylic_backdrop = true;
         cfg.glass_tint = 1.25;
+        cfg.glass_refraction = 1.80;
+        cfg.glass_dispersion = 0.95;
+        cfg.glass_frost = 0.15;
+        cfg.glass_live_refraction = true;
         cfg.reset_theme_glass();
         assert_eq!(cfg.glass_tint, 1.0);
+        assert_eq!(cfg.glass_refraction, 1.0);
+        assert_eq!(cfg.glass_dispersion, 0.45);
+        assert_eq!(cfg.glass_frost, 0.35);
+        assert!(!cfg.glass_live_refraction);
         assert!(!cfg.acrylic_backdrop);
+    }
+
+    #[test]
+    fn legacy_json_defaults_dock_position_to_bottom() {
+        let config: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+
+        assert_eq!(config.dock_position, DockPosition::Bottom);
+        assert!(!config.dock_position.is_vertical());
+        assert!(!config.dock_position.is_top());
+    }
+
+    #[test]
+    fn dock_position_serde_round_trip_and_helpers() {
+        for (pos, expected_str, is_vert, is_top) in [
+            (DockPosition::Bottom, "bottom", false, false),
+            (DockPosition::Left, "left", true, false),
+            (DockPosition::Right, "right", true, false),
+            (DockPosition::Top, "top", false, true),
+        ] {
+            let config = AppConfig {
+                dock_position: pos,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(config).unwrap();
+            assert_eq!(json["dock_position"], expected_str);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.dock_position, pos);
+            assert_eq!(restored.dock_position.is_vertical(), is_vert);
+            assert_eq!(restored.dock_position.is_top(), is_top);
+        }
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {
