@@ -731,8 +731,19 @@ mod tests {
     impl TestDirectory {
         fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
+            let raw_temp = std::env::temp_dir();
+            // Expand Windows 8.3 short paths (e.g. RUNNER~1 on GitHub Actions) to long paths
+            // while stripping the verbatim `\\?\` prefix so `cmd.exe /C mklink` accepts `current_dir`.
+            let base = fs::canonicalize(&raw_temp)
+                .map(|p| {
+                    p.to_str()
+                        .and_then(|s| s.strip_prefix(r"\\?\"))
+                        .map(PathBuf::from)
+                        .unwrap_or(p)
+                })
+                .unwrap_or(raw_temp);
             loop {
-                let path = std::env::temp_dir().join(format!(
+                let path = base.join(format!(
                     "chalzdock-storage-test-{}-{}",
                     std::process::id(),
                     NEXT.fetch_add(1, Ordering::Relaxed)
