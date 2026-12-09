@@ -49,6 +49,42 @@ impl DockPosition {
     }
 }
 
+pub const MAX_DOCK_STACKS: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedWeatherLocation {
+    pub city: String,
+    pub region: String,
+    pub country: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockStackConfig {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_dock_stacks() -> Vec<DockStackConfig> {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let downloads = PathBuf::from(profile).join("Downloads");
+        if downloads.is_dir() {
+            return vec![DockStackConfig {
+                id: "stack:downloads".to_string(),
+                name: "Downloads".to_string(),
+                path: downloads.to_string_lossy().to_string(),
+            }];
+        }
+    }
+    Vec::new()
+}
+
 fn default_glass_tint() -> f32 {
     1.0
 }
@@ -110,6 +146,14 @@ pub struct AppConfig {
     pub glass_frost: f32,
     #[serde(default = "default_glass_live_refraction")]
     pub glass_live_refraction: bool,
+    #[serde(default = "default_true")]
+    pub launch_animation_enabled: bool,
+    #[serde(default = "default_true")]
+    pub window_preview_enabled: bool,
+    #[serde(default)]
+    pub weather_location: Option<SavedWeatherLocation>,
+    #[serde(default = "default_dock_stacks")]
+    pub dock_stacks: Vec<DockStackConfig>,
 }
 
 impl Default for AppConfig {
@@ -141,6 +185,10 @@ impl Default for AppConfig {
             glass_dispersion: 0.45,
             glass_frost: 0.35,
             glass_live_refraction: false,
+            launch_animation_enabled: true,
+            window_preview_enabled: true,
+            weather_location: None,
+            dock_stacks: default_dock_stacks(),
         }
     }
 }
@@ -210,6 +258,13 @@ impl AppConfig {
         self.glass_dispersion =
             clamp_finite(self.glass_dispersion, defaults.glass_dispersion, 0.0, 1.5);
         self.glass_frost = clamp_finite(self.glass_frost, defaults.glass_frost, 0.0, 1.0);
+        if let Some(loc) = &self.weather_location {
+            if !loc.lat.is_finite() || !loc.lon.is_finite() {
+                self.weather_location = None;
+            }
+        }
+        self.dock_stacks.retain(|s| !s.path.trim().is_empty());
+        self.dock_stacks.truncate(MAX_DOCK_STACKS);
     }
 
     pub fn config_path() -> PathBuf {
@@ -571,6 +626,75 @@ mod tests {
             assert_eq!(restored.dock_position.is_vertical(), is_vert);
             assert_eq!(restored.dock_position.is_top(), is_top);
         }
+    }
+
+    #[test]
+    fn launch_anim_preview_weather_and_stacks_defaults_and_legacy_json() {
+        let defaults = AppConfig::default();
+        assert!(defaults.launch_animation_enabled);
+        assert!(defaults.window_preview_enabled);
+        assert!(defaults.weather_location.is_none());
+        assert!(defaults.dock_stacks.len() <= MAX_DOCK_STACKS);
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert!(legacy.launch_animation_enabled);
+        assert!(legacy.window_preview_enabled);
+        assert!(legacy.weather_location.is_none());
+        assert_eq!(legacy.dock_stacks, default_dock_stacks());
+    }
+
+    #[test]
+    fn weather_location_and_dock_stacks_round_trip_and_clamp() {
+        let loc = SavedWeatherLocation {
+            city: "Tokyo".to_string(),
+            region: "Tokyo".to_string(),
+            country: "Japan".to_string(),
+            lat: 35.6762,
+            lon: 139.6503,
+        };
+        let stacks = vec![
+            DockStackConfig {
+                id: "stack:downloads".to_string(),
+                name: "Downloads".to_string(),
+                path: r"C:\Users\demo\Downloads".to_string(),
+            },
+            DockStackConfig {
+                id: "stack:docs".to_string(),
+                name: "Documents".to_string(),
+                path: r"C:\Users\demo\Documents".to_string(),
+            },
+        ];
+        let cfg = AppConfig {
+            launch_animation_enabled: false,
+            window_preview_enabled: false,
+            weather_location: Some(loc.clone()),
+            dock_stacks: stacks.clone(),
+            ..AppConfig::default()
+        };
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!restored.launch_animation_enabled);
+        assert!(!restored.window_preview_enabled);
+        assert_eq!(restored.weather_location, Some(loc));
+        assert_eq!(restored.dock_stacks, stacks);
+
+        // Clamp drops empty paths and caps dock_stacks at MAX_DOCK_STACKS (4)
+        let overcrowded = AppConfig {
+            dock_stacks: vec![
+                DockStackConfig { id: "s0".into(), name: "Empty".into(), path: "   ".into() },
+                DockStackConfig { id: "s1".into(), name: "One".into(), path: r"C:\1".into() },
+                DockStackConfig { id: "s2".into(), name: "Two".into(), path: r"C:\2".into() },
+                DockStackConfig { id: "s3".into(), name: "Three".into(), path: r"C:\3".into() },
+                DockStackConfig { id: "s4".into(), name: "Four".into(), path: r"C:\4".into() },
+                DockStackConfig { id: "s5".into(), name: "Five".into(), path: r"C:\5".into() },
+            ],
+            ..AppConfig::default()
+        }
+        .clamped();
+        assert_eq!(overcrowded.dock_stacks.len(), MAX_DOCK_STACKS);
+        assert_eq!(overcrowded.dock_stacks[0].id, "s1");
+        assert_eq!(overcrowded.dock_stacks[3].id, "s4");
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {

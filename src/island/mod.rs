@@ -12,6 +12,7 @@ use crate::sys::media::MediaSnapshot;
 use crate::sys::power::PowerEvent;
 use crate::sys::shelf::{ShelfKind, ShelfStore, MAX_SHELF_ITEMS};
 use crate::sys::updater::UpdateStatus;
+pub use crate::sys::weather::{WeatherLocation, WeatherSearchState};
 use crate::sys::weather::{WeatherKind, WeatherSnapshot};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -37,6 +38,15 @@ const SHELF_EXPANDED_H: f32 = 326.0;
 const SHELF_VISIBLE_ROWS: usize = 5;
 const SHELF_ROW_H: f32 = 40.0;
 const SHELF_ROW_GAP: f32 = 5.0;
+const WEATHER_SEARCH_MAX_QUERY_CHARS: usize = 48;
+const WEATHER_SEARCH_CARET_BLINK_MS: u128 = 530;
+const WEATHER_SEARCH_ROW_H: f32 = 38.0;
+const WEATHER_SEARCH_ROW_GAP: f32 = 4.0;
+const VK_BACK: u32 = 0x08;
+const VK_RETURN: u32 = 0x0D;
+const VK_ESCAPE: u32 = 0x1B;
+const VK_UP: u32 = 0x26;
+const VK_DOWN: u32 = 0x28;
 const TOAST_W: f32 = 348.0;
 const TOAST_H: f32 = 52.0;
 const TOAST_NOTIF_W: f32 = 372.0;
@@ -122,6 +132,10 @@ pub enum IslandAction {
     TimerReset,
     TimerSetPreset(u32),
     RefreshWeather,
+    SearchWeatherLocations(String),
+    SelectWeatherLocation(WeatherLocation),
+    ResetWeatherLocationAuto,
+    WeatherSearchFocusChanged(bool),
     ExitChalzDock,
     OpenWindowsSettings,
     OpenAppSettings,
@@ -257,6 +271,15 @@ pub struct DynamicIslandView {
     shelf_len: usize,
     auto_expanded_for_drag: bool,
     drag_in_progress: bool,
+    weather_search_open: bool,
+    weather_search_query: String,
+    weather_search_results: Vec<WeatherLocation>,
+    weather_search_loading: bool,
+    weather_search_error: Option<String>,
+    weather_search_selected: usize,
+    weather_search_version: u64,
+    weather_search_caret_epoch: Instant,
+    weather_search_caret_on: bool,
     art_key: String,
     art_bmp: Option<ID2D1Bitmap1>,
     fmt_title: IDWriteTextFormat,
@@ -335,6 +358,15 @@ impl DynamicIslandView {
             shelf_len: 0,
             auto_expanded_for_drag: false,
             drag_in_progress: false,
+            weather_search_open: false,
+            weather_search_query: String::new(),
+            weather_search_results: Vec::new(),
+            weather_search_loading: false,
+            weather_search_error: None,
+            weather_search_selected: 0,
+            weather_search_version: u64::MAX,
+            weather_search_caret_epoch: Instant::now(),
+            weather_search_caret_on: true,
             art_key: String::new(),
             art_bmp: None,
         })
@@ -400,6 +432,7 @@ impl DynamicIslandView {
     pub fn post_volume_hud(&mut self, audio: AudioState) {
         let pct = audio.volume.clamp(0.0, 1.0);
         self.expanded = false;
+        self.close_weather_search();
         self.toast_avatar = None;
         self.notif_hover_anchor = None;
         self.toast = Some(IslandToast {
@@ -423,6 +456,7 @@ impl DynamicIslandView {
 
     pub fn post_power_hud(&mut self, ev: PowerEvent) {
         self.expanded = false;
+        self.close_weather_search();
         self.toast_avatar = None;
         self.notif_hover_anchor = None;
         let (title, sub, pct, charging, accent) = match ev {
@@ -465,6 +499,7 @@ impl DynamicIslandView {
 
     pub fn post_toast(&mut self, title: String, subtitle: String, ms: u64) {
         self.expanded = false;
+        self.close_weather_search();
         self.toast_avatar = None;
         self.notif_hover_anchor = None;
         self.toast = Some(IslandToast {
@@ -551,6 +586,9 @@ impl DynamicIslandView {
         let next = ((self.page_index as isize + delta).rem_euclid(n)) as usize;
         if next != self.page_index {
             self.page_index = next;
+            if self.current_page() != IslandPage::Weather {
+                self.close_weather_search();
+            }
             self.hits.clear();
             self.hits_dirty = true;
         }
@@ -560,9 +598,103 @@ impl DynamicIslandView {
         let next = idx % IslandPage::ALL.len();
         if next != self.page_index {
             self.page_index = next;
+            if self.current_page() != IslandPage::Weather {
+                self.close_weather_search();
+            }
             self.hits.clear();
             self.hits_dirty = true;
         }
+    }
+
+    pub fn is_weather_search_open(&self) -> bool {
+        self.weather_search_open
+    }
+
+    pub fn sync_weather_search(&mut self, state: &WeatherSearchState) {
+        if weather_search_sync(
+            &mut self.weather_search_open,
+            &self.weather_search_query,
+            &mut self.weather_search_results,
+            &mut self.weather_search_loading,
+            &mut self.weather_search_error,
+            &mut self.weather_search_selected,
+            &mut self.weather_search_version,
+            state,
+        ) {
+            self.hits.clear();
+            self.hits_dirty = true;
+        }
+    }
+
+    pub fn close_weather_search(&mut self) {
+        if weather_search_close(
+            &mut self.weather_search_open,
+            &mut self.weather_search_query,
+            &mut self.weather_search_results,
+            &mut self.weather_search_loading,
+            &mut self.weather_search_error,
+            &mut self.weather_search_selected,
+            &mut self.weather_search_version,
+        ) {
+            self.hits.clear();
+            self.hits_dirty = true;
+        }
+    }
+
+    fn open_weather_search(&mut self) {
+        let was_open = self.weather_search_open;
+        self.weather_search_open = true;
+        self.weather_search_selected = 0;
+        self.weather_search_caret_epoch = Instant::now();
+        self.weather_search_caret_on = true;
+        if !was_open {
+            self.weather_search_version = u64::MAX;
+            self.hits.clear();
+            self.hits_dirty = true;
+        }
+    }
+
+    pub fn on_char(&mut self, ch: char) -> Option<IslandAction> {
+        let act = weather_search_on_char(
+            self.weather_search_open,
+            &mut self.weather_search_query,
+            &mut self.weather_search_results,
+            &mut self.weather_search_loading,
+            &mut self.weather_search_error,
+            &mut self.weather_search_selected,
+            ch,
+        );
+        if act.is_some() {
+            self.hits.clear();
+            self.hits_dirty = true;
+            self.weather_search_caret_epoch = Instant::now();
+            self.weather_search_caret_on = true;
+        }
+        act
+    }
+
+    pub fn on_key_down(&mut self, vk: u32) -> Option<IslandAction> {
+        let was_open = self.weather_search_open;
+        let act = weather_search_on_key_down(
+            &mut self.weather_search_open,
+            &mut self.weather_search_query,
+            &mut self.weather_search_results,
+            &mut self.weather_search_loading,
+            &mut self.weather_search_error,
+            &mut self.weather_search_selected,
+            &mut self.weather_search_version,
+            vk,
+        );
+        if was_open && !self.weather_search_open {
+            self.hits.clear();
+            self.hits_dirty = true;
+        } else if vk == VK_BACK && act.is_some() {
+            self.hits.clear();
+            self.hits_dirty = true;
+            self.weather_search_caret_epoch = Instant::now();
+            self.weather_search_caret_on = true;
+        }
+        act
     }
 
     pub fn select_shelf_page(&mut self) {
@@ -572,6 +704,7 @@ impl DynamicIslandView {
     pub fn expand_to_shelf_for_drag(&mut self) {
         self.drag_in_progress = true;
         self.dismiss_toast();
+        self.close_weather_search();
         if apply_drag_enter(
             &mut self.expanded,
             &mut self.page_index,
@@ -585,6 +718,7 @@ impl DynamicIslandView {
     pub fn collapse_after_drag_leave_if_auto(&mut self) {
         self.drag_in_progress = false;
         if apply_drag_leave(&mut self.expanded, &mut self.auto_expanded_for_drag) {
+            self.close_weather_search();
             self.hits.clear();
             self.hits_dirty = true;
         }
@@ -663,8 +797,42 @@ impl DynamicIslandView {
             self.pill_rect,
             &self.hits,
         );
-        if matches!(action, Some(IslandAction::DismissToast)) {
-            self.dismiss_toast();
+        match action {
+            Some(IslandAction::DismissToast) => {
+                self.dismiss_toast();
+            }
+            Some(IslandAction::WeatherSearchFocusChanged(true)) => {
+                self.open_weather_search();
+            }
+            Some(IslandAction::WeatherSearchFocusChanged(false)) => {
+                self.close_weather_search();
+            }
+            Some(IslandAction::SearchWeatherLocations(ref q)) if q.is_empty() => {
+                self.weather_search_query.clear();
+                self.weather_search_results.clear();
+                self.weather_search_loading = false;
+                self.weather_search_error = None;
+                self.weather_search_selected = 0;
+                self.weather_search_caret_epoch = Instant::now();
+                self.weather_search_caret_on = true;
+                self.hits_dirty = true;
+            }
+            Some(IslandAction::SelectWeatherLocation(_))
+                if !weather_search_can_select(
+                    self.weather_search_loading,
+                    &self.weather_search_results,
+                ) =>
+            {
+                return None;
+            }
+            Some(IslandAction::SelectWeatherLocation(_))
+            | Some(IslandAction::ResetWeatherLocationAuto) => {
+                self.close_weather_search();
+            }
+            Some(IslandAction::ToggleExpand) if self.expanded && self.weather_search_open => {
+                self.close_weather_search();
+            }
+            _ => {}
         }
         action
     }
@@ -795,6 +963,11 @@ impl DynamicIslandView {
             animating = true;
         }
 
+        // Auto-close weather search whenever collapsed, toast shown, or switched away from Weather
+        if !self.expanded || self.current_page() != IslandPage::Weather || self.toast.is_some() {
+            self.close_weather_search();
+        }
+
         // Smooth 5-bar waveform ticks ONLY when visible, playing & on Media page (paced at ~18fps when springs are idle!)
         let mut wave_active = false;
         if self.hide_spring.value < 0.98
@@ -806,9 +979,21 @@ impl DynamicIslandView {
             wave_active = true;
         }
 
-        (animating, wave_active, timer_redraw)
+        let mut caret_redraw = false;
+        if self.weather_search_open && self.hide_spring.value < 0.98 {
+            let caret_on = (self.weather_search_caret_epoch.elapsed().as_millis()
+                / WEATHER_SEARCH_CARET_BLINK_MS)
+                .is_multiple_of(2);
+            if caret_on != self.weather_search_caret_on {
+                self.weather_search_caret_on = caret_on;
+                caret_redraw = true;
+            }
+        }
+
+        (animating, wave_active, timer_redraw || caret_redraw)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         gfx: &GfxContext,
@@ -939,7 +1124,7 @@ impl DynamicIslandView {
                         self.draw_expanded_media(x0, y0, w, h, expanded_alpha, cfg, media, audio)
                     }
                     IslandPage::Weather => {
-                        self.draw_expanded_weather(x0, y0, w, h, expanded_alpha, weather)
+                        self.draw_expanded_weather(gfx, x0, y0, w, h, expanded_alpha, weather)
                     }
                     IslandPage::Timer => {
                         self.draw_expanded_timer(x0, y0, w, h, expanded_alpha)
@@ -2157,6 +2342,7 @@ impl DynamicIslandView {
             .draw_line(cx + 4.5, cy + 3.6, cx + 4.5, cy + 5.0, 1.5, rgba);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_expanded_quick_settings(
         &mut self,
         x0: f32,
@@ -2913,8 +3099,443 @@ impl DynamicIslandView {
         }
     }
 
+    fn draw_map_pin_icon(&self, cx: f32, cy: f32, scale: f32, col: (f32, f32, f32, f32)) {
+        let s = scale;
+        self.surface
+            .fill_ellipse(cx, cy - 1.2 * s, 3.6 * s, 3.6 * s, col);
+        self.surface.fill_triangle(
+            (cx - 3.0 * s, cy + 0.4 * s),
+            (cx + 3.0 * s, cy + 0.4 * s),
+            (cx, cy + 5.8 * s),
+            col,
+        );
+        self.surface.fill_ellipse(
+            cx,
+            cy - 1.2 * s,
+            1.4 * s,
+            1.4 * s,
+            (0.06, 0.065, 0.075, col.3),
+        );
+    }
+
+    fn draw_search_icon(&self, cx: f32, cy: f32, scale: f32, col: (f32, f32, f32, f32)) {
+        let s = scale;
+        self.surface
+            .stroke_ellipse(cx - 1.2 * s, cy - 1.2 * s, 4.0 * s, 4.0 * s, 1.45, col);
+        self.surface.draw_line(
+            cx + 1.8 * s,
+            cy + 1.8 * s,
+            cx + 4.9 * s,
+            cy + 4.9 * s,
+            1.55,
+            col,
+        );
+    }
+
+    fn draw_crosshair_icon(&self, cx: f32, cy: f32, scale: f32, col: (f32, f32, f32, f32)) {
+        let s = scale;
+        self.surface
+            .stroke_ellipse(cx, cy, 4.1 * s, 4.1 * s, 1.35, col);
+        self.surface.fill_ellipse(cx, cy, 1.35 * s, 1.35 * s, col);
+        let inner = 4.1 * s;
+        let outer = 6.3 * s;
+        self.surface
+            .draw_line(cx, cy - outer, cx, cy - inner, 1.3, col);
+        self.surface
+            .draw_line(cx, cy + inner, cx, cy + outer, 1.3, col);
+        self.surface
+            .draw_line(cx - outer, cy, cx - inner, cy, 1.3, col);
+        self.surface
+            .draw_line(cx + inner, cy, cx + outer, cy, 1.3, col);
+    }
+
+    fn draw_close_x_icon(&self, cx: f32, cy: f32, half: f32, col: (f32, f32, f32, f32)) {
+        self.surface
+            .draw_line(cx - half, cy - half, cx + half, cy + half, 1.45, col);
+        self.surface
+            .draw_line(cx + half, cy - half, cx - half, cy + half, 1.45, col);
+    }
+
+    fn draw_weather_header_actions(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        alpha: f32,
+        is_custom: bool,
+        include_refresh: bool,
+    ) {
+        let (auto_opt, search_r, ref_r) = weather_header_button_rects(x0, y0, w, is_custom);
+
+        if let Some(auto_r) = auto_opt {
+            let auto_hov = self
+                .mouse_pos
+                .map(|(mx, my)| point_in_rect(mx, my, auto_r))
+                .unwrap_or(false);
+            let acx = auto_r.left + 12.0;
+            let acy = auto_r.top + 12.0;
+            self.surface.fill_ellipse(
+                acx,
+                acy,
+                12.0,
+                12.0,
+                (1.0, 1.0, 1.0, if auto_hov { 0.14 } else { 0.06 } * alpha),
+            );
+            let a_col = if auto_hov {
+                (0.96, 0.97, 0.99, alpha)
+            } else {
+                (0.76, 0.78, 0.84, 0.88 * alpha)
+            };
+            self.draw_crosshair_icon(acx, acy, 0.92, a_col);
+            self.hits.push(HitBox {
+                rect: auto_r,
+                action: IslandAction::ResetWeatherLocationAuto,
+            });
+        }
+
+        let search_hov = self
+            .mouse_pos
+            .map(|(mx, my)| point_in_rect(mx, my, search_r))
+            .unwrap_or(false);
+        let scx = search_r.left + 12.0;
+        let scy = search_r.top + 12.0;
+        let search_fill_a = if self.weather_search_open {
+            if search_hov { 0.22 } else { 0.16 }
+        } else if search_hov {
+            0.14
+        } else {
+            0.06
+        };
+        self.surface
+            .fill_ellipse(scx, scy, 12.0, 12.0, (1.0, 1.0, 1.0, search_fill_a * alpha));
+        if self.weather_search_open {
+            self.surface
+                .stroke_ellipse(scx, scy, 11.5, 11.5, 0.9, (1.0, 1.0, 1.0, 0.18 * alpha));
+        }
+        let s_col = if self.weather_search_open || search_hov {
+            (0.96, 0.97, 0.99, alpha)
+        } else {
+            (0.76, 0.78, 0.84, 0.88 * alpha)
+        };
+        self.draw_search_icon(scx, scy, 0.92, s_col);
+        self.hits.push(HitBox {
+            rect: search_r,
+            action: IslandAction::WeatherSearchFocusChanged(!self.weather_search_open),
+        });
+
+        if include_refresh {
+            let ref_hov = self
+                .mouse_pos
+                .map(|(mx, my)| point_in_rect(mx, my, ref_r))
+                .unwrap_or(false);
+            let rcx = ref_r.left + 12.0;
+            let rcy = ref_r.top + 12.0;
+            self.surface.fill_ellipse(
+                rcx,
+                rcy,
+                12.0,
+                12.0,
+                (1.0, 1.0, 1.0, if ref_hov { 0.14 } else { 0.06 } * alpha),
+            );
+            let r_col = if ref_hov {
+                (0.96, 0.97, 0.99, alpha)
+            } else {
+                (0.76, 0.78, 0.84, 0.88 * alpha)
+            };
+            self.surface
+                .draw_arc(rcx, rcy, 5.0, -50.0, 275.0, 1.4, r_col);
+            let tip_x = rcx + 5.0 * (-50.0f32).to_radians().cos();
+            let tip_y = rcy + 5.0 * (-50.0f32).to_radians().sin();
+            self.surface.fill_triangle(
+                (tip_x - 2.4, tip_y + 1.0),
+                (tip_x + 2.0, tip_y + 1.8),
+                (tip_x + 0.8, tip_y - 2.4),
+                r_col,
+            );
+            self.hits.push(HitBox {
+                rect: ref_r,
+                action: IslandAction::RefreshWeather,
+            });
+        }
+    }
+
+    fn draw_weather_search_panel(
+        &mut self,
+        gfx: &GfxContext,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        alpha: f32,
+        weather: &WeatherSnapshot,
+    ) {
+        let (input_r, clear_r, list_y) = weather_search_layout_rects(x0, y0, w);
+
+        // Recessed monochrome obsidian glass input well (#18181B)
+        self.surface
+            .fill_rounded_rect(input_r, 11.0, (0.094, 0.094, 0.106, 0.84 * alpha));
+        self.surface
+            .stroke_rounded_rect(input_r, 11.0, 1.0, (1.0, 1.0, 1.0, 0.16 * alpha));
+
+        // Left monochrome magnifying glass glyph inside input well
+        self.draw_search_icon(
+            input_r.left + 16.0,
+            input_r.top + (input_r.bottom - input_r.top) * 0.5,
+            0.85,
+            (0.62, 0.64, 0.69, 0.90 * alpha),
+        );
+
+        let text_left = input_r.left + 32.0;
+        let text_w = (clear_r.left - 8.0 - text_left).max(24.0);
+        let text_r = rect_f(text_left, input_r.top + 8.0, text_w, 18.0);
+        let caret_top = input_r.top + 9.0;
+        let caret_bot = input_r.bottom - 9.0;
+
+        if self.weather_search_query.is_empty() {
+            self.surface.draw_text(
+                "Search city...",
+                &self.fmt_title,
+                text_r,
+                (0.62, 0.64, 0.69, 0.74 * alpha),
+            );
+            if self.weather_search_caret_on {
+                self.surface.draw_line(
+                    text_r.left + 0.5,
+                    caret_top,
+                    text_r.left + 0.5,
+                    caret_bot,
+                    1.5,
+                    (0.90, 0.91, 0.94, 0.92 * alpha),
+                );
+            }
+        } else {
+            self.surface.draw_text(
+                &self.weather_search_query,
+                &self.fmt_title,
+                text_r,
+                (0.96, 0.97, 0.99, alpha),
+            );
+            if self.weather_search_caret_on {
+                let measured_w =
+                    measure_text_width_with_trailing(gfx, &self.weather_search_query, &self.fmt_title);
+                let caret_x = (text_r.left + measured_w + 1.5).min(text_r.right - 1.5);
+                self.surface.draw_line(
+                    caret_x,
+                    caret_top,
+                    caret_x,
+                    caret_bot,
+                    1.5,
+                    (0.90, 0.91, 0.94, 0.95 * alpha),
+                );
+            }
+        }
+
+        // Push input pill hitbox first so the clear/close button on top wins in reverse hit-test
+        self.hits.push(HitBox {
+            rect: input_r,
+            action: IslandAction::WeatherSearchFocusChanged(true),
+        });
+
+        // Right icon-only `×` clear/close button
+        let clear_hov = self
+            .mouse_pos
+            .map(|(mx, my)| point_in_rect(mx, my, clear_r))
+            .unwrap_or(false);
+        let ccx = (clear_r.left + clear_r.right) * 0.5;
+        let ccy = (clear_r.top + clear_r.bottom) * 0.5;
+        self.surface.fill_ellipse(
+            ccx,
+            ccy,
+            10.5,
+            10.5,
+            (1.0, 1.0, 1.0, if clear_hov { 0.16 } else { 0.06 } * alpha),
+        );
+        self.draw_close_x_icon(
+            ccx,
+            ccy,
+            3.6,
+            if clear_hov {
+                (0.96, 0.97, 0.99, alpha)
+            } else {
+                (0.68, 0.70, 0.75, 0.90 * alpha)
+            },
+        );
+        let clear_action = if self.weather_search_query.is_empty() {
+            IslandAction::WeatherSearchFocusChanged(false)
+        } else {
+            IslandAction::SearchWeatherLocations(String::new())
+        };
+        self.hits.push(HitBox {
+            rect: clear_r,
+            action: clear_action,
+        });
+
+        // Results list or quiet helper states
+        let trimmed = self.weather_search_query.trim();
+        let pad = 18.0;
+        let strip_w = w - pad * 2.0;
+
+        if trimmed.is_empty() {
+            if weather.is_custom_location {
+                let auto_row = weather_search_row_rect(x0, y0, w, 0);
+                let hov = self
+                    .mouse_pos
+                    .map(|(mx, my)| point_in_rect(mx, my, auto_row))
+                    .unwrap_or(false);
+                self.surface.fill_rounded_rect(
+                    auto_row,
+                    10.0,
+                    if hov {
+                        (0.141, 0.141, 0.161, 0.90 * alpha)
+                    } else {
+                        (0.094, 0.094, 0.106, 0.58 * alpha)
+                    },
+                );
+                self.surface.stroke_rounded_rect(
+                    auto_row,
+                    10.0,
+                    0.9,
+                    (1.0, 1.0, 1.0, if hov { 0.14 } else { 0.08 } * alpha),
+                );
+                self.draw_crosshair_icon(
+                    auto_row.left + 17.0,
+                    auto_row.top + WEATHER_SEARCH_ROW_H * 0.5,
+                    0.88,
+                    if hov {
+                        (0.96, 0.97, 0.99, alpha)
+                    } else {
+                        (0.84, 0.86, 0.90, 0.92 * alpha)
+                    },
+                );
+                self.surface.draw_text(
+                    "Use Automatic Location",
+                    &self.fmt_title,
+                    rect_f(auto_row.left + 32.0, auto_row.top + 10.0, strip_w - 44.0, 18.0),
+                    (0.92, 0.93, 0.96, alpha),
+                );
+                self.hits.push(HitBox {
+                    rect: auto_row,
+                    action: IslandAction::ResetWeatherLocationAuto,
+                });
+
+                self.surface.draw_text(
+                    "Type a city name",
+                    &self.fmt_center,
+                    rect_f(x0 + pad, auto_row.bottom + 26.0, strip_w, 20.0),
+                    (0.62, 0.64, 0.69, 0.78 * alpha),
+                );
+            } else {
+                self.surface.draw_text(
+                    "Type a city name",
+                    &self.fmt_center,
+                    rect_f(x0 + pad, list_y + 44.0, strip_w, 20.0),
+                    (0.62, 0.64, 0.69, 0.78 * alpha),
+                );
+            }
+            return;
+        }
+
+        if trimmed.chars().count() < 2 {
+            self.surface.draw_text(
+                "Type a city name",
+                &self.fmt_center,
+                rect_f(x0 + pad, list_y + 44.0, strip_w, 20.0),
+                (0.62, 0.64, 0.69, 0.78 * alpha),
+            );
+            return;
+        }
+
+        if self.weather_search_loading || self.weather_search_results.is_empty() {
+            let helper = if self.weather_search_loading {
+                "Searching cities..."
+            } else if let Some(ref err) = self.weather_search_error {
+                if err.is_empty() {
+                    "Search unavailable"
+                } else {
+                    err.as_str()
+                }
+            } else {
+                "No matching cities"
+            };
+            self.surface.draw_text(
+                helper,
+                &self.fmt_center,
+                rect_f(x0 + pad, list_y + 44.0, strip_w, 20.0),
+                (0.62, 0.64, 0.69, 0.84 * alpha),
+            );
+            return;
+        }
+
+        let visible_results: Vec<WeatherLocation> =
+            self.weather_search_results.iter().take(5).cloned().collect();
+        for (i, loc) in visible_results.into_iter().enumerate() {
+            let row_r = weather_search_row_rect(x0, y0, w, i);
+            let hov = self
+                .mouse_pos
+                .map(|(mx, my)| point_in_rect(mx, my, row_r))
+                .unwrap_or(false);
+            let selected = i == self.weather_search_selected;
+            let active = selected || hov;
+
+            let fill_col = if active {
+                (0.141, 0.141, 0.161, if hov { 0.92 } else { 0.84 } * alpha)
+            } else {
+                (0.094, 0.094, 0.106, 0.44 * alpha)
+            };
+            let border_col = if active {
+                (1.0, 1.0, 1.0, if hov { 0.15 } else { 0.11 } * alpha)
+            } else {
+                (1.0, 1.0, 1.0, 0.05 * alpha)
+            };
+            self.surface.fill_rounded_rect(row_r, 10.0, fill_col);
+            self.surface
+                .stroke_rounded_rect(row_r, 10.0, 0.85, border_col);
+
+            let pin_col = if active {
+                (0.90, 0.91, 0.94, 0.95 * alpha)
+            } else {
+                (0.62, 0.64, 0.69, 0.82 * alpha)
+            };
+            self.draw_map_pin_icon(
+                row_r.left + 15.0,
+                row_r.top + WEATHER_SEARCH_ROW_H * 0.5 - 1.0,
+                0.82,
+                pin_col,
+            );
+
+            let sub = loc.subtitle();
+            if sub.is_empty() {
+                self.surface.draw_text(
+                    &loc.city,
+                    &self.fmt_title,
+                    rect_f(row_r.left + 29.0, row_r.top + 10.0, strip_w - 40.0, 18.0),
+                    (0.96, 0.97, 0.99, alpha),
+                );
+            } else {
+                self.surface.draw_text(
+                    &loc.city,
+                    &self.fmt_title,
+                    rect_f(row_r.left + 29.0, row_r.top + 4.0, strip_w - 40.0, 16.0),
+                    (0.96, 0.97, 0.99, alpha),
+                );
+                self.surface.draw_text(
+                    &sub,
+                    &self.fmt_sub,
+                    rect_f(row_r.left + 29.0, row_r.top + 20.0, strip_w - 40.0, 14.0),
+                    (0.62, 0.64, 0.69, 0.90 * alpha),
+                );
+            }
+
+            self.hits.push(HitBox {
+                rect: row_r,
+                action: IslandAction::SelectWeatherLocation(loc),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_expanded_weather(
         &mut self,
+        gfx: &GfxContext,
         x0: f32,
         y0: f32,
         w: f32,
@@ -2922,26 +3543,72 @@ impl DynamicIslandView {
         alpha: f32,
         weather: &WeatherSnapshot,
     ) {
-        // Cold-boot loading state
-        if !weather.has_data && weather.loading {
-            self.draw_weather_icon(
-                x0 + w * 0.5,
-                y0 + 76.0,
-                1.5,
-                WeatherKind::PartlyCloudyDay,
-                alpha,
-            );
-            self.surface.draw_text(
-                "Detecting local weather...",
-                &self.fmt_center,
-                rect_f(x0 + 24.0, y0 + 114.0, w - 48.0, 22.0),
-                (0.76, 0.80, 0.88, 0.92 * alpha),
-            );
-            return;
-        }
+        let pad = 18.0;
 
-        // Offline / error state with zero cached data
+        // Cold-boot loading or offline state when no cached data is available yet
         if !weather.has_data {
+            if self.weather_search_open {
+                let header_title = if weather.city.is_empty() {
+                    "Weather"
+                } else {
+                    weather.city.as_str()
+                };
+                if weather.is_custom_location {
+                    self.draw_map_pin_icon(
+                        x0 + pad + 5.0,
+                        y0 + 27.0,
+                        1.0,
+                        (0.84, 0.86, 0.90, 0.92 * alpha),
+                    );
+                }
+                let title_x = if weather.is_custom_location {
+                    x0 + pad + 15.0
+                } else {
+                    x0 + pad
+                };
+                self.surface.draw_text(
+                    header_title,
+                    &self.fmt_title_lg,
+                    rect_f(title_x, y0 + 17.0, 220.0, 22.0),
+                    (0.96, 0.97, 0.99, alpha),
+                );
+                self.surface.draw_text(
+                    "Choose a city or switch to Auto",
+                    &self.fmt_sub,
+                    rect_f(x0 + pad, y0 + 44.0, 240.0, 18.0),
+                    (0.62, 0.64, 0.69, 0.88 * alpha),
+                );
+                self.draw_weather_header_actions(x0, y0, w, alpha, weather.is_custom_location, true);
+                self.draw_weather_search_panel(gfx, x0, y0, w, alpha, weather);
+                return;
+            }
+
+            self.draw_weather_header_actions(
+                x0,
+                y0,
+                w,
+                alpha,
+                weather.is_custom_location,
+                !weather.loading,
+            );
+
+            if weather.loading {
+                self.draw_weather_icon(
+                    x0 + w * 0.5,
+                    y0 + 76.0,
+                    1.5,
+                    WeatherKind::PartlyCloudyDay,
+                    alpha,
+                );
+                self.surface.draw_text(
+                    "Detecting local weather...",
+                    &self.fmt_center,
+                    rect_f(x0 + 24.0, y0 + 114.0, w - 48.0, 22.0),
+                    (0.76, 0.80, 0.88, 0.92 * alpha),
+                );
+                return;
+            }
+
             self.draw_weather_icon(x0 + w * 0.5, y0 + 66.0, 1.35, WeatherKind::Cloudy, alpha * 0.85);
             let err_txt = weather
                 .error
@@ -2976,35 +3643,28 @@ impl DynamicIslandView {
             return;
         }
 
-        // Hero Top Row: Location pin + City + Condition/H-L on left; Vector sky art + Hero Temp + Refresh on right
-        let pad = 18.0;
-        let pin_cx = x0 + pad + 5.0;
-        let pin_cy = y0 + 27.0;
-        let pin_col = (0.76, 0.82, 0.92, 0.90 * alpha);
-        self.surface.fill_ellipse(pin_cx, pin_cy - 1.2, 3.6, 3.6, pin_col);
-        self.surface.fill_triangle(
-            (pin_cx - 3.0, pin_cy + 0.4),
-            (pin_cx + 3.0, pin_cy + 0.4),
-            (pin_cx, pin_cy + 5.8),
-            pin_col,
-        );
-        self.surface.fill_ellipse(
-            pin_cx,
-            pin_cy - 1.2,
-            1.4,
-            1.4,
-            (0.06, 0.065, 0.075, alpha),
-        );
+        // Hero Top Row: Optional custom pin + City + Condition/H-L on left; Vector sky art + Hero Temp + Icon Actions on right
+        let is_custom = weather.is_custom_location;
+        if is_custom {
+            self.draw_map_pin_icon(
+                x0 + pad + 5.0,
+                y0 + 27.0,
+                1.0,
+                (0.84, 0.86, 0.90, 0.92 * alpha),
+            );
+        }
 
         let city = if weather.city.is_empty() {
             "Local Weather"
         } else {
             weather.city.as_str()
         };
+        let (city_x, city_w, sub_w, hero_icon_cx, hero_icon_scale, temp_r) =
+            weather_header_hero_geometry(x0, y0, w, is_custom);
         self.surface.draw_text(
             city,
             &self.fmt_title_lg,
-            rect_f(x0 + pad + 15.0, y0 + 17.0, 178.0, 22.0),
+            rect_f(city_x, y0 + 17.0, city_w, 22.0),
             (0.98, 0.99, 1.0, alpha),
         );
 
@@ -3029,53 +3689,27 @@ impl DynamicIslandView {
         self.surface.draw_text(
             &sub_line,
             &self.fmt_sub,
-            rect_f(x0 + pad, y0 + 44.0, 206.0, 18.0),
+            rect_f(x0 + pad, y0 + 44.0, sub_w, 18.0),
             (0.70, 0.74, 0.82, 0.90 * alpha),
         );
 
         // Hero weather illustration + Hero temperature
-        self.draw_weather_icon(x0 + w - 144.0, y0 + 43.0, 1.55, weather.kind, alpha);
+        self.draw_weather_icon(hero_icon_cx, y0 + 43.0, hero_icon_scale, weather.kind, alpha);
         self.surface.draw_text(
             &format!("{}°", weather.temp_c),
             &self.fmt_temp_hero,
-            rect_f(x0 + w - 122.0, y0 + 18.0, 74.0, 48.0),
+            temp_r,
             (0.98, 0.99, 1.0, alpha),
         );
 
-        // Subtle circular Refresh icon button (24x24) tucked top-right
-        let ref_r = rect_f(x0 + w - 16.0 - 24.0, y0 + 16.0, 24.0, 24.0);
-        let ref_hov = self
-            .mouse_pos
-            .map(|(mx, my)| point_in_rect(mx, my, ref_r))
-            .unwrap_or(false);
-        let rcx = ref_r.left + 12.0;
-        let rcy = ref_r.top + 12.0;
-        self.surface.fill_ellipse(
-            rcx,
-            rcy,
-            12.0,
-            12.0,
-            (1.0, 1.0, 1.0, if ref_hov { 0.14 } else { 0.06 } * alpha),
-        );
-        let r_col = if ref_hov {
-            (0.98, 0.99, 1.0, alpha)
-        } else {
-            (0.74, 0.78, 0.86, 0.86 * alpha)
-        };
-        self.surface
-            .draw_arc(rcx, rcy, 5.0, -50.0, 275.0, 1.4, r_col);
-        let tip_x = rcx + 5.0 * (-50.0f32).to_radians().cos();
-        let tip_y = rcy + 5.0 * (-50.0f32).to_radians().sin();
-        self.surface.fill_triangle(
-            (tip_x - 2.4, tip_y + 1.0),
-            (tip_x + 2.0, tip_y + 1.8),
-            (tip_x + 0.8, tip_y - 2.4),
-            r_col,
-        );
-        self.hits.push(HitBox {
-            rect: ref_r,
-            action: IslandAction::RefreshWeather,
-        });
+        // Top-right icon-only actions: [Auto-Locate (when custom)] [Search] [Refresh]
+        self.draw_weather_header_actions(x0, y0, w, alpha, is_custom, true);
+
+        // When city search is open, replace the lower forecast region cleanly
+        if self.weather_search_open {
+            self.draw_weather_search_panel(gfx, x0, y0, w, alpha, weather);
+            return;
+        }
 
         // Sunken 5-Hour Forecast Band (honest outdated cue when cached hourly is stale)
         let strip_w = w - pad * 2.0;
@@ -3449,6 +4083,7 @@ impl DynamicIslandView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_expanded_ai(
         &mut self,
         provider: AiProvider,
@@ -4291,6 +4926,225 @@ fn format_mmss(secs: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+fn measure_text_width_with_trailing(
+    gfx: &GfxContext,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let Ok(layout) = gfx.dwrite.CreateTextLayout(&wide, fmt, 10_000.0, 30.0) else {
+            return (text.chars().count() as f32) * 6.8;
+        };
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.widthIncludingTrailingWhitespace.max(metrics.width)
+        } else {
+            (text.chars().count() as f32) * 6.8
+        }
+    }
+}
+
+fn weather_header_button_rects(
+    x0: f32,
+    y0: f32,
+    w: f32,
+    is_custom: bool,
+) -> (Option<D2D_RECT_F>, D2D_RECT_F, D2D_RECT_F) {
+    let ref_r = rect_f(x0 + w - 18.0 - 24.0, y0 + 16.0, 24.0, 24.0);
+    let search_r = rect_f(ref_r.left - 6.0 - 24.0, y0 + 16.0, 24.0, 24.0);
+    let auto_r = if is_custom {
+        Some(rect_f(search_r.left - 6.0 - 24.0, y0 + 16.0, 24.0, 24.0))
+    } else {
+        None
+    };
+    (auto_r, search_r, ref_r)
+}
+
+fn weather_header_hero_geometry(
+    x0: f32,
+    y0: f32,
+    w: f32,
+    is_custom: bool,
+) -> (f32, f32, f32, f32, f32, D2D_RECT_F) {
+    let pad = 18.0;
+    let (auto_opt, search_r, _) = weather_header_button_rects(x0, y0, w, is_custom);
+    let buttons_left = auto_opt.map(|r| r.left).unwrap_or(search_r.left);
+    let temp_w = if is_custom { 66.0 } else { 72.0 };
+    let temp_r = rect_f(buttons_left - 8.0 - temp_w, y0 + 18.0, temp_w, 48.0);
+    let hero_icon_scale = if is_custom { 1.30 } else { 1.48 };
+    let hero_icon_cx = temp_r.left - if is_custom { 16.0 } else { 18.0 };
+    let left_limit = hero_icon_cx - if is_custom { 22.0 } else { 24.0 };
+    let city_x = if is_custom { x0 + pad + 15.0 } else { x0 + pad };
+    let city_w = (left_limit - city_x).max(60.0);
+    let sub_w = (left_limit - (x0 + pad)).max(80.0);
+    (city_x, city_w, sub_w, hero_icon_cx, hero_icon_scale, temp_r)
+}
+
+fn weather_search_layout_rects(x0: f32, y0: f32, w: f32) -> (D2D_RECT_F, D2D_RECT_F, f32) {
+    let pad = 18.0;
+    let strip_w = (w - pad * 2.0).max(80.0);
+    let input_r = rect_f(x0 + pad, y0 + 76.0, strip_w, 34.0);
+    let clear_r = rect_f(input_r.right - 29.0, input_r.top + 6.0, 22.0, 22.0);
+    let list_y = input_r.bottom + 8.0;
+    (input_r, clear_r, list_y)
+}
+
+fn weather_search_row_rect(x0: f32, y0: f32, w: f32, idx: usize) -> D2D_RECT_F {
+    let pad = 18.0;
+    let strip_w = (w - pad * 2.0).max(80.0);
+    let (_, _, list_y) = weather_search_layout_rects(x0, y0, w);
+    let ry = list_y + idx as f32 * (WEATHER_SEARCH_ROW_H + WEATHER_SEARCH_ROW_GAP);
+    rect_f(x0 + pad, ry, strip_w, WEATHER_SEARCH_ROW_H)
+}
+
+fn weather_search_can_select(loading: bool, results: &[WeatherLocation]) -> bool {
+    !loading && !results.is_empty()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn weather_search_sync(
+    open: &mut bool,
+    local_query: &str,
+    results: &mut Vec<WeatherLocation>,
+    loading: &mut bool,
+    error: &mut Option<String>,
+    selected: &mut usize,
+    version: &mut u64,
+    state: &WeatherSearchState,
+) -> bool {
+    if !*open {
+        return false;
+    }
+    if state.version == *version {
+        return false;
+    }
+    if state.query != local_query.trim() {
+        return false;
+    }
+    *version = state.version;
+    *results = if state.loading {
+        Vec::new()
+    } else {
+        state.results.iter().take(5).cloned().collect()
+    };
+    *loading = state.loading;
+    *error = state.error.clone();
+    if results.is_empty() {
+        *selected = 0;
+    } else {
+        *selected = (*selected).min(results.len() - 1);
+    }
+    true
+}
+
+fn weather_search_close(
+    open: &mut bool,
+    query: &mut String,
+    results: &mut Vec<WeatherLocation>,
+    loading: &mut bool,
+    error: &mut Option<String>,
+    selected: &mut usize,
+    version: &mut u64,
+) -> bool {
+    let was_dirty = *open
+        || !query.is_empty()
+        || !results.is_empty()
+        || *loading
+        || error.is_some();
+    if !was_dirty {
+        return false;
+    }
+    *open = false;
+    query.clear();
+    results.clear();
+    *loading = false;
+    *error = None;
+    *selected = 0;
+    *version = u64::MAX;
+    true
+}
+
+fn weather_search_on_char(
+    open: bool,
+    query: &mut String,
+    results: &mut Vec<WeatherLocation>,
+    loading: &mut bool,
+    error: &mut Option<String>,
+    selected: &mut usize,
+    ch: char,
+) -> Option<IslandAction> {
+    if !open || ch.is_control() {
+        return None;
+    }
+    if query.chars().count() >= WEATHER_SEARCH_MAX_QUERY_CHARS {
+        return None;
+    }
+    query.push(ch);
+    results.clear();
+    *selected = 0;
+    *error = None;
+    *loading = query.trim().chars().count() >= 2;
+    Some(IslandAction::SearchWeatherLocations(query.clone()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn weather_search_on_key_down(
+    open: &mut bool,
+    query: &mut String,
+    results: &mut Vec<WeatherLocation>,
+    loading: &mut bool,
+    error: &mut Option<String>,
+    selected: &mut usize,
+    version: &mut u64,
+    vk: u32,
+) -> Option<IslandAction> {
+    if !*open {
+        return None;
+    }
+    match vk {
+        VK_ESCAPE => {
+            weather_search_close(open, query, results, loading, error, selected, version);
+            Some(IslandAction::WeatherSearchFocusChanged(false))
+        }
+        VK_BACK => {
+            if query.pop().is_some() {
+                results.clear();
+                *selected = 0;
+                *error = None;
+                *loading = query.trim().chars().count() >= 2;
+                Some(IslandAction::SearchWeatherLocations(query.clone()))
+            } else {
+                None
+            }
+        }
+        VK_UP => {
+            if !results.is_empty() {
+                *selected = selected.saturating_sub(1);
+            }
+            None
+        }
+        VK_DOWN => {
+            if !results.is_empty() {
+                *selected = (*selected + 1).min(results.len() - 1);
+            }
+            None
+        }
+        VK_RETURN => {
+            if !weather_search_can_select(*loading, results) {
+                return None;
+            }
+            let loc = results.get(*selected).cloned()?;
+            weather_search_close(open, query, results, loading, error, selected, version);
+            Some(IslandAction::SelectWeatherLocation(loc))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4767,5 +5621,378 @@ mod tests {
         assert_eq!(quick_settings_header_buttons_fit(x0, y0, EXPANDED_W), (true, true));
         assert_eq!(quick_settings_header_buttons_fit(x0, y0, 330.0), (false, false));
         assert_eq!(quick_settings_header_buttons_fit(x0, y0, COMPACT_W), (false, false));
+    }
+
+    #[test]
+    fn weather_search_typing_backspace_navigation_enter_escape_and_page_switch() {
+        struct Harness {
+            page_index: usize,
+            expanded: bool,
+            open: bool,
+            query: String,
+            results: Vec<WeatherLocation>,
+            loading: bool,
+            error: Option<String>,
+            selected: usize,
+            version: u64,
+        }
+        impl Harness {
+            fn new() -> Self {
+                Self {
+                    page_index: page_index_of(IslandPage::Weather),
+                    expanded: true,
+                    open: false,
+                    query: String::new(),
+                    results: Vec::new(),
+                    loading: false,
+                    error: None,
+                    selected: 0,
+                    version: u64::MAX,
+                }
+            }
+            fn close(&mut self) -> bool {
+                weather_search_close(
+                    &mut self.open,
+                    &mut self.query,
+                    &mut self.results,
+                    &mut self.loading,
+                    &mut self.error,
+                    &mut self.selected,
+                    &mut self.version,
+                )
+            }
+            fn select_page(&mut self, idx: usize) {
+                self.page_index = idx % IslandPage::ALL.len();
+                if IslandPage::ALL[self.page_index] != IslandPage::Weather {
+                    self.close();
+                }
+            }
+            fn on_char(&mut self, ch: char) -> Option<IslandAction> {
+                weather_search_on_char(
+                    self.open,
+                    &mut self.query,
+                    &mut self.results,
+                    &mut self.loading,
+                    &mut self.error,
+                    &mut self.selected,
+                    ch,
+                )
+            }
+            fn on_key_down(&mut self, vk: u32) -> Option<IslandAction> {
+                weather_search_on_key_down(
+                    &mut self.open,
+                    &mut self.query,
+                    &mut self.results,
+                    &mut self.loading,
+                    &mut self.error,
+                    &mut self.selected,
+                    &mut self.version,
+                    vk,
+                )
+            }
+            fn sync(&mut self, state: &WeatherSearchState) {
+                weather_search_sync(
+                    &mut self.open,
+                    &self.query,
+                    &mut self.results,
+                    &mut self.loading,
+                    &mut self.error,
+                    &mut self.selected,
+                    &mut self.version,
+                    state,
+                );
+            }
+        }
+
+        let mut h = Harness::new();
+        // Closed search ignores typing & keys
+        assert!(h.on_char('T').is_none());
+        assert!(h.on_key_down(VK_ESCAPE).is_none());
+
+        // Open search & type "To" (control chars ignored)
+        h.open = true;
+        assert!(h.on_char('\n').is_none());
+        assert!(h.on_char('\x1b').is_none());
+        assert!(matches!(
+            h.on_char('T'),
+            Some(IslandAction::SearchWeatherLocations(q)) if q == "T"
+        ));
+        assert!(!h.loading, "single char must not enter loading state");
+        assert!(matches!(
+            h.on_char('o'),
+            Some(IslandAction::SearchWeatherLocations(q)) if q == "To"
+        ));
+        assert!(h.loading);
+
+        // Sync results for "To"
+        let tokyo = WeatherLocation {
+            city: "Tokyo".into(),
+            region: "Tokyo".into(),
+            country: "Japan".into(),
+            lat: 35.6762,
+            lon: 139.6503,
+        };
+        let toronto = WeatherLocation {
+            city: "Toronto".into(),
+            region: "Ontario".into(),
+            country: "Canada".into(),
+            lat: 43.6532,
+            lon: -79.3832,
+        };
+        h.sync(&WeatherSearchState {
+            query: "To".into(),
+            results: vec![tokyo.clone(), toronto.clone()],
+            loading: false,
+            error: None,
+            version: 1,
+        });
+        assert!(!h.loading);
+        assert_eq!(h.results.len(), 2);
+        assert_eq!(h.selected, 0);
+
+        // Arrow navigation clamps cleanly
+        assert!(h.on_key_down(VK_UP).is_none());
+        assert_eq!(h.selected, 0);
+        assert!(h.on_key_down(VK_DOWN).is_none());
+        assert_eq!(h.selected, 1);
+        assert!(h.on_key_down(VK_DOWN).is_none());
+        assert_eq!(h.selected, 1);
+
+        // Enter selects highlighted result (Toronto) and closes search
+        assert!(matches!(
+            h.on_key_down(VK_RETURN),
+            Some(IslandAction::SelectWeatherLocation(loc)) if loc == toronto
+        ));
+        assert!(!h.open);
+        assert!(h.query.is_empty());
+        assert!(h.results.is_empty());
+
+        // Re-open, type 48+ chars -> capped at 48, backspace trims and updates query
+        h.open = true;
+        for _ in 0..55 {
+            h.on_char('a');
+        }
+        assert_eq!(h.query.chars().count(), WEATHER_SEARCH_MAX_QUERY_CHARS);
+        assert!(matches!(
+            h.on_key_down(VK_BACK),
+            Some(IslandAction::SearchWeatherLocations(q)) if q.chars().count() == WEATHER_SEARCH_MAX_QUERY_CHARS - 1
+        ));
+
+        // Escape closes search and emits WeatherSearchFocusChanged(false)
+        assert!(matches!(
+            h.on_key_down(VK_ESCAPE),
+            Some(IslandAction::WeatherSearchFocusChanged(false))
+        ));
+        assert!(!h.open);
+        assert!(h.query.is_empty());
+
+        // Switching away from Weather page auto-closes search
+        h.open = true;
+        h.on_char('M');
+        h.on_char('a');
+        h.select_page(page_index_of(IslandPage::Media));
+        assert!(!h.open);
+        assert!(h.query.is_empty());
+
+        // Collapsing closes search cleanly
+        h.select_page(page_index_of(IslandPage::Weather));
+        h.open = true;
+        h.expanded = false;
+        if !h.expanded {
+            h.close();
+        }
+        assert!(!h.open);
+    }
+
+    #[test]
+    fn weather_search_layout_and_header_buttons_never_overlap_or_clip() {
+        let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
+        let y0 = TOP_MARGIN;
+        let content_bottom = y0 + WEATHER_EXPANDED_H - 42.0;
+
+        // Check both auto and custom header layouts
+        for is_custom in [false, true] {
+            let (auto_opt, search_r, ref_r) =
+                weather_header_button_rects(x0, y0, EXPANDED_W, is_custom);
+            assert_eq!(auto_opt.is_some(), is_custom);
+            assert!(search_r.right < ref_r.left);
+            assert!(ref_r.right <= x0 + EXPANDED_W - 18.0 + 0.01);
+            if let Some(auto_r) = auto_opt {
+                assert!(auto_r.right < search_r.left);
+            }
+
+            let (city_x, city_w, _sub_w, hero_icon_cx, _scale, temp_r) =
+                weather_header_hero_geometry(x0, y0, EXPANDED_W, is_custom);
+            let leftmost_btn = auto_opt.map(|r| r.left).unwrap_or(search_r.left);
+            assert!(temp_r.right < leftmost_btn, "temp must stay left of action icons");
+            assert!(hero_icon_cx < temp_r.left, "hero icon must stay left of temp");
+            assert!(city_x + city_w < hero_icon_cx, "city label must stay left of hero icon");
+        }
+
+        // Check search input pill and all 5 result rows stay strictly above nav capsule
+        let (input_r, clear_r, list_y) = weather_search_layout_rects(x0, y0, EXPANDED_W);
+        assert!(input_r.top >= y0 + 74.0);
+        assert!(clear_r.left > input_r.left && clear_r.right < input_r.right);
+        assert!(list_y > input_r.bottom);
+
+        for idx in 0..5 {
+            let row_r = weather_search_row_rect(x0, y0, EXPANDED_W, idx);
+            assert_eq!(row_r.bottom - row_r.top, WEATHER_SEARCH_ROW_H);
+            assert!(row_r.left >= x0 + 18.0);
+            assert!(row_r.right <= x0 + EXPANDED_W - 18.0);
+            assert!(
+                row_r.bottom <= content_bottom,
+                "row {idx} bottom ({}) must fit above nav capsule ({content_bottom})",
+                row_r.bottom
+            );
+        }
+    }
+
+    #[test]
+    fn weather_search_editing_query_clears_stale_results_and_blocks_stale_selection() {
+        let mut open = true;
+        let mut query = "To".to_string();
+        let tokyo = WeatherLocation {
+            city: "Tokyo".into(),
+            region: "Tokyo".into(),
+            country: "Japan".into(),
+            lat: 35.6762,
+            lon: 139.6503,
+        };
+        let toronto = WeatherLocation {
+            city: "Toronto".into(),
+            region: "Ontario".into(),
+            country: "Canada".into(),
+            lat: 43.6532,
+            lon: -79.3832,
+        };
+        let mut results = vec![tokyo.clone(), toronto.clone()];
+        let mut loading = false;
+        let mut error = None;
+        let mut selected = 1usize;
+        let mut version = 1u64;
+
+        // 1. Typing another character ("Tor") immediately clears old results, resets selection, sets loading
+        assert!(matches!(
+            weather_search_on_char(
+                open,
+                &mut query,
+                &mut results,
+                &mut loading,
+                &mut error,
+                &mut selected,
+                'r',
+            ),
+            Some(IslandAction::SearchWeatherLocations(q)) if q == "Tor"
+        ));
+        assert!(results.is_empty());
+        assert_eq!(selected, 0);
+        assert!(loading);
+        assert!(!weather_search_can_select(loading, &results));
+
+        // 2. Pressing Enter while loading / cleared must NOT select a stale result
+        assert!(weather_search_on_key_down(
+            &mut open,
+            &mut query,
+            &mut results,
+            &mut loading,
+            &mut error,
+            &mut selected,
+            &mut version,
+            VK_RETURN,
+        )
+        .is_none());
+        assert!(open);
+
+        // 3. Stale sync for old query "To" is ignored
+        assert!(!weather_search_sync(
+            &mut open,
+            &query,
+            &mut results,
+            &mut loading,
+            &mut error,
+            &mut selected,
+            &mut version,
+            &WeatherSearchState {
+                query: "To".into(),
+                results: vec![tokyo.clone()],
+                loading: false,
+                error: None,
+                version: 2,
+            },
+        ));
+        assert!(results.is_empty());
+        assert!(loading);
+
+        // 4. Matching sync with loading=true still keeps results empty and blocks selection
+        assert!(weather_search_sync(
+            &mut open,
+            &query,
+            &mut results,
+            &mut loading,
+            &mut error,
+            &mut selected,
+            &mut version,
+            &WeatherSearchState {
+                query: "Tor".into(),
+                results: vec![tokyo.clone()],
+                loading: true,
+                error: None,
+                version: 3,
+            },
+        ));
+        assert!(results.is_empty());
+        assert!(loading);
+        assert!(!weather_search_can_select(loading, &results));
+
+        // 5. Matching final results arrive -> selection allowed again
+        assert!(weather_search_sync(
+            &mut open,
+            &query,
+            &mut results,
+            &mut loading,
+            &mut error,
+            &mut selected,
+            &mut version,
+            &WeatherSearchState {
+                query: "Tor".into(),
+                results: vec![toronto.clone()],
+                loading: false,
+                error: None,
+                version: 4,
+            },
+        ));
+        assert!(!loading);
+        assert_eq!(results, vec![toronto.clone()]);
+        assert!(weather_search_can_select(loading, &results));
+
+        // 6. Backspacing ("Tor" -> "To") immediately clears results and blocks Enter/click again
+        assert!(matches!(
+            weather_search_on_key_down(
+                &mut open,
+                &mut query,
+                &mut results,
+                &mut loading,
+                &mut error,
+                &mut selected,
+                &mut version,
+                VK_BACK,
+            ),
+            Some(IslandAction::SearchWeatherLocations(q)) if q == "To"
+        ));
+        assert!(results.is_empty());
+        assert!(loading);
+        assert!(!weather_search_can_select(loading, &results));
+        assert!(weather_search_on_key_down(
+            &mut open,
+            &mut query,
+            &mut results,
+            &mut loading,
+            &mut error,
+            &mut selected,
+            &mut version,
+            VK_RETURN,
+        )
+        .is_none());
     }
 }

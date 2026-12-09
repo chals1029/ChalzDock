@@ -1,31 +1,55 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
-    SurfaceRole, TextAlign, ThemeTokens,
+    GlassButtonStyle, LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
 };
+use crate::gfx::spring::Spring;
 use crate::sys::power::BatteryHealth;
 use crate::sys::stats::{sample_top_processes, ProcessMemoryRow, SystemSnapshot};
 use crate::sys::storage::{format_bytes, CacheCategory, StorageSnapshot};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Factory1, ID2D1StrokeStyle, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_CAP_STYLE_ROUND,
+    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED, D2D1_COLOR_SPACE_SRGB, D2D1_DASH_STYLE_SOLID,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 pub const STATS_W: u32 = 376;
-pub const STATS_H: u32 = 508;
+pub const STATS_H: u32 = 520;
 
-const HEADER_DIVIDER_Y: f32 = 46.0;
-const CARD_RADIUS: f32 = 12.0;
-const CARD_FILL: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 0.048);
-const CARD_BORDER: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 0.09);
+const SHELL_PAD_X: f32 = 16.0;
+#[cfg(test)]
+const HEADER_BOTTOM_Y: f32 = 48.0;
+const CONTENT_TOP_Y: f32 = 54.0;
+const PLATE_RADIUS: f32 = 16.0;
+const FOOTER_H: f32 = 36.0;
+const FOOTER_BOTTOM_PAD: f32 = 14.0;
+const DRIVE_ROW_STRIDE: f32 = 30.0;
+const DRIVE_ROW_H: f32 = 25.5;
+const DRIVE_TOP_PAD: f32 = 8.0;
+const DRIVE_BOTTOM_PAD: f32 = 10.5;
 
-const INK_PRIMARY: (f32, f32, f32, f32) = (0.96, 0.97, 1.0, 0.98);
-const INK_SECONDARY: (f32, f32, f32, f32) = (0.62, 0.66, 0.74, 0.88);
-const ACCENT_PLATINUM: (f32, f32, f32, f32) = (0.92, 0.94, 0.98, 0.92);
-const ACCENT_SKY: (f32, f32, f32, f32) = (0.34, 0.74, 1.0, 0.94);
-const TONE_AMBER: (f32, f32, f32, f32) = (0.96, 0.74, 0.28, 0.95);
+// Liquid Glass palette matching Control Center (`audio_popup.rs`)
+const INK_PRIMARY: (f32, f32, f32, f32) = (245.0 / 255.0, 247.0 / 255.0, 251.0 / 255.0, 0.98);
+const INK_SECONDARY: (f32, f32, f32, f32) = (0.68, 0.72, 0.80, 0.88);
+const LIGHT_GLASS_INK: (f32, f32, f32, f32) = (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, 0.98);
+const APPLE_BLUE_RGBA: (f32, f32, f32, f32) = (38.0 / 255.0, 132.0 / 255.0, 1.0, 0.96);
+const APPLE_BLUE_RGB: (f32, f32, f32) = (0.15, 0.52, 1.0);
+const ACCENT_SKY: (f32, f32, f32, f32) = (0.34, 0.76, 1.0, 0.96);
+const ACCENT_PLATINUM: (f32, f32, f32, f32) = (0.92, 0.94, 0.98, 0.94);
+const TONE_EMERALD: (f32, f32, f32, f32) = (0.34, 0.86, 0.60, 0.96);
+const TONE_AMBER: (f32, f32, f32, f32) = (0.96, 0.74, 0.28, 0.96);
 const TONE_CORAL: (f32, f32, f32, f32) = (0.96, 0.42, 0.40, 0.96);
-const OBSIDIAN_INK: (f32, f32, f32, f32) = (0.08, 0.09, 0.11, 1.0);
+const TRACK_DARK: (f32, f32, f32, f32) = (0.04, 0.05, 0.08, 0.42);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StatsTab {
@@ -45,9 +69,167 @@ pub enum StatsAction {
     CleanSelectedCaches,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct UnfoldTransform {
+    scale: f32,
+    offset_y: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+}
+
+impl UnfoldTransform {
+    fn identity(w: f32, h: f32) -> Self {
+        Self {
+            scale: 1.0,
+            offset_y: 0.0,
+            pivot_x: w * 0.5,
+            pivot_y: h * 0.5,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.scale < 0.999 || self.offset_y.abs() > 0.01
+    }
+
+    fn to_logical(self, x: f32, y: f32) -> (f32, f32) {
+        if !self.is_active() || self.scale <= 0.01 {
+            return (x, y);
+        }
+        (
+            (x - self.pivot_x) / self.scale + self.pivot_x,
+            (y - self.offset_y - self.pivot_y) / self.scale + self.pivot_y,
+        )
+    }
+
+    #[cfg(test)]
+    fn to_rendered(self, lx: f32, ly: f32) -> (f32, f32) {
+        (
+            (lx - self.pivot_x) * self.scale + self.pivot_x,
+            (ly - self.pivot_y) * self.scale + self.pivot_y + self.offset_y,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ToggleAnimState {
+    pos: Spring,
+    morph: Spring,
+}
+
+impl ToggleAnimState {
+    fn new(initial: f32) -> Self {
+        Self {
+            pos: Spring::liquid_thumb(initial),
+            morph: Spring::liquid_morph(0.0),
+        }
+    }
+
+    fn step(&mut self, dt: f32) -> bool {
+        let mut animating = false;
+        if self.pos.step(dt) {
+            animating = true;
+        }
+        let in_flight =
+            (self.pos.value - self.pos.target).abs() > 0.045 || self.pos.velocity.abs() > 0.35;
+        self.morph.target = if in_flight { 1.0 } else { 0.0 };
+        if self.morph.step(dt) {
+            animating = true;
+        }
+        animating
+    }
+
+    fn is_settled(&self) -> bool {
+        self.pos.is_settled() && self.morph.is_settled()
+    }
+}
+
+/// Computes popover unfold scale, vertical offset, and outer glass shell rect for `open_t` in `0..=1`.
+fn open_unfold_layout(open_t: f32, w: f32, h: f32) -> (f32, f32, D2D_RECT_F) {
+    let t = open_t.clamp(0.0, 1.0);
+    let scale = 0.94 + 0.06 * t;
+    let y_off = 12.0 * (1.0 - t);
+    let sw = w * scale;
+    let sh = h * scale;
+    let left = (w - sw) * 0.5;
+    let top = (h - sh) * 0.5 + y_off;
+    (scale, y_off, rect_f(left, top, sw, sh))
+}
+
+/// Computes traveling `GlassTabs` lens rect and in-flight intensity (`0..=1`) from `tab_lens_x`.
+fn glass_tabs_lens_geometry(seg_bg: D2D_RECT_F, tab_lens_x: &Spring) -> (D2D_RECT_F, f32) {
+    let pad = 3.0;
+    let inner_w = (seg_bg.right - seg_bg.left) - pad * 2.0;
+    let tab_w = inner_w * 0.5;
+    let tab_h = (seg_bg.bottom - seg_bg.top) - pad * 2.0;
+    let t = tab_lens_x.value.clamp(-0.08, 1.08);
+    let in_flight = (((tab_lens_x.value - tab_lens_x.target).abs() * 2.6)
+        + (tab_lens_x.velocity.abs() * 0.14))
+        .clamp(0.0, 1.0);
+
+    let extra_w = 5.5 * in_flight;
+    let extra_h = 3.0 * in_flight;
+    let pill_w = tab_w + extra_w;
+    let pill_h = tab_h + extra_h;
+    let cx = seg_bg.left + pad + tab_w * 0.5 + t * tab_w;
+    let cy = (seg_bg.top + seg_bg.bottom) * 0.5;
+    let lens_rect = rect_f(cx - pill_w * 0.5, cy - pill_h * 0.5, pill_w, pill_h);
+    (lens_rect, in_flight)
+}
+
+/// Shared split-button divider X and `(left_rect, right_rect)` for `GlassButtonGroup`.
+fn split_button_bounds(rect: D2D_RECT_F, ratio: f32) -> (f32, D2D_RECT_F, D2D_RECT_F) {
+    let w = (rect.right - rect.left).max(0.0);
+    let h = (rect.bottom - rect.top).max(0.0);
+    let split_x = (rect.left + w * ratio.clamp(0.0, 1.0)).round();
+    let left_r = rect_f(rect.left, rect.top, (split_x - rect.left).max(0.0), h);
+    let right_r = rect_f(split_x, rect.top, (rect.right - split_x).max(0.0), h);
+    (split_x, left_r, right_r)
+}
+
+fn shell_corner_radius(cfg: &AppConfig) -> f32 {
+    if cfg.acrylic_backdrop {
+        12.0
+    } else if cfg.is_liquid_glass() {
+        24.0
+    } else {
+        16.0
+    }
+}
+
+fn storage_switch_size(liquid_glass: bool) -> (f32, f32) {
+    if liquid_glass {
+        (32.0, 18.0)
+    } else {
+        (34.0, 19.0)
+    }
+}
+
+fn apply_scroll_delta(scroll_y: f32, max_scroll: f32, delta: f32, step_px: f32) -> f32 {
+    if !delta.is_finite() || max_scroll <= 0.0 {
+        return 0.0;
+    }
+    (scroll_y - (delta / 120.0) * step_px).clamp(0.0, max_scroll)
+}
+
+fn lerp_rgba(
+    a: (f32, f32, f32, f32),
+    b: (f32, f32, f32, f32),
+    t: f32,
+) -> (f32, f32, f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    (
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t,
+        a.2 + (b.2 - a.2) * t,
+        a.3 + (b.3 - a.3) * t,
+    )
+}
+
 pub struct StatsPopupView {
     pub visible: bool,
     pub surface: CompositionSurface,
+    d2d_factory: ID2D1Factory1,
+    round_stroke: Option<ID2D1StrokeStyle>,
     pub w: f32,
     pub h: f32,
     tab: StatsTab,
@@ -56,8 +238,30 @@ pub struct StatsPopupView {
     mouse_pos: Option<(f32, f32)>,
     pressed_action: Option<StatsAction>,
     hits: Vec<(D2D_RECT_F, StatsAction)>,
+    drive_scroll_y: f32,
+    max_drive_scroll_y: f32,
+    unfold_transform: UnfoldTransform,
+
+    // Liquid Glass spring physics
+    open_anim: Spring,
+    needs_open_unfold: bool,
+    tab_lens_x: Spring,
+    tab_hover: Spring,
+    metric_hover: [Spring; 3],
+    monitor_footer_hover: Spring,
+    monitor_footer_press: Spring,
+    drives_refresh_hover: Spring,
+    drives_refresh_press: Spring,
+    storage_scan_hover: Spring,
+    storage_scan_press: Spring,
+    storage_clean_hover: Spring,
+    storage_clean_press: Spring,
+    switch_anims: HashMap<CacheCategory, ToggleAnimState>,
+
+    // Typography
     fmt_hdr: IDWriteTextFormat,
-    fmt_micro: IDWriteTextFormat,
+    fmt_tab: IDWriteTextFormat,
+    fmt_sec: IDWriteTextFormat,
     fmt_metric: IDWriteTextFormat,
     fmt_sub: IDWriteTextFormat,
     fmt_sub_left: IDWriteTextFormat,
@@ -66,7 +270,8 @@ pub struct StatsPopupView {
     fmt_center: IDWriteTextFormat,
     fmt_tiny_center: IDWriteTextFormat,
     fmt_proc: IDWriteTextFormat,
-    fmt_btn: IDWriteTextFormat,
+    fmt_btn_left: IDWriteTextFormat,
+    fmt_cta: IDWriteTextFormat,
 }
 
 impl StatsPopupView {
@@ -83,9 +288,31 @@ impl StatsPopupView {
             apply_dwm_acrylic(hwnd, true);
         }
 
+        let round_stroke = unsafe {
+            let props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+                transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+            };
+            gfx.d2d_factory
+                .CreateStrokeStyle(&props, None)
+                .ok()
+                .map(|s| s.into())
+        };
+
+        let hover_spring = || Spring::new(0.0, 380.0, 30.0);
+        let press_spring = || Spring::new(0.0, 520.0, 34.0);
+
         Ok(Self {
             visible: false,
             surface,
+            d2d_factory: gfx.d2d_factory.clone(),
+            round_stroke,
             w: STATS_W as f32,
             h: STATS_H as f32,
             tab: StatsTab::default(),
@@ -94,10 +321,28 @@ impl StatsPopupView {
             mouse_pos: None,
             pressed_action: None,
             hits: Vec::new(),
-            fmt_hdr: gfx.create_text_format(13.5, FontWeight::SemiBold, TextAlign::Left, false)?,
-            fmt_micro: gfx.create_text_format(10.0, FontWeight::SemiBold, TextAlign::Left, false)?,
-            fmt_metric: gfx.create_text_format(22.0, FontWeight::SemiBold, TextAlign::Left, false)?,
-            fmt_sub: gfx.create_text_format(11.0, FontWeight::Normal, TextAlign::Right, false)?,
+            drive_scroll_y: 0.0,
+            max_drive_scroll_y: 0.0,
+            unfold_transform: UnfoldTransform::identity(STATS_W as f32, STATS_H as f32),
+            open_anim: Spring::new(1.0, 340.0, 36.0),
+            needs_open_unfold: true,
+            tab_lens_x: Spring::new(0.0, 360.0, 29.0),
+            tab_hover: hover_spring(),
+            metric_hover: [hover_spring(), hover_spring(), hover_spring()],
+            monitor_footer_hover: hover_spring(),
+            monitor_footer_press: press_spring(),
+            drives_refresh_hover: hover_spring(),
+            drives_refresh_press: press_spring(),
+            storage_scan_hover: hover_spring(),
+            storage_scan_press: press_spring(),
+            storage_clean_hover: hover_spring(),
+            storage_clean_press: press_spring(),
+            switch_anims: HashMap::new(),
+            fmt_hdr: gfx.create_text_format(15.5, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_tab: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Center, false)?,
+            fmt_sec: gfx.create_text_format(10.0, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_metric: gfx.create_text_format(22.5, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_sub: gfx.create_text_format(11.0, FontWeight::SemiBold, TextAlign::Right, false)?,
             fmt_sub_left: gfx.create_text_format(
                 10.5,
                 FontWeight::Normal,
@@ -110,7 +355,7 @@ impl StatsPopupView {
                 TextAlign::Left,
                 false,
             )?,
-            fmt_lbl: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_lbl: gfx.create_text_format(11.8, FontWeight::SemiBold, TextAlign::Left, false)?,
             fmt_center: gfx.create_text_format(
                 11.0,
                 FontWeight::SemiBold,
@@ -124,19 +369,81 @@ impl StatsPopupView {
                 false,
             )?,
             fmt_proc: gfx.create_text_format(11.5, FontWeight::Normal, TextAlign::Left, false)?,
-            fmt_btn: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Center, false)?,
+            fmt_btn_left: gfx.create_text_format(
+                11.5,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_cta: gfx.create_text_format(12.0, FontWeight::SemiBold, TextAlign::Left, false)?,
         })
+    }
+
+    /// Triggers smooth Popover spring unfold (`0.94 -> 1.0` scale, `12px -> 0px` Y).
+    pub fn on_open(&mut self) {
+        self.open_anim.value = 0.0;
+        self.open_anim.velocity = 0.0;
+        self.open_anim.target = 1.0;
+        self.needs_open_unfold = false;
+        let (scale, offset_y, _) = open_unfold_layout(0.0, self.w, self.h);
+        self.unfold_transform = UnfoldTransform {
+            scale,
+            offset_y,
+            pivot_x: self.w * 0.5,
+            pivot_y: self.h * 0.5,
+        };
+        self.tab_lens_x
+            .snap(if self.tab == StatsTab::Storage { 1.0 } else { 0.0 });
+        self.tab_hover.snap(0.0);
+        for sp in &mut self.metric_hover {
+            sp.snap(0.0);
+        }
+        self.monitor_footer_hover.snap(0.0);
+        self.monitor_footer_press.snap(0.0);
+        self.drives_refresh_hover.snap(0.0);
+        self.drives_refresh_press.snap(0.0);
+        self.storage_scan_hover.snap(0.0);
+        self.storage_scan_press.snap(0.0);
+        self.storage_clean_hover.snap(0.0);
+        self.storage_clean_press.snap(0.0);
+        self.drive_scroll_y = 0.0;
+        self.max_drive_scroll_y = 0.0;
     }
 
     pub fn set_tab(&mut self, tab: StatsTab) {
         self.tab = tab;
+        self.tab_lens_x.target = if tab == StatsTab::Storage { 1.0 } else { 0.0 };
         self.pressed_action = None;
-        self.mouse_pos = None;
+        self.drive_scroll_y = 0.0;
+        self.max_drive_scroll_y = 0.0;
     }
 
     pub fn clear_input(&mut self) {
         self.pressed_action = None;
         self.mouse_pos = None;
+        self.drive_scroll_y = 0.0;
+        self.max_drive_scroll_y = 0.0;
+        if !self.visible {
+            self.needs_open_unfold = true;
+        }
+    }
+
+    pub fn on_scroll(&mut self, delta: f32) -> bool {
+        if self.tab != StatsTab::Storage {
+            return false;
+        }
+        let next = apply_scroll_delta(
+            self.drive_scroll_y,
+            self.max_drive_scroll_y,
+            delta,
+            DRIVE_ROW_STRIDE,
+        );
+        if (next - self.drive_scroll_y).abs() > 0.01 {
+            self.drive_scroll_y = next;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn current_tab(&self) -> StatsTab {
@@ -150,6 +457,64 @@ impl StatsPopupView {
         }
     }
 
+    pub fn step_animations(&mut self, dt: f32) -> bool {
+        if self.visible && self.needs_open_unfold {
+            self.on_open();
+        }
+        let mut animating = false;
+
+        if self.open_anim.step(dt) {
+            animating = true;
+        }
+        if self.tab_lens_x.step(dt) {
+            animating = true;
+        }
+        if self.tab_hover.step(dt) {
+            animating = true;
+        }
+        for sp in &mut self.metric_hover {
+            if sp.step(dt) {
+                animating = true;
+            }
+        }
+        for sp in [
+            &mut self.monitor_footer_hover,
+            &mut self.monitor_footer_press,
+            &mut self.drives_refresh_hover,
+            &mut self.drives_refresh_press,
+            &mut self.storage_scan_hover,
+            &mut self.storage_scan_press,
+            &mut self.storage_clean_hover,
+            &mut self.storage_clean_press,
+        ] {
+            if sp.step(dt) {
+                animating = true;
+            }
+        }
+        for anim in self.switch_anims.values_mut() {
+            if anim.step(dt) {
+                animating = true;
+            }
+        }
+        animating
+    }
+
+    pub fn has_active_animations(&self) -> bool {
+        !self.open_anim.is_settled()
+            || !self.tab_lens_x.is_settled()
+            || !self.tab_hover.is_settled()
+            || self.metric_hover.iter().any(|s| !s.is_settled())
+            || !self.monitor_footer_hover.is_settled()
+            || !self.monitor_footer_press.is_settled()
+            || !self.drives_refresh_hover.is_settled()
+            || !self.drives_refresh_press.is_settled()
+            || !self.storage_scan_hover.is_settled()
+            || !self.storage_scan_press.is_settled()
+            || !self.storage_clean_hover.is_settled()
+            || !self.storage_clean_press.is_settled()
+            || self.switch_anims.values().any(|a| !a.is_settled())
+    }
+
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) {
         self.mouse_pos = pos;
         if pos.is_none() {
@@ -158,17 +523,32 @@ impl StatsPopupView {
     }
 
     pub fn on_mouse_down(&mut self, x: f32, y: f32) {
-        self.pressed_action = hit_test_rects(&self.hits, x, y);
+        self.mouse_pos = Some((x, y));
+        let (lx, ly) = self.unfold_transform.to_logical(x, y);
+        self.pressed_action = hit_test_rects(&self.hits, lx, ly);
     }
 
     pub fn on_mouse_up(&mut self, x: f32, y: f32) -> Option<StatsAction> {
+        let (lx, ly) = self.unfold_transform.to_logical(x, y);
         let pressed = self.pressed_action.take();
-        resolve_release_action(pressed, &self.hits, x, y)
+        resolve_release_action(pressed, &self.hits, lx, ly)
     }
 
     #[allow(dead_code)]
     pub fn on_click(&self, x: f32, y: f32) -> Option<StatsAction> {
-        hit_test_rects(&self.hits, x, y)
+        let (lx, ly) = self.unfold_transform.to_logical(x, y);
+        hit_test_rects(&self.hits, lx, ly)
+    }
+
+    fn is_hovered(&self, rect: D2D_RECT_F) -> bool {
+        self.mouse_pos.is_some_and(|(mx, my)| {
+            let (lx, ly) = self.unfold_transform.to_logical(mx, my);
+            point_in_rect(lx, ly, rect)
+        })
+    }
+
+    fn is_action_pressed(&self, action: StatsAction) -> bool {
+        self.pressed_action == Some(action)
     }
 
     pub fn render(
@@ -178,23 +558,51 @@ impl StatsPopupView {
         battery: &BatteryHealth,
         storage: &StorageSnapshot,
     ) {
+        if self.visible && self.needs_open_unfold {
+            self.on_open();
+        }
+
         self.hits.clear();
         self.surface.begin_draw();
+
+        let open_t = self.open_anim.value.clamp(0.0, 1.0);
+        let (unfold_scale, unfold_y_off, shell_rect) = open_unfold_layout(open_t, self.w, self.h);
+        self.unfold_transform = UnfoldTransform {
+            scale: unfold_scale,
+            offset_y: unfold_y_off,
+            pivot_x: self.w * 0.5,
+            pivot_y: self.h * 0.5,
+        };
 
         let alpha = if cfg.acrylic_backdrop {
             0.20
         } else {
             cfg.dock_opacity.clamp(0.42, 0.90)
         };
-        let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
+        let base_radius = shell_corner_radius(cfg);
         self.surface.draw_themed_glass(
             cfg,
-            SurfaceRole::DenseOverlay,
-            rect_f(0.0, 0.0, self.w, self.h),
-            radius,
+            SurfaceRole::ControlCenterTray,
+            shell_rect,
+            base_radius * unfold_scale,
             alpha,
             false,
         );
+
+        let apply_transform = self.unfold_transform.is_active();
+        if apply_transform {
+            let mat = Matrix3x2 {
+                M11: unfold_scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: unfold_scale,
+                M31: self.unfold_transform.pivot_x * (1.0 - unfold_scale),
+                M32: self.unfold_transform.pivot_y * (1.0 - unfold_scale) + unfold_y_off,
+            };
+            unsafe {
+                self.surface.dc.SetTransform(&mat);
+            }
+        }
 
         let header = HeaderLayout::new(self.w);
         self.render_header(cfg, &header);
@@ -204,14 +612,66 @@ impl StatsPopupView {
             StatsTab::Storage => self.render_storage(cfg, storage),
         }
 
+        if apply_transform {
+            unsafe {
+                self.surface.dc.SetTransform(&Matrix3x2::identity());
+            }
+        }
         self.surface.end_draw();
+    }
+
+    /// Airy translucent smoked glass plate (zero harsh white box outlines).
+    fn draw_glass_plate(&self, rect: D2D_RECT_F, radius: f32, hover_t: f32) -> D2D_RECT_F {
+        let h = hover_t.clamp(0.0, 1.0);
+        let draw_rect = if h > 0.002 {
+            let scale = 1.0 + 0.018 * h;
+            let cx = (rect.left + rect.right) * 0.5;
+            let cy = (rect.top + rect.bottom) * 0.5;
+            let sw = (rect.right - rect.left) * scale;
+            let sh = (rect.bottom - rect.top) * scale;
+            rect_f(cx - sw * 0.5, cy - sh * 0.5, sw, sh)
+        } else {
+            rect
+        };
+
+        // Low-contrast smoked dark glass fill: rgba(16, 18, 24, 0.18..0.24)
+        self.surface.fill_rounded_rect(
+            draw_rect,
+            radius,
+            (16.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.18 + 0.06 * h),
+        );
+        // Whisper-subtle edge definition (never a harsh white card outline)
+        self.surface.stroke_rounded_rect(
+            draw_rect,
+            radius,
+            0.75,
+            (1.0, 1.0, 1.0, 0.055 + 0.045 * h),
+        );
+        // Top inner specular hairline sheen (0.08..0.13)
+        let sheen_l = draw_rect.left + radius * 0.75;
+        let sheen_r = draw_rect.right - radius * 0.75;
+        if sheen_r > sheen_l + 4.0 {
+            self.surface.draw_line(
+                sheen_l,
+                draw_rect.top + 0.9,
+                sheen_r,
+                draw_rect.top + 0.9,
+                0.8,
+                (1.0, 1.0, 1.0, 0.085 + 0.055 * h),
+            );
+        }
+        draw_rect
     }
 
     fn render_header(&mut self, cfg: &AppConfig, header: &HeaderLayout) {
         let tokens = ThemeTokens::from_config(cfg);
+        let title_str = match self.tab {
+            StatsTab::Monitor => "System Monitor",
+            StatsTab::Storage => "Storage",
+        };
         self.surface.draw_text_themed(
             cfg,
-            "System Monitor",
+            title_str,
             &self.fmt_hdr,
             header.title,
             if tokens.is_liquid {
@@ -221,14 +681,36 @@ impl StatsPopupView {
             },
         );
 
-        if tokens.is_liquid {
-            self.surface
-                .draw_themed_card(cfg, header.switcher_track, 12.0, false);
+        let seg_bg = header.switcher_track;
+        let seg_hov = self.is_hovered(seg_bg);
+        self.tab_hover.target = if seg_hov { 1.0 } else { 0.0 };
+        self.tab_lens_x.target = if self.tab == StatsTab::Storage {
+            1.0
         } else {
-            self.surface
-                .fill_rounded_rect(header.switcher_track, 12.0, (1.0, 1.0, 1.0, 0.06));
-            self.surface
-                .stroke_rounded_rect(header.switcher_track, 12.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+            0.0
+        };
+
+        // DarkGlass track capsule matching Control Center's `GlassTabs`
+        self.surface
+            .fill_rounded_rect(seg_bg, 14.0, (0.06, 0.07, 0.10, 0.34));
+        self.surface
+            .stroke_rounded_rect(seg_bg, 14.0, 0.9, (1.0, 1.0, 1.0, 0.14));
+
+        let (lens_rect, in_flight) = glass_tabs_lens_geometry(seg_bg, &self.tab_lens_x);
+        let lens_r = ((lens_rect.bottom - lens_rect.top) * 0.5).max(1.0);
+
+        // Resting LightGlass pill fades gently while the traveling HLSL lens takes over in flight
+        let rest_pill_op = (1.0 - in_flight * 0.72).clamp(0.0, 1.0);
+        if rest_pill_op > 0.02 {
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                lens_rect,
+                lens_r,
+                GlassButtonStyle::LightGlass,
+                self.tab_hover.value * 0.7,
+                0.0,
+                rest_pill_op,
+            );
         }
 
         for (tab, pill, label) in [
@@ -237,35 +719,35 @@ impl StatsPopupView {
         ] {
             let active = self.tab == tab;
             let hov = self.is_hovered(pill);
-            if active {
+            if !active && hov {
                 self.surface
-                    .fill_rounded_rect(pill, 10.0, tokens.active_pill_fill);
-                if tokens.is_liquid {
-                    self.surface
-                        .stroke_rounded_rect(pill, 10.0, 0.8, tokens.active_pill_rim);
-                }
-            } else if hov {
-                self.surface
-                    .fill_rounded_rect(pill, 10.0, tokens.hover_fill);
+                    .fill_rounded_rect(pill, 11.0, (1.0, 1.0, 1.0, 0.08));
             }
-            let text_col = if active || hov {
-                tokens.text_primary
+            let text_col = if active {
+                lerp_rgba(LIGHT_GLASS_INK, (1.0, 1.0, 1.0, 0.96), in_flight * 0.75)
+            } else if hov {
+                (0.96, 0.98, 1.0, 0.94)
             } else {
-                tokens.text_secondary
+                (0.84, 0.88, 0.95, 0.82)
             };
-            self.surface
-                .draw_text_themed(cfg, label, &self.fmt_center, pill, text_col);
+            self.surface.draw_text(label, &self.fmt_tab, pill, text_col);
             self.hits.push((pill, StatsAction::SelectTab(tab)));
         }
 
-        self.surface.draw_line(
-            14.0,
-            HEADER_DIVIDER_Y,
-            self.w - 14.0,
-            HEADER_DIVIDER_Y,
-            1.0,
-            tokens.divider,
-        );
+        // Physical HLSL refracting lens glides across the segmented pill while traveling
+        if in_flight > 0.04 {
+            self.surface.draw_liquid_lens_over_surface(
+                cfg,
+                LiquidDropletParams {
+                    rect: lens_rect,
+                    radius: lens_r,
+                    opacity: in_flight,
+                    accent_rgb: (0.86, 0.93, 1.0),
+                    accent_strength: 0.36,
+                    sheer_center: 1.0,
+                },
+            );
+        }
     }
 
     fn render_monitor(
@@ -274,56 +756,61 @@ impl StatsPopupView {
         snap: &SystemSnapshot,
         battery: &BatteryHealth,
     ) {
-        let tokens = ThemeTokens::from_config(cfg);
+        self.drive_scroll_y = 0.0;
+        self.max_drive_scroll_y = 0.0;
         let layout = MonitorLayout::new(self.w, self.h);
 
-        // Row 1: 3 Grounded Bento Metric Cards (CPU, MEMORY, GPU)
+        // Update hover swell targets for CPU / MEMORY / GPU trio
+        self.metric_hover[0].target = if self.is_hovered(layout.cpu_card) { 1.0 } else { 0.0 };
+        self.metric_hover[1].target = if self.is_hovered(layout.mem_card) { 1.0 } else { 0.0 };
+        self.metric_hover[2].target = if self.is_hovered(layout.gpu_card) { 1.0 } else { 0.0 };
+
+        // Row 1: CPU / MEMORY / GPU smoked glass wells
         let ram_detail = if snap.ram_total_gb > 0.1 {
             format!("{:.1} / {:.1} GB", snap.ram_used_gb, snap.ram_total_gb)
         } else {
             "Memory".to_string()
         };
 
-        self.draw_sparkline_card(cfg, layout.cpu_card, "CPU", snap.cpu_pct, &snap.cpu_history);
-        self.draw_memory_card(cfg, layout.mem_card, "MEMORY", snap.ram_pct, &ram_detail);
-        self.draw_sparkline_card(cfg, layout.gpu_card, "GPU", snap.gpu_pct, &snap.gpu_history);
+        self.draw_sparkline_card(
+            cfg,
+            layout.cpu_card,
+            "CPU",
+            snap.cpu_pct,
+            &snap.cpu_history,
+            self.metric_hover[0].value,
+        );
+        self.draw_memory_card(
+            cfg,
+            layout.mem_card,
+            "MEMORY",
+            snap.ram_pct,
+            &ram_detail,
+            self.metric_hover[1].value,
+        );
+        self.draw_sparkline_card(
+            cfg,
+            layout.gpu_card,
+            "GPU",
+            snap.gpu_pct,
+            &snap.gpu_history,
+            self.metric_hover[2].value,
+        );
 
-        // Row 2: Power & System Bento Strip
+        // Row 2: Single Clean Battery & System Strip (sole home of uptime metadata)
         self.draw_power_card(cfg, layout.power_card, battery, &snap.uptime_text);
 
-        // Row 3: Top Memory Bento Card
-        self.draw_bento_card(cfg, layout.proc_card);
-        self.surface.draw_text_themed(
-            cfg,
-            "Top Memory",
-            &self.fmt_lbl,
-            layout.proc_title,
-            if tokens.is_liquid {
-                tokens.text_primary
-            } else {
-                INK_PRIMARY
-            },
-        );
-        if !snap.uptime_text.is_empty() {
-            self.surface.draw_text_themed(
-                cfg,
-                &snap.uptime_text,
-                &self.fmt_sub,
-                layout.proc_uptime,
-                if tokens.is_liquid {
-                    tokens.text_secondary
-                } else {
-                    INK_SECONDARY
-                },
-            );
-        }
+        // Row 3: Top Memory Plate (no duplicate uptime)
+        self.draw_glass_plate(layout.proc_card, PLATE_RADIUS, 0.0);
+        self.surface
+            .draw_text("Top Memory", &self.fmt_lbl, layout.proc_title, INK_PRIMARY);
         self.surface.draw_line(
             layout.proc_card.left + 12.0,
             layout.proc_divider_y,
             layout.proc_card.right - 12.0,
             layout.proc_divider_y,
-            1.0,
-            tokens.divider,
+            0.8,
+            (1.0, 1.0, 1.0, 0.065),
         );
 
         let max_mem = self
@@ -334,261 +821,458 @@ impl StatsPopupView {
             .max()
             .unwrap_or(1)
             .max(1);
-        let row_h = 35.0f32;
-        let row_inner_w = (layout.proc_card.right - layout.proc_card.left) - 24.0;
+        let row_h = 35.0_f32;
+        let card_inner_w = (layout.proc_card.right - layout.proc_card.left) - 24.0;
         for (i, proc) in self.top_procs.iter().take(5).enumerate() {
             let ry = layout.proc_rows_top + i as f32 * row_h;
-            self.surface.draw_text_themed(
-                cfg,
+            let row_rect = rect_f(
+                layout.proc_card.left + 6.0,
+                ry + 1.0,
+                (layout.proc_card.right - layout.proc_card.left) - 12.0,
+                row_h - 3.0,
+            );
+            let hov = self.is_hovered(row_rect);
+            if hov {
+                self.surface
+                    .fill_rounded_rect(row_rect, 9.0, (1.0, 1.0, 1.0, 0.065));
+            }
+
+            self.surface.draw_text(
                 &proc.name,
                 &self.fmt_proc,
-                rect_f(layout.proc_card.left + 12.0, ry + 2.0, row_inner_w - 86.0, 22.0),
-                tokens.text_primary,
+                rect_f(
+                    layout.proc_card.left + 12.0,
+                    ry + 4.0,
+                    card_inner_w - 86.0,
+                    18.0,
+                ),
+                if hov {
+                    (1.0, 1.0, 1.0, 1.0)
+                } else {
+                    INK_PRIMARY
+                },
             );
             let mem_lbl = if proc.mem_mb >= 1024 {
                 format!("{:.2} GB", proc.mem_mb as f32 / 1024.0)
             } else {
                 format!("{} MB", proc.mem_mb)
             };
-            self.surface.draw_text_themed(
-                cfg,
+            let is_heavy = proc.mem_mb > 600;
+            let mem_col = if is_heavy {
+                TONE_AMBER
+            } else if hov {
+                INK_PRIMARY
+            } else {
+                INK_SECONDARY
+            };
+            self.surface.draw_text(
                 &mem_lbl,
                 &self.fmt_sub,
-                rect_f(layout.proc_card.right - 88.0, ry + 2.0, 76.0, 22.0),
-                tokens.text_secondary,
+                rect_f(layout.proc_card.right - 88.0, ry + 4.0, 76.0, 18.0),
+                mem_col,
             );
 
-            // Whisper-soft 3px proportional accent bar tucked along bottom edge of each row
-            let bar_y = ry + 27.0;
+            // Sleek 5px rounded glowing bar on translucent dark track
+            let bar_y = ry + 24.5;
             let bar_x = layout.proc_card.left + 12.0;
-            self.surface.fill_rounded_rect(
-                rect_f(bar_x, bar_y, row_inner_w, 3.0),
-                1.5,
-                (1.0, 1.0, 1.0, 0.05),
-            );
-            let frac = (proc.mem_mb as f32 / max_mem as f32).clamp(0.04, 1.0);
-            let fill_w = (row_inner_w * frac).max(8.0);
-            self.surface.fill_rounded_rect(
-                rect_f(bar_x, bar_y, fill_w, 3.0),
-                1.5,
-                (ACCENT_SKY.0, ACCENT_SKY.1, ACCENT_SKY.2, 0.52),
-            );
-        }
-
-        // Footer: Task Manager & Resource Monitor frosted pill buttons
-        let btn_w = layout.task_manager_btn.right - layout.task_manager_btn.left;
-        for (idx, (r, label, act)) in [
-            (
-                layout.task_manager_btn,
-                "Task Manager",
-                StatsAction::OpenTaskManager,
-            ),
-            (
-                layout.resource_monitor_btn,
-                "Resource Monitor",
-                StatsAction::OpenResourceMonitor,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let hov = self.is_hovered(r);
-            self.surface.fill_rounded_rect(
-                r,
-                10.0,
-                if hov {
-                    (1.0, 1.0, 1.0, 0.14)
-                } else {
-                    (1.0, 1.0, 1.0, 0.07)
-                },
-            );
-            self.surface.stroke_rounded_rect(
-                r,
-                10.0,
-                0.85,
-                (1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 }),
-            );
-
-            let ic = (0.90, 0.93, 0.98, 0.95);
-            let icy = (r.top + r.bottom) * 0.5;
-            if idx == 0 {
-                self.draw_grid_activity_icon(r.left + 21.0, icy, ic);
+            self.surface
+                .fill_rounded_rect(rect_f(bar_x, bar_y, card_inner_w, 5.0), 2.5, TRACK_DARK);
+            let frac = (proc.mem_mb as f32 / max_mem as f32).clamp(0.05, 1.0);
+            let fill_w = (card_inner_w * frac).max(8.0);
+            let bar_col = if is_heavy {
+                TONE_AMBER
             } else {
-                self.draw_gauge_icon(r.left + 21.0, icy, ic);
-            }
-            self.surface.draw_text(
-                label,
-                &self.fmt_btn,
-                rect_f(r.left + 22.0, r.top, btn_w - 28.0, r.bottom - r.top),
-                INK_PRIMARY,
+                APPLE_BLUE_RGBA
+            };
+            // Soft subtle glow halo behind active fill
+            self.surface.fill_rounded_rect(
+                rect_f(bar_x, bar_y - 0.8, fill_w, 6.6),
+                3.3,
+                (bar_col.0, bar_col.1, bar_col.2, 0.22),
             );
-            self.hits.push((r, act));
+            self.surface
+                .fill_rounded_rect(rect_f(bar_x, bar_y, fill_w, 5.0), 2.5, bar_col);
         }
+
+        // Footer: Unified DarkGlass `GlassButtonGroup` ("Press & Swell") — Task Manager | Resource Monitor
+        self.render_monitor_footer(cfg, &layout);
     }
 
-    fn draw_bento_card(&self, cfg: &AppConfig, card: D2D_RECT_F) {
-        if cfg.is_liquid_glass() {
-            self.surface.draw_themed_card(cfg, card, CARD_RADIUS, false);
-        } else {
+    fn render_monitor_footer(&mut self, cfg: &AppConfig, layout: &MonitorLayout) {
+        let group_r = layout.footer_group;
+        let tm_r = layout.task_manager_btn;
+        let rm_r = layout.resource_monitor_btn;
+        let split_x = layout.footer_split_x;
+        let group_w = group_r.right - group_r.left;
+        let group_h = group_r.bottom - group_r.top;
+        let btn_r = group_h * 0.5;
+
+        let tm_hov = self.is_hovered(tm_r);
+        let rm_hov = self.is_hovered(rm_r);
+        let grp_hov = tm_hov || rm_hov;
+        let grp_press = self.is_action_pressed(StatsAction::OpenTaskManager)
+            || self.is_action_pressed(StatsAction::OpenResourceMonitor);
+
+        self.monitor_footer_hover.target = if grp_hov { 1.0 } else { 0.0 };
+        self.monitor_footer_press.target = if grp_press { 1.0 } else { 0.0 };
+        let hov_t = self.monitor_footer_hover.value.clamp(0.0, 1.0);
+        let press_t = self.monitor_footer_press.value.clamp(0.0, 1.0);
+
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            group_r,
+            btn_r,
+            GlassButtonStyle::DarkGlass,
+            hov_t,
+            press_t,
+            1.0,
+        );
+
+        let scale = 1.0 + 0.025 * hov_t - 0.020 * press_t;
+        let gcx = (group_r.left + group_r.right) * 0.5;
+        let gcy = (group_r.top + group_r.bottom) * 0.5;
+        let sw = group_w * scale;
+        let sh = group_h * scale;
+        let scaled_grp = rect_f(gcx - sw * 0.5, gcy - sh * 0.5, sw, sh);
+        let scaled_rad = (btn_r * scale).clamp(0.0, sh * 0.5);
+
+        // Per-half subtle specular hover highlight inside unified GlassButtonGroup
+        if hov_t > 0.02 && grp_hov {
+            let clipped = self.surface.push_rounded_clip(scaled_grp, scaled_rad);
+            let half = if tm_hov {
+                rect_f(
+                    scaled_grp.left,
+                    scaled_grp.top,
+                    (split_x - scaled_grp.left).max(0.0),
+                    sh,
+                )
+            } else {
+                rect_f(
+                    split_x,
+                    scaled_grp.top,
+                    (scaled_grp.right - split_x).max(0.0),
+                    sh,
+                )
+            };
             self.surface
-                .fill_rounded_rect(card, CARD_RADIUS, CARD_FILL);
-            self.surface
-                .stroke_rounded_rect(card, CARD_RADIUS, 0.85, CARD_BORDER);
+                .fill_rounded_rect(half, 0.0, (1.0, 1.0, 1.0, 0.11 * hov_t));
+            if clipped {
+                self.surface.pop_rounded_clip();
+            }
         }
+
+        // Crisp 1px vertical inner glass hairline separating halves
+        self.surface.draw_line(
+            split_x,
+            scaled_grp.top + 8.0,
+            split_x,
+            scaled_grp.bottom - 8.0,
+            1.0,
+            (1.0, 1.0, 1.0, 0.18),
+        );
+
+        let ic = (0.94, 0.96, 1.0, 0.96);
+        // Left half: Task Manager
+        let left_half_w = (split_x - scaled_grp.left).max(1.0);
+        let tm_content_x = scaled_grp.left + ((left_half_w - 98.0) * 0.5).max(12.0);
+        self.draw_grid_activity_icon(tm_content_x + 5.0, gcy, ic);
+        self.surface.draw_text(
+            "Task Manager",
+            &self.fmt_btn_left,
+            rect_f(
+                tm_content_x + 17.0,
+                scaled_grp.top,
+                (split_x - (tm_content_x + 17.0) - 6.0).max(20.0),
+                sh,
+            ),
+            INK_PRIMARY,
+        );
+        self.hits.push((tm_r, StatsAction::OpenTaskManager));
+
+        // Right half: Resource Monitor
+        let right_half_w = (scaled_grp.right - split_x).max(1.0);
+        let rm_content_x = split_x + ((right_half_w - 122.0) * 0.5).max(12.0);
+        self.draw_gauge_icon(rm_content_x + 6.0, gcy, ic);
+        self.surface.draw_text(
+            "Resource Monitor",
+            &self.fmt_btn_left,
+            rect_f(
+                rm_content_x + 18.0,
+                scaled_grp.top,
+                (scaled_grp.right - (rm_content_x + 18.0) - 6.0).max(20.0),
+                sh,
+            ),
+            INK_PRIMARY,
+        );
+        self.hits.push((rm_r, StatsAction::OpenResourceMonitor));
     }
 
     fn draw_sparkline_card(
         &self,
-        cfg: &AppConfig,
+        _cfg: &AppConfig,
         card: D2D_RECT_F,
         title: &str,
         pct: u32,
         history: &[u32],
+        hover_t: f32,
     ) {
-        let tokens = ThemeTokens::from_config(cfg);
-        self.draw_bento_card(cfg, card);
-        let inner_w = (card.right - card.left) - 20.0;
-        self.surface.draw_text_themed(
-            cfg,
+        let drawn = self.draw_glass_plate(card, PLATE_RADIUS, hover_t);
+        let inner_w = (drawn.right - drawn.left) - 20.0;
+        self.surface.draw_text(
             title,
-            &self.fmt_micro,
-            rect_f(card.left + 10.0, card.top + 9.0, inner_w, 14.0),
-            if tokens.is_liquid {
-                tokens.text_secondary
-            } else {
-                INK_SECONDARY
-            },
+            &self.fmt_sec,
+            rect_f(drawn.left + 10.0, drawn.top + 9.0, inner_w, 14.0),
+            INK_SECONDARY,
         );
-        self.surface.draw_text_themed(
-            cfg,
+        self.surface.draw_text(
             &format!("{pct}%"),
             &self.fmt_metric,
-            rect_f(card.left + 10.0, card.top + 24.0, inner_w, 28.0),
+            rect_f(drawn.left + 10.0, drawn.top + 23.0, inner_w, 28.0),
             load_headline_color(pct),
         );
 
-        let sx = card.left + 10.0;
-        let sh = 22.0f32;
-        let sy = card.bottom - 10.0 - sh;
-        let base_y = sy + sh;
-        self.surface
-            .draw_line(sx, base_y, sx + inner_w, base_y, 1.0, (1.0, 1.0, 1.0, 0.08));
-
+        let sx = drawn.left + 10.0;
+        let sh = 28.0_f32;
+        let sy = drawn.bottom - 10.0 - sh;
+        let spark_rect = rect_f(sx, sy, inner_w, sh);
         let stroke_col = load_accent_color(pct, ACCENT_SKY);
-        if history.len() >= 2 {
-            let step = inner_w / (history.len() - 1) as f32;
-            for i in 1..history.len() {
-                let x0 = sx + (i - 1) as f32 * step;
-                let x1 = sx + i as f32 * step;
-                let y0 = sy + sh - (history[i - 1].min(100) as f32 / 100.0) * (sh - 3.0) - 1.5;
-                let y1 = sy + sh - (history[i].min(100) as f32 / 100.0) * (sh - 3.0) - 1.5;
-                self.surface.draw_line(x0, y0, x1, y1, 1.6, stroke_col);
-            }
+        self.draw_filled_sparkline(spark_rect, pct, history, stroke_col);
+    }
+
+    /// Renders a smooth filled-area sparkline with a soft vertical translucent gradient
+    /// underneath the crisp rounded curve stroke + luminous latest-sample dot.
+    fn draw_filled_sparkline(
+        &self,
+        rect: D2D_RECT_F,
+        pct: u32,
+        history: &[u32],
+        stroke_col: (f32, f32, f32, f32),
+    ) {
+        let w = (rect.right - rect.left).max(1.0);
+        let h = (rect.bottom - rect.top).max(1.0);
+        let base_y = rect.bottom;
+        let usable_h = (h - 5.0).max(2.0);
+
+        // Whisper baseline
+        self.surface.draw_line(
+            rect.left,
+            base_y,
+            rect.right,
+            base_y,
+            0.8,
+            (1.0, 1.0, 1.0, 0.08),
+        );
+
+        let pts: Vec<D2D_POINT_2F> = if history.len() >= 2 {
+            let step = w / (history.len() - 1) as f32;
+            history
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| D2D_POINT_2F {
+                    x: rect.left + i as f32 * step,
+                    y: base_y - (v.min(100) as f32 / 100.0) * usable_h - 2.0,
+                })
+                .collect()
         } else {
-            let flat_y = sy + sh - (pct.min(100) as f32 / 100.0) * (sh - 3.0) - 1.5;
+            let y = base_y - (pct.min(100) as f32 / 100.0) * usable_h - 2.0;
+            vec![
+                D2D_POINT_2F { x: rect.left, y },
+                D2D_POINT_2F { x: rect.right, y },
+            ]
+        };
+
+        if pts.len() < 2 {
+            return;
+        }
+
+        unsafe {
+            // 1. Filled vertical translucent gradient area beneath curve
+            if let Ok(area_path) = self.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = area_path.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: pts[0].x,
+                            y: base_y,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    sink.AddLine(pts[0]);
+                    add_smooth_curve_segments(&sink, &pts);
+                    let last = pts[pts.len() - 1];
+                    sink.AddLine(D2D_POINT_2F {
+                        x: last.x,
+                        y: base_y,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if sink.Close().is_ok() {
+                        let stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: D2D1_COLOR_F {
+                                    r: stroke_col.0,
+                                    g: stroke_col.1,
+                                    b: stroke_col.2,
+                                    a: 0.32,
+                                },
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 0.72,
+                                color: D2D1_COLOR_F {
+                                    r: stroke_col.0,
+                                    g: stroke_col.1,
+                                    b: stroke_col.2,
+                                    a: 0.08,
+                                },
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: D2D1_COLOR_F {
+                                    r: stroke_col.0,
+                                    g: stroke_col.1,
+                                    b: stroke_col.2,
+                                    a: 0.0,
+                                },
+                            },
+                        ];
+                        if let Ok(stop_col) = self.surface.dc.CreateGradientStopCollection(
+                            &stops,
+                            D2D1_COLOR_SPACE_SRGB,
+                            D2D1_COLOR_SPACE_SRGB,
+                            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                            D2D1_EXTEND_MODE_CLAMP,
+                            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                        ) {
+                            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: D2D_POINT_2F {
+                                    x: rect.left,
+                                    y: rect.top,
+                                },
+                                endPoint: D2D_POINT_2F {
+                                    x: rect.left,
+                                    y: base_y,
+                                },
+                            };
+                            if let Ok(grad) = self.surface.dc.CreateLinearGradientBrush(
+                                &props,
+                                None,
+                                &stop_col,
+                            ) {
+                                self.surface.dc.FillGeometry(&area_path, &grad, None);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Crisp smooth curve stroke
+            if let Ok(line_path) = self.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = line_path.Open() {
+                    sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                    add_smooth_curve_segments(&sink, &pts);
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        if let Some(b) = self.surface.brush(
+                            stroke_col.0,
+                            stroke_col.1,
+                            stroke_col.2,
+                            stroke_col.3,
+                        ) {
+                            self.surface.dc.DrawGeometry(
+                                &line_path,
+                                &b,
+                                1.7,
+                                self.round_stroke.as_ref(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Subtle luminous live-point halo on the latest sample
+        if let Some(last) = pts.last() {
+            self.surface.fill_ellipse(
+                last.x,
+                last.y,
+                3.4,
+                3.4,
+                (stroke_col.0, stroke_col.1, stroke_col.2, 0.28),
+            );
             self.surface
-                .draw_line(sx, flat_y, sx + inner_w, flat_y, 1.6, stroke_col);
+                .fill_ellipse(last.x, last.y, 1.8, 1.8, (1.0, 1.0, 1.0, 0.95));
         }
     }
 
     fn draw_memory_card(
         &self,
-        cfg: &AppConfig,
+        _cfg: &AppConfig,
         card: D2D_RECT_F,
         title: &str,
         pct: u32,
         detail: &str,
+        hover_t: f32,
     ) {
-        let tokens = ThemeTokens::from_config(cfg);
-        self.draw_bento_card(cfg, card);
-        let inner_w = (card.right - card.left) - 20.0;
-        self.surface.draw_text_themed(
-            cfg,
+        let drawn = self.draw_glass_plate(card, PLATE_RADIUS, hover_t);
+        let inner_w = (drawn.right - drawn.left) - 20.0;
+        self.surface.draw_text(
             title,
-            &self.fmt_micro,
-            rect_f(card.left + 10.0, card.top + 9.0, inner_w, 14.0),
-            if tokens.is_liquid {
-                tokens.text_secondary
-            } else {
-                INK_SECONDARY
-            },
+            &self.fmt_sec,
+            rect_f(drawn.left + 10.0, drawn.top + 9.0, inner_w, 14.0),
+            INK_SECONDARY,
         );
-        self.surface.draw_text_themed(
-            cfg,
+        self.surface.draw_text(
             &format!("{pct}%"),
             &self.fmt_metric,
-            rect_f(card.left + 10.0, card.top + 24.0, inner_w, 28.0),
+            rect_f(drawn.left + 10.0, drawn.top + 23.0, inner_w, 28.0),
             load_headline_color(pct),
         );
 
-        let bar_h = 6.0f32;
-        let bar_y = card.bottom - 10.0 - bar_h;
-        self.surface.draw_text_themed(
-            cfg,
+        let bar_h = 6.0_f32;
+        let bar_y = drawn.bottom - 10.0 - bar_h;
+        self.surface.draw_text(
             detail,
             &self.fmt_tiny_left,
-            rect_f(card.left + 10.0, bar_y - 17.0, inner_w, 14.0),
-            if tokens.is_liquid {
-                tokens.text_secondary
-            } else {
-                INK_SECONDARY
-            },
+            rect_f(drawn.left + 10.0, bar_y - 17.0, inner_w, 14.0),
+            INK_SECONDARY,
         );
 
-        let track = rect_f(card.left + 10.0, bar_y, inner_w, bar_h);
-        self.surface
-            .fill_rounded_rect(track, 3.0, (1.0, 1.0, 1.0, 0.10));
+        let track = rect_f(drawn.left + 10.0, bar_y, inner_w, bar_h);
+        self.surface.fill_rounded_rect(track, 3.0, TRACK_DARK);
         if pct > 0 {
             let fill_w = (inner_w * (pct.min(100) as f32 / 100.0)).max(6.0);
+            let fill_col = load_accent_color(pct, ACCENT_SKY);
             self.surface.fill_rounded_rect(
-                rect_f(track.left, track.top, fill_w, bar_h),
-                3.0,
-                load_accent_color(pct, ACCENT_PLATINUM),
+                rect_f(track.left, track.top - 0.6, fill_w, bar_h + 1.2),
+                3.6,
+                (fill_col.0, fill_col.1, fill_col.2, 0.22),
             );
+            self.surface
+                .fill_rounded_rect(rect_f(track.left, track.top, fill_w, bar_h), 3.0, fill_col);
         }
     }
 
     fn draw_power_card(
         &self,
-        cfg: &AppConfig,
+        _cfg: &AppConfig,
         card: D2D_RECT_F,
         battery: &BatteryHealth,
         uptime_text: &str,
     ) {
-        let tokens = ThemeTokens::from_config(cfg);
-        self.draw_bento_card(cfg, card);
+        self.draw_glass_plate(card, PLATE_RADIUS, 0.0);
 
         if !battery.has_battery {
             let mid_y = (card.top + card.bottom) * 0.5;
-            self.draw_ac_plug_icon(card.left + 18.0, mid_y, ACCENT_PLATINUM);
+            self.draw_ac_plug_icon(card.left + 20.0, mid_y, ACCENT_PLATINUM);
             let (ac_rect, uptime_rect) = ac_power_label_rects(card);
-            self.surface.draw_text_themed(
-                cfg,
-                "AC Power",
-                &self.fmt_lbl,
-                ac_rect,
-                if tokens.is_liquid {
-                    tokens.text_primary
-                } else {
-                    INK_PRIMARY
-                },
-            );
+            self.surface
+                .draw_text("AC Power", &self.fmt_lbl, ac_rect, INK_PRIMARY);
             let right_label = if uptime_text.is_empty() {
                 "System Uptime".to_string()
             } else {
-                format!("System Uptime · {uptime_text}")
+                format!("Up {uptime_text}")
             };
-            self.surface.draw_text_themed(
-                cfg,
-                &right_label,
-                &self.fmt_sub,
-                uptime_rect,
-                if tokens.is_liquid {
-                    tokens.text_secondary
-                } else {
-                    INK_SECONDARY
-                },
-            );
+            self.surface
+                .draw_text(&right_label, &self.fmt_sub, uptime_rect, INK_SECONDARY);
             return;
         }
 
@@ -596,17 +1280,24 @@ impl StatsPopupView {
             TONE_CORAL
         } else if battery.percent <= 25 && !battery.charging && !battery.ac_online {
             TONE_AMBER
+        } else if battery.charging {
+            TONE_EMERALD
         } else {
-            ACCENT_PLATINUM
+            APPLE_BLUE_RGBA
         };
 
-        // Top-left: Battery icon + bold percentage + status
+        // Top-left: Battery vector glyph + bold percentage + status
         let bx = card.left + 12.0;
-        let by = card.top + 13.0;
+        let by = card.top + 13.5;
+        let icon_col = if battery.percent <= 15 && !battery.charging && !battery.ac_online {
+            TONE_CORAL
+        } else {
+            INK_PRIMARY
+        };
         self.surface
-            .stroke_rounded_rect(rect_f(bx, by, 18.0, 10.5), 2.5, 1.3, bar_col);
+            .stroke_rounded_rect(rect_f(bx, by, 18.0, 10.5), 2.5, 1.3, icon_col);
         self.surface
-            .fill_rounded_rect(rect_f(bx + 18.8, by + 3.0, 2.0, 4.5), 0.9, bar_col);
+            .fill_rounded_rect(rect_f(bx + 18.8, by + 3.0, 2.0, 4.5), 0.9, icon_col);
         let inner_fill = ((battery.percent.min(100) as f32 / 100.0) * 13.5).max(1.5);
         self.surface
             .fill_rounded_rect(rect_f(bx + 2.2, by + 2.2, inner_fill, 6.1), 1.2, bar_col);
@@ -623,7 +1314,7 @@ impl StatsPopupView {
         self.surface.draw_text(
             &format!("{}%", battery.percent),
             &self.fmt_lbl,
-            rect_f(bx + 26.0, card.top + 9.0, 40.0, 18.0),
+            rect_f(bx + 26.0, card.top + 9.5, 42.0, 18.0),
             INK_PRIMARY,
         );
 
@@ -646,90 +1337,90 @@ impl StatsPopupView {
         self.surface.draw_text(
             &status,
             &self.fmt_sub_left,
-            rect_f(bx + 66.0, card.top + 9.5, 110.0, 17.0),
+            rect_f(bx + 68.0, card.top + 10.0, 120.0, 17.0),
             INK_SECONDARY,
         );
 
-        // Top-right: subtle Health pill (no orphaned floating dot)
+        // Top-right: sleek tinted glass health pill (soft translucent coral/amber/emerald glass)
         if let Some(hp) = battery.health_pct {
             let h_col = battery_health_color(hp);
             let (pill_w, text) = if battery.packs_partial {
                 (106.0, format!("Pack 1 {hp}%"))
             } else {
-                (82.0, format!("Health {hp}%"))
+                (84.0, format!("Health {hp}%"))
             };
-            let pill = rect_f(card.right - 12.0 - pill_w, card.top + 9.5, pill_w, 18.0);
+            let pill = rect_f(card.right - 12.0 - pill_w, card.top + 9.5, pill_w, 19.0);
             self.surface
-                .fill_rounded_rect(pill, 9.0, (h_col.0, h_col.1, h_col.2, 0.14));
+                .fill_rounded_rect(pill, 9.5, (h_col.0, h_col.1, h_col.2, 0.16));
+            self.surface
+                .stroke_rounded_rect(pill, 9.5, 0.8, (h_col.0, h_col.1, h_col.2, 0.30));
             self.surface
                 .draw_text(&text, &self.fmt_tiny_center, pill, h_col);
         }
 
-        // Middle quiet metadata: cycles & uptime / capacity
+        // Middle metadata: cycles · Up ... (only shown here!)
         let meta = format_battery_meta(battery, uptime_text);
         if !meta.is_empty() {
             self.surface.draw_text(
                 &meta,
                 &self.fmt_tiny_left,
-                rect_f(bx, card.top + 28.0, (card.right - card.left) - 24.0, 14.0),
-                (INK_SECONDARY.0, INK_SECONDARY.1, INK_SECONDARY.2, 0.80),
+                rect_f(bx, card.top + 30.0, (card.right - card.left) - 24.0, 15.0),
+                (INK_SECONDARY.0, INK_SECONDARY.1, INK_SECONDARY.2, 0.86),
             );
         }
 
-        // Bottom: sleek 4.5px full-width capsule battery bar
+        // Bottom: sleek 6px rounded charge bar
         let bar_x = card.left + 12.0;
         let bar_w = (card.right - card.left) - 24.0;
-        let bar_y = card.bottom - 12.0;
-        self.surface.fill_rounded_rect(
-            rect_f(bar_x, bar_y, bar_w, 4.5),
-            2.25,
-            (1.0, 1.0, 1.0, 0.09),
-        );
-        let fill_w = (bar_w * (battery.percent.min(100) as f32 / 100.0)).max(4.5);
+        let bar_y = card.bottom - 13.0;
         self.surface
-            .fill_rounded_rect(rect_f(bar_x, bar_y, fill_w, 4.5), 2.25, bar_col);
+            .fill_rounded_rect(rect_f(bar_x, bar_y, bar_w, 6.0), 3.0, TRACK_DARK);
+        let fill_w = (bar_w * (battery.percent.min(100) as f32 / 100.0)).max(6.0);
+        self.surface.fill_rounded_rect(
+            rect_f(bar_x, bar_y - 0.6, fill_w, 7.2),
+            3.6,
+            (bar_col.0, bar_col.1, bar_col.2, 0.22),
+        );
+        self.surface
+            .fill_rounded_rect(rect_f(bar_x, bar_y, fill_w, 6.0), 3.0, bar_col);
     }
 
     fn render_storage(&mut self, cfg: &AppConfig, storage: &StorageSnapshot) {
-        let tokens = ThemeTokens::from_config(cfg);
-        let drive_count = storage.drives.len().min(3);
         let cat_count = storage.categories.len().min(5);
-        let layout = StorageLayout::new(self.w, self.h, drive_count, cat_count);
-
-        // Card 1: Drives Bento Card
-        self.draw_bento_card(cfg, layout.drives_card);
-        self.surface.draw_text_themed(
-            cfg,
-            "Drives",
-            &self.fmt_lbl,
-            layout.drives_title,
-            if tokens.is_liquid {
-                tokens.text_primary
-            } else {
-                INK_PRIMARY
-            },
+        let layout = StorageLayout::new(
+            self.w,
+            self.h,
+            storage.drives.len(),
+            cat_count,
+            self.drive_scroll_y,
+            cfg.is_liquid_glass(),
         );
+        self.max_drive_scroll_y = layout.drives_max_scroll;
+        self.drive_scroll_y = self.drive_scroll_y.clamp(0.0, self.max_drive_scroll_y);
+
+        // 1. Drives Section Header + Icon-Only Refresh GlassButton (`26x26` circular DarkGlass)
+        self.surface
+            .draw_text("DRIVES", &self.fmt_sec, layout.drives_title, INK_SECONDARY);
 
         let refresh_hov = self.is_hovered(layout.refresh_btn);
-        self.surface.fill_rounded_rect(
+        let refresh_press = self.is_action_pressed(StatsAction::RefreshDrivesIcon);
+        self.drives_refresh_hover.target = if refresh_hov { 1.0 } else { 0.0 };
+        self.drives_refresh_press.target = if refresh_press { 1.0 } else { 0.0 };
+        self.surface.draw_glass_button_capsule(
+            cfg,
             layout.refresh_btn,
-            12.0,
-            if refresh_hov {
-                (1.0, 1.0, 1.0, 0.14)
-            } else {
-                (1.0, 1.0, 1.0, 0.06)
-            },
+            13.0,
+            GlassButtonStyle::DarkGlass,
+            self.drives_refresh_hover.value,
+            self.drives_refresh_press.value,
+            1.0,
         );
-        self.surface.stroke_rounded_rect(
-            layout.refresh_btn,
-            12.0,
-            0.8,
-            (1.0, 1.0, 1.0, if refresh_hov { 0.18 } else { 0.09 }),
-        );
-        let refresh_col = if storage.scanning || refresh_hov {
-            INK_PRIMARY
+        let refresh_col = if storage.scanning {
+            APPLE_BLUE_RGBA
+        } else if refresh_hov {
+            (1.0, 1.0, 1.0, 0.98)
         } else {
-            (0.76, 0.80, 0.88, 0.90)
+            (0.90, 0.93, 0.98, 0.92)
         };
         self.draw_refresh_icon(
             (layout.refresh_btn.left + layout.refresh_btn.right) * 0.5,
@@ -739,23 +1430,31 @@ impl StatsPopupView {
         self.hits
             .push((layout.refresh_btn, StatsAction::RefreshDrivesIcon));
 
+        // Drives Unified Smoked Glass Plate
+        self.draw_glass_plate(layout.drives_card, PLATE_RADIUS, 0.0);
         if storage.drives.is_empty() {
             let empty_msg = if storage.scanning {
                 "Scanning drives..."
             } else {
-                "Click Scan to inspect drives"
+                "Click Rescan to inspect drives"
             };
-            self.surface.draw_text(
-                empty_msg,
-                &self.fmt_center,
-                layout.drives_empty,
-                INK_SECONDARY,
-            );
+            self.surface
+                .draw_text(empty_msg, &self.fmt_center, layout.drives_empty, INK_SECONDARY);
         } else {
-            for (drive, row) in storage.drives.iter().take(3).zip(&layout.drive_rows) {
+            let clipped = self
+                .surface
+                .push_rounded_clip(layout.drives_card, PLATE_RADIUS);
+            for (drive, row) in storage.drives.iter().zip(&layout.drive_rows) {
+                if row.bar_track.bottom < layout.drives_card.top
+                    || row.badge.top > layout.drives_card.bottom
+                {
+                    continue;
+                }
                 let badge_text = drive.letter.trim_end_matches('\\');
                 self.surface
-                    .fill_rounded_rect(row.badge, 5.0, (1.0, 1.0, 1.0, 0.08));
+                    .fill_rounded_rect(row.badge, 5.5, (1.0, 1.0, 1.0, 0.10));
+                self.surface
+                    .stroke_rounded_rect(row.badge, 5.5, 0.7, (1.0, 1.0, 1.0, 0.14));
                 self.surface
                     .draw_text(badge_text, &self.fmt_tiny_center, row.badge, INK_PRIMARY);
 
@@ -768,85 +1467,106 @@ impl StatsPopupView {
                     vol_name,
                     &self.fmt_sub_left,
                     row.label,
-                    (0.86, 0.89, 0.94, 0.94),
+                    (0.90, 0.93, 0.98, 0.94),
                 );
 
                 let pct = drive.used_pct().min(100);
-                let capacity = format!("{pct}% · {} free", format_bytes(drive.free_bytes));
-                self.surface.draw_text(
-                    &capacity,
-                    &self.fmt_sub,
-                    row.capacity,
-                    INK_SECONDARY,
+                let capacity = format!(
+                    "{} free / {}",
+                    format_bytes(drive.free_bytes),
+                    format_bytes(drive.total_bytes)
                 );
+                self.surface
+                    .draw_text(&capacity, &self.fmt_sub, row.capacity, INK_SECONDARY);
 
                 self.surface
-                    .fill_rounded_rect(row.bar_track, 3.5, (1.0, 1.0, 1.0, 0.10));
+                    .fill_rounded_rect(row.bar_track, 3.0, TRACK_DARK);
                 if pct > 0 {
                     let track_w = row.bar_track.right - row.bar_track.left;
-                    let fill_w = (track_w * (pct as f32 / 100.0)).max(7.0);
-                    let bar_fill = rect_f(
-                        row.bar_track.left,
-                        row.bar_track.top,
-                        fill_w,
-                        row.bar_track.bottom - row.bar_track.top,
+                    let fill_w = (track_w * (pct as f32 / 100.0)).max(6.0);
+                    let bar_col = drive_bar_color(pct);
+                    self.surface.fill_rounded_rect(
+                        rect_f(
+                            row.bar_track.left,
+                            row.bar_track.top - 0.6,
+                            fill_w,
+                            (row.bar_track.bottom - row.bar_track.top) + 1.2,
+                        ),
+                        3.6,
+                        (bar_col.0, bar_col.1, bar_col.2, 0.22),
                     );
-                    self.surface
-                        .fill_rounded_rect(bar_fill, 3.5, drive_bar_color(pct));
+                    self.surface.fill_rounded_rect(
+                        rect_f(
+                            row.bar_track.left,
+                            row.bar_track.top,
+                            fill_w,
+                            row.bar_track.bottom - row.bar_track.top,
+                        ),
+                        3.0,
+                        bar_col,
+                    );
                 }
+            }
+            if clipped {
+                self.surface.pop_rounded_clip();
+            }
+            if let Some(thumb) = layout.drive_scrollbar {
+                self.surface.fill_rounded_rect(
+                    thumb,
+                    1.5,
+                    (1.0, 1.0, 1.0, if cfg.is_liquid_glass() { 0.28 } else { 0.22 }),
+                );
             }
         }
 
-        // Card 2: Safe Caches Bento Card
-        self.draw_bento_card(cfg, layout.caches_card);
-        self.surface.draw_text_themed(
-            cfg,
-            "Safe Caches",
-            &self.fmt_lbl,
+        // 2. Cleanable Caches Section Header + Live Total Reclaimable Pill
+        self.surface.draw_text(
+            "RECLAIMABLE CACHE",
+            &self.fmt_sec,
             layout.caches_title,
-            if tokens.is_liquid {
-                tokens.text_primary
-            } else {
-                INK_PRIMARY
-            },
+            INK_SECONDARY,
         );
 
-        let badge_text = if storage.scanning {
-            "Scanning...".to_string()
-        } else if storage.categories.is_empty() {
-            "Not scanned".to_string()
+        let badge_text = format_reclaim_badge(storage);
+        let (badge_fill, badge_rim, badge_ink) = if storage.last_freed_bytes.is_some()
+            && !storage.cleaning
+            && !storage.scanning
+        {
+            (
+                (TONE_EMERALD.0, TONE_EMERALD.1, TONE_EMERALD.2, 0.16),
+                (TONE_EMERALD.0, TONE_EMERALD.1, TONE_EMERALD.2, 0.30),
+                TONE_EMERALD,
+            )
+        } else if storage.scanning || storage.cleaning {
+            (
+                (APPLE_BLUE_RGBA.0, APPLE_BLUE_RGBA.1, APPLE_BLUE_RGBA.2, 0.16),
+                (APPLE_BLUE_RGBA.0, APPLE_BLUE_RGBA.1, APPLE_BLUE_RGBA.2, 0.30),
+                ACCENT_SKY,
+            )
         } else {
-            format_bytes(storage.total_reclaimable)
+            (
+                (16.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.26),
+                (1.0, 1.0, 1.0, 0.10),
+                INK_PRIMARY,
+            )
         };
         self.surface
-            .fill_rounded_rect(layout.reclaim_badge, 10.0, (1.0, 1.0, 1.0, 0.07));
-        self.surface.draw_text(
-            &badge_text,
-            &self.fmt_tiny_center,
-            layout.reclaim_badge,
-            (0.86, 0.89, 0.95, 0.94),
-        );
-        self.surface.draw_line(
-            layout.caches_card.left + 12.0,
-            layout.caches_divider_y,
-            layout.caches_card.right - 12.0,
-            layout.caches_divider_y,
-            1.0,
-            (1.0, 1.0, 1.0, 0.06),
-        );
+            .fill_rounded_rect(layout.reclaim_badge, 10.0, badge_fill);
+        self.surface
+            .stroke_rounded_rect(layout.reclaim_badge, 10.0, 0.75, badge_rim);
+        self.surface
+            .draw_text(&badge_text, &self.fmt_tiny_center, layout.reclaim_badge, badge_ink);
 
+        // Cleanable Caches Unified Smoked Glass Plate
+        self.draw_glass_plate(layout.caches_card, PLATE_RADIUS, 0.0);
         if storage.categories.is_empty() {
             let empty_msg = if storage.scanning {
-                "Scanning safe caches..."
+                "Scanning reclaimable caches..."
             } else {
-                "Click Scan to check safe caches"
+                "Tap Rescan to inspect safe caches"
             };
-            self.surface.draw_text(
-                empty_msg,
-                &self.fmt_center,
-                layout.caches_empty,
-                INK_SECONDARY,
-            );
+            self.surface
+                .draw_text(empty_msg, &self.fmt_center, layout.caches_empty, INK_SECONDARY);
         } else {
             for (i, (info, row)) in storage
                 .categories
@@ -861,20 +1581,21 @@ impl StatsPopupView {
                         row.bounds.top - 1.0,
                         layout.caches_card.right - 14.0,
                         row.bounds.top - 1.0,
-                        1.0,
-                        (1.0, 1.0, 1.0, 0.045),
+                        0.75,
+                        (1.0, 1.0, 1.0, 0.06),
                     );
                 }
 
                 let hov = !storage.cleaning && self.is_hovered(row.bounds);
                 if hov {
                     self.surface
-                        .fill_rounded_rect(row.bounds, 9.0, (1.0, 1.0, 1.0, 0.06));
+                        .fill_rounded_rect(row.bounds, 10.0, (1.0, 1.0, 1.0, 0.065));
                 }
 
-                self.draw_checkbox(row.checkbox, info.selected, hov);
+                // Liquid Glass `GlassSwitch` (`32x18px`) with spring knob + HLSL refracting droplet
+                self.draw_glass_switch(cfg, row.switch, info.category, info.selected, hov);
 
-                let label_alpha = if info.selected { 0.98 } else { 0.72 };
+                let label_alpha = if info.selected { 0.98 } else { 0.70 };
                 let sub_alpha = if info.selected { 0.86 } else { 0.56 };
                 self.surface.draw_text(
                     info.category.label(),
@@ -882,12 +1603,12 @@ impl StatsPopupView {
                     row.label,
                     (INK_PRIMARY.0, INK_PRIMARY.1, INK_PRIMARY.2, label_alpha),
                 );
-                let subtitle = if info.category == CacheCategory::RecycleBin && info.item_count > 0
-                {
-                    format!("{} · {} items", info.category.subtitle(), info.item_count)
-                } else {
-                    info.category.subtitle().to_string()
-                };
+                let subtitle =
+                    if info.category == CacheCategory::RecycleBin && info.item_count > 0 {
+                        format!("{} · {} items", info.category.subtitle(), info.item_count)
+                    } else {
+                        info.category.subtitle().to_string()
+                    };
                 self.surface.draw_text(
                     &subtitle,
                     &self.fmt_tiny_left,
@@ -896,112 +1617,106 @@ impl StatsPopupView {
                 );
 
                 let size_col = if info.bytes == 0 {
-                    (0.74, 0.78, 0.85, 0.84)
+                    (0.70, 0.74, 0.82, 0.72)
                 } else if info.selected {
                     INK_PRIMARY
                 } else {
-                    (0.72, 0.76, 0.84, 0.84)
+                    INK_SECONDARY
                 };
-                self.surface.draw_text(
-                    &format_bytes(info.bytes),
-                    &self.fmt_sub,
-                    row.size,
-                    size_col,
-                );
+                self.surface
+                    .draw_text(&format_bytes(info.bytes), &self.fmt_sub, row.size, size_col);
 
                 self.hits
                     .push((row.bounds, StatsAction::ToggleCacheCategory(info.category)));
             }
         }
 
-        // Footer: summary + smoked-glass Scan + luminous platinum Clean CTA
+        // 3. Storage Footer — Unified Action Row (Icon-Only Rescan + Luminous `Clean · XXX MB` CTA)
         let selected_bytes = storage_selected_bytes(storage);
-        let summary_text = format_storage_summary(storage, selected_bytes);
-        let summary_col = if storage.last_freed_bytes.is_some() && !storage.cleaning {
-            INK_PRIMARY
-        } else {
-            (0.84, 0.87, 0.93, 0.94)
-        };
-        self.surface.draw_text(
-            &summary_text,
-            &self.fmt_sub_left,
-            layout.footer_summary,
-            summary_col,
-        );
-
         let scan_enabled = !storage.scanning && !storage.cleaning;
         let scan_hov = scan_enabled && self.is_hovered(layout.scan_btn);
-        let scan_fill = if scan_hov {
-            (1.0, 1.0, 1.0, 0.14)
-        } else {
-            (1.0, 1.0, 1.0, 0.07)
-        };
-        let scan_stroke = (1.0, 1.0, 1.0, if scan_hov { 0.18 } else { 0.11 });
-        let scan_ink = if scan_enabled {
-            INK_PRIMARY
-        } else {
-            (0.62, 0.66, 0.74, 0.48)
-        };
-        self.surface
-            .fill_rounded_rect(layout.scan_btn, 10.0, scan_fill);
-        self.surface
-            .stroke_rounded_rect(layout.scan_btn, 10.0, 0.85, scan_stroke);
-        self.draw_scan_icon(
-            layout.scan_btn.left + 16.0,
-            (layout.scan_btn.top + layout.scan_btn.bottom) * 0.5,
-            scan_ink,
+        let scan_press = scan_enabled && self.is_action_pressed(StatsAction::ScanStorageButton);
+        self.storage_scan_hover.target = if scan_hov { 1.0 } else { 0.0 };
+        self.storage_scan_press.target = if scan_press { 1.0 } else { 0.0 };
+
+        let scan_r = (layout.scan_btn.bottom - layout.scan_btn.top) * 0.5;
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            layout.scan_btn,
+            scan_r,
+            GlassButtonStyle::DarkGlass,
+            self.storage_scan_hover.value,
+            self.storage_scan_press.value,
+            if scan_enabled { 1.0 } else { 0.55 },
         );
-        self.surface.draw_text(
-            if storage.scanning { "Scan.." } else { "Scan" },
-            &self.fmt_center,
-            rect_f(
-                layout.scan_btn.left + 21.0,
-                layout.scan_btn.top,
-                layout.scan_btn.right - layout.scan_btn.left - 25.0,
-                layout.scan_btn.bottom - layout.scan_btn.top,
-            ),
-            scan_ink,
+        let scan_icon_col = if storage.scanning {
+            APPLE_BLUE_RGBA
+        } else if scan_enabled {
+            (0.95, 0.97, 1.0, 0.96)
+        } else {
+            (0.68, 0.72, 0.80, 0.52)
+        };
+        self.draw_radar_rescan_icon(
+            (layout.scan_btn.left + layout.scan_btn.right) * 0.5,
+            (layout.scan_btn.top + layout.scan_btn.bottom) * 0.5,
+            scan_icon_col,
         );
         if scan_enabled {
-            self.hits.push((layout.scan_btn, StatsAction::ScanStorageButton));
+            self.hits
+                .push((layout.scan_btn, StatsAction::ScanStorageButton));
         }
 
         let clean_enabled = can_clean_storage(storage, selected_bytes);
         let clean_hov = clean_enabled && self.is_hovered(layout.clean_btn);
-        let (clean_fill, clean_stroke, clean_ink) = if clean_enabled {
+        let clean_press =
+            clean_enabled && self.is_action_pressed(StatsAction::CleanSelectedCaches);
+        self.storage_clean_hover.target = if clean_hov { 1.0 } else { 0.0 };
+        self.storage_clean_press.target = if clean_press { 1.0 } else { 0.0 };
+
+        let clean_r = (layout.clean_btn.bottom - layout.clean_btn.top) * 0.5;
+        let (clean_style, clean_op, clean_ink) = if clean_enabled {
             (
-                if clean_hov {
-                    (0.97, 0.98, 1.0, 1.0)
-                } else {
-                    ACCENT_PLATINUM
+                GlassButtonStyle::TintedGlass {
+                    r: 28,
+                    g: 132,
+                    b: 255,
                 },
-                (1.0, 1.0, 1.0, 0.24),
-                OBSIDIAN_INK,
+                1.0,
+                (1.0, 1.0, 1.0, 0.99),
             )
         } else {
             (
-                (1.0, 1.0, 1.0, 0.05),
-                (1.0, 1.0, 1.0, 0.08),
-                (0.62, 0.66, 0.74, 0.45),
+                GlassButtonStyle::DarkGlass,
+                0.62,
+                (0.72, 0.76, 0.84, 0.58),
             )
         };
-        self.surface
-            .fill_rounded_rect(layout.clean_btn, 10.0, clean_fill);
-        self.surface
-            .stroke_rounded_rect(layout.clean_btn, 10.0, 0.85, clean_stroke);
-        self.draw_clean_icon(
-            layout.clean_btn.left + 16.0,
-            (layout.clean_btn.top + layout.clean_btn.bottom) * 0.5,
-            clean_ink,
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            layout.clean_btn,
+            clean_r,
+            clean_style,
+            self.storage_clean_hover.value,
+            self.storage_clean_press.value,
+            clean_op,
         );
+
+        let cta_label = format_clean_cta_label(storage, selected_bytes);
+        let cta_w = layout.clean_btn.right - layout.clean_btn.left;
+        let cta_h = layout.clean_btn.bottom - layout.clean_btn.top;
+        let est_text_w = (cta_label.chars().count() as f32 * 6.5).min(cta_w - 44.0);
+        let group_start_x =
+            layout.clean_btn.left + ((cta_w - (16.0 + est_text_w)) * 0.5).max(16.0);
+        let cta_cy = (layout.clean_btn.top + layout.clean_btn.bottom) * 0.5;
+        self.draw_clean_icon(group_start_x + 5.0, cta_cy, clean_ink);
         self.surface.draw_text(
-            "Clean",
-            &self.fmt_center,
+            &cta_label,
+            &self.fmt_cta,
             rect_f(
-                layout.clean_btn.left + 21.0,
+                group_start_x + 17.0,
                 layout.clean_btn.top,
-                layout.clean_btn.right - layout.clean_btn.left - 25.0,
-                layout.clean_btn.bottom - layout.clean_btn.top,
+                (layout.clean_btn.right - (group_start_x + 17.0) - 10.0).max(24.0),
+                cta_h,
             ),
             clean_ink,
         );
@@ -1011,50 +1726,152 @@ impl StatsPopupView {
         }
     }
 
-    fn is_hovered(&self, rect: D2D_RECT_F) -> bool {
-        self.mouse_pos
-            .is_some_and(|(mx, my)| point_in_rect(mx, my, rect))
-    }
+    /// Renders a theme-aware switch: `liquidglass.onemorethink.dev` `GlassSwitch` (`32x18px`) with
+    /// spring knob glide + HLSL refracting crystal droplet in Liquid Glass, or a `34x19px`
+    /// monochrome obsidian/brushed-platinum switch (`DESIGN.md`) in Smoked Obsidian.
+    fn draw_glass_switch(
+        &mut self,
+        cfg: &AppConfig,
+        rect: D2D_RECT_F,
+        category: CacheCategory,
+        selected: bool,
+        hovered: bool,
+    ) {
+        let target = if selected { 1.0 } else { 0.0 };
+        let anim = self
+            .switch_anims
+            .entry(category)
+            .or_insert_with(|| ToggleAnimState::new(target));
+        if (anim.pos.target - target).abs() > 0.5 {
+            anim.morph.target = 1.0;
+        }
+        anim.pos.target = target;
 
-    fn draw_checkbox(&self, rect: D2D_RECT_F, checked: bool, hovered: bool) {
-        if checked {
-            self.surface.fill_rounded_rect(rect, 4.5, ACCENT_SKY);
-            self.surface.draw_line(
-                rect.left + 3.8,
-                rect.top + 8.3,
-                rect.left + 6.7,
-                rect.top + 11.3,
-                1.7,
-                OBSIDIAN_INK,
-            );
-            self.surface.draw_line(
-                rect.left + 6.7,
-                rect.top + 11.3,
-                rect.left + 12.2,
-                rect.top + 4.8,
-                1.7,
-                OBSIDIAN_INK,
-            );
-        } else {
-            self.surface.fill_rounded_rect(
-                rect,
-                4.5,
-                (1.0, 1.0, 1.0, if hovered { 0.09 } else { 0.04 }),
-            );
+        let t = anim.pos.value.clamp(0.0, 1.0);
+        let morph = anim.morph.value.clamp(0.0, 1.0);
+        let stretch_x = ((anim.pos.velocity * 14.0).abs() / 260.0).clamp(0.0, 0.30);
+
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        let is_liquid = cfg.is_liquid_glass();
+
+        if !is_liquid {
+            let pill_r = h * 0.5;
+            let off_col = if hovered {
+                (0.075, 0.080, 0.100, 0.90)
+            } else {
+                (0.045, 0.050, 0.068, 0.84)
+            };
+            let on_col = (0.62, 0.65, 0.71, 0.94);
+            self.surface
+                .fill_rounded_rect(rect, pill_r, lerp_rgba(off_col, on_col, t));
+            if t > 0.02 {
+                self.surface.draw_line(
+                    rect.left + pill_r * 0.75,
+                    rect.top + 1.1,
+                    rect.right - pill_r * 0.75,
+                    rect.top + 1.1,
+                    0.8,
+                    (1.0, 1.0, 1.0, 0.26 * t),
+                );
+            }
             self.surface.stroke_rounded_rect(
                 rect,
-                4.5,
-                1.1,
-                (0.76, 0.80, 0.88, if hovered { 0.70 } else { 0.42 }),
+                pill_r,
+                0.85,
+                (0.88, 0.91, 0.96, 0.24 + 0.16 * t + 0.10 * morph),
+            );
+
+            let knob_r = (h * 0.5 - 2.6).max(5.5);
+            let knob_cx = rect.left + h * 0.5 + t * (w - h);
+            let knob_cy = (rect.top + rect.bottom) * 0.5;
+            self.surface.fill_ellipse(
+                knob_cx,
+                knob_cy + 0.7,
+                knob_r + 0.2,
+                knob_r + 0.2,
+                (0.02, 0.025, 0.04, 0.30),
+            );
+            self.surface.fill_ellipse(
+                knob_cx,
+                knob_cy,
+                knob_r,
+                knob_r,
+                lerp_rgba((0.82, 0.85, 0.90, 0.96), (0.98, 0.99, 1.0, 0.99), t),
+            );
+            return;
+        }
+
+        let swell = morph * 0.9;
+        let pill = rect_f(
+            rect.left - swell * 0.5,
+            rect.top - swell * 0.5,
+            w + swell,
+            h + swell,
+        );
+        let pill_r = (h + swell) * 0.5;
+
+        let off_col = if hovered {
+            (1.0, 1.0, 1.0, 0.22)
+        } else {
+            (1.0, 1.0, 1.0, 0.14)
+        };
+        self.surface
+            .fill_rounded_rect(pill, pill_r, lerp_rgba(off_col, APPLE_BLUE_RGBA, t));
+        self.surface.stroke_rounded_rect(
+            pill,
+            pill_r,
+            0.8,
+            (1.0, 1.0, 1.0, 0.16 + 0.18 * morph),
+        );
+
+        let knob_cx = rect.left + 9.0 + t * (w - 18.0);
+        let knob_cy = (rect.top + rect.bottom) * 0.5;
+        let disc_a = (1.0 - morph * 1.15).clamp(0.0, 1.0);
+        if disc_a > 0.01 {
+            self.surface.fill_ellipse(
+                knob_cx,
+                knob_cy + 0.7,
+                6.6,
+                6.6,
+                (0.0, 0.0, 0.02, 0.22 * disc_a),
+            );
+            self.surface.fill_ellipse(
+                knob_cx,
+                knob_cy,
+                6.5,
+                6.5,
+                (0.98, 0.99, 1.0, 0.98 * disc_a),
+            );
+        }
+
+        if morph > 0.04 {
+            let rx = (6.8 + morph * 4.2) * (1.0 + stretch_x);
+            let ry = (6.8 + morph * 2.5) / (1.0 + stretch_x * 0.55);
+            let drop_rect = rect_f(knob_cx - rx, knob_cy - ry, rx * 2.0, ry * 2.0);
+            self.surface.draw_liquid_lens_over_surface(
+                cfg,
+                LiquidDropletParams {
+                    rect: drop_rect,
+                    radius: ry.min(rx),
+                    opacity: morph,
+                    accent_rgb: APPLE_BLUE_RGB,
+                    accent_strength: 0.44 * morph,
+                    sheer_center: 1.0,
+                },
             );
         }
     }
 
     fn draw_grid_activity_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
-        // Minimalist 2x2 Bento activity grid icon
-        let s = 4.2f32;
-        let g = 1.6f32;
-        for (dx, dy) in [(-s - g * 0.5, -s - g * 0.5), (g * 0.5, -s - g * 0.5), (-s - g * 0.5, g * 0.5), (g * 0.5, g * 0.5)] {
+        let s = 4.2_f32;
+        let g = 1.6_f32;
+        for (dx, dy) in [
+            (-s - g * 0.5, -s - g * 0.5),
+            (g * 0.5, -s - g * 0.5),
+            (-s - g * 0.5, g * 0.5),
+            (g * 0.5, g * 0.5),
+        ] {
             self.surface
                 .stroke_rounded_rect(rect_f(cx + dx, cy + dy, s, s), 1.0, 1.2, rgba);
         }
@@ -1069,15 +1886,18 @@ impl StatsPopupView {
     }
 
     fn draw_ac_plug_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
-        self.surface.draw_line(cx - 2.0, cy - 4.5, cx - 2.0, cy - 1.5, 1.3, rgba);
-        self.surface.draw_line(cx + 2.0, cy - 4.5, cx + 2.0, cy - 1.5, 1.3, rgba);
+        self.surface
+            .draw_line(cx - 2.0, cy - 4.5, cx - 2.0, cy - 1.5, 1.3, rgba);
+        self.surface
+            .draw_line(cx + 2.0, cy - 4.5, cx + 2.0, cy - 1.5, 1.3, rgba);
         self.surface
             .stroke_rounded_rect(rect_f(cx - 3.8, cy - 1.5, 7.6, 4.8), 1.5, 1.3, rgba);
-        self.surface.draw_line(cx, cy + 3.3, cx, cy + 6.0, 1.3, rgba);
+        self.surface
+            .draw_line(cx, cy + 3.3, cx, cy + 6.0, 1.3, rgba);
     }
 
     fn draw_refresh_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
-        let r = 5.0f32;
+        let r = 5.0_f32;
         self.surface.draw_arc(cx, cy, r, 25.0, 285.0, 1.45, rgba);
 
         let end_rad = (-50.0_f32).to_radians();
@@ -1094,11 +1914,16 @@ impl StatsPopupView {
         self.surface.fill_triangle(tip, wing_a, wing_b, rgba);
     }
 
-    fn draw_scan_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
+    fn draw_radar_rescan_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
+        let r = 6.2_f32;
+        self.surface.draw_arc(cx, cy, r, -50.0, 278.0, 1.45, rgba);
+        let tip_x = cx + r * (-50.0_f32).to_radians().cos();
+        let tip_y = cy + r * (-50.0_f32).to_radians().sin();
         self.surface
-            .stroke_ellipse(cx - 1.0, cy - 1.0, 3.6, 3.6, 1.35, rgba);
+            .draw_line(tip_x - 3.6, tip_y + 0.5, tip_x + 0.3, tip_y + 0.2, 1.4, rgba);
         self.surface
-            .draw_line(cx + 1.6, cy + 1.6, cx + 4.4, cy + 4.4, 1.5, rgba);
+            .draw_line(tip_x + 0.3, tip_y - 3.4, tip_x + 0.3, tip_y + 0.2, 1.4, rgba);
+        self.surface.fill_ellipse(cx, cy, 1.5, 1.5, rgba);
     }
 
     fn draw_clean_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
@@ -1119,6 +1944,40 @@ impl StatsPopupView {
     }
 }
 
+/// Appends smooth cubic Bezier segments through `pts` (Catmull-Rom tangent interpolation)
+/// clamped in Y so sparkline curves never overshoot outside `[min_y, max_y]`.
+unsafe fn add_smooth_curve_segments(
+    sink: &windows::Win32::Graphics::Direct2D::ID2D1GeometrySink,
+    pts: &[D2D_POINT_2F],
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    if pts.len() == 2 {
+        sink.AddLine(pts[1]);
+        return;
+    }
+    let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    for i in 0..(pts.len() - 1) {
+        let p0 = pts[i.saturating_sub(1)];
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = pts[(i + 2).min(pts.len() - 1)];
+
+        let c1x = p1.x + (p2.x - p0.x) / 6.0;
+        let c1y = (p1.y + (p2.y - p0.y) / 6.0).clamp(min_y, max_y);
+        let c2x = p2.x - (p3.x - p1.x) / 6.0;
+        let c2y = (p2.y - (p3.y - p1.y) / 6.0).clamp(min_y, max_y);
+
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: D2D_POINT_2F { x: c1x, y: c1y },
+            point2: D2D_POINT_2F { x: c2x, y: c2y },
+            point3: p2,
+        });
+    }
+}
+
 struct HeaderLayout {
     title: D2D_RECT_F,
     switcher_track: D2D_RECT_F,
@@ -1128,13 +1987,13 @@ struct HeaderLayout {
 
 impl HeaderLayout {
     fn new(w: f32) -> Self {
-        let track_w = 134.0;
-        let track_x = w - 14.0 - track_w;
+        let track_w = 150.0;
+        let track_x = w - SHELL_PAD_X - track_w;
         Self {
-            title: rect_f(16.0, 14.0, track_x - 24.0, 24.0),
-            switcher_track: rect_f(track_x, 14.0, track_w, 24.0),
-            tab_monitor: rect_f(track_x + 2.0, 16.0, 64.0, 20.0),
-            tab_storage: rect_f(track_x + 68.0, 16.0, 64.0, 20.0),
+            title: rect_f(SHELL_PAD_X + 2.0, 14.0, track_x - SHELL_PAD_X - 10.0, 26.0),
+            switcher_track: rect_f(track_x, 13.0, track_w, 28.0),
+            tab_monitor: rect_f(track_x + 3.0, 16.0, 72.0, 22.0),
+            tab_storage: rect_f(track_x + 75.0, 16.0, 72.0, 22.0),
         }
     }
 }
@@ -1146,39 +2005,44 @@ struct MonitorLayout {
     power_card: D2D_RECT_F,
     proc_card: D2D_RECT_F,
     proc_title: D2D_RECT_F,
-    proc_uptime: D2D_RECT_F,
     proc_divider_y: f32,
     proc_rows_top: f32,
+    footer_group: D2D_RECT_F,
+    footer_split_x: f32,
     task_manager_btn: D2D_RECT_F,
     resource_monitor_btn: D2D_RECT_F,
 }
 
 impl MonitorLayout {
     fn new(w: f32, h: f32) -> Self {
-        let inner_w = w - 28.0;
+        let inner_w = w - SHELL_PAD_X * 2.0;
         let gap = 8.0;
         let card_w = (inner_w - gap * 2.0) / 3.0;
-        let row1_y = 54.0;
-        let row1_h = 94.0;
-        let power_y = row1_y + row1_h + 8.0;
-        let power_h = 62.0;
-        let proc_y = power_y + power_h + 8.0;
-        let footer_y = h - 46.0;
+        let row1_y = CONTENT_TOP_Y;
+        let row1_h = 98.0;
+        let power_y = row1_y + row1_h + 10.0;
+        let power_h = 66.0;
+        let proc_y = power_y + power_h + 10.0;
+        let footer_y = h - FOOTER_BOTTOM_PAD - FOOTER_H;
         let proc_h = (footer_y - 12.0) - proc_y;
-        let btn_w = (inner_w - 10.0) * 0.5;
+
+        let footer_group = rect_f(SHELL_PAD_X, footer_y, inner_w, FOOTER_H);
+        let (footer_split_x, task_manager_btn, resource_monitor_btn) =
+            split_button_bounds(footer_group, 0.5);
 
         Self {
-            cpu_card: rect_f(14.0, row1_y, card_w, row1_h),
-            mem_card: rect_f(14.0 + card_w + gap, row1_y, card_w, row1_h),
-            gpu_card: rect_f(14.0 + (card_w + gap) * 2.0, row1_y, card_w, row1_h),
-            power_card: rect_f(14.0, power_y, inner_w, power_h),
-            proc_card: rect_f(14.0, proc_y, inner_w, proc_h),
-            proc_title: rect_f(26.0, proc_y + 10.0, 120.0, 18.0),
-            proc_uptime: rect_f(w - 140.0, proc_y + 10.0, 114.0, 18.0),
+            cpu_card: rect_f(SHELL_PAD_X, row1_y, card_w, row1_h),
+            mem_card: rect_f(SHELL_PAD_X + card_w + gap, row1_y, card_w, row1_h),
+            gpu_card: rect_f(SHELL_PAD_X + (card_w + gap) * 2.0, row1_y, card_w, row1_h),
+            power_card: rect_f(SHELL_PAD_X, power_y, inner_w, power_h),
+            proc_card: rect_f(SHELL_PAD_X, proc_y, inner_w, proc_h),
+            proc_title: rect_f(SHELL_PAD_X + 12.0, proc_y + 10.0, 140.0, 18.0),
             proc_divider_y: proc_y + 34.0,
-            proc_rows_top: proc_y + 40.0,
-            task_manager_btn: rect_f(14.0, footer_y, btn_w, 34.0),
-            resource_monitor_btn: rect_f(14.0 + btn_w + 10.0, footer_y, btn_w, 34.0),
+            proc_rows_top: proc_y + 39.0,
+            footer_group,
+            footer_split_x,
+            task_manager_btn,
+            resource_monitor_btn,
         }
     }
 }
@@ -1192,82 +2056,150 @@ struct DriveRowLayout {
 
 struct CategoryRowLayout {
     bounds: D2D_RECT_F,
-    checkbox: D2D_RECT_F,
+    switch: D2D_RECT_F,
     label: D2D_RECT_F,
     subtitle: D2D_RECT_F,
     size: D2D_RECT_F,
 }
 
 struct StorageLayout {
-    drives_card: D2D_RECT_F,
     drives_title: D2D_RECT_F,
     refresh_btn: D2D_RECT_F,
+    drives_card: D2D_RECT_F,
     drives_empty: D2D_RECT_F,
     drive_rows: Vec<DriveRowLayout>,
-    caches_card: D2D_RECT_F,
+    drives_max_scroll: f32,
+    drive_scrollbar: Option<D2D_RECT_F>,
     caches_title: D2D_RECT_F,
     reclaim_badge: D2D_RECT_F,
-    caches_divider_y: f32,
+    caches_card: D2D_RECT_F,
     caches_empty: D2D_RECT_F,
     category_rows: Vec<CategoryRowLayout>,
-    footer_summary: D2D_RECT_F,
     scan_btn: D2D_RECT_F,
     clean_btn: D2D_RECT_F,
 }
 
 impl StorageLayout {
-    fn new(w: f32, h: f32, drive_count: usize, category_count: usize) -> Self {
-        let inner_w = w - 28.0;
-        let drives_card = rect_f(14.0, 54.0, inner_w, 128.0);
-        let refresh_btn = rect_f(drives_card.right - 34.0, 62.0, 24.0, 24.0);
-        let row_inner_w = inner_w - 24.0;
+    fn new(
+        w: f32,
+        h: f32,
+        drive_count: usize,
+        category_count: usize,
+        drive_scroll_y: f32,
+        liquid_glass: bool,
+    ) -> Self {
+        let inner_w = w - SHELL_PAD_X * 2.0;
+        let drives_title = rect_f(SHELL_PAD_X + 2.0, CONTENT_TOP_Y + 5.0, 140.0, 16.0);
+        let refresh_btn = rect_f(w - SHELL_PAD_X - 26.0, CONTENT_TOP_Y, 26.0, 26.0);
+        let drives_h = 104.0;
+        let drives_card = rect_f(SHELL_PAD_X, CONTENT_TOP_Y + 30.0, inner_w, drives_h);
+        let drives_content_h = if drive_count == 0 {
+            0.0
+        } else {
+            DRIVE_TOP_PAD
+                + (drive_count.saturating_sub(1) as f32) * DRIVE_ROW_STRIDE
+                + DRIVE_ROW_H
+                + DRIVE_BOTTOM_PAD
+        };
+        let drives_max_scroll = (drives_content_h - drives_h).max(0.0);
+        let clamped_scroll = if drive_scroll_y.is_finite() {
+            drive_scroll_y.clamp(0.0, drives_max_scroll)
+        } else {
+            0.0
+        };
+        let has_drive_scrollbar = drive_count > 3 && drives_max_scroll > 0.0;
+        let row_inner_w = if has_drive_scrollbar {
+            inner_w - 30.0
+        } else {
+            inner_w - 24.0
+        };
 
-        let mut drive_rows = Vec::with_capacity(drive_count.min(3));
-        for i in 0..drive_count.min(3) {
-            let ry = 90.0 + i as f32 * 29.0;
+        let mut drive_rows = Vec::with_capacity(drive_count);
+        for i in 0..drive_count {
+            let ry = drives_card.top + DRIVE_TOP_PAD + i as f32 * DRIVE_ROW_STRIDE - clamped_scroll;
             drive_rows.push(DriveRowLayout {
-                badge: rect_f(26.0, ry, 24.0, 16.0),
-                label: rect_f(56.0, ry, 114.0, 16.0),
-                capacity: rect_f(174.0, ry, row_inner_w - 148.0, 16.0),
-                bar_track: rect_f(26.0, ry + 18.5, row_inner_w, 7.0),
+                badge: rect_f(drives_card.left + 12.0, ry, 26.0, 16.0),
+                label: rect_f(drives_card.left + 44.0, ry, 114.0, 16.0),
+                capacity: rect_f(drives_card.left + 162.0, ry, row_inner_w - 150.0, 16.0),
+                bar_track: rect_f(drives_card.left + 12.0, ry + 19.5, row_inner_w, 6.0),
             });
         }
 
-        let footer_y = h - 46.0;
-        let caches_y = 190.0;
-        let caches_h = (footer_y - 12.0) - caches_y;
-        let caches_card = rect_f(14.0, caches_y, inner_w, caches_h);
-        let reclaim_badge = rect_f(caches_card.right - 98.0, caches_y + 9.0, 86.0, 20.0);
-        let caches_divider_y = caches_y + 35.0;
+        let drive_scrollbar = if has_drive_scrollbar {
+            let track_top = drives_card.top + 8.0;
+            let track_h = (drives_h - 16.0).max(16.0);
+            let thumb_h = ((drives_h / drives_content_h) * track_h).clamp(18.0, track_h);
+            let frac = (clamped_scroll / drives_max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track_top + frac * (track_h - thumb_h);
+            Some(rect_f(drives_card.right - 6.5, thumb_y, 3.0, thumb_h))
+        } else {
+            None
+        };
 
+        let footer_y = h - FOOTER_BOTTOM_PAD - FOOTER_H;
+        let caches_hdr_y = drives_card.bottom + 10.0;
+        let caches_title = rect_f(SHELL_PAD_X + 2.0, caches_hdr_y + 3.0, 180.0, 16.0);
+        let reclaim_badge = rect_f(w - SHELL_PAD_X - 102.0, caches_hdr_y, 102.0, 20.0);
+
+        let caches_y = caches_hdr_y + 25.0;
+        let caches_h = (footer_y - 12.0) - caches_y;
+        let caches_card = rect_f(SHELL_PAD_X, caches_y, inner_w, caches_h);
+
+        let (switch_w, switch_h) = storage_switch_size(liquid_glass);
         let mut category_rows = Vec::with_capacity(category_count.min(5));
         for i in 0..category_count.min(5) {
-            let ry = caches_divider_y + 5.0 + i as f32 * 42.0;
-            let bounds = rect_f(20.0, ry, inner_w - 12.0, 40.0);
+            let ry = caches_card.top + 6.0 + i as f32 * 45.0;
+            let bounds = rect_f(caches_card.left + 6.0, ry, inner_w - 12.0, 43.0);
+            let switch = rect_f(
+                bounds.left + 8.0,
+                ry + (43.0 - switch_h) * 0.5,
+                switch_w,
+                switch_h,
+            );
+            let text_left = switch.right + 10.0;
+            let size_w = 74.0;
+            let size_left = bounds.right - 8.0 - size_w;
+            let text_w = (size_left - 6.0 - text_left).max(20.0);
             category_rows.push(CategoryRowLayout {
                 bounds,
-                checkbox: rect_f(28.0, ry + 12.0, 16.0, 16.0),
-                label: rect_f(52.0, ry + 4.0, inner_w - 134.0, 16.0),
-                subtitle: rect_f(52.0, ry + 21.0, inner_w - 134.0, 15.0),
-                size: rect_f(bounds.right - 84.0, ry + 11.0, 76.0, 18.0),
+                switch,
+                label: rect_f(text_left, ry + 5.0, text_w, 16.0),
+                subtitle: rect_f(text_left, ry + 22.0, text_w, 15.0),
+                size: rect_f(size_left, ry + 12.5, size_w, 18.0),
             });
         }
 
-        let clean_btn = rect_f(w - 14.0 - 80.0, footer_y + 1.0, 80.0, 32.0);
-        let scan_btn = rect_f(clean_btn.left - 8.0 - 76.0, footer_y + 1.0, 76.0, 32.0);
+        let scan_btn = rect_f(SHELL_PAD_X, footer_y, FOOTER_H, FOOTER_H);
+        let clean_btn = rect_f(
+            scan_btn.right + 10.0,
+            footer_y,
+            inner_w - FOOTER_H - 10.0,
+            FOOTER_H,
+        );
+
         Self {
-            drives_card,
-            drives_title: rect_f(26.0, 64.0, 120.0, 18.0),
+            drives_title,
             refresh_btn,
-            drives_empty: rect_f(26.0, 92.0, row_inner_w, 78.0),
+            drives_card,
+            drives_empty: rect_f(
+                drives_card.left + 12.0,
+                drives_card.top + 12.0,
+                inner_w - 24.0,
+                80.0,
+            ),
             drive_rows,
-            caches_card,
-            caches_title: rect_f(26.0, caches_y + 10.0, 150.0, 18.0),
+            drives_max_scroll,
+            drive_scrollbar,
+            caches_title,
             reclaim_badge,
-            caches_divider_y,
-            caches_empty: rect_f(26.0, caches_divider_y + 8.0, row_inner_w, caches_h - 48.0),
+            caches_card,
+            caches_empty: rect_f(
+                caches_card.left + 12.0,
+                caches_card.top + 12.0,
+                inner_w - 24.0,
+                (caches_h - 24.0).max(20.0),
+            ),
             category_rows,
-            footer_summary: rect_f(18.0, footer_y + 1.0, scan_btn.left - 24.0, 32.0),
             scan_btn,
             clean_btn,
         }
@@ -1306,6 +2238,33 @@ fn can_clean_storage(storage: &StorageSnapshot, selected_bytes: u64) -> bool {
     selected_bytes > 0 && !storage.scanning && !storage.cleaning
 }
 
+fn format_reclaim_badge(storage: &StorageSnapshot) -> String {
+    if storage.cleaning {
+        "Cleaning...".to_string()
+    } else if storage.scanning {
+        "Scanning...".to_string()
+    } else if let Some(freed) = storage.last_freed_bytes {
+        format!("Freed {}", format_bytes(freed))
+    } else if storage.categories.is_empty() {
+        "Not scanned".to_string()
+    } else {
+        format_bytes(storage.total_reclaimable)
+    }
+}
+
+fn format_clean_cta_label(storage: &StorageSnapshot, selected_bytes: u64) -> String {
+    if storage.cleaning {
+        "Cleaning...".to_string()
+    } else if storage.scanning && storage.categories.is_empty() {
+        "Scanning...".to_string()
+    } else if selected_bytes > 0 {
+        format!("Clean · {}", format_bytes(selected_bytes))
+    } else {
+        "Clean".to_string()
+    }
+}
+
+#[cfg(test)]
 fn format_storage_summary(storage: &StorageSnapshot, selected_bytes: u64) -> String {
     if storage.cleaning {
         "Cleaning...".to_string()
@@ -1349,7 +2308,7 @@ fn load_accent_color(pct: u32, normal: (f32, f32, f32, f32)) -> (f32, f32, f32, 
 }
 
 fn drive_bar_color(used_pct: u32) -> (f32, f32, f32, f32) {
-    load_accent_color(used_pct, ACCENT_PLATINUM)
+    load_accent_color(used_pct, APPLE_BLUE_RGBA)
 }
 
 fn battery_health_color(health_pct: u8) -> (f32, f32, f32, f32) {
@@ -1358,7 +2317,7 @@ fn battery_health_color(health_pct: u8) -> (f32, f32, f32, f32) {
     } else if health_pct < 65 {
         TONE_AMBER
     } else {
-        ACCENT_PLATINUM
+        TONE_EMERALD
     }
 }
 
@@ -1392,7 +2351,7 @@ fn format_battery_meta(battery: &BatteryHealth, uptime_text: &str) -> String {
 
 fn ac_power_label_rects(card: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
     let h = card.bottom - card.top;
-    let ac_rect = rect_f(card.left + 32.0, card.top, 90.0, h);
+    let ac_rect = rect_f(card.left + 34.0, card.top, 90.0, h);
     let uptime_left = ac_rect.right + 8.0;
     let uptime_w = (card.right - 12.0 - uptime_left).max(0.0);
     let uptime_rect = rect_f(uptime_left, card.top, uptime_w, h);
@@ -1492,8 +2451,8 @@ mod tests {
         ] {
             assert_inside_window(r, name);
             assert!(
-                r.bottom <= HEADER_DIVIDER_Y,
-                "{name} crosses header divider: {r:?}"
+                r.bottom <= HEADER_BOTTOM_Y,
+                "{name} crosses header bottom: {r:?}"
             );
         }
         assert!(!rects_overlap(header.title, header.switcher_track));
@@ -1525,13 +2484,13 @@ mod tests {
             (layout.power_card, "monitor.power_card"),
             (layout.proc_card, "monitor.proc_card"),
             (layout.proc_title, "monitor.proc_title"),
-            (layout.proc_uptime, "monitor.proc_uptime"),
+            (layout.footer_group, "monitor.footer_group"),
             (layout.task_manager_btn, "monitor.task_manager_btn"),
             (layout.resource_monitor_btn, "monitor.resource_monitor_btn"),
         ] {
             assert_inside_window(r, name);
             assert!(
-                r.top >= HEADER_DIVIDER_Y,
+                r.top >= HEADER_BOTTOM_Y,
                 "{name} overlaps header: {r:?}"
             );
         }
@@ -1539,47 +2498,50 @@ mod tests {
         assert!(!rects_overlap(layout.mem_card, layout.gpu_card));
         assert!(!rects_overlap(layout.cpu_card, layout.power_card));
         assert!(!rects_overlap(layout.power_card, layout.proc_card));
-        assert!(!rects_overlap(layout.proc_title, layout.proc_uptime));
-        assert!(!rects_overlap(layout.proc_card, layout.task_manager_btn));
+        assert!(!rects_overlap(layout.proc_card, layout.footer_group));
         assert!(!rects_overlap(
             layout.task_manager_btn,
             layout.resource_monitor_btn
         ));
+        assert_eq!(layout.task_manager_btn.right, layout.footer_split_x);
+        assert_eq!(layout.resource_monitor_btn.left, layout.footer_split_x);
         assert!(layout.proc_rows_top + 5.0 * 35.0 <= layout.proc_card.bottom);
     }
 
     #[test]
     fn storage_layout_bounds_and_disjoint_rows() {
-        let layout = StorageLayout::new(STATS_W as f32, STATS_H as f32, 3, 5);
+        let layout = StorageLayout::new(STATS_W as f32, STATS_H as f32, 3, 5, 0.0, true);
         for (r, name) in [
-            (layout.drives_card, "storage.drives_card"),
             (layout.drives_title, "storage.drives_title"),
             (layout.refresh_btn, "storage.refresh_btn"),
+            (layout.drives_card, "storage.drives_card"),
             (layout.drives_empty, "storage.drives_empty"),
-            (layout.caches_card, "storage.caches_card"),
             (layout.caches_title, "storage.caches_title"),
             (layout.reclaim_badge, "storage.reclaim_badge"),
+            (layout.caches_card, "storage.caches_card"),
             (layout.caches_empty, "storage.caches_empty"),
-            (layout.footer_summary, "storage.footer_summary"),
             (layout.scan_btn, "storage.scan_btn"),
             (layout.clean_btn, "storage.clean_btn"),
         ] {
             assert_inside_window(r, name);
             assert!(
-                r.top >= HEADER_DIVIDER_Y,
+                r.top >= HEADER_BOTTOM_Y,
                 "{name} overlaps header: {r:?}"
             );
         }
 
+        assert!(!rects_overlap(layout.drives_title, layout.refresh_btn));
+        assert!(!rects_overlap(layout.drives_title, layout.drives_card));
+        assert!(!rects_overlap(layout.refresh_btn, layout.drives_card));
+        assert!(!rects_overlap(layout.drives_card, layout.caches_title));
+        assert!(!rects_overlap(layout.drives_card, layout.reclaim_badge));
+        assert!(!rects_overlap(layout.caches_title, layout.reclaim_badge));
+        assert!(!rects_overlap(layout.caches_title, layout.caches_card));
+        assert!(!rects_overlap(layout.reclaim_badge, layout.caches_card));
         assert!(!rects_overlap(layout.drives_card, layout.caches_card));
-        assert!(!rects_overlap(layout.caches_card, layout.footer_summary));
         assert!(!rects_overlap(layout.caches_card, layout.scan_btn));
         assert!(!rects_overlap(layout.caches_card, layout.clean_btn));
-        assert!(!rects_overlap(layout.footer_summary, layout.scan_btn));
         assert!(!rects_overlap(layout.scan_btn, layout.clean_btn));
-        assert!(!rects_overlap(layout.footer_summary, layout.clean_btn));
-        assert!(!rects_overlap(layout.drives_title, layout.refresh_btn));
-        assert!(!rects_overlap(layout.caches_title, layout.reclaim_badge));
 
         for (i, row) in layout.drive_rows.iter().enumerate() {
             for (r, suffix) in [
@@ -1604,7 +2566,7 @@ mod tests {
         for (i, row) in layout.category_rows.iter().enumerate() {
             for (r, suffix) in [
                 (row.bounds, "bounds"),
-                (row.checkbox, "checkbox"),
+                (row.switch, "switch"),
                 (row.label, "label"),
                 (row.subtitle, "subtitle"),
                 (row.size, "size"),
@@ -1618,7 +2580,8 @@ mod tests {
                     "cat[{i}].{suffix} escapes caches_card: {r:?}"
                 );
             }
-            assert!(!rects_overlap(row.checkbox, row.label));
+            assert!(!rects_overlap(row.switch, row.label));
+            assert!(!rects_overlap(row.switch, row.subtitle));
             assert!(!rects_overlap(row.label, row.size));
             assert!(!rects_overlap(row.subtitle, row.size));
             if i > 0 {
@@ -1638,6 +2601,8 @@ mod tests {
             STATS_H as f32,
             storage.drives.len(),
             storage.categories.len(),
+            0.0,
+            true,
         );
         let hits = storage_hits_for_test(&layout, &storage);
 
@@ -1694,10 +2659,7 @@ mod tests {
             resolve_release_action(Some(StatsAction::ScanStorageButton), &unscanned_hits, rx, ry),
             None
         );
-        assert_eq!(
-            hit_test_rects(&unscanned_hits, clx, cly),
-            None
-        );
+        assert_eq!(hit_test_rects(&unscanned_hits, clx, cly), None);
     }
 
     #[test]
@@ -1746,17 +2708,26 @@ mod tests {
             format_storage_summary(&storage, storage_selected_bytes(&storage)),
             "960 MB selected"
         );
+        assert_eq!(
+            format_clean_cta_label(&storage, storage_selected_bytes(&storage)),
+            "Clean · 960 MB"
+        );
+        assert_eq!(format_reclaim_badge(&storage), "960 MB");
 
         for info in &mut storage.categories {
             info.selected = false;
         }
         storage.last_freed_bytes = Some(428 << 20);
         assert_eq!(format_storage_summary(&storage, 0), "Freed 428 MB");
+        assert_eq!(format_reclaim_badge(&storage), "Freed 428 MB");
+        assert_eq!(format_clean_cta_label(&storage, 0), "Clean");
 
         storage.cleaning = true;
         assert_eq!(format_storage_summary(&storage, 0), "Cleaning...");
+        assert_eq!(format_reclaim_badge(&storage), "Cleaning...");
+        assert_eq!(format_clean_cta_label(&storage, 0), "Cleaning...");
 
-        assert_eq!(drive_bar_color(79), ACCENT_PLATINUM);
+        assert_eq!(drive_bar_color(79), APPLE_BLUE_RGBA);
         assert_eq!(drive_bar_color(80), TONE_AMBER);
         assert_eq!(drive_bar_color(90), TONE_CORAL);
 
@@ -1764,8 +2735,196 @@ mod tests {
         assert_eq!(load_headline_color(80), TONE_AMBER);
         assert_eq!(load_headline_color(90), TONE_CORAL);
 
-        assert_eq!(battery_health_color(65), ACCENT_PLATINUM);
+        assert_eq!(battery_health_color(65), TONE_EMERALD);
         assert_eq!(battery_health_color(64), TONE_AMBER);
         assert_eq!(battery_health_color(49), TONE_CORAL);
+    }
+
+    #[test]
+    fn glass_tabs_travel_and_open_unfold_inverse_hit_mapping_settle_cleanly() {
+        let header = HeaderLayout::new(STATS_W as f32);
+        let mut tab_lens_x = Spring::new(0.0, 360.0, 29.0);
+        tab_lens_x.target = 1.0;
+
+        let mut peak_flight = 0.0_f32;
+        let mut peak_w = 0.0_f32;
+        for _ in 0..180 {
+            tab_lens_x.step(1.0 / 60.0);
+            let (rect, in_flight) = glass_tabs_lens_geometry(header.switcher_track, &tab_lens_x);
+            peak_flight = peak_flight.max(in_flight);
+            peak_w = peak_w.max(rect.right - rect.left);
+        }
+        assert!(peak_flight > 0.6, "expected traveling lens in-flight > 0.6, got {peak_flight}");
+        assert!(peak_w > 74.0, "expected lens to expand slightly in flight, got {peak_w}");
+        assert!(tab_lens_x.is_settled());
+        let (settled_rect, settled_flight) =
+            glass_tabs_lens_geometry(header.switcher_track, &tab_lens_x);
+        assert!(settled_flight < 0.01);
+        assert!(((settled_rect.left - header.tab_storage.left).abs()) < 0.5);
+
+        // Travel back Storage -> Monitor
+        tab_lens_x.target = 0.0;
+        for _ in 0..180 {
+            tab_lens_x.step(1.0 / 60.0);
+        }
+        assert!(tab_lens_x.is_settled());
+        let (rest_monitor, _) = glass_tabs_lens_geometry(header.switcher_track, &tab_lens_x);
+        assert!(((rest_monitor.left - header.tab_monitor.left).abs()) < 0.5);
+
+        // Open unfold spring + inverse pointer mapping round-trip mid-flight
+        let mut open_anim = Spring::new(0.0, 340.0, 36.0);
+        open_anim.target = 1.0;
+        open_anim.step(1.0 / 60.0);
+        open_anim.step(1.0 / 60.0);
+        let (scale, offset_y, _) =
+            open_unfold_layout(open_anim.value, STATS_W as f32, STATS_H as f32);
+        let xf = UnfoldTransform {
+            scale,
+            offset_y,
+            pivot_x: STATS_W as f32 * 0.5,
+            pivot_y: STATS_H as f32 * 0.5,
+        };
+        assert!(xf.is_active());
+        let (lx, ly) = rect_center(header.tab_storage);
+        let (rx, ry) = xf.to_rendered(lx, ly);
+        let (back_x, back_y) = xf.to_logical(rx, ry);
+        assert!((back_x - lx).abs() < 0.01);
+        assert!((back_y - ly).abs() < 0.01);
+
+        // Unfold settles cleanly to identity (0% idle GPU)
+        for _ in 0..200 {
+            open_anim.step(1.0 / 60.0);
+        }
+        assert!(open_anim.is_settled());
+        let (final_scale, final_y, _) =
+            open_unfold_layout(open_anim.value, STATS_W as f32, STATS_H as f32);
+        assert!((final_scale - 1.0).abs() < 1e-4);
+        assert!(final_y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn storage_cache_switch_springs_morph_and_settle_cleanly() {
+        let mut sw = ToggleAnimState::new(0.0);
+        assert!(sw.is_settled());
+
+        // Toggle ON -> expands droplet mid-flight then settles cleanly
+        sw.pos.target = 1.0;
+        sw.morph.target = 1.0;
+        let mut peak_morph = 0.0_f32;
+        for _ in 0..180 {
+            sw.step(1.0 / 60.0);
+            peak_morph = peak_morph.max(sw.morph.value);
+        }
+        assert!(
+            peak_morph > 0.35,
+            "expected GlassSwitch droplet morph to activate in flight, got {peak_morph}"
+        );
+        assert!(sw.is_settled());
+        assert_eq!(sw.pos.value, 1.0);
+        assert_eq!(sw.morph.value, 0.0);
+
+        // Toggle OFF -> morphs and settles back to 0.0
+        sw.pos.target = 0.0;
+        sw.morph.target = 1.0;
+        for _ in 0..180 {
+            sw.step(1.0 / 60.0);
+        }
+        assert!(sw.is_settled());
+        assert_eq!(sw.pos.value, 0.0);
+        assert_eq!(sw.morph.value, 0.0);
+    }
+
+    #[test]
+    fn storage_drives_scroll_clip_and_reclaim_badge_clears_stale_freed() {
+        // <= 3 drives never enables scrolling or scrollbar thumb
+        let three = StorageLayout::new(STATS_W as f32, STATS_H as f32, 3, 5, 0.0, true);
+        assert_eq!(three.drive_rows.len(), 3);
+        assert_eq!(three.drives_max_scroll, 0.0);
+        assert!(three.drive_scrollbar.is_none());
+
+        // > 3 drives exposes all rows clipped to drives_card with scrollbar thumb
+        let top = StorageLayout::new(STATS_W as f32, STATS_H as f32, 5, 5, 0.0, true);
+        assert_eq!(top.drive_rows.len(), 5);
+        assert!((top.drives_max_scroll - 60.0).abs() < 0.01);
+        let top_thumb = top
+            .drive_scrollbar
+            .expect("scrollbar thumb required for >3 drives");
+        assert!(
+            top_thumb.left >= top.drives_card.left
+                && top_thumb.right <= top.drives_card.right
+                && top_thumb.top >= top.drives_card.top
+                && top_thumb.bottom <= top.drives_card.bottom
+        );
+        // First 3 rows fit inside viewport; 4th & 5th start below viewport bottom (clipped by push_rounded_clip)
+        assert!(top.drive_rows[2].bar_track.bottom <= top.drives_card.bottom);
+        assert!(top.drive_rows[3].bar_track.bottom > top.drives_card.bottom);
+        assert!(top.drive_rows[4].badge.top > top.drives_card.bottom);
+
+        // Two wheel notches down scroll to bottom cleanly and clamp there
+        let s1 = apply_scroll_delta(0.0, top.drives_max_scroll, -120.0, DRIVE_ROW_STRIDE);
+        assert!((s1 - DRIVE_ROW_STRIDE).abs() < 0.01);
+        let s2 = apply_scroll_delta(s1, top.drives_max_scroll, -120.0, DRIVE_ROW_STRIDE);
+        assert!((s2 - top.drives_max_scroll).abs() < 0.01);
+        let clamped_bottom =
+            apply_scroll_delta(s2, top.drives_max_scroll, -120.0, DRIVE_ROW_STRIDE);
+        assert!((clamped_bottom - top.drives_max_scroll).abs() < 0.01);
+
+        let bottom = StorageLayout::new(STATS_W as f32, STATS_H as f32, 5, 5, s2, true);
+        let bottom_thumb = bottom.drive_scrollbar.expect("scrollbar thumb at bottom");
+        assert!(bottom_thumb.top > top_thumb.top);
+        assert!(bottom_thumb.bottom <= bottom.drives_card.bottom);
+        // Last 3 drives (indices 2..5) are inside viewport; drives 0 & 1 scrolled above top
+        assert!(bottom.drive_rows[0].bar_track.bottom < bottom.drives_card.top);
+        for row in &bottom.drive_rows[2..5] {
+            assert!(row.badge.top >= bottom.drives_card.top);
+            assert!(row.bar_track.bottom <= bottom.drives_card.bottom);
+            assert!(!rects_overlap(row.bar_track, bottom_thumb));
+            assert!(!rects_overlap(row.capacity, bottom_thumb));
+        }
+
+        // Scrolling back up clamps at 0.0
+        let back_top = apply_scroll_delta(s2, top.drives_max_scroll, 360.0, DRIVE_ROW_STRIDE);
+        assert_eq!(back_top, 0.0);
+
+        // Stale "Freed" badge must not mask scanning or live reclaimable total after rescan
+        let mut storage = sample_storage();
+        storage.last_freed_bytes = Some(428 << 20);
+        assert_eq!(format_reclaim_badge(&storage), "Freed 428 MB");
+
+        // During rescan, scanning takes precedence even before last_freed_bytes is cleared
+        storage.scanning = true;
+        assert_eq!(format_reclaim_badge(&storage), "Scanning...");
+
+        // Once rescan clears last_freed_bytes and finishes, live total_reclaimable shows
+        storage.last_freed_bytes = None;
+        storage.scanning = false;
+        assert_eq!(format_reclaim_badge(&storage), "960 MB");
+    }
+
+    #[test]
+    fn theme_aware_shell_radius_and_switch_sizing() {
+        let mut cfg = AppConfig {
+            acrylic_backdrop: false,
+            theme: crate::config::ThemePreset::LiquidGlass,
+            ..Default::default()
+        };
+        assert_eq!(shell_corner_radius(&cfg), 24.0);
+        assert_eq!(storage_switch_size(cfg.is_liquid_glass()), (32.0, 18.0));
+
+        cfg.theme = crate::config::ThemePreset::SmokedObsidian;
+        assert_eq!(shell_corner_radius(&cfg), 16.0);
+        assert_eq!(storage_switch_size(cfg.is_liquid_glass()), (34.0, 19.0));
+
+        let obsidian_layout = StorageLayout::new(STATS_W as f32, STATS_H as f32, 3, 5, 0.0, false);
+        for row in &obsidian_layout.category_rows {
+            assert!(((row.switch.right - row.switch.left) - 34.0).abs() < 0.01);
+            assert!(((row.switch.bottom - row.switch.top) - 19.0).abs() < 0.01);
+            assert!(!rects_overlap(row.switch, row.label));
+            assert!(!rects_overlap(row.switch, row.subtitle));
+            assert!(row.switch.top >= row.bounds.top && row.switch.bottom <= row.bounds.bottom);
+        }
+
+        cfg.acrylic_backdrop = true;
+        assert_eq!(shell_corner_radius(&cfg), 12.0);
     }
 }

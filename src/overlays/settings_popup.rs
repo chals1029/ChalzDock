@@ -1,7 +1,9 @@
-use crate::config::{AppConfig, DockPosition, SpotlightHotkey, ThemePreset};
+use crate::config::{
+    AppConfig, DockPosition, DockStackConfig, SpotlightHotkey, ThemePreset, MAX_DOCK_STACKS,
+};
 use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
-    LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
+    GlassButtonStyle, LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
 use crate::shell::scanner::{ScanCategory, ScannedApp, MAX_SCAN_RESULTS};
@@ -33,9 +35,11 @@ const CONTENT_X: f32 = 212.0;
 const CONTENT_W: f32 = 426.0;
 const PREVIEW_Y: f32 = 60.0;
 const PREVIEW_H: f32 = 76.0;
-const DOCK_PREVIEW_H: f32 = 68.0;
-const DOCK_GROUP_GAP: f32 = 10.0;
-const DOCK_ROW_H: f32 = 34.0;
+const DOCK_PREVIEW_H: f32 = 52.0;
+const DOCK_GROUP_GAP: f32 = 8.0;
+const DOCK_LABEL_TO_CARD_GAP: f32 = 4.0;
+const DOCK_ROW_H: f32 = 30.0;
+const DOCK_STACKS_H: f32 = 32.0;
 const SECTION_LABEL_H: f32 = 14.0;
 const LABEL_TO_CARD_GAP: f32 = 6.0;
 const GROUP_GAP: f32 = 14.0;
@@ -72,7 +76,8 @@ const OBSIDIAN_INK: (f32, f32, f32, f32) = (0.08, 0.09, 0.11, 1.0);
 // Slider horizontal layout inside card (CONTENT_X..CONTENT_X + CONTENT_W)
 const SLIDER_TRACK_X: f32 = CONTENT_X + 162.0; // 374.0
 const SLIDER_TRACK_W: f32 = 186.0; // 374.0..560.0
-const SLIDER_TRACK_H: f32 = 4.5;
+const SLIDER_TRACK_H: f32 = 5.0;
+const PLATINUM_TRACK_FILL: (f32, f32, f32, f32) = (0.894, 0.894, 0.906, 0.96); // #E4E4E7
 const VALUE_PILL_W: f32 = 50.0;
 const VALUE_PILL_H: f32 = 22.0;
 
@@ -123,6 +128,10 @@ pub enum SettingsAction {
     SetMagnificationScale(f32),
     ToggleSmartAutoHide,
     ToggleLiquidLens,
+    SetLaunchAnimation(bool),
+    SetWindowPreview(bool),
+    AddDockStack,
+    RemoveDockStack(String),
     ToggleAcrylic,
     SetTheme(ThemePreset),
     ToggleGlassLiveRefraction,
@@ -282,10 +291,27 @@ struct SliderHit {
     hit: D2D_RECT_F,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SegmentedKind {
+    DockPosition,
+    IslandPreset,
+    SpotlightHotkey,
+    ThemePreset,
+}
+
 #[derive(Debug, Clone)]
 enum HitTarget {
     Tab(SettingsTab),
     Action(SettingsAction),
+    Toggle {
+        key: &'static str,
+        action: SettingsAction,
+    },
+    Segmented {
+        kind: SegmentedKind,
+        index: usize,
+        action: SettingsAction,
+    },
     ToggleScanCategory(ScanCategory),
 }
 
@@ -300,6 +326,9 @@ enum RowIcon {
     Zoom,
     AutoHide,
     LiquidLens,
+    LaunchAnim,
+    WindowPreview,
+    Folder,
     Acrylic,
     LiveRefract,
     Refraction,
@@ -341,13 +370,48 @@ const THEMES_TUNING_ROWS: usize = 5;
 #[derive(Debug, Clone, Copy)]
 struct SliderAnimState {
     pos: Spring,
-    active: Spring,
+    lens_open: Spring,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ToggleAnimState {
     pos: Spring,
     morph: Spring,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SegmentedAnimState {
+    index: Spring,
+    travel: Spring,
+    visible: Spring,
+}
+
+impl SegmentedAnimState {
+    fn new(initial_idx: f32, initially_visible: bool) -> Self {
+        Self {
+            index: Spring::liquid_droplet(initial_idx),
+            travel: Spring::liquid_morph(0.0),
+            visible: Spring::liquid_morph(if initially_visible { 1.0 } else { 0.0 }),
+        }
+    }
+
+    fn step(&mut self, dt: f32, is_pressed: bool) -> bool {
+        let mut moving = self.index.step(dt);
+        let in_flight =
+            (self.index.value - self.index.target).abs() > 0.05 || self.index.velocity.abs() > 0.40;
+        self.travel.target = if in_flight || is_pressed { 1.0 } else { 0.0 };
+        if self.travel.step(dt) {
+            moving = true;
+        }
+        if self.visible.step(dt) {
+            moving = true;
+        }
+        moving
+    }
+
+    fn is_settled(&self) -> bool {
+        self.index.is_settled() && self.travel.is_settled() && self.visible.is_settled()
+    }
 }
 
 pub struct SettingsWindowView {
@@ -366,8 +430,11 @@ pub struct SettingsWindowView {
     cached_scan_version: u64,
     mouse_pos: Option<(f32, f32)>,
     dragging_slider: Option<SliderKind>,
+    pressed_toggle: Option<&'static str>,
+    pressed_segmented: Option<SegmentedKind>,
     slider_anims: HashMap<SliderKind, SliderAnimState>,
     toggle_anims: HashMap<&'static str, ToggleAnimState>,
+    segmented_anims: HashMap<SegmentedKind, SegmentedAnimState>,
     hits: Vec<(D2D_RECT_F, HitTarget)>,
     sliders: Vec<SliderHit>,
     fmt_brand: IDWriteTextFormat,
@@ -455,8 +522,11 @@ impl SettingsWindowView {
             cached_scan_version: u64::MAX,
             mouse_pos: None,
             dragging_slider: None,
+            pressed_toggle: None,
+            pressed_segmented: None,
             slider_anims: HashMap::new(),
             toggle_anims: HashMap::new(),
+            segmented_anims: HashMap::new(),
             hits: Vec::new(),
             sliders: Vec::new(),
             fmt_brand: gfx.create_text_format(14.5, FontWeight::SemiBold, TextAlign::Left, false)?,
@@ -536,22 +606,30 @@ impl SettingsWindowView {
         let mut animating = false;
         let dragging = self.dragging_slider;
         for (kind, anim) in &mut self.slider_anims {
-            anim.active.target = if dragging == Some(*kind) { 1.0 } else { 0.0 };
+            anim.lens_open.target = if dragging == Some(*kind) { 1.0 } else { 0.0 };
             if anim.pos.step(dt) {
                 animating = true;
             }
-            if anim.active.step(dt) {
+            if anim.lens_open.step(dt) {
                 animating = true;
             }
         }
-        for anim in self.toggle_anims.values_mut() {
+        let pressed_toggle = self.pressed_toggle;
+        for (key, anim) in &mut self.toggle_anims {
             if anim.pos.step(dt) {
                 animating = true;
             }
             let in_flight =
                 (anim.pos.value - anim.pos.target).abs() > 0.045 || anim.pos.velocity.abs() > 0.35;
-            anim.morph.target = if in_flight { 1.0 } else { 0.0 };
+            let is_pressed = pressed_toggle == Some(*key);
+            anim.morph.target = if in_flight || is_pressed { 1.0 } else { 0.0 };
             if anim.morph.step(dt) {
+                animating = true;
+            }
+        }
+        let pressed_seg = self.pressed_segmented;
+        for (kind, anim) in &mut self.segmented_anims {
+            if anim.step(dt, pressed_seg == Some(*kind)) {
                 animating = true;
             }
         }
@@ -561,11 +639,17 @@ impl SettingsWindowView {
     pub fn has_active_animations(&self) -> bool {
         self.slider_anims
             .values()
-            .any(|a| !a.pos.is_settled() || !a.active.is_settled())
+            .any(|a| !a.pos.is_settled() || !a.lens_open.is_settled())
             || self
                 .toggle_anims
                 .values()
                 .any(|a| !a.pos.is_settled() || !a.morph.is_settled())
+            || self.segmented_anims.values().any(|a| !a.is_settled())
+    }
+
+    #[allow(dead_code)]
+    pub fn is_animating(&self) -> bool {
+        self.has_active_animations()
     }
 
     pub fn on_mouse_move(&mut self, lx: f32, ly: f32) -> Option<SettingsAction> {
@@ -575,10 +659,10 @@ impl SettingsWindowView {
                 let frac = slider_x_to_frac(lx, sl.track);
                 let anim = self.slider_anims.entry(kind).or_insert_with(|| SliderAnimState {
                     pos: Spring::liquid_thumb(frac),
-                    active: Spring::liquid_morph(0.0),
+                    lens_open: Spring::liquid_morph(0.0),
                 });
                 anim.pos.target = frac;
-                anim.active.target = 1.0;
+                anim.lens_open.target = 1.0;
                 return Some(kind.action(kind.frac_to_value(frac)));
             }
         }
@@ -596,10 +680,10 @@ impl SettingsWindowView {
                     .entry(sl.kind)
                     .or_insert_with(|| SliderAnimState {
                         pos: Spring::liquid_thumb(frac),
-                        active: Spring::liquid_morph(0.0),
+                        lens_open: Spring::liquid_morph(0.0),
                     });
                 anim.pos.target = frac;
-                anim.active.target = 1.0;
+                anim.lens_open.target = 1.0;
                 return Some(sl.kind.action(sl.kind.frac_to_value(frac)));
             }
         }
@@ -616,6 +700,28 @@ impl SettingsWindowView {
                     return None;
                 }
                 HitTarget::Action(action) => return Some(action),
+                HitTarget::Toggle { key, action } => {
+                    self.pressed_toggle = Some(key);
+                    if let Some(anim) = self.toggle_anims.get_mut(key) {
+                        anim.morph.target = 1.0;
+                    }
+                    return Some(action);
+                }
+                HitTarget::Segmented {
+                    kind,
+                    index,
+                    action,
+                } => {
+                    self.pressed_segmented = Some(kind);
+                    let anim = self
+                        .segmented_anims
+                        .entry(kind)
+                        .or_insert_with(|| SegmentedAnimState::new(index as f32, true));
+                    anim.index.target = index as f32;
+                    anim.travel.target = 1.0;
+                    anim.visible.target = 1.0;
+                    return Some(action);
+                }
                 HitTarget::ToggleScanCategory(cat) => {
                     if let Some(pos) = self.selected_categories.iter().position(|c| *c == cat) {
                         self.selected_categories.remove(pos);
@@ -631,17 +737,30 @@ impl SettingsWindowView {
 
     pub fn on_mouse_up(&mut self) {
         self.dragging_slider = None;
+        self.pressed_toggle = None;
+        self.pressed_segmented = None;
         for anim in self.slider_anims.values_mut() {
-            anim.active.target = 0.0;
+            anim.lens_open.target = 0.0;
+        }
+        for anim in self.toggle_anims.values_mut() {
+            let in_flight =
+                (anim.pos.value - anim.pos.target).abs() > 0.045 || anim.pos.velocity.abs() > 0.35;
+            if !in_flight {
+                anim.morph.target = 0.0;
+            }
+        }
+        for anim in self.segmented_anims.values_mut() {
+            let in_flight = (anim.index.value - anim.index.target).abs() > 0.05
+                || anim.index.velocity.abs() > 0.40;
+            if !in_flight {
+                anim.travel.target = 0.0;
+            }
         }
     }
 
     pub fn on_mouse_leave(&mut self) {
         self.mouse_pos = None;
-        self.dragging_slider = None;
-        for anim in self.slider_anims.values_mut() {
-            anim.active.target = 0.0;
-        }
+        self.on_mouse_up();
     }
 
     pub fn render(
@@ -1116,10 +1235,10 @@ impl SettingsWindowView {
                 (1.0, 1.0, 1.0, 0.08),
             );
 
-            let mini_w = 15.0 + h_frac * 7.5; // 15..22.5px
-            let mini_gap = 4.0 + g_frac * 14.0; // 4..18px
-            let mini_r = (3.5 + r_frac * 6.5).min(mini_w * 0.5);
-            let mini_h = (52.0 + h_frac * 6.0).min(DOCK_PREVIEW_H - 8.0);
+            let mini_w = 14.0 + h_frac * 6.5; // 14..20.5px
+            let mini_gap = 4.0 + g_frac * 12.0; // 4..16px
+            let mini_r = (3.5 + r_frac * 6.0).min(mini_w * 0.5);
+            let mini_h = (38.0 + h_frac * 5.0).min(DOCK_PREVIEW_H - 8.0);
 
             let dock_x = if is_left {
                 stage.left + 3.0 + mini_gap
@@ -1150,9 +1269,9 @@ impl SettingsWindowView {
             );
 
             // 5 vertical monochrome app tiles with live inward magnification wave
-            let base_tile = (mini_w - 6.0).clamp(7.0, 12.5);
-            let spacing = (mini_h - 8.0) / 5.0;
-            let start_cy = dock_y + 4.0 + spacing * 0.5;
+            let base_tile = (mini_w - 6.0).clamp(6.0, 10.5);
+            let spacing = (mini_h - 6.0) / 5.0;
+            let start_cy = dock_y + 3.0 + spacing * 0.5;
             let dock_mid_x = dock_x + mini_w * 0.5;
             let tones: [(f32, f32, f32, f32); 5] = [
                 (0.46, 0.48, 0.54, 0.92),
@@ -1175,7 +1294,7 @@ impl SettingsWindowView {
                 } else {
                     1.0
                 };
-                let sz = (base_tile * scale).min(17.5);
+                let sz = (base_tile * scale).min(14.5);
                 let cy = start_cy + i as f32 * spacing;
                 let lift = if cfg.magnification_enabled && dist < 1.5 {
                     (sz - base_tile) * 0.65
@@ -1245,16 +1364,16 @@ impl SettingsWindowView {
                 (1.0, 1.0, 1.0, 0.065),
             );
 
-            let mini_h = 16.0 + h_frac * 10.0; // 16..26px
-            let mini_gap = 3.0 + g_frac * 11.0; // 3..14px
-            let mini_r = (3.5 + r_frac * 8.0).min(mini_h * 0.5);
-            let mini_w = 172.0 + h_frac * 26.0;
+            let mini_h = 14.0 + h_frac * 7.5; // 14..21.5px
+            let mini_gap = 2.5 + g_frac * 7.5; // 2.5..10px
+            let mini_r = (3.0 + r_frac * 7.0).min(mini_h * 0.5);
+            let mini_w = 168.0 + h_frac * 24.0;
 
             let dock_x = stage.left + (CONTENT_W - mini_w) * 0.5;
             let dock_y = if is_top {
-                (stage.top + 3.0 + mini_gap).min(stage.bottom - mini_h - 14.0)
+                (stage.top + 3.0 + mini_gap).min(stage.bottom - mini_h - 10.0)
             } else {
-                (stage.bottom - 3.0 - mini_gap - mini_h).max(stage.top + 14.0)
+                (stage.bottom - 3.0 - mini_gap - mini_h).max(stage.top + 10.0)
             };
             let dock_r = rect_f(dock_x, dock_y, mini_w, mini_h);
 
@@ -1273,7 +1392,7 @@ impl SettingsWindowView {
             );
 
             let icon_count = 7usize;
-            let base_tile = (mini_h - 6.0).clamp(9.5, 18.0);
+            let base_tile = (mini_h - 5.0).clamp(8.0, 15.0);
             let spacing = (mini_w - 20.0) / icon_count as f32;
             let start_cx = dock_x + 10.0 + spacing * 0.5;
             let dock_mid_y = dock_y + mini_h * 0.5;
@@ -1305,7 +1424,7 @@ impl SettingsWindowView {
                     1.0
                 };
 
-                let sz = (base_tile * scale).min(27.0);
+                let sz = (base_tile * scale).min(21.0);
                 let cx = start_cx + i as f32 * spacing;
                 let lift = if cfg.magnification_enabled && dist < 2.5 {
                     (sz - base_tile) * 0.60
@@ -1600,13 +1719,16 @@ impl SettingsWindowView {
     fn draw_dock_tab(&mut self, cfg: &AppConfig) {
         self.draw_dock_preview(cfg);
 
-        // LAYOUT card (y: 158..294, 4 x 34px: Position + Height/Width + Radius + Gap)
-        let dim_label_y = PREVIEW_Y + DOCK_PREVIEW_H + DOCK_GROUP_GAP; // 138.0
-        self.draw_section_label(cfg, "LAYOUT", dim_label_y);
-        let dim_card_y = dim_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 158.0
-        self.draw_card(cfg, rect_f(CONTENT_X, dim_card_y, CONTENT_W, 4.0 * DOCK_ROW_H));
+        let geom = dock_tab_geometry();
 
-        self.draw_dock_position_row(cfg, dim_card_y, DOCK_ROW_H);
+        // LAYOUT card (y: 138..258, 4 x 30px: Position + Height/Width + Radius + Gap)
+        self.draw_section_label(cfg, "LAYOUT", geom.layout_label_y);
+        self.draw_card(
+            cfg,
+            rect_f(CONTENT_X, geom.layout_card_y, CONTENT_W, 4.0 * DOCK_ROW_H),
+        );
+
+        self.draw_dock_position_row(cfg, geom.layout_card_y, DOCK_ROW_H);
 
         let size_label = if cfg.dock_position.is_vertical() {
             "Width"
@@ -1637,31 +1759,42 @@ impl SettingsWindowView {
             ),
         ];
         for (i, (icon, label, kind, val, val_text)) in dim_rows.into_iter().enumerate() {
-            let ry = dim_card_y + (i + 1) as f32 * DOCK_ROW_H;
+            let ry = geom.layout_card_y + (i + 1) as f32 * DOCK_ROW_H;
             self.draw_row_divider(cfg, ry);
             self.draw_slider_row(cfg, ry, DOCK_ROW_H, icon, label, kind, val, &val_text, true, 1.0);
         }
 
-        // BEHAVIOR card (y: 324..460, 4 x 34px — zero clipping within 476px window)
-        let beh_label_y = dim_card_y + 4.0 * DOCK_ROW_H + DOCK_GROUP_GAP; // 304.0
-        self.draw_section_label(cfg, "BEHAVIOR", beh_label_y);
-        let beh_card_y = beh_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 324.0
-        self.draw_card(cfg, rect_f(CONTENT_X, beh_card_y, CONTENT_W, 4.0 * DOCK_ROW_H));
-
-        self.draw_toggle_row(
+        // BEHAVIOR card (y: 284..404, 4 x 30px)
+        self.draw_section_label(cfg, "BEHAVIOR", geom.beh_label_y);
+        self.draw_card(
             cfg,
-            beh_card_y,
-            DOCK_ROW_H,
-            RowIcon::Magnify,
-            "Magnify",
-            cfg.magnification_enabled,
-            SettingsAction::ToggleMagnification,
+            rect_f(CONTENT_X, geom.beh_card_y, CONTENT_W, 4.0 * DOCK_ROW_H),
         );
-        self.draw_row_divider(cfg, beh_card_y + DOCK_ROW_H);
+
+        // Row 0: Magnify | Auto-Hide
+        self.draw_paired_toggle_row(
+            cfg,
+            geom.beh_card_y,
+            DOCK_ROW_H,
+            (
+                RowIcon::Magnify,
+                "Magnify",
+                cfg.magnification_enabled,
+                SettingsAction::ToggleMagnification,
+            ),
+            (
+                RowIcon::AutoHide,
+                "Auto-Hide",
+                cfg.smart_auto_hide,
+                SettingsAction::ToggleSmartAutoHide,
+            ),
+        );
+        // Row 1: Zoom slider
+        self.draw_row_divider(cfg, geom.beh_card_y + DOCK_ROW_H);
         let zoom_alpha = if cfg.magnification_enabled { 1.0 } else { 0.36 };
         self.draw_slider_row(
             cfg,
-            beh_card_y + DOCK_ROW_H,
+            geom.beh_card_y + DOCK_ROW_H,
             DOCK_ROW_H,
             RowIcon::Zoom,
             "Zoom",
@@ -1671,26 +1804,237 @@ impl SettingsWindowView {
             cfg.magnification_enabled,
             zoom_alpha,
         );
-        self.draw_row_divider(cfg, beh_card_y + 2.0 * DOCK_ROW_H);
+        // Row 2: Liquid Glass Lens
+        self.draw_row_divider(cfg, geom.beh_card_y + 2.0 * DOCK_ROW_H);
         self.draw_toggle_row(
             cfg,
-            beh_card_y + 2.0 * DOCK_ROW_H,
-            DOCK_ROW_H,
-            RowIcon::AutoHide,
-            "Auto-Hide",
-            cfg.smart_auto_hide,
-            SettingsAction::ToggleSmartAutoHide,
-        );
-        self.draw_row_divider(cfg, beh_card_y + 3.0 * DOCK_ROW_H);
-        self.draw_toggle_row(
-            cfg,
-            beh_card_y + 3.0 * DOCK_ROW_H,
+            geom.beh_card_y + 2.0 * DOCK_ROW_H,
             DOCK_ROW_H,
             RowIcon::LiquidLens,
             "Liquid Glass Lens",
             cfg.liquid_lens_enabled,
             SettingsAction::ToggleLiquidLens,
         );
+        // Row 3: Launch Animation | Window Preview
+        self.draw_row_divider(cfg, geom.beh_card_y + 3.0 * DOCK_ROW_H);
+        self.draw_paired_toggle_row(
+            cfg,
+            geom.beh_card_y + 3.0 * DOCK_ROW_H,
+            DOCK_ROW_H,
+            (
+                RowIcon::LaunchAnim,
+                "Launch Animation",
+                cfg.launch_animation_enabled,
+                SettingsAction::SetLaunchAnimation(!cfg.launch_animation_enabled),
+            ),
+            (
+                RowIcon::WindowPreview,
+                "Window Preview",
+                cfg.window_preview_enabled,
+                SettingsAction::SetWindowPreview(!cfg.window_preview_enabled),
+            ),
+        );
+
+        // STACKS card (y: 430..462, 32px — strictly within 476px window with 14px breathing room)
+        self.draw_section_label(cfg, "STACKS", geom.stacks_label_y);
+        self.draw_dock_stacks_card(cfg, geom.stacks_card_y);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_paired_toggle_row(
+        &mut self,
+        cfg: &AppConfig,
+        y: f32,
+        h: f32,
+        left: (RowIcon, &'static str, bool, SettingsAction),
+        right: (RowIcon, &'static str, bool, SettingsAction),
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
+        let (left_r, right_r) = dock_paired_toggle_rects(y, h);
+        let mid_x = CONTENT_X + CONTENT_W * 0.5;
+        let cy = y + h * 0.5;
+
+        // Subtle center vertical divider between the two paired toggles
+        self.surface.draw_line(
+            mid_x,
+            y + 6.0,
+            mid_x,
+            y + h - 6.0,
+            1.0,
+            if tokens.is_liquid {
+                tokens.divider
+            } else {
+                ROW_DIVIDER
+            },
+        );
+
+        let icon_col = if tokens.is_liquid {
+            tokens.text_secondary
+        } else {
+            ICON_GLYPH
+        };
+
+        for (cell_r, (icon, label, on, action)) in [(left_r, left), (right_r, right)] {
+            if self.is_hovered(cell_r) {
+                self.surface.fill_rounded_rect(
+                    cell_r,
+                    7.5,
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.045 }),
+                );
+            }
+            let x0 = cell_r.left;
+            let cell_w = cell_r.right - cell_r.left;
+            self.draw_row_icon(icon, x0 + 9.0, cy - 7.5, icon_col);
+            let switch_x = cell_r.right - 9.0 - 36.0;
+            let label_w = (switch_x - (x0 + 29.0) - 4.0).max(40.0).min(cell_w);
+            self.surface.draw_text_themed(
+                cfg,
+                label,
+                &self.fmt_meta,
+                rect_f(x0 + 29.0, y, label_w, h),
+                tokens.text_primary,
+            );
+            self.draw_pill_switch(cfg, label, switch_x, cy - 10.0, on, 1.0);
+            self.hits.push((cell_r, HitTarget::Toggle { key: label, action }));
+        }
+    }
+
+    fn draw_dock_stacks_card(&mut self, cfg: &AppConfig, card_y: f32) {
+        let tokens = ThemeTokens::from_config(cfg);
+        let card_r = rect_f(CONTENT_X, card_y, CONTENT_W, DOCK_STACKS_H);
+        self.draw_card(cfg, card_r);
+
+        let layout = dock_stacks_layout(card_y, &cfg.dock_stacks);
+
+        if layout.pills.is_empty() {
+            let cy = card_y + DOCK_STACKS_H * 0.5;
+            self.draw_row_icon(
+                RowIcon::Folder,
+                CONTENT_X + 14.0,
+                cy - 7.5,
+                if tokens.is_liquid {
+                    tokens.text_muted
+                } else {
+                    TEXT_STATUS_NOTE
+                },
+            );
+            self.surface.draw_text_themed(
+                cfg,
+                "No pinned folders",
+                &self.fmt_meta,
+                rect_f(CONTENT_X + 36.0, card_y, 200.0, DOCK_STACKS_H),
+                if tokens.is_liquid {
+                    tokens.text_muted
+                } else {
+                    TEXT_STATUS_NOTE
+                },
+            );
+        } else {
+            for pill in &layout.pills {
+                let rm_hov = self.is_hovered(pill.remove_rect);
+                let pill_hov = self.is_hovered(pill.pill_rect);
+                self.surface.fill_rounded_rect(
+                    pill.pill_rect,
+                    6.5,
+                    if pill_hov {
+                        (1.0, 1.0, 1.0, if tokens.is_liquid { 0.14 } else { 0.085 })
+                    } else {
+                        (1.0, 1.0, 1.0, if tokens.is_liquid { 0.09 } else { 0.05 })
+                    },
+                );
+                self.surface.stroke_rounded_rect(
+                    pill.pill_rect,
+                    6.5,
+                    0.9,
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.22 } else { 0.11 }),
+                );
+
+                let text_w = (pill.remove_rect.left - (pill.pill_rect.left + 7.0) - 2.0).max(20.0);
+                self.surface.draw_text_themed(
+                    cfg,
+                    &pill.display_name,
+                    &self.fmt_meta,
+                    rect_f(
+                        pill.pill_rect.left + 7.0,
+                        pill.pill_rect.top,
+                        text_w,
+                        pill.pill_rect.bottom - pill.pill_rect.top,
+                    ),
+                    tokens.text_primary,
+                );
+
+                // Icon-only × remove button (DESIGN.md rule #2)
+                if rm_hov {
+                    self.surface.fill_rounded_rect(
+                        pill.remove_rect,
+                        5.0,
+                        (0.88, 0.24, 0.30, 0.28),
+                    );
+                }
+                let rcx = (pill.remove_rect.left + pill.remove_rect.right) * 0.5;
+                let rcy = (pill.remove_rect.top + pill.remove_rect.bottom) * 0.5;
+                let x_col = if rm_hov {
+                    (1.0, 0.86, 0.88, 1.0)
+                } else if tokens.is_liquid {
+                    tokens.text_secondary
+                } else {
+                    TEXT_MUTED
+                };
+                self.surface
+                    .draw_line(rcx - 3.0, rcy - 3.0, rcx + 3.0, rcy + 3.0, 1.3, x_col);
+                self.surface
+                    .draw_line(rcx + 3.0, rcy - 3.0, rcx - 3.0, rcy + 3.0, 1.3, x_col);
+                self.hits.push((
+                    pill.remove_rect,
+                    HitTarget::Action(SettingsAction::RemoveDockStack(pill.stack_id.clone())),
+                ));
+            }
+        }
+
+        // Icon-only + Add Folder button on the right (DESIGN.md rule #2: never text)
+        let add_r = layout.add_btn_rect;
+        let add_hov = layout.can_add && self.is_hovered(add_r);
+        let add_dim = if layout.can_add { 1.0 } else { 0.36 };
+        self.surface.fill_rounded_rect(
+            add_r,
+            6.5,
+            if add_hov {
+                PLATINUM_FILL
+            } else {
+                scale_alpha(
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.14 } else { 0.08 }),
+                    add_dim,
+                )
+            },
+        );
+        self.surface.stroke_rounded_rect(
+            add_r,
+            6.5,
+            0.9,
+            if add_hov {
+                (1.0, 1.0, 1.0, 0.40)
+            } else {
+                scale_alpha(
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.24 } else { 0.14 }),
+                    add_dim,
+                )
+            },
+        );
+        let acx = (add_r.left + add_r.right) * 0.5;
+        let acy = (add_r.top + add_r.bottom) * 0.5;
+        let plus_col = if add_hov {
+            OBSIDIAN_INK
+        } else {
+            scale_alpha(tokens.text_primary, add_dim)
+        };
+        self.surface
+            .draw_line(acx - 4.0, acy, acx + 4.0, acy, 1.5, plus_col);
+        self.surface
+            .draw_line(acx, acy - 4.0, acx, acy + 4.0, 1.5, plus_col);
+        if layout.can_add {
+            self.hits
+                .push((add_r, HitTarget::Action(SettingsAction::AddDockStack)));
+        }
     }
 
     fn draw_dock_position_row(&mut self, cfg: &AppConfig, y: f32, h: f32) {
@@ -1719,47 +2063,27 @@ impl SettingsWindowView {
         let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
         let trough_y = cy - trough_h * 0.5;
         let trough = rect_f(trough_x, trough_y, trough_w, trough_h);
-        self.surface
-            .fill_rounded_rect(trough, 7.5, tokens.recessed_well);
-        self.surface.stroke_rounded_rect(
-            rect_f(trough_x + 0.5, trough_y + 0.5, trough_w - 1.0, trough_h - 1.0),
-            7.0,
+
+        let options: Vec<(&str, SettingsAction)> = DockPosition::ALL
+            .into_iter()
+            .map(|pos| (pos.label(), SettingsAction::SetDockPosition(pos)))
+            .collect();
+        let selected_idx = DockPosition::ALL
+            .into_iter()
+            .position(|pos| pos == cfg.dock_position);
+
+        self.draw_segmented_control(
+            cfg,
+            SegmentedKind::DockPosition,
+            trough,
+            7.5,
+            2.5,
+            2.0,
+            &options,
+            selected_idx,
+            true,
             1.0,
-            (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.10 }),
         );
-
-        let pad = 2.5;
-        let seg_gap = 2.0;
-        let seg_w = (trough_w - pad * 2.0 - seg_gap * 3.0) / 4.0;
-        let seg_h = trough_h - pad * 2.0;
-        for (idx, pos) in DockPosition::ALL.into_iter().enumerate() {
-            let sr = rect_f(
-                trough_x + pad + idx as f32 * (seg_w + seg_gap),
-                trough_y + pad,
-                seg_w,
-                seg_h,
-            );
-            let selected = cfg.dock_position == pos;
-            let hovered = self.is_hovered(sr);
-
-            if selected {
-                self.surface.fill_rounded_rect(sr, 5.0, PLATINUM_FILL);
-            } else if hovered {
-                self.surface
-                    .fill_rounded_rect(sr, 5.0, (1.0, 1.0, 1.0, 0.08));
-            }
-
-            let fg = if selected {
-                OBSIDIAN_INK
-            } else if hovered {
-                TEXT_HERO
-            } else {
-                tokens.text_secondary
-            };
-            self.surface.draw_text(pos.label(), &self.fmt_chip, sr, fg);
-            self.hits
-                .push((sr, HitTarget::Action(SettingsAction::SetDockPosition(pos))));
-        }
     }
 
     fn draw_island_tab(&mut self, cfg: &AppConfig) {
@@ -1886,58 +2210,49 @@ impl SettingsWindowView {
         let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
         let trough_y = cy - trough_h * 0.5;
         let trough = rect_f(trough_x, trough_y, trough_w, trough_h);
-        self.surface.fill_rounded_rect(
+
+        let presets = [("S 85%", 0.85_f32), ("M 100%", 1.00_f32), ("L 115%", 1.15_f32)];
+        let options: Vec<(&str, SettingsAction)> = presets
+            .into_iter()
+            .map(|(label, scale)| (label, SettingsAction::SetIslandScale(scale)))
+            .collect();
+        let selected_idx = presets
+            .into_iter()
+            .position(|(_, scale)| (cfg.dynamic_island_scale - scale).abs() < 0.015);
+
+        self.draw_segmented_control(
+            cfg,
+            SegmentedKind::IslandPreset,
             trough,
             8.0,
-            scale_alpha(tokens.recessed_well, if interactive { 1.0 } else { 0.65 }),
+            3.0,
+            2.0,
+            &options,
+            selected_idx,
+            interactive,
+            dim,
         );
-        self.surface.stroke_rounded_rect(
-            rect_f(trough_x + 0.5, trough_y + 0.5, trough_w - 1.0, trough_h - 1.0),
-            7.5,
-            1.0,
-            (1.0, 1.0, 1.0, (if tokens.is_liquid { 0.18 } else { 0.10 }) * dim),
-        );
-
-        let pad = 3.0;
-        let seg_gap = 2.0;
-        let seg_w = (trough_w - pad * 2.0 - seg_gap * 2.0) / 3.0;
-        let seg_h = trough_h - pad * 2.0;
-        let presets = [("S 85%", 0.85_f32), ("M 100%", 1.00_f32), ("L 115%", 1.15_f32)];
-        for (idx, (label, scale)) in presets.into_iter().enumerate() {
-            let sr = rect_f(
-                trough_x + pad + idx as f32 * (seg_w + seg_gap),
-                trough_y + pad,
-                seg_w,
-                seg_h,
-            );
-            let selected = (cfg.dynamic_island_scale - scale).abs() < 0.015;
-            let hovered = interactive && self.is_hovered(sr);
-
-            if selected {
-                self.surface
-                    .fill_rounded_rect(sr, 5.5, scale_alpha(PLATINUM_FILL, dim));
-            } else if hovered {
-                self.surface
-                    .fill_rounded_rect(sr, 5.5, (1.0, 1.0, 1.0, 0.08 * dim));
-            }
-
-            let fg = if selected {
-                scale_alpha(OBSIDIAN_INK, dim)
-            } else if hovered {
-                scale_alpha(TEXT_HERO, dim)
-            } else {
-                scale_alpha(tokens.text_secondary, dim)
-            };
-            self.surface.draw_text(label, &self.fmt_chip, sr, fg);
-            if interactive {
-                self.hits
-                    .push((sr, HitTarget::Action(SettingsAction::SetIslandScale(scale))));
-            }
-        }
     }
 
     fn draw_themes_tab(&mut self, cfg: &AppConfig) {
         self.draw_section_label(cfg, "THEME PRESETS", THEMES_SECTION_Y);
+
+        let theme_target_idx = match cfg.theme {
+            ThemePreset::SmokedObsidian => 0.0,
+            ThemePreset::LiquidGlass => 1.0,
+        };
+        let theme_anim = self
+            .segmented_anims
+            .entry(SegmentedKind::ThemePreset)
+            .or_insert_with(|| SegmentedAnimState::new(theme_target_idx, true));
+        if (theme_anim.index.target - theme_target_idx).abs() > 0.01 {
+            theme_anim.travel.target = 1.0;
+        }
+        theme_anim.index.target = theme_target_idx;
+        theme_anim.visible.target = 1.0;
+        let theme_vis_idx = theme_anim.index.value.clamp(0.0, 1.0);
+        let theme_travel = theme_anim.travel.value.clamp(0.0, 1.0);
+        let theme_vel_px = theme_anim.index.velocity * (THEMES_CARD_W + THEMES_CARD_GAP);
 
         let left_card = rect_f(CONTENT_X, THEMES_CARD_Y, THEMES_CARD_W, THEMES_CARD_H);
         let right_card = rect_f(
@@ -1949,17 +2264,48 @@ impl SettingsWindowView {
         self.draw_theme_preset_card(
             cfg,
             left_card,
+            0,
             ThemePreset::SmokedObsidian,
             "Smoked Obsidian",
             "Signature dark smoked glass",
+            theme_travel,
         );
         self.draw_theme_preset_card(
             cfg,
             right_card,
+            1,
             ThemePreset::LiquidGlass,
             "Liquid Glass",
             "Optical refraction & frosted glass",
+            theme_travel,
         );
+
+        // GlassTabs ("Travel") live refracting crystal lens gliding horizontally between Theme cards
+        if theme_travel > 0.01 {
+            let stride = THEMES_CARD_W + THEMES_CARD_GAP;
+            let stretch_x = (theme_vel_px.abs() / 1600.0).clamp(0.0, 0.06) * theme_travel;
+            let lens_w = THEMES_CARD_W * (1.0 + stretch_x);
+            let lens_h = THEMES_CARD_H / (1.0 + stretch_x * 0.35);
+            let lens_cx = CONTENT_X + theme_vis_idx * stride + THEMES_CARD_W * 0.5;
+            let lens_cy = THEMES_CARD_Y + THEMES_CARD_H * 0.5;
+            let lens_rect = rect_f(
+                lens_cx - lens_w * 0.5,
+                lens_cy - lens_h * 0.5,
+                lens_w,
+                lens_h,
+            );
+            self.surface.draw_liquid_lens_over_surface(
+                cfg,
+                LiquidDropletParams {
+                    rect: lens_rect,
+                    radius: 14.0,
+                    opacity: theme_travel,
+                    accent_rgb: (0.86, 0.90, 0.96),
+                    accent_strength: 0.30,
+                    sheer_center: 1.0,
+                },
+            );
+        }
 
         // GLASS TUNING header + right-aligned icon-only Reset button (DESIGN.md Rule #2)
         self.draw_section_label(cfg, "GLASS TUNING", THEMES_TUNING_LABEL_Y);
@@ -2088,13 +2434,16 @@ impl SettingsWindowView {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_theme_preset_card(
         &mut self,
         cfg: &AppConfig,
         card: D2D_RECT_F,
+        index: usize,
         preset: ThemePreset,
         title: &str,
         subtitle: &str,
+        travel: f32,
     ) {
         let tokens = ThemeTokens::from_config(cfg);
         let active = cfg.theme == preset;
@@ -2289,17 +2638,35 @@ impl SettingsWindowView {
             (1.0, 1.0, 1.0, if preset == ThemePreset::LiquidGlass { 0.28 } else { 0.12 }),
         );
 
-        // Top-right Active / Apply pill inside card
+        // Top-right Active / Apply pill inside card (GlassButtonStyle LightGlass / DarkGlass)
         let badge_r = rect_f(card.right - 60.0, card.top + 13.0, 46.0, 17.0);
         if active {
-            self.surface.fill_rounded_rect(badge_r, 8.5, PLATINUM_FILL);
+            let pill_op = (1.0 - travel * 0.55).clamp(0.35, 1.0);
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                badge_r,
+                8.5,
+                GlassButtonStyle::LightGlass,
+                if hovered { 0.45 } else { 0.0 },
+                if self.pressed_segmented == Some(SegmentedKind::ThemePreset) {
+                    0.5
+                } else {
+                    0.0
+                },
+                pill_op,
+            );
             self.surface
                 .draw_text("Active", &self.fmt_stage_tag, badge_r, OBSIDIAN_INK);
         } else if hovered {
-            self.surface
-                .fill_rounded_rect(badge_r, 8.5, (1.0, 1.0, 1.0, 0.16));
-            self.surface
-                .stroke_rounded_rect(badge_r, 8.5, 0.85, (1.0, 1.0, 1.0, 0.34));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                badge_r,
+                8.5,
+                GlassButtonStyle::DarkGlass,
+                0.7,
+                0.0,
+                0.95,
+            );
             self.surface
                 .draw_text_themed(cfg, "Apply", &self.fmt_stage_tag, badge_r, tokens.text_primary);
         }
@@ -2363,8 +2730,14 @@ impl SettingsWindowView {
             );
         }
 
-        self.hits
-            .push((card, HitTarget::Action(SettingsAction::SetTheme(preset))));
+        self.hits.push((
+            card,
+            HitTarget::Segmented {
+                kind: SegmentedKind::ThemePreset,
+                index,
+                action: SettingsAction::SetTheme(preset),
+            },
+        ));
     }
 
     fn draw_surface_tab(&mut self, cfg: &AppConfig) {
@@ -3125,49 +3498,28 @@ impl SettingsWindowView {
         let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
         let trough_y = cy - trough_h * 0.5;
         let trough = rect_f(trough_x, trough_y, trough_w, trough_h);
-        self.surface
-            .fill_rounded_rect(trough, 7.5, tokens.recessed_well);
-        self.surface.stroke_rounded_rect(
-            rect_f(trough_x + 0.5, trough_y + 0.5, trough_w - 1.0, trough_h - 1.0),
-            7.0,
-            1.0,
-            tokens.recessed_rim,
-        );
 
-        let pad = 2.5;
-        let seg_gap = 2.0;
-        let seg_w = (trough_w - pad * 2.0 - seg_gap) * 0.5;
-        let seg_h = trough_h - pad * 2.0;
         let options = [
-            ("Alt+Space", SpotlightHotkey::AltSpace),
-            ("Ctrl+Space", SpotlightHotkey::CtrlSpace),
+            ("Alt+Space", SettingsAction::SetSpotlightHotkey(SpotlightHotkey::AltSpace)),
+            ("Ctrl+Space", SettingsAction::SetSpotlightHotkey(SpotlightHotkey::CtrlSpace)),
         ];
-        for (idx, (label, hk)) in options.into_iter().enumerate() {
-            let sr = rect_f(
-                trough_x + pad + idx as f32 * (seg_w + seg_gap),
-                trough_y + pad,
-                seg_w,
-                seg_h,
-            );
-            let selected = active_hotkey == hk;
-            let hovered = self.is_hovered(sr);
-            if selected {
-                self.surface.fill_rounded_rect(sr, 5.5, PLATINUM_FILL);
-            } else if hovered {
-                self.surface
-                    .fill_rounded_rect(sr, 5.5, (1.0, 1.0, 1.0, 0.08));
-            }
-            let fg = if selected {
-                OBSIDIAN_INK
-            } else if hovered {
-                TEXT_HERO
-            } else {
-                tokens.text_secondary
-            };
-            self.surface.draw_text(label, &self.fmt_chip, sr, fg);
-            self.hits
-                .push((sr, HitTarget::Action(SettingsAction::SetSpotlightHotkey(hk))));
-        }
+        let selected_idx = match active_hotkey {
+            SpotlightHotkey::AltSpace => Some(0),
+            SpotlightHotkey::CtrlSpace => Some(1),
+        };
+
+        self.draw_segmented_control(
+            cfg,
+            SegmentedKind::SpotlightHotkey,
+            trough,
+            7.5,
+            2.5,
+            2.0,
+            &options,
+            selected_idx,
+            true,
+            1.0,
+        );
     }
 
     fn draw_updates_row(&mut self, cfg: &AppConfig, y: f32, h: f32, update_status: &UpdateStatus) {
@@ -3354,95 +3706,53 @@ impl SettingsWindowView {
             .entry(kind)
             .or_insert_with(|| SliderAnimState {
                 pos: Spring::liquid_thumb(frac),
-                active: Spring::liquid_morph(0.0),
+                lens_open: Spring::liquid_morph(0.0),
             });
         anim.pos.target = frac;
-        anim.active.target = if active_drag { 1.0 } else { 0.0 };
+        anim.lens_open.target = if active_drag { 1.0 } else { 0.0 };
         let vis_frac = anim.pos.value.clamp(0.0, 1.0);
-        let morph = anim.active.value.clamp(0.0, 1.0);
+        let lens_open = anim.lens_open.value.clamp(0.0, 1.0);
         let vel_px = anim.pos.velocity * SLIDER_TRACK_W;
-        let stretch_x = (vel_px.abs() / 1200.0).clamp(0.0, 0.30);
 
-        // Slim 4.5px recessed track that gently swells while grabbing the Liquid Glass thumb
-        let track_h = SLIDER_TRACK_H + morph * 2.0;
-        let dyn_track = rect_f(SLIDER_TRACK_X, cy - track_h * 0.5, SLIDER_TRACK_W, track_h);
-        let track_r = track_h * 0.5;
+        // Clean 5px monochrome obsidian/platinum slider track
+        let track_r = SLIDER_TRACK_H * 0.5;
         self.surface.fill_rounded_rect(
-            dyn_track,
+            track,
             track_r,
             scale_alpha(tokens.recessed_well, if enabled { 1.0 } else { 0.65 }),
         );
         self.surface.stroke_rounded_rect(
-            dyn_track,
+            track,
             track_r,
-            1.0,
+            0.9,
             (
                 1.0,
                 1.0,
                 1.0,
                 if enabled {
-                    0.18 + morph * 0.14
+                    0.14 + lens_open * 0.14
                 } else {
-                    0.08
+                    0.07
                 },
             ),
         );
 
-        // Luminous brushed-platinum active fill tracking spring position
+        // Luminous brushed-platinum (#E4E4E7) active fill tracking spring position
         let fill_w = (vis_frac * SLIDER_TRACK_W).clamp(0.0, SLIDER_TRACK_W);
         if fill_w > 0.5 {
             let fill_col = if hovered {
                 scale_alpha(PLATINUM_HOVER, alpha_mul)
             } else {
-                scale_alpha(PLATINUM_FILL, alpha_mul)
+                scale_alpha(PLATINUM_TRACK_FILL, alpha_mul)
             };
             self.surface.fill_rounded_rect(
-                rect_f(dyn_track.left, dyn_track.top, fill_w.max(track_h), track_h),
+                rect_f(track.left, track.top, fill_w.max(SLIDER_TRACK_H), SLIDER_TRACK_H),
                 track_r,
                 fill_col,
             );
         }
 
-        // Tactile thumb: frosted platinum disc at rest -> clear refractive Liquid Glass orb with velocity stretch while sliding
-        let knob_cx = dyn_track.left + vis_frac * SLIDER_TRACK_W;
-        let disc_alpha = (1.0 - morph).powf(1.25) * alpha_mul;
-        if disc_alpha > 0.01 {
-            let knob_r = 6.5 + morph * 1.4;
-            self.surface.fill_ellipse(
-                knob_cx,
-                cy,
-                knob_r + 1.1,
-                knob_r + 1.1,
-                (0.05, 0.06, 0.08, 0.55 * disc_alpha),
-            );
-            self.surface.fill_ellipse(
-                knob_cx,
-                cy,
-                knob_r,
-                knob_r,
-                (1.0, 1.0, 1.0, 0.98 * disc_alpha),
-            );
-        }
-        if morph > 0.01 {
-            let base_rx = 6.5 + morph * 6.5;
-            let base_ry = 6.5 + morph * 3.5;
-            let rx = base_rx * (1.0 + stretch_x);
-            let ry = base_ry / (1.0 + stretch_x * 0.62);
-            let drop_rect = rect_f(knob_cx - rx, cy - ry, rx * 2.0, ry * 2.0);
-            self.surface.draw_liquid_droplet(
-                cfg,
-                LiquidDropletParams {
-                    rect: drop_rect,
-                    radius: ry.min(rx),
-                    opacity: morph * alpha_mul,
-                    accent_rgb: (0.90, 0.95, 1.0),
-                    accent_strength: 0.48 + 0.24 * morph,
-                    sheer_center: 1.0,
-                },
-            );
-        }
-
-        // Right-aligned tabular value badge pill (50x22px)
+        // Right-aligned tabular value badge pill (50x22px) drawn before the refracting lens so a dragged lens floats cleanly above it
         let pill_r = rect_f(
             CONTENT_X + CONTENT_W - 14.0 - VALUE_PILL_W,
             cy - VALUE_PILL_H * 0.5,
@@ -3456,11 +3766,26 @@ impl SettingsWindowView {
                 1.0,
                 1.0,
                 1.0,
-                if active_drag { 0.14 } else if tokens.is_liquid { 0.10 } else { 0.075 } * alpha_mul,
+                if active_drag {
+                    0.14
+                } else if tokens.is_liquid {
+                    0.10
+                } else {
+                    0.075
+                } * alpha_mul,
             ),
         );
-        self.surface
-            .stroke_rounded_rect(pill_r, 6.0, 0.8, (1.0, 1.0, 1.0, (if tokens.is_liquid { 0.16 } else { 0.08 }) * alpha_mul));
+        self.surface.stroke_rounded_rect(
+            pill_r,
+            6.0,
+            0.8,
+            (
+                1.0,
+                1.0,
+                1.0,
+                (if tokens.is_liquid { 0.16 } else { 0.08 }) * alpha_mul,
+            ),
+        );
         self.surface.draw_text_themed(
             cfg,
             value_text,
@@ -3468,6 +3793,71 @@ impl SettingsWindowView {
             pill_r,
             scale_alpha(tokens.text_primary, alpha_mul),
         );
+
+        // liquidglass.onemorethink.dev RangeSlider thumb:
+        // At rest: compact luminous white/platinum stadium pill (24x14px, r = 7px) with grounded micro-shadow.
+        // While held/dragged: expands into a 44x24px + velocity squash/stretch refracting Liquid Glass lens over the live track.
+        let knob_cx = track.left + vis_frac * SLIDER_TRACK_W;
+        let rest_alpha = (1.0 - lens_open).powf(1.35) * alpha_mul;
+        if rest_alpha > 0.01 {
+            let rest_w = 24.0 + lens_open * 10.0;
+            let rest_h = 14.0 + lens_open * 5.0;
+            let rest_r = rest_h * 0.5;
+            let rest_rect = rect_f(knob_cx - rest_w * 0.5, cy - rest_h * 0.5, rest_w, rest_h);
+
+            // Grounded micro-shadow beneath the stadium pill
+            self.surface.fill_rounded_rect(
+                rect_f(
+                    rest_rect.left - 1.2,
+                    rest_rect.top + 1.2,
+                    rest_w + 2.4,
+                    rest_h + 1.4,
+                ),
+                rest_r + 1.0,
+                (0.0, 0.0, 0.02, 0.24 * rest_alpha),
+            );
+            self.surface.fill_rounded_rect(
+                rect_f(
+                    rest_rect.left - 0.5,
+                    rest_rect.top + 0.6,
+                    rest_w + 1.0,
+                    rest_h + 0.6,
+                ),
+                rest_r + 0.4,
+                (0.0, 0.0, 0.02, 0.34 * rest_alpha),
+            );
+            let pill_fill = if hovered {
+                (0.99, 0.995, 1.0, 0.99 * rest_alpha)
+            } else {
+                (0.95, 0.96, 0.98, 0.98 * rest_alpha)
+            };
+            self.surface.fill_rounded_rect(rest_rect, rest_r, pill_fill);
+            self.surface.stroke_rounded_rect(
+                rect_f(
+                    rest_rect.left + 0.45,
+                    rest_rect.top + 0.45,
+                    rest_w - 0.9,
+                    rest_h - 0.9,
+                ),
+                (rest_r - 0.45).max(0.0),
+                0.85,
+                (1.0, 1.0, 1.0, 0.52 * rest_alpha),
+            );
+        }
+        if lens_open > 0.01 {
+            let (lens_rect, lens_r) = slider_thumb_lens_rect(knob_cx, cy, lens_open, vel_px);
+            self.surface.draw_liquid_lens_over_surface(
+                cfg,
+                LiquidDropletParams {
+                    rect: lens_rect,
+                    radius: lens_r,
+                    opacity: lens_open * alpha_mul,
+                    accent_rgb: (0.86, 0.90, 0.96),
+                    accent_strength: 0.30,
+                    sheer_center: 1.0,
+                },
+            );
+        }
 
         if enabled {
             self.sliders.push(SliderHit { kind, track, hit });
@@ -3532,7 +3922,164 @@ impl SettingsWindowView {
 
         self.draw_pill_switch(cfg, label, CONTENT_X + CONTENT_W - 14.0 - 36.0, cy - 10.0, on, dim);
         if enabled {
-            self.hits.push((row_r, HitTarget::Action(action)));
+            self.hits.push((row_r, HitTarget::Toggle { key: label, action }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_segmented_control(
+        &mut self,
+        cfg: &AppConfig,
+        kind: SegmentedKind,
+        trough: D2D_RECT_F,
+        trough_radius: f32,
+        pad: f32,
+        seg_gap: f32,
+        options: &[(&str, SettingsAction)],
+        selected_idx: Option<usize>,
+        interactive: bool,
+        dim: f32,
+    ) {
+        if options.is_empty() {
+            return;
+        }
+        let tokens = ThemeTokens::from_config(cfg);
+        let trough_w = trough.right - trough.left;
+        let trough_h = trough.bottom - trough.top;
+
+        self.surface.fill_rounded_rect(
+            trough,
+            trough_radius,
+            scale_alpha(tokens.recessed_well, if interactive { 1.0 } else { 0.65 }),
+        );
+        self.surface.stroke_rounded_rect(
+            rect_f(trough.left + 0.5, trough.top + 0.5, trough_w - 1.0, trough_h - 1.0),
+            (trough_radius - 0.5).max(0.0),
+            1.0,
+            scale_alpha(tokens.recessed_rim, dim),
+        );
+
+        let count = options.len();
+        let seg_w = (trough_w - pad * 2.0 - seg_gap * count.saturating_sub(1) as f32) / count as f32;
+        let seg_h = trough_h - pad * 2.0;
+        let seg_r = (seg_h * 0.5).min(5.5);
+
+        let anim = self
+            .segmented_anims
+            .entry(kind)
+            .or_insert_with(|| SegmentedAnimState::new(selected_idx.unwrap_or(0) as f32, selected_idx.is_some()));
+        if let Some(idx) = selected_idx {
+            let target_f = idx as f32;
+            if anim.visible.value < 0.05 && anim.visible.target < 0.5 {
+                anim.index.snap(target_f);
+            } else if (anim.index.target - target_f).abs() > 0.01 {
+                anim.travel.target = 1.0;
+            }
+            anim.index.target = target_f;
+            anim.visible.target = 1.0;
+        } else {
+            anim.visible.target = 0.0;
+        }
+
+        let vis_idx = anim.index.value.clamp(0.0, count.saturating_sub(1) as f32);
+        let travel = anim.travel.value.clamp(0.0, 1.0);
+        let vis = anim.visible.value.clamp(0.0, 1.0);
+        let vel_px = anim.index.velocity * (seg_w + seg_gap);
+
+        // Subtle DarkGlass hover capsule on non-selected segments
+        for (idx, _) in options.iter().enumerate() {
+            let sr = rect_f(
+                trough.left + pad + idx as f32 * (seg_w + seg_gap),
+                trough.top + pad,
+                seg_w,
+                seg_h,
+            );
+            if interactive && selected_idx != Some(idx) && self.is_hovered(sr) {
+                self.surface.draw_glass_button_capsule(
+                    cfg,
+                    sr,
+                    seg_r,
+                    GlassButtonStyle::DarkGlass,
+                    0.65,
+                    0.0,
+                    0.55 * dim,
+                );
+            }
+        }
+
+        // Gliding luminous frosted LightGlass active capsule (settles cleanly beneath the active label)
+        let capsule_alpha = vis * (1.0 - travel * 0.82) * dim;
+        if capsule_alpha > 0.01 {
+            let (pill_rect, pill_r) =
+                segmented_pill_rect(trough, pad, seg_w, seg_gap, seg_h, vis_idx, travel, vel_px);
+            let active_hov = if interactive && self.is_hovered(pill_rect) {
+                0.50
+            } else {
+                0.0
+            };
+            let active_press = if self.pressed_segmented == Some(kind) {
+                0.65
+            } else {
+                0.0
+            };
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                pill_rect,
+                pill_r,
+                GlassButtonStyle::LightGlass,
+                active_hov,
+                active_press,
+                capsule_alpha,
+            );
+        }
+
+        // Crisp segment labels & hit targets
+        for (idx, (label, action)) in options.iter().enumerate() {
+            let sr = rect_f(
+                trough.left + pad + idx as f32 * (seg_w + seg_gap),
+                trough.top + pad,
+                seg_w,
+                seg_h,
+            );
+            let hovered = interactive && self.is_hovered(sr);
+            let proximity =
+                (1.0 - (idx as f32 - vis_idx).abs()).clamp(0.0, 1.0) * vis * (1.0 - travel * 0.68);
+            let idle_fg = if hovered {
+                TEXT_HERO
+            } else {
+                tokens.text_secondary
+            };
+            let fg = scale_alpha(lerp_rgba(idle_fg, OBSIDIAN_INK, proximity), dim);
+            self.surface.draw_text(label, &self.fmt_chip, sr, fg);
+            if interactive {
+                self.hits.push((
+                    sr,
+                    HitTarget::Segmented {
+                        kind,
+                        index: idx,
+                        action: action.clone(),
+                    },
+                ));
+            }
+        }
+
+        // GlassTabs ("Travel") live crystal lens gliding OVER the labels while traveling or pressed
+        let lens_op = travel * vis * dim;
+        if lens_op > 0.01 {
+            let (lens_rect, lens_r) = segmented_travel_lens_rect(
+                trough, pad, seg_w, seg_gap, seg_h, vis_idx, travel, vel_px,
+            );
+            self.surface.draw_liquid_lens_over_surface(
+                cfg,
+                LiquidDropletParams {
+                    rect: lens_rect,
+                    radius: lens_r,
+                    opacity: lens_op,
+                    accent_rgb: (0.86, 0.90, 0.96),
+                    accent_strength: 0.30,
+                    sheer_center: 1.0,
+                },
+            );
         }
     }
 
@@ -3546,60 +4093,101 @@ impl SettingsWindowView {
         dim: f32,
     ) {
         let target = if on { 1.0 } else { 0.0 };
+        let is_pressed = self.pressed_toggle == Some(key);
         let anim = self.toggle_anims.entry(key).or_insert_with(|| ToggleAnimState {
             pos: Spring::liquid_thumb(target),
             morph: Spring::liquid_morph(0.0),
         });
-        if (anim.pos.target - target).abs() > 0.5 {
+        if (anim.pos.target - target).abs() > 0.5 || is_pressed {
             anim.morph.target = 1.0;
         }
         anim.pos.target = target;
 
         let t = anim.pos.value.clamp(0.0, 1.0);
         let morph = anim.morph.value.clamp(0.0, 1.0);
-        let vel_px = anim.pos.velocity * 16.0;
-        let stretch_x = (vel_px.abs() / 320.0).clamp(0.0, 0.30);
+        let vel_px = anim.pos.velocity * 13.0;
 
-        let swell = morph * 1.1;
+        // 36x20px obsidian/brushed-platinum capsule track with subtle organic swell while pressed/transitioning
+        let swell = morph * 1.2;
         let pill = rect_f(x - swell * 0.5, y - swell * 0.5, 36.0 + swell, 20.0 + swell);
         let pill_r = (20.0 + swell) * 0.5;
 
-        let track_col = lerp_rgba((0.04, 0.05, 0.07, 0.78), PLATINUM_FILL, t);
+        // Monochrome obsidian (OFF) -> brushed platinum-titanium (ON) — never loud neon green/cyan (DESIGN.md)
+        let track_col = lerp_rgba((0.045, 0.050, 0.068, 0.84), (0.62, 0.65, 0.71, 0.94), t);
         self.surface
             .fill_rounded_rect(pill, pill_r, scale_alpha(track_col, dim));
-        let border_a = (1.0 - t) * 0.34 + morph * 0.24;
-        if border_a > 0.01 {
-            self.surface.stroke_rounded_rect(
-                pill,
-                pill_r,
-                1.15,
-                scale_alpha((0.88, 0.91, 0.96, border_a), dim),
+        if t > 0.02 {
+            // Subtle brushed-platinum top specular lip on active track
+            self.surface.draw_line(
+                pill.left + pill_r * 0.75,
+                pill.top + 1.2,
+                pill.right - pill_r * 0.75,
+                pill.top + 1.2,
+                0.85,
+                scale_alpha((1.0, 1.0, 1.0, 0.28 * t), dim),
             );
         }
+        let border_a = 0.26 + t * 0.18 + morph * 0.18;
+        self.surface.stroke_rounded_rect(
+            rect_f(
+                pill.left + 0.45,
+                pill.top + 0.45,
+                (pill.right - pill.left) - 0.9,
+                (pill.bottom - pill.top) - 0.9,
+            ),
+            (pill_r - 0.45).max(0.0),
+            1.0,
+            scale_alpha((0.88, 0.91, 0.96, border_a), dim),
+        );
 
-        let knob_cx = x + 10.0 + t * 16.0;
+        // liquidglass.onemorethink.dev GlassSwitch knob:
+        // At rest: crisp luminous white/platinum stadium pill (17x14px, r = 7px) with grounded micro-shadow.
+        // Pressed / transitioning: expands into a clear refracting glass crystal droplet via draw_liquid_lens_over_surface.
+        let knob_cx = x + 11.5 + t * 13.0;
         let knob_cy = y + 10.0;
-        let disc_alpha = (1.0 - morph).powf(1.25) * dim;
-        if disc_alpha > 0.01 {
-            let knob_col = lerp_rgba((0.68, 0.71, 0.78, 0.95), OBSIDIAN_INK, t);
-            let kr = 7.0 + t * 0.2;
+        let pill_alpha = (1.0 - morph).powf(1.35) * dim;
+        if pill_alpha > 0.01 {
+            let kw = 17.0 + morph * 4.0;
+            let kh = 14.0 + morph * 2.0;
+            let kr = kh * 0.5;
+            let knob_rect = rect_f(knob_cx - kw * 0.5, knob_cy - kh * 0.5, kw, kh);
+
+            // Grounded micro-shadow beneath switch pill knob
+            self.surface.fill_rounded_rect(
+                rect_f(
+                    knob_rect.left - 0.6,
+                    knob_rect.top + 0.9,
+                    kw + 1.2,
+                    kh + 0.8,
+                ),
+                kr + 0.5,
+                (0.02, 0.025, 0.04, (0.34 + 0.12 * t) * pill_alpha),
+            );
+            let knob_col = lerp_rgba((0.80, 0.83, 0.88, 0.96), (0.99, 0.995, 1.0, 0.99), t);
             self.surface
-                .fill_ellipse(knob_cx, knob_cy, kr, kr, scale_alpha(knob_col, disc_alpha));
+                .fill_rounded_rect(knob_rect, kr, scale_alpha(knob_col, pill_alpha));
+            self.surface.stroke_rounded_rect(
+                rect_f(
+                    knob_rect.left + 0.4,
+                    knob_rect.top + 0.4,
+                    kw - 0.8,
+                    kh - 0.8,
+                ),
+                (kr - 0.4).max(0.0),
+                0.8,
+                (1.0, 1.0, 1.0, 0.45 * pill_alpha),
+            );
         }
         if morph > 0.01 {
-            let base_rx = 7.2 + morph * 3.8;
-            let base_ry = 7.2 + morph * 2.2;
-            let rx = base_rx * (1.0 + stretch_x);
-            let ry = base_ry / (1.0 + stretch_x * 0.58);
-            let drop_rect = rect_f(knob_cx - rx, knob_cy - ry, rx * 2.0, ry * 2.0);
-            self.surface.draw_liquid_droplet(
+            let (drop_rect, drop_r) = switch_knob_lens_rect(knob_cx, knob_cy, morph, vel_px);
+            self.surface.draw_liquid_lens_over_surface(
                 cfg,
                 LiquidDropletParams {
                     rect: drop_rect,
-                    radius: ry.min(rx),
+                    radius: drop_r,
                     opacity: morph * dim,
-                    accent_rgb: (0.90, 0.95, 1.0),
-                    accent_strength: 0.45 + 0.25 * morph,
+                    accent_rgb: (0.86, 0.90, 0.96),
+                    accent_strength: 0.30,
                     sheer_center: 1.0,
                 },
             );
@@ -4027,6 +4615,53 @@ impl SettingsWindowView {
                 self.surface
                     .fill_ellipse(x + 10.2, y + 10.0, 0.95, 0.95, scale_alpha(col, 0.85));
             }
+            RowIcon::LaunchAnim => {
+                // Upward spring lift arrow + base shockwave arc
+                self.surface
+                    .draw_line(x + 7.5, y + 10.4, x + 7.5, y + 2.6, 1.4, col);
+                self.surface
+                    .draw_line(x + 4.5, y + 5.6, x + 7.5, y + 2.6, 1.4, col);
+                self.surface
+                    .draw_line(x + 10.5, y + 5.6, x + 7.5, y + 2.6, 1.4, col);
+                self.surface
+                    .draw_arc(x + 7.5, y + 12.6, 4.4, 200.0, 140.0, 1.25, scale_alpha(col, 0.82));
+            }
+            RowIcon::WindowPreview => {
+                // Overlapping live window thumbnail peek glyph
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.8, y + 2.4, 9.6, 7.6),
+                    1.8,
+                    1.25,
+                    col,
+                );
+                self.surface
+                    .draw_line(x + 2.4, y + 4.8, x + 10.8, y + 4.8, 1.0, scale_alpha(col, 0.72));
+                self.surface.fill_rounded_rect(
+                    rect_f(x + 5.2, y + 6.4, 8.0, 6.2),
+                    1.6,
+                    scale_alpha(col, 0.22),
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 5.2, y + 6.4, 8.0, 6.2),
+                    1.6,
+                    1.25,
+                    col,
+                );
+            }
+            RowIcon::Folder => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.8, y + 4.2, 11.4, 8.2),
+                    1.8,
+                    1.25,
+                    col,
+                );
+                self.surface
+                    .draw_line(x + 2.2, y + 4.2, x + 2.2, y + 2.8, 1.25, col);
+                self.surface
+                    .draw_line(x + 2.2, y + 2.8, x + 6.2, y + 2.8, 1.25, col);
+                self.surface
+                    .draw_line(x + 6.2, y + 2.8, x + 7.4, y + 4.2, 1.25, col);
+            }
             RowIcon::Update => {
                 self.surface
                     .draw_arc(x + 7.5, y + 7.5, 5.2, -45.0, 275.0, 1.35, col);
@@ -4043,6 +4678,151 @@ impl SettingsWindowView {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DockTabGeometry {
+    layout_label_y: f32,
+    layout_card_y: f32,
+    beh_label_y: f32,
+    beh_card_y: f32,
+    stacks_label_y: f32,
+    stacks_card_y: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    stacks_bottom: f32,
+}
+
+fn dock_tab_geometry() -> DockTabGeometry {
+    let header_span = SECTION_LABEL_H + DOCK_LABEL_TO_CARD_GAP;
+    let layout_label_y = PREVIEW_Y + DOCK_PREVIEW_H + DOCK_GROUP_GAP;
+    let layout_card_y = layout_label_y + header_span;
+    let beh_label_y = layout_card_y + 4.0 * DOCK_ROW_H + DOCK_GROUP_GAP;
+    let beh_card_y = beh_label_y + header_span;
+    let stacks_label_y = beh_card_y + 4.0 * DOCK_ROW_H + DOCK_GROUP_GAP;
+    let stacks_card_y = stacks_label_y + header_span;
+    let stacks_bottom = stacks_card_y + DOCK_STACKS_H;
+    DockTabGeometry {
+        layout_label_y,
+        layout_card_y,
+        beh_label_y,
+        beh_card_y,
+        stacks_label_y,
+        stacks_card_y,
+        stacks_bottom,
+    }
+}
+
+fn dock_paired_toggle_rects(y: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let half_w = CONTENT_W * 0.5;
+    let left_r = rect_f(CONTENT_X + 3.0, y + 2.5, half_w - 6.0, h - 5.0);
+    let right_r = rect_f(CONTENT_X + half_w + 3.0, y + 2.5, half_w - 6.0, h - 5.0);
+    (left_r, right_r)
+}
+
+#[derive(Debug, Clone)]
+struct DockStackPillLayout {
+    pill_rect: D2D_RECT_F,
+    remove_rect: D2D_RECT_F,
+    stack_id: String,
+    display_name: String,
+}
+
+#[derive(Debug, Clone)]
+struct DockStacksLayout {
+    pills: Vec<DockStackPillLayout>,
+    add_btn_rect: D2D_RECT_F,
+    can_add: bool,
+}
+
+fn truncate_pill_label(name: &str, max_chars: usize) -> String {
+    let trimmed = name.trim();
+    let effective = if trimmed.is_empty() { "Folder" } else { trimmed };
+    let count = effective.chars().count();
+    if count <= max_chars || max_chars <= 1 {
+        return effective.to_string();
+    }
+    let mut out: String = effective.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn dock_stacks_layout(stacks_card_y: f32, stacks: &[DockStackConfig]) -> DockStacksLayout {
+    let pad_x = 8.0;
+    let add_w = 24.0;
+    let add_h = 22.0;
+    let add_btn_rect = rect_f(
+        CONTENT_X + CONTENT_W - pad_x - add_w,
+        stacks_card_y + (DOCK_STACKS_H - add_h) * 0.5,
+        add_w,
+        add_h,
+    );
+    let can_add = stacks.len() < MAX_DOCK_STACKS;
+
+    let strip_x = CONTENT_X + pad_x;
+    let strip_w = (add_btn_rect.left - 8.0 - strip_x).max(60.0);
+    let visible = stacks.len().min(MAX_DOCK_STACKS);
+    let pill_gap = 6.0;
+    let pill_h = 22.0;
+    let pill_y = stacks_card_y + (DOCK_STACKS_H - pill_h) * 0.5;
+    let rm_sz = 16.0;
+
+    let mut pills = Vec::with_capacity(visible);
+    if visible > 0 {
+        let max_each = (strip_w - (visible - 1) as f32 * pill_gap) / visible as f32;
+        let cap = match visible {
+            1 => 132.0,
+            2 => 126.0,
+            3 => 118.0,
+            _ => 90.0,
+        };
+        let pill_w = max_each.min(cap).max(58.0);
+        let max_chars = ((pill_w - 28.0) / 6.8).floor().max(4.0) as usize;
+        let mut px = strip_x;
+        for stack in stacks.iter().take(MAX_DOCK_STACKS) {
+            let pill_rect = rect_f(px, pill_y, pill_w, pill_h);
+            let remove_rect = rect_f(
+                px + pill_w - rm_sz - 3.0,
+                pill_y + (pill_h - rm_sz) * 0.5,
+                rm_sz,
+                rm_sz,
+            );
+            pills.push(DockStackPillLayout {
+                pill_rect,
+                remove_rect,
+                stack_id: stack.id.clone(),
+                display_name: truncate_pill_label(&stack.name, max_chars),
+            });
+            px += pill_w + pill_gap;
+        }
+    }
+
+    DockStacksLayout {
+        pills,
+        add_btn_rect,
+        can_add,
+    }
+}
+
+#[cfg(test)]
+fn dock_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAction> {
+    let geom = dock_tab_geometry();
+    let (launch_r, preview_r) = dock_paired_toggle_rects(geom.beh_card_y + 3.0 * DOCK_ROW_H, DOCK_ROW_H);
+    if point_in_rect(lx, ly, launch_r) {
+        return Some(SettingsAction::SetLaunchAnimation(!cfg.launch_animation_enabled));
+    }
+    if point_in_rect(lx, ly, preview_r) {
+        return Some(SettingsAction::SetWindowPreview(!cfg.window_preview_enabled));
+    }
+    let stacks_layout = dock_stacks_layout(geom.stacks_card_y, &cfg.dock_stacks);
+    if stacks_layout.can_add && point_in_rect(lx, ly, stacks_layout.add_btn_rect) {
+        return Some(SettingsAction::AddDockStack);
+    }
+    for pill in &stacks_layout.pills {
+        if point_in_rect(lx, ly, pill.remove_rect) {
+            return Some(SettingsAction::RemoveDockStack(pill.stack_id.clone()));
+        }
+    }
+    None
 }
 
 fn scan_category_short_tag(category: ScanCategory) -> &'static str {
@@ -4066,6 +4846,70 @@ fn slider_x_to_frac(lx: f32, track: D2D_RECT_F) -> f32 {
         return 0.0;
     }
     ((lx - track.left) / w).clamp(0.0, 1.0)
+}
+
+fn slider_thumb_lens_rect(knob_cx: f32, cy: f32, lens_open: f32, vel_px: f32) -> (D2D_RECT_F, f32) {
+    let open = lens_open.clamp(0.0, 1.0);
+    let stretch_x = (vel_px.abs() / 1100.0).clamp(0.0, 0.24) * open;
+    let base_w = 24.0 + open * 20.0; // 24px -> 44px
+    let base_h = 14.0 + open * 10.0; // 14px -> 24px
+    let w = base_w * (1.0 + stretch_x);
+    let h = base_h / (1.0 + stretch_x * 0.52);
+    let r = (h * 0.5).min(w * 0.5);
+    (rect_f(knob_cx - w * 0.5, cy - h * 0.5, w, h), r)
+}
+
+fn switch_knob_lens_rect(knob_cx: f32, knob_cy: f32, morph: f32, vel_px: f32) -> (D2D_RECT_F, f32) {
+    let m = morph.clamp(0.0, 1.0);
+    let stretch_x = (vel_px.abs() / 280.0).clamp(0.0, 0.24) * m;
+    let base_w = 17.0 + m * 8.5; // 17px -> 25.5px
+    let base_h = 14.0 + m * 4.5; // 14px -> 18.5px
+    let w = base_w * (1.0 + stretch_x);
+    let h = base_h / (1.0 + stretch_x * 0.50);
+    let r = (h * 0.5).min(w * 0.5);
+    (rect_f(knob_cx - w * 0.5, knob_cy - h * 0.5, w, h), r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn segmented_pill_rect(
+    trough: D2D_RECT_F,
+    pad: f32,
+    seg_w: f32,
+    seg_gap: f32,
+    seg_h: f32,
+    vis_idx: f32,
+    travel: f32,
+    vel_px: f32,
+) -> (D2D_RECT_F, f32) {
+    let t = travel.clamp(0.0, 1.0);
+    let stretch_x = (vel_px.abs() / 900.0).clamp(0.0, 0.16) * t;
+    let cx = trough.left + pad + vis_idx * (seg_w + seg_gap) + seg_w * 0.5;
+    let cy = (trough.top + trough.bottom) * 0.5;
+    let w = seg_w * (1.0 + stretch_x);
+    let h = seg_h + t * 2.0;
+    let r = (h * 0.5).min(5.5 + t * 3.0);
+    (rect_f(cx - w * 0.5, cy - h * 0.5, w, h), r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn segmented_travel_lens_rect(
+    trough: D2D_RECT_F,
+    pad: f32,
+    seg_w: f32,
+    seg_gap: f32,
+    seg_h: f32,
+    vis_idx: f32,
+    travel: f32,
+    vel_px: f32,
+) -> (D2D_RECT_F, f32) {
+    let t = travel.clamp(0.0, 1.0);
+    let stretch_x = (vel_px.abs() / 850.0).clamp(0.0, 0.18) * t;
+    let cx = trough.left + pad + vis_idx * (seg_w + seg_gap) + seg_w * 0.5;
+    let cy = (trough.top + trough.bottom) * 0.5;
+    let w = (seg_w + 4.0 * t) * (1.0 + stretch_x);
+    let h = (seg_h + 4.0 * t) / (1.0 + stretch_x * 0.42);
+    let r = (h * 0.5).min(w * 0.5);
+    (rect_f(cx - w * 0.5, cy - h * 0.5, w, h), r)
 }
 
 fn scale_alpha(rgba: (f32, f32, f32, f32), mul: f32) -> (f32, f32, f32, f32) {
@@ -4188,13 +5032,14 @@ mod tests {
 
         let group_header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
 
-        // Dock tab: Preview (60..128) + LAYOUT (4x34) + BEHAVIOR (4x34)
-        let dock_card1_bottom =
-            PREVIEW_Y + DOCK_PREVIEW_H + DOCK_GROUP_GAP + group_header_span + 4.0 * DOCK_ROW_H;
-        let dock_card2_bottom =
-            dock_card1_bottom + DOCK_GROUP_GAP + group_header_span + 4.0 * DOCK_ROW_H;
-        assert!(dock_card2_bottom <= 462.0);
-        assert!(dock_card2_bottom <= max_bottom);
+        // Dock tab: Preview (60..112) + LAYOUT (4x30) + BEHAVIOR (4x30) + STACKS (32)
+        let dock_geom = dock_tab_geometry();
+        assert!(dock_geom.layout_card_y > PREVIEW_Y + DOCK_PREVIEW_H);
+        assert!(dock_geom.beh_card_y > dock_geom.layout_card_y + 4.0 * DOCK_ROW_H);
+        assert!(dock_geom.stacks_card_y > dock_geom.beh_card_y + 4.0 * DOCK_ROW_H);
+        assert!(dock_geom.stacks_bottom <= 462.0);
+        assert!(dock_geom.stacks_bottom <= max_bottom);
+        assert!(SETTINGS_H as f32 - dock_geom.stacks_bottom >= 8.0);
 
         // Island tab: Preview (60..136) + BEHAVIOR (4x38) + SIZE (38 + 42)
         let island_row_h = 38.0;
@@ -4233,18 +5078,18 @@ mod tests {
         let scan_card_bottom = SCAN_CARD_Y + SCAN_CARD_H;
         let scan_apply_bottom = SCAN_APPLY_Y + SCAN_APPLY_H;
         let scan_status_bottom = SCAN_STATUS_Y + SCAN_STATUS_H;
-        assert!(SCAN_CAT_LABEL_Y + SECTION_LABEL_H < SCAN_CHIP_Y);
+        const { assert!(SCAN_CAT_LABEL_Y + SECTION_LABEL_H < SCAN_CHIP_Y) };
         assert!(scan_chips_bottom < SCAN_ACTION_Y);
         assert!(scan_action_bottom < SCAN_MATCH_LABEL_Y);
-        assert!(SCAN_MATCH_LABEL_Y + SECTION_LABEL_H < SCAN_CARD_Y);
+        const { assert!(SCAN_MATCH_LABEL_Y + SECTION_LABEL_H < SCAN_CARD_Y) };
         assert_eq!(SCAN_GRID_ROWS as f32 * SCAN_CELL_H, SCAN_CARD_H);
         assert_eq!(SCAN_GRID_ROWS * SCAN_GRID_COLS, MAX_SCAN_RESULTS);
         assert!(scan_card_bottom < SCAN_APPLY_Y);
         assert!(scan_apply_bottom < SCAN_STATUS_Y);
         assert!(scan_status_bottom <= 462.0);
         assert!(scan_status_bottom <= max_bottom);
-        assert!(SCAN_BTN_W + 8.0 + SCAN_QUICK_PIN_W + 8.0 + SCAN_UNDO_SIZE <= CONTENT_W);
-        assert!(SCAN_MERGE_W + 8.0 + SCAN_REPLACE_W <= CONTENT_W);
+        const { assert!(SCAN_BTN_W + 8.0 + SCAN_QUICK_PIN_W + 8.0 + SCAN_UNDO_SIZE <= CONTENT_W) };
+        const { assert!(SCAN_MERGE_W + 8.0 + SCAN_REPLACE_W <= CONTENT_W) };
 
         // General tab: Brand card (60..114) + SYSTEM (6x31) + MAINTENANCE (3x31)
         let general_brand_bottom = PREVIEW_Y + 54.0;
@@ -4272,5 +5117,189 @@ mod tests {
         let value_pill_left = content_right - 14.0 - VALUE_PILL_W;
         assert!(content_right <= SETTINGS_W as f32 - 16.0);
         assert!(slider_right + 10.0 < value_pill_left);
+    }
+
+    #[test]
+    fn dock_tab_new_toggles_and_stacks_hit_testing_and_bounds() {
+        let mut cfg = AppConfig {
+            launch_animation_enabled: true,
+            window_preview_enabled: false,
+            dock_stacks: vec![
+                DockStackConfig {
+                    id: "stack:downloads".into(),
+                    name: "Downloads".into(),
+                    path: r"C:\Users\demo\Downloads".into(),
+                },
+                DockStackConfig {
+                    id: "stack:projects".into(),
+                    name: "Projects".into(),
+                    path: r"C:\Projects".into(),
+                },
+            ],
+            ..AppConfig::default()
+        };
+
+        let geom = dock_tab_geometry();
+        let (launch_r, preview_r) =
+            dock_paired_toggle_rects(geom.beh_card_y + 3.0 * DOCK_ROW_H, DOCK_ROW_H);
+        assert!(launch_r.right < preview_r.left);
+        assert!(preview_r.right <= CONTENT_X + CONTENT_W);
+
+        // Hit-test Launch Animation toggle
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (launch_r.left + launch_r.right) * 0.5,
+                (launch_r.top + launch_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::SetLaunchAnimation(false))
+        );
+
+        // Hit-test Window Preview toggle
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (preview_r.left + preview_r.right) * 0.5,
+                (preview_r.top + preview_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::SetWindowPreview(true))
+        );
+
+        // Hit-test Add (+) and Remove (×) stack buttons
+        let layout = dock_stacks_layout(geom.stacks_card_y, &cfg.dock_stacks);
+        assert!(layout.can_add);
+        assert_eq!(layout.pills.len(), 2);
+        assert!(layout.pills[0].pill_rect.right < layout.pills[1].pill_rect.left);
+        assert!(layout.pills[1].pill_rect.right < layout.add_btn_rect.left);
+        assert!(layout.add_btn_rect.right <= CONTENT_X + CONTENT_W);
+
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (layout.add_btn_rect.left + layout.add_btn_rect.right) * 0.5,
+                (layout.add_btn_rect.top + layout.add_btn_rect.bottom) * 0.5,
+            ),
+            Some(SettingsAction::AddDockStack)
+        );
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (layout.pills[1].remove_rect.left + layout.pills[1].remove_rect.right) * 0.5,
+                (layout.pills[1].remove_rect.top + layout.pills[1].remove_rect.bottom) * 0.5,
+            ),
+            Some(SettingsAction::RemoveDockStack("stack:projects".into()))
+        );
+
+        // At max 4 stacks: pills stay inside strip before + button, and + button becomes inactive
+        cfg.dock_stacks.push(DockStackConfig {
+            id: "stack:docs".into(),
+            name: "Documents".into(),
+            path: r"C:\Docs".into(),
+        });
+        cfg.dock_stacks.push(DockStackConfig {
+            id: "stack:media".into(),
+            name: "MediaArchiveLongName".into(),
+            path: r"C:\Media".into(),
+        });
+        let full_layout = dock_stacks_layout(geom.stacks_card_y, &cfg.dock_stacks);
+        assert!(!full_layout.can_add);
+        assert_eq!(full_layout.pills.len(), 4);
+        assert!(full_layout.pills[3].pill_rect.right <= full_layout.add_btn_rect.left - 7.5);
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (full_layout.add_btn_rect.left + full_layout.add_btn_rect.right) * 0.5,
+                (full_layout.add_btn_rect.top + full_layout.add_btn_rect.bottom) * 0.5,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn range_slider_lens_morph_dimensions_and_stretch() {
+        let (rest_r, rest_rad) = slider_thumb_lens_rect(450.0, 180.0, 0.0, 0.0);
+        assert!(((rest_r.right - rest_r.left) - 24.0).abs() < 1e-4);
+        assert!(((rest_r.bottom - rest_r.top) - 14.0).abs() < 1e-4);
+        assert!((rest_rad - 7.0).abs() < 1e-4);
+
+        let (open_r, open_rad) = slider_thumb_lens_rect(450.0, 180.0, 1.0, 0.0);
+        assert!(((open_r.right - open_r.left) - 44.0).abs() < 1e-4);
+        assert!(((open_r.bottom - open_r.top) - 24.0).abs() < 1e-4);
+        assert!((open_rad - 12.0).abs() < 1e-4);
+        // Fits comfortably inside compact 30px Dock slider rows with zero vertical clipping
+        assert!((open_r.bottom - open_r.top) <= DOCK_ROW_H - 6.0);
+
+        let (drag_r, _) = slider_thumb_lens_rect(450.0, 180.0, 1.0, 1100.0);
+        assert!(drag_r.right - drag_r.left > 44.0);
+        assert!(drag_r.bottom - drag_r.top < 24.0);
+    }
+
+    #[test]
+    fn glass_switch_lens_morph_dimensions_and_bounds() {
+        let (rest_r, rest_rad) = switch_knob_lens_rect(580.0, 200.0, 0.0, 0.0);
+        assert!(((rest_r.right - rest_r.left) - 17.0).abs() < 1e-4);
+        assert!(((rest_r.bottom - rest_r.top) - 14.0).abs() < 1e-4);
+        assert!((rest_rad - 7.0).abs() < 1e-4);
+
+        let (morph_r, _) = switch_knob_lens_rect(580.0, 200.0, 1.0, 280.0);
+        assert!(morph_r.right - morph_r.left > 25.0);
+        assert!(morph_r.bottom - morph_r.top <= DOCK_ROW_H - 10.0);
+    }
+
+    #[test]
+    fn liquid_controls_springs_travel_and_settle_to_zero_idle_gpu() {
+        // Segmented GlassTabs ("Travel"): Bottom (0) -> Top (3)
+        let mut seg = SegmentedAnimState::new(0.0, true);
+        assert!(seg.is_settled());
+        seg.index.target = 3.0;
+        let mut peak_travel = 0.0f32;
+        for _ in 0..120 {
+            seg.step(1.0 / 60.0, false);
+            peak_travel = peak_travel.max(seg.travel.value);
+        }
+        assert!(peak_travel > 0.55, "expected clear travel lens to open mid-glide, got {peak_travel}");
+        assert!(seg.is_settled());
+        assert_eq!(seg.index.value, 3.0);
+        assert_eq!(seg.travel.value, 0.0);
+
+        // Slider lens_open morph: hold -> drag -> release settles cleanly
+        let mut sl = SliderAnimState {
+            pos: Spring::liquid_thumb(0.2),
+            lens_open: Spring::liquid_morph(0.0),
+        };
+        sl.pos.target = 0.85;
+        sl.lens_open.target = 1.0;
+        for _ in 0..45 {
+            sl.pos.step(1.0 / 60.0);
+            sl.lens_open.step(1.0 / 60.0);
+        }
+        assert!(sl.lens_open.value > 0.9);
+        sl.lens_open.target = 0.0;
+        for _ in 0..90 {
+            sl.pos.step(1.0 / 60.0);
+            sl.lens_open.step(1.0 / 60.0);
+        }
+        assert!(sl.pos.is_settled());
+        assert!(sl.lens_open.is_settled());
+        assert_eq!(sl.lens_open.value, 0.0);
+
+        // Switch morph: press + flip -> release settles cleanly
+        let mut sw = ToggleAnimState {
+            pos: Spring::liquid_thumb(0.0),
+            morph: Spring::liquid_morph(0.0),
+        };
+        sw.pos.target = 1.0;
+        let mut peak_morph = 0.0f32;
+        for frame in 0..120 {
+            sw.pos.step(1.0 / 60.0);
+            let in_flight = (sw.pos.value - sw.pos.target).abs() > 0.045 || sw.pos.velocity.abs() > 0.35;
+            sw.morph.target = if in_flight || frame < 8 { 1.0 } else { 0.0 };
+            sw.morph.step(1.0 / 60.0);
+            peak_morph = peak_morph.max(sw.morph.value);
+        }
+        assert!(peak_morph > 0.45, "expected switch crystal droplet to open, got {peak_morph}");
+        assert!(sw.pos.is_settled());
+        assert!(sw.morph.is_settled());
+        assert_eq!(sw.morph.value, 0.0);
     }
 }

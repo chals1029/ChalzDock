@@ -1,6 +1,8 @@
 use crate::config::{AppConfig, ThemePreset};
 use crate::gfx::backdrop::BackdropManager;
-use crate::gfx::liquid_glass::{GlassDrawParams, LiquidGlassRenderer};
+use crate::gfx::liquid_glass::{
+    BackdropMode as GlassBackdropMode, GlassDrawParams, LiquidGlassRenderer,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::core::{s, w, Interface, Result};
@@ -30,9 +32,10 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -72,7 +75,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 
-/// Shared HLSL Liquid Glass renderer + GPU desktop/wallpaper backdrop state.
+/// Shared HLSL Liquid Glass renderer + lazy GPU live-backdrop state.
 pub struct LiquidGlassRuntime {
     pub renderer: LiquidGlassRenderer,
     pub backdrop: BackdropManager,
@@ -90,6 +93,7 @@ pub struct GfxContext {
     pub dwrite: IDWriteFactory,
     pub wic: IWICImagingFactory,
     pub liquid_glass: Option<Rc<RefCell<LiquidGlassRuntime>>>,
+    live_backdrop_active: Cell<bool>,
 }
 
 impl GfxContext {
@@ -125,7 +129,7 @@ impl GfxContext {
 
             let primary_bounds = primary_monitor_rect();
             let liquid_glass = LiquidGlassRenderer::new(&d3d_device).ok().map(|renderer| {
-                let backdrop = BackdropManager::new(&d3d_device, &wic, primary_bounds);
+                let backdrop = BackdropManager::new(primary_bounds);
                 Rc::new(RefCell::new(LiquidGlassRuntime {
                     renderer,
                     backdrop,
@@ -143,17 +147,26 @@ impl GfxContext {
                 dwrite,
                 wic,
                 liquid_glass,
+                live_backdrop_active: Cell::new(false),
             })
         }
     }
 
     pub fn set_live_capture_allowed(&self, allowed: bool) {
-        if let Some(lg) = &self.liquid_glass {
+        let released = if let Some(lg) = &self.liquid_glass {
             let mut rt = lg.borrow_mut();
             rt.live_capture_allowed = allowed;
             if !allowed {
-                rt.backdrop.release_live();
+                self.live_backdrop_active.set(false);
+                rt.backdrop.release_live()
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if released {
+            self.trim_gpu_memory();
         }
     }
 
@@ -166,34 +179,44 @@ impl GfxContext {
         if !rt.live_capture_allowed {
             return false;
         }
-        rt.backdrop.poll_live_frame(&self.d3d_device, &self.d3d_context)
+        let updated = rt
+            .backdrop
+            .poll_live_frame(&self.d3d_device, &self.d3d_context);
+        self.live_backdrop_active
+            .set(rt.backdrop.has_live_resources());
+        updated
     }
 
-    pub fn release_live_backdrop(&self) {
-        if let Some(lg) = &self.liquid_glass {
-            lg.borrow_mut().backdrop.release_live();
+    /// Releases DXGI Desktop Duplication resources if active.
+    /// O(1) no-op (without touching `RefCell`) when already inactive.
+    /// Returns `true` only when GPU live-capture buffers were actually freed.
+    pub fn release_live_backdrop(&self) -> bool {
+        if !self.live_backdrop_active.replace(false) {
+            return false;
         }
-    }
-
-    pub fn refresh_wallpaper(&self, mon_bounds: RECT) {
         if let Some(lg) = &self.liquid_glass {
-            lg.borrow_mut()
-                .backdrop
-                .refresh_wallpaper(&self.d3d_device, &self.wic, mon_bounds);
+            return lg.borrow_mut().backdrop.release_live();
         }
+        false
     }
 
     pub fn on_display_changed(&self, mon_bounds: RECT) {
-        if let Some(lg) = &self.liquid_glass {
-            lg.borrow_mut()
-                .backdrop
-                .on_display_changed(&self.d3d_device, &self.wic, mon_bounds);
+        let released = if let Some(lg) = &self.liquid_glass {
+            self.live_backdrop_active.set(false);
+            lg.borrow_mut().backdrop.on_display_changed(mon_bounds)
+        } else {
+            false
+        };
+        if released {
+            self.trim_gpu_memory();
         }
     }
 
-    /// Asks DXGI to release temporary GPU/staging allocations after dropping idle popup surfaces.
-    pub fn trim(&self) {
+    /// Asks DXGI to release temporary GPU/staging allocations after dropping idle popup surfaces
+    /// or live backdrop buffers.
+    pub fn trim_gpu_memory(&self) {
         unsafe {
+            self.d3d_context.Flush();
             if let Ok(dxgi3) = self.d3d_device.cast::<IDXGIDevice3>() {
                 dxgi3.Trim();
             }
@@ -347,6 +370,17 @@ pub enum SurfaceRole {
     DenseOverlay,
 }
 
+#[allow(dead_code, clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlassButtonStyle {
+    /// Dark smoked translucent liquid glass capsule (idle / OFF state)
+    DarkGlass,
+    /// Luminous frosted white glass capsule (active toggle / primary pill like liquidglass.onemorethink.dev)
+    LightGlass,
+    /// Tinted accent liquid glass capsule (e.g., iOS blue Wi-Fi/BT, warm amber Night Light)
+    TintedGlass { r: u8, g: u8, b: u8 },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LiquidDropletParams {
     pub rect: D2D_RECT_F,
@@ -430,6 +464,7 @@ pub struct CompositionSurface {
     rtv: Option<ID3D11RenderTargetView>,
     liquid_glass: Option<Rc<RefCell<LiquidGlassRuntime>>>,
     card_scratch: RefCell<Option<GlassScratch>>,
+    refract_snap: RefCell<Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>>,
     clip_depth: Cell<u32>,
     blur_dc: ID2D1DeviceContext,
     d2d_factory: ID2D1Factory1,
@@ -438,6 +473,10 @@ pub struct CompositionSurface {
     lg_panel_fill: ID2D1LinearGradientBrush,
     lg_capsule_fill: ID2D1LinearGradientBrush,
     lg_rim_stroke: ID2D1LinearGradientBrush,
+    #[allow(dead_code)]
+    lg_btn_fresnel_rim: ID2D1LinearGradientBrush,
+    #[allow(dead_code)]
+    lg_btn_sheen: ID2D1LinearGradientBrush,
     pub _target: IDCompositionTarget,
     pub _visual: IDCompositionVisual,
     blur_effect: Option<ID2D1Effect>,
@@ -509,6 +548,25 @@ impl CompositionSurface {
                     stop(1.00, 0.96, 0.98, 1.0, 0.44),
                 ],
             )?;
+            let lg_btn_fresnel_rim = create_linear_gradient_brush(
+                &dc,
+                &[
+                    stop(0.00, 1.0, 1.0, 1.0, 0.78),
+                    stop(0.24, 0.95, 0.97, 1.0, 0.20),
+                    stop(0.52, 0.90, 0.94, 1.0, 0.06),
+                    stop(0.78, 0.94, 0.97, 1.0, 0.22),
+                    stop(1.00, 0.97, 0.99, 1.0, 0.52),
+                ],
+            )?;
+            let lg_btn_sheen = create_linear_gradient_brush(
+                &dc,
+                &[
+                    stop(0.00, 1.0, 1.0, 1.0, 0.22),
+                    stop(0.38, 0.94, 0.97, 1.0, 0.04),
+                    stop(0.76, 0.90, 0.94, 1.0, 0.01),
+                    stop(1.00, 0.94, 0.97, 1.0, 0.10),
+                ],
+            )?;
 
             let target = gfx.dcomp_device.CreateTargetForHwnd(hwnd, true)?;
             let visual = gfx.dcomp_device.CreateVisual()?;
@@ -530,6 +588,7 @@ impl CompositionSurface {
                 rtv: None,
                 liquid_glass: gfx.liquid_glass.clone(),
                 card_scratch: RefCell::new(None),
+                refract_snap: RefCell::new(None),
                 clip_depth: Cell::new(0),
                 blur_dc,
                 d2d_factory: gfx.d2d_factory.clone(),
@@ -538,6 +597,8 @@ impl CompositionSurface {
                 lg_panel_fill,
                 lg_capsule_fill,
                 lg_rim_stroke,
+                lg_btn_fresnel_rim,
+                lg_btn_sheen,
                 _target: target,
                 _visual: visual,
                 blur_effect,
@@ -583,6 +644,7 @@ impl CompositionSurface {
             self.dc.SetTarget(None);
             self.rtv = None;
             *self.card_scratch.borrow_mut() = None;
+            *self.refract_snap.borrow_mut() = None;
             self.d3d_context.OMSetRenderTargets(None, None);
             self.d3d_context.Flush();
             if let Err(err) = self.swapchain.ResizeBuffers(
@@ -861,6 +923,64 @@ impl CompositionSurface {
         }
     }
 
+    /// Releases the cached swapchain snapshot (`refract_snap`) and offscreen glass scratch
+    /// texture so hidden popups do not retain extra GPU surfaces in VRAM.
+    pub fn release_refract_snap(&self) {
+        *self.refract_snap.borrow_mut() = None;
+        *self.card_scratch.borrow_mut() = None;
+    }
+
+    fn ensure_refract_snap(&self, w: u32, h: u32) -> bool {
+        let need_alloc = {
+            let guard = self.refract_snap.borrow();
+            match guard.as_ref() {
+                Some((sw, sh, _, _)) => *sw != w || *sh != h,
+                None => true,
+            }
+        };
+        if !need_alloc {
+            return true;
+        }
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            if self
+                .d3d_device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .is_err()
+            {
+                return false;
+            }
+            let Some(tex) = tex else {
+                return false;
+            };
+            let mut srv = None;
+            if self
+                .d3d_device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                .is_err()
+            {
+                return false;
+            }
+            let Some(srv) = srv else {
+                return false;
+            };
+            *self.refract_snap.borrow_mut() = Some((w, h, tex, srv));
+            true
+        }
+    }
+
     /// Renders optical HLSL Liquid Glass for `rect`.
     /// When `prefer_direct` is true and no D2D clip/transform is active, executes a direct
     /// `dc.EndDraw()` -> D3D11 draw to cached swapchain RTV -> `dc.BeginDraw()` handoff.
@@ -909,25 +1029,13 @@ impl CompositionSurface {
         );
         let fallback_bounds = monitor_rect_for_hwnd(self.hwnd);
         let want_live = cfg.glass_live_refraction && lg.live_capture_allowed;
-        let (backdrop_srv, monitor_bounds, use_backdrop_tex) = if want_live {
-            let live_res = lg.backdrop.active_backdrop(true, center_px, fallback_bounds);
-            let wall_res = lg.backdrop.active_backdrop(false, center_px, fallback_bounds);
-            match live_res {
-                Some((srv, bounds)) => {
-                    let is_live = match wall_res {
-                        Some((wall_srv, _)) => srv != wall_srv,
-                        None => true,
-                    };
-                    if is_live {
-                        (Some(srv), bounds, true)
-                    } else {
-                        (None, fallback_bounds, false)
-                    }
-                }
-                None => (None, fallback_bounds, false),
+        let (backdrop_srv, monitor_bounds, backdrop_mode) = if want_live {
+            match lg.backdrop.active_live_backdrop(center_px) {
+                Some((srv, bounds)) => (Some(srv), bounds, GlassBackdropMode::Desktop),
+                None => (None, fallback_bounds, GlassBackdropMode::None),
             }
         } else {
-            (None, fallback_bounds, false)
+            (None, fallback_bounds, GlassBackdropMode::None)
         };
 
         let can_direct =
@@ -957,7 +1065,7 @@ impl CompositionSurface {
                 opacity: opacity.clamp(0.0, 1.0),
                 accent_rgb,
                 accent_strength: accent_strength.clamp(0.0, 1.0),
-                use_backdrop_tex,
+                backdrop_mode,
             };
             unsafe {
                 let mut saved_transform = windows::Foundation::Numerics::Matrix3x2::identity();
@@ -1025,7 +1133,7 @@ impl CompositionSurface {
             opacity: opacity.clamp(0.0, 1.0),
             accent_rgb,
             accent_strength: accent_strength.clamp(0.0, 1.0),
-            use_backdrop_tex,
+            backdrop_mode,
         };
         unsafe {
             self.d3d_context
@@ -1893,6 +2001,371 @@ impl CompositionSurface {
                     self.dc.DrawRoundedRectangle(&rr, &rim_brush, 1.35, None);
                 }
             }
+        }
+    }
+
+    /// Renders a live in-surface refracting Liquid Glass lens directly over the current
+    /// swapchain backbuffer (100% screen-share-safe even when Live Desktop Refraction is OFF).
+    /// Flushes D2D, GPU-copies the swapchain backbuffer into a lazily cached SRV (`refract_snap`),
+    /// runs the HLSL `LocalSurface` meniscus refraction + RGB dispersion pass (`role_id = 5.0`),
+    /// and resumes D2D with its exact prior transform intact. Falls back cleanly to D2D if HLSL
+    /// is unavailable or a D2D clip layer is active.
+    #[allow(dead_code)]
+    pub fn draw_liquid_lens_over_surface(&self, cfg: &AppConfig, params: LiquidDropletParams) {
+        let opacity = params.opacity.clamp(0.0, 1.0);
+        let w = params.rect.right - params.rect.left;
+        let h = params.rect.bottom - params.rect.top;
+        if opacity <= 0.004 || w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let radius = params.radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let accent_str = params.accent_strength.clamp(0.0, 1.0);
+        let sheer = params.sheer_center.clamp(0.0, 1.0);
+
+        if let (Some(lg_rc), Some(rtv)) = (&self.liquid_glass, &self.rtv) {
+            if self.clip_depth.get() == 0 {
+                let mut saved_transform = windows::Foundation::Numerics::Matrix3x2::identity();
+                unsafe {
+                    self.dc.GetTransform(&mut saved_transform);
+                }
+                let axis_aligned = saved_transform.M12.abs() < 1e-4
+                    && saved_transform.M21.abs() < 1e-4
+                    && saved_transform.M11 > 0.01
+                    && saved_transform.M22 > 0.01;
+                if axis_aligned && self.ensure_refract_snap(self.width, self.height) {
+                    let dpi = self.dpi_scale.max(0.5);
+                    let rect_px = [
+                        (params.rect.left * saved_transform.M11 + saved_transform.M31) * dpi,
+                        (params.rect.top * saved_transform.M22 + saved_transform.M32) * dpi,
+                        (params.rect.right * saved_transform.M11 + saved_transform.M31) * dpi,
+                        (params.rect.bottom * saved_transform.M22 + saved_transform.M32) * dpi,
+                    ];
+                    let radius_px =
+                        radius * saved_transform.M11.min(saved_transform.M22) * dpi;
+                    let (origin_x, origin_y) = self.client_origin_px();
+                    let local_bounds = RECT {
+                        left: 0,
+                        top: 0,
+                        right: self.width as i32,
+                        bottom: self.height as i32,
+                    };
+                    let draw_params = GlassDrawParams {
+                        rect_px,
+                        rt_size_px: (self.width, self.height),
+                        origin_screen_px: (origin_x as f32, origin_y as f32),
+                        monitor_bounds: local_bounds,
+                        radius_px,
+                        dpi_scale: dpi,
+                        refraction: cfg.glass_refraction,
+                        dispersion: cfg.glass_dispersion,
+                        frost: cfg.glass_frost,
+                        tint: cfg.glass_tint,
+                        role_id: 5.0,
+                        hovered: sheer,
+                        bulge_x_px: 0.0,
+                        bulge_sigma_px: 1.0,
+                        bulge_amp_px: 0.0,
+                        bulge_vertical: false,
+                        opacity,
+                        accent_rgb: [
+                            params.accent_rgb.0,
+                            params.accent_rgb.1,
+                            params.accent_rgb.2,
+                        ],
+                        accent_strength: accent_str,
+                        backdrop_mode: GlassBackdropMode::LocalSurface,
+                    };
+
+                    let snap_guard = self.refract_snap.borrow();
+                    if let Some((_, _, snap_tex, snap_srv)) = snap_guard.as_ref() {
+                        let lg = lg_rc.borrow();
+                        let drew = unsafe {
+                            if self.dc.EndDraw(None, None).is_err() {
+                                self.dc.BeginDraw();
+                                self.dc.SetTransform(&saved_transform);
+                                false
+                            } else {
+                                let ok = if let Ok(backbuffer) =
+                                    self.swapchain.GetBuffer::<ID3D11Texture2D>(0)
+                                {
+                                    self.d3d_context.OMSetRenderTargets(None, None);
+                                    self.d3d_context.CopyResource(snap_tex, &backbuffer);
+                                    lg.renderer.draw(
+                                        &self.d3d_context,
+                                        rtv,
+                                        Some(snap_srv),
+                                        &draw_params,
+                                    );
+                                    true
+                                } else {
+                                    false
+                                };
+                                self.dc.BeginDraw();
+                                self.dc.SetTransform(&saved_transform);
+                                ok
+                            }
+                        };
+                        if drew {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clean D2D fallback when HLSL renderer is unavailable (e.g., WARP/headless) or clipped
+        self.draw_liquid_droplet(cfg, params);
+    }
+
+    /// Draws a liquid-glass pill/capsule button matching `liquidglass.onemorethink.dev`:
+    /// subtle fluid hover swell (+2.5%) & tactile press compression (-2.0%), grounded contact
+    /// shadow, clean smooth interior fill (`DarkGlass`, `LightGlass` with outer halo bloom, or
+    /// `TintedGlass` with top-inner glow), and a razor-crisp directional specular Fresnel rim.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn draw_glass_button_capsule(
+        &self,
+        cfg: &AppConfig,
+        rect: D2D_RECT_F,
+        radius: f32,
+        style: GlassButtonStyle,
+        hover_t: f32,
+        press_t: f32,
+        opacity: f32,
+    ) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if opacity <= 0.004 || w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let hover_t = hover_t.clamp(0.0, 1.0);
+        let press_t = press_t.clamp(0.0, 1.0);
+
+        let scale = 1.0 + 0.025 * hover_t - 0.020 * press_t;
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let sw = w * scale;
+        let sh = h * scale;
+        let r_rect = D2D_RECT_F {
+            left: cx - sw * 0.5,
+            top: cy - sh * 0.5,
+            right: cx + sw * 0.5,
+            bottom: cy + sh * 0.5,
+        };
+        let rad = (radius * scale).clamp(0.0, (sw * 0.5).min(sh * 0.5));
+        let lift = (1.0 + 0.25 * hover_t - 0.45 * press_t).clamp(0.45, 1.35);
+
+        // 1. Grounded soft contact shadow (+ soft outer bloom for luminous/tinted capsules)
+        for i in (1..=2).rev() {
+            let spread = i as f32 * 1.65 * lift;
+            let y_off = i as f32 * 1.15 * lift;
+            let sh_a = (if i == 1 { 0.16 } else { 0.07 }) * opacity * lift.min(1.1);
+            self.fill_rounded_rect(
+                D2D_RECT_F {
+                    left: r_rect.left - spread * 0.7,
+                    top: r_rect.top + y_off * 0.5,
+                    right: r_rect.right + spread * 0.7,
+                    bottom: r_rect.bottom + spread * 0.55 + y_off,
+                },
+                rad + spread * 0.5,
+                (0.0, 0.0, 0.02, sh_a),
+            );
+        }
+
+        match style {
+            GlassButtonStyle::LightGlass => {
+                // Soft luminous white outer halo bloom (like liquidglass.onemorethink.dev light pills)
+                let bloom_boost = 1.0 + 0.25 * hover_t;
+                for (spread, a) in [(4.2_f32, 0.055_f32), (1.9_f32, 0.12_f32)] {
+                    self.fill_rounded_rect(
+                        D2D_RECT_F {
+                            left: r_rect.left - spread,
+                            top: r_rect.top - spread,
+                            right: r_rect.right + spread,
+                            bottom: r_rect.bottom + spread,
+                        },
+                        rad + spread * 0.75,
+                        (0.96, 0.97, 1.0, a * bloom_boost * opacity),
+                    );
+                }
+            }
+            GlassButtonStyle::TintedGlass { r, g, b } => {
+                let (tr, tg, tb) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+                let glow_a = (0.12 + 0.07 * hover_t) * opacity;
+                self.fill_rounded_rect(
+                    D2D_RECT_F {
+                        left: r_rect.left - 2.4,
+                        top: r_rect.top - 1.6,
+                        right: r_rect.right + 2.4,
+                        bottom: r_rect.bottom + 2.8,
+                    },
+                    rad + 1.8,
+                    (tr, tg, tb, glow_a),
+                );
+            }
+            GlassButtonStyle::DarkGlass => {}
+        }
+
+        // 2. Smooth interior glass fill + liquid meniscus depth sheen (clipped inside capsule)
+        let clipped = self.push_rounded_clip(r_rect, rad);
+        match style {
+            GlassButtonStyle::DarkGlass => {
+                let tint_bias = if cfg.is_liquid_glass() { 0.0 } else { 0.03 };
+                let base_a = (0.36 + tint_bias + 0.07 * hover_t + 0.03 * press_t)
+                    .clamp(0.36, 0.46)
+                    * opacity;
+                // rgba(18, 20, 26, 0.36..0.46)
+                self.fill_rounded_rect(
+                    r_rect,
+                    rad,
+                    (18.0 / 255.0, 20.0 / 255.0, 26.0 / 255.0, base_a),
+                );
+
+                unsafe {
+                    self.lg_btn_sheen
+                        .SetStartPoint(D2D_POINT_2F { x: cx, y: r_rect.top });
+                    self.lg_btn_sheen
+                        .SetEndPoint(D2D_POINT_2F { x: cx, y: r_rect.bottom });
+                    self.lg_btn_sheen
+                        .SetOpacity(((0.56 + 0.24 * hover_t) * opacity).clamp(0.0, 1.0));
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r_rect,
+                        radiusX: rad,
+                        radiusY: rad,
+                    };
+                    self.dc.FillRoundedRectangle(&rr, &self.lg_btn_sheen);
+                }
+
+                // Soft lower-right internal caustic bounce
+                self.fill_radial_glow(
+                    cx + sw * 0.16,
+                    r_rect.bottom - sh * 0.05,
+                    (sw * 0.54).max(6.0),
+                    (sh * 0.48).max(6.0),
+                    &[
+                        stop(0.0, 0.94, 0.97, 1.0, (0.09 + 0.05 * hover_t) * opacity),
+                        stop(0.7, 0.90, 0.94, 1.0, 0.025 * opacity),
+                        stop(1.0, 0.90, 0.94, 1.0, 0.0),
+                    ],
+                );
+            }
+            GlassButtonStyle::LightGlass => {
+                let base_a = (0.90 + 0.06 * hover_t - 0.02 * press_t).clamp(0.88, 0.96) * opacity;
+                // rgba(244, 246, 250, 0.90..0.96)
+                self.fill_rounded_rect(
+                    r_rect,
+                    rad,
+                    (244.0 / 255.0, 246.0 / 255.0, 250.0 / 255.0, base_a),
+                );
+
+                // Subtle pearlescent top specular sheen for pillowy frosted white glass depth
+                unsafe {
+                    self.lg_btn_sheen
+                        .SetStartPoint(D2D_POINT_2F { x: cx, y: r_rect.top });
+                    self.lg_btn_sheen
+                        .SetEndPoint(D2D_POINT_2F { x: cx, y: r_rect.bottom });
+                    self.lg_btn_sheen
+                        .SetOpacity(((0.78 + 0.18 * hover_t) * opacity).clamp(0.0, 1.0));
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r_rect,
+                        radiusX: rad,
+                        radiusY: rad,
+                    };
+                    self.dc.FillRoundedRectangle(&rr, &self.lg_btn_sheen);
+                }
+            }
+            GlassButtonStyle::TintedGlass { r, g, b } => {
+                let (tr, tg, tb) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+                let base_a = (if cfg.is_liquid_glass() { 0.74 } else { 0.80 }
+                    + 0.10 * hover_t
+                    - 0.04 * press_t)
+                    .clamp(0.66, 0.92)
+                    * opacity;
+                self.fill_rounded_rect(r_rect, rad, (tr, tg, tb, base_a));
+
+                // Top-inner luminous backlit tint glow
+                let lr = (tr * 0.45 + 0.55).clamp(0.0, 1.0);
+                let lg_c = (tg * 0.45 + 0.55).clamp(0.0, 1.0);
+                let lb = (tb * 0.45 + 0.55).clamp(0.0, 1.0);
+                self.fill_radial_glow(
+                    cx,
+                    r_rect.top + sh * 0.06,
+                    (sw * 0.68).max(8.0),
+                    (sh * 0.65).max(8.0),
+                    &[
+                        stop(0.00, lr, lg_c, lb, (0.44 + 0.10 * hover_t) * opacity),
+                        stop(0.55, lr, lg_c, lb, 0.14 * opacity),
+                        stop(1.00, lr, lg_c, lb, 0.0),
+                    ],
+                );
+
+                // Subtle lower edge caustic bounce
+                self.fill_radial_glow(
+                    cx + sw * 0.14,
+                    r_rect.bottom - sh * 0.05,
+                    (sw * 0.52).max(6.0),
+                    (sh * 0.42).max(6.0),
+                    &[
+                        stop(0.0, 1.0, 1.0, 1.0, 0.18 * opacity),
+                        stop(0.7, lr, lg_c, lb, 0.05 * opacity),
+                        stop(1.0, lr, lg_c, lb, 0.0),
+                    ],
+                );
+            }
+        }
+        if clipped {
+            self.pop_rounded_clip();
+        }
+
+        // 3. Razor-crisp directional specular Fresnel rim (bright top-left & bottom-right silver arcs)
+        let rim_op = match style {
+            GlassButtonStyle::DarkGlass => (0.72 + 0.24 * hover_t) * opacity,
+            GlassButtonStyle::LightGlass => (0.92 + 0.08 * hover_t) * opacity,
+            GlassButtonStyle::TintedGlass { .. } => (0.82 + 0.18 * hover_t) * opacity,
+        }
+        .clamp(0.0, 1.0);
+        unsafe {
+            self.lg_btn_fresnel_rim.SetStartPoint(D2D_POINT_2F {
+                x: r_rect.left,
+                y: r_rect.top,
+            });
+            self.lg_btn_fresnel_rim.SetEndPoint(D2D_POINT_2F {
+                x: r_rect.right,
+                y: r_rect.bottom,
+            });
+            self.lg_btn_fresnel_rim.SetOpacity(rim_op);
+            let inset = 0.55;
+            let rim_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r_rect.left + inset,
+                    top: r_rect.top + inset,
+                    right: r_rect.right - inset,
+                    bottom: r_rect.bottom - inset,
+                },
+                radiusX: (rad - inset).max(0.0),
+                radiusY: (rad - inset).max(0.0),
+            };
+            self.dc
+                .DrawRoundedRectangle(&rim_rr, &self.lg_btn_fresnel_rim, 1.15, None);
+        }
+
+        // Delicate top-edge inner specular catchlight line (avoids flat borders, adds crystal depth)
+        let lip_l = r_rect.left + rad * 0.72;
+        let lip_r = r_rect.right - rad * 0.72;
+        if lip_r > lip_l + 3.0 {
+            let lip_a = match style {
+                GlassButtonStyle::DarkGlass => (0.24 + 0.10 * hover_t) * opacity,
+                GlassButtonStyle::LightGlass => 0.45 * opacity,
+                GlassButtonStyle::TintedGlass { .. } => (0.34 + 0.10 * hover_t) * opacity,
+            };
+            self.draw_line(
+                lip_l,
+                r_rect.top + 1.15,
+                lip_r,
+                r_rect.top + 1.15,
+                0.85,
+                (1.0, 1.0, 1.0, lip_a),
+            );
         }
     }
 

@@ -13,10 +13,10 @@ interface SvgNodePlacement {
 }
 
 const SVG_NODES: SvgNodePlacement[] = [
-  { id: 'root', x: 18, y: 120, w: 146, h: 64, sub: '2.66 MB Single EXE' },
+  { id: 'root', x: 18, y: 120, w: 146, h: 64, sub: '2.87 MB Single EXE' },
   { id: 'watchdog', x: 250, y: 24, w: 196, h: 56, sub: 'WaitForSingleObject(INFINITE)' },
   { id: 'taskbar', x: 540, y: 24, w: 186, h: 56, sub: 'Shell_TrayWnd Restored' },
-  { id: 'loop', x: 230, y: 124, w: 174, h: 58, sub: '100ms ↔ DwmFlush' },
+  { id: 'loop', x: 230, y: 124, w: 174, h: 58, sub: '150ms ↔ DwmFlush' },
   { id: 'dcomp', x: 458, y: 124, w: 174, h: 58, sub: 'Per-pixel alpha DXGI' },
   { id: 'reap', x: 686, y: 124, w: 174, h: 58, sub: '10s threshold (2s poll)' },
   { id: 'gsmtc', x: 230, y: 256, w: 140, h: 50, sub: 'Playing Priority' },

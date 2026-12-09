@@ -1,6 +1,7 @@
 use crate::ai::winhttp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +9,43 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeatherLocation {
+    pub city: String,
+    pub region: String,
+    pub country: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+impl WeatherLocation {
+    pub fn subtitle(&self) -> String {
+        let region = self.region.trim();
+        let country = self.country.trim();
+        match (region.is_empty(), country.is_empty()) {
+            (false, false) => {
+                if region.eq_ignore_ascii_case(country) {
+                    country.to_string()
+                } else {
+                    format!("{region}, {country}")
+                }
+            }
+            (false, true) => region.to_string(),
+            (true, false) => country.to_string(),
+            (true, true) => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WeatherSearchState {
+    pub query: String,
+    pub results: Vec<WeatherLocation>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub version: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WeatherKind {
@@ -65,6 +103,8 @@ pub struct WeatherSnapshot {
     pub has_data: bool,
     pub loading: bool,
     pub error: Option<String>,
+    #[serde(default)]
+    pub is_custom_location: bool,
 }
 
 impl Default for WeatherSnapshot {
@@ -89,6 +129,7 @@ impl Default for WeatherSnapshot {
             has_data: false,
             loading: false,
             error: None,
+            is_custom_location: false,
         }
     }
 }
@@ -140,34 +181,87 @@ pub fn now_unix_secs() -> u64 {
 
 pub struct WeatherService {
     state: Arc<Mutex<WeatherSnapshot>>,
+    custom_location: Arc<Mutex<Option<WeatherLocation>>>,
+    location_gen: Arc<AtomicU64>,
     refresh_tx: mpsc::Sender<()>,
     version: Arc<AtomicU64>,
+    search_state: Arc<Mutex<WeatherSearchState>>,
+    search_gen: Arc<AtomicU64>,
+    search_tx: mpsc::Sender<(u64, String)>,
 }
 
 impl WeatherService {
+    #[allow(dead_code)]
     pub fn start_if(enabled: bool) -> Self {
+        Self::start_if_with_location(enabled, None)
+    }
+
+    pub fn start_if_with_location(
+        enabled: bool,
+        initial_custom: Option<WeatherLocation>,
+    ) -> Self {
         if enabled {
-            Self::start()
+            Self::start_with_location(initial_custom)
         } else {
             let (refresh_tx, _rx) = mpsc::channel::<()>();
+            let (search_tx, _srx) = mpsc::channel::<(u64, String)>();
+            let initial = WeatherSnapshot {
+                is_custom_location: initial_custom.is_some(),
+                ..Default::default()
+            };
             Self {
-                state: Arc::new(Mutex::new(WeatherSnapshot::default())),
+                state: Arc::new(Mutex::new(initial)),
+                custom_location: Arc::new(Mutex::new(initial_custom)),
+                location_gen: Arc::new(AtomicU64::new(0)),
                 refresh_tx,
                 version: Arc::new(AtomicU64::new(0)),
+                search_state: Arc::new(Mutex::new(WeatherSearchState::default())),
+                search_gen: Arc::new(AtomicU64::new(0)),
+                search_tx,
             }
         }
     }
 
+    #[allow(dead_code)]
     pub fn start() -> Self {
-        let mut initial = load_weather_cache().unwrap_or_default();
+        Self::start_with_location(None)
+    }
+
+    pub fn start_with_location(initial_custom: Option<WeatherLocation>) -> Self {
+        let mut initial = match (&initial_custom, load_weather_cache()) {
+            (Some(loc), Some(cached))
+                if cached.is_custom_location
+                    && cached.city == loc.city
+                    && cached.region == loc.region =>
+            {
+                cached
+            }
+            (Some(loc), _) => WeatherSnapshot {
+                city: loc.city.clone(),
+                region: loc.region.clone(),
+                is_custom_location: true,
+                ..Default::default()
+            },
+            (None, Some(cached)) if !cached.is_custom_location => cached,
+            (None, _) => WeatherSnapshot::default(),
+        };
         initial.loading = true;
         initial.error = None;
+        initial.is_custom_location = initial_custom.is_some();
 
         let state = Arc::new(Mutex::new(initial));
+        let custom_location = Arc::new(Mutex::new(initial_custom));
+        let location_gen = Arc::new(AtomicU64::new(0));
         let version = Arc::new(AtomicU64::new(1));
         let (refresh_tx, refresh_rx) = mpsc::channel::<()>();
 
+        let search_state = Arc::new(Mutex::new(WeatherSearchState::default()));
+        let search_gen = Arc::new(AtomicU64::new(0));
+        let (search_tx, search_rx) = mpsc::channel::<(u64, String)>();
+
         let bg_state = Arc::clone(&state);
+        let bg_custom = Arc::clone(&custom_location);
+        let bg_loc_gen = Arc::clone(&location_gen);
         let bg_ver = Arc::clone(&version);
 
         thread::spawn(move || {
@@ -183,31 +277,41 @@ impl WeatherService {
                 }
 
                 if Instant::now() >= next_due {
+                    let gen_before = bg_loc_gen.load(Ordering::SeqCst);
+                    let active_custom = bg_custom.lock().ok().and_then(|g| g.clone());
+
                     if let Ok(mut guard) = bg_state.lock() {
+                        if bg_loc_gen.load(Ordering::SeqCst) != gen_before {
+                            next_due = Instant::now();
+                            continue;
+                        }
                         guard.loading = true;
+                        guard.is_custom_location = active_custom.is_some();
                         bg_ver.fetch_add(1, Ordering::Relaxed);
                     }
 
-                    match fetch_live_weather() {
-                        Ok(snap) => {
-                            save_weather_cache(&snap);
-                            if let Ok(mut guard) = bg_state.lock() {
-                                *guard = snap;
-                                bg_ver.fetch_add(1, Ordering::Relaxed);
-                            }
-                            fail_streak = 0;
-                            next_due = Instant::now() + Duration::from_secs(HEALTHY_REFRESH_SECS);
-                        }
-                        Err(err) => {
-                            if let Ok(mut guard) = bg_state.lock() {
-                                guard.loading = false;
-                                guard.error = Some(err);
-                                bg_ver.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let delay = RETRY_SECS[fail_streak.min(RETRY_SECS.len() - 1)];
-                            fail_streak = (fail_streak + 1).min(RETRY_SECS.len() - 1);
-                            next_due = Instant::now() + Duration::from_secs(delay);
-                        }
+                    let fetch_result = fetch_live_weather(active_custom.as_ref());
+                    let is_ok = fetch_result.is_ok();
+                    if !apply_weather_fetch_result(
+                        &bg_state,
+                        &bg_loc_gen,
+                        &bg_ver,
+                        gen_before,
+                        active_custom.is_some(),
+                        fetch_result,
+                        true,
+                    ) {
+                        // Custom location changed mid-flight; discard stale fetch and refetch immediately.
+                        next_due = Instant::now();
+                        continue;
+                    }
+                    if is_ok {
+                        fail_streak = 0;
+                        next_due = Instant::now() + Duration::from_secs(HEALTHY_REFRESH_SECS);
+                    } else {
+                        let delay = RETRY_SECS[fail_streak.min(RETRY_SECS.len() - 1)];
+                        fail_streak = (fail_streak + 1).min(RETRY_SECS.len() - 1);
+                        next_due = Instant::now() + Duration::from_secs(delay);
                     }
                 }
 
@@ -224,10 +328,65 @@ impl WeatherService {
             }
         });
 
+        // Dedicated debounced search dispatcher (latest-query-wins via atomic search_gen).
+        let bg_search_state = Arc::clone(&search_state);
+        let bg_search_gen = Arc::clone(&search_gen);
+        thread::spawn(move || {
+            const DEBOUNCE_MS: u64 = 120;
+            while let Ok(mut pending) = search_rx.recv() {
+                loop {
+                    match search_rx.recv_timeout(Duration::from_millis(DEBOUNCE_MS)) {
+                        Ok(newer) => pending = newer,
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+
+                let (req_gen, query) = pending;
+                if bg_search_gen.load(Ordering::SeqCst) != req_gen {
+                    continue;
+                }
+
+                let fetch_state = Arc::clone(&bg_search_state);
+                let fetch_gen = Arc::clone(&bg_search_gen);
+                thread::spawn(move || {
+                    let result = fetch_geocoding_locations(&query);
+                    if fetch_gen.load(Ordering::SeqCst) != req_gen {
+                        return;
+                    }
+                    if let Ok(mut guard) = fetch_state.lock() {
+                        if fetch_gen.load(Ordering::SeqCst) != req_gen {
+                            return;
+                        }
+                        match result {
+                            Ok(results) => {
+                                guard.query = query;
+                                guard.results = results;
+                                guard.loading = false;
+                                guard.error = None;
+                            }
+                            Err(err) => {
+                                guard.query = query;
+                                guard.results.clear();
+                                guard.loading = false;
+                                guard.error = Some(err);
+                            }
+                        }
+                        guard.version = guard.version.wrapping_add(1);
+                    }
+                });
+            }
+        });
+
         Self {
             state,
+            custom_location,
+            location_gen,
             refresh_tx,
             version,
+            search_state,
+            search_gen,
+            search_tx,
         }
     }
 
@@ -247,6 +406,124 @@ impl WeatherService {
 
     pub fn request_refresh(&self) {
         let _ = self.refresh_tx.send(());
+    }
+
+    pub fn set_custom_location(&self, loc: Option<WeatherLocation>) {
+        let (is_custom, city, region) = match &loc {
+            Some(l) => (true, l.city.clone(), l.region.clone()),
+            None => (false, String::new(), String::new()),
+        };
+        // Bump generation before AND after updating custom_location so any in-flight or racing
+        // worker fetch from the prior location is strictly discarded.
+        self.location_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.custom_location.lock() {
+            *guard = loc;
+        }
+        self.location_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = WeatherSnapshot {
+                city,
+                region,
+                loading: true,
+                error: None,
+                has_data: false,
+                is_custom_location: is_custom,
+                ..Default::default()
+            };
+            self.version.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = self.refresh_tx.send(());
+    }
+
+    pub fn search_locations(&self, query: &str) {
+        let trimmed = query.trim();
+        let req_gen = self.search_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let query_owned = trimmed.to_string();
+        let should_search = trimmed.chars().count() >= 2;
+
+        if let Ok(mut guard) = self.search_state.lock() {
+            guard.query = query_owned.clone();
+            guard.results.clear();
+            guard.loading = should_search;
+            guard.error = None;
+            guard.version = guard.version.wrapping_add(1);
+        }
+
+        if !should_search {
+            return;
+        }
+
+        if self.search_tx.send((req_gen, query_owned)).is_err() {
+            if let Ok(mut guard) = self.search_state.lock() {
+                if self.search_gen.load(Ordering::SeqCst) == req_gen {
+                    guard.loading = false;
+                    guard.version = guard.version.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    pub fn search_snapshot(&self) -> WeatherSearchState {
+        self.search_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_search(&self) {
+        self.search_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.search_state.lock() {
+            guard.query.clear();
+            guard.results.clear();
+            guard.loading = false;
+            guard.error = None;
+            guard.version = guard.version.wrapping_add(1);
+        }
+    }
+}
+
+fn apply_weather_fetch_result(
+    state: &Mutex<WeatherSnapshot>,
+    location_gen: &AtomicU64,
+    version: &AtomicU64,
+    gen_before: u64,
+    is_custom: bool,
+    result: Result<WeatherSnapshot, String>,
+    write_cache: bool,
+) -> bool {
+    if location_gen.load(Ordering::SeqCst) != gen_before {
+        return false;
+    }
+    match result {
+        Ok(mut snap) => {
+            snap.is_custom_location = is_custom;
+            if let Ok(mut guard) = state.lock() {
+                if location_gen.load(Ordering::SeqCst) != gen_before {
+                    return false;
+                }
+                *guard = snap.clone();
+                version.fetch_add(1, Ordering::Relaxed);
+            } else {
+                return false;
+            }
+            if write_cache && location_gen.load(Ordering::SeqCst) == gen_before {
+                save_weather_cache(&snap);
+            }
+            true
+        }
+        Err(err) => {
+            if let Ok(mut guard) = state.lock() {
+                if location_gen.load(Ordering::SeqCst) != gen_before {
+                    return false;
+                }
+                guard.loading = false;
+                guard.error = Some(err);
+                version.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -290,8 +567,19 @@ struct GeoLocation {
     lon: f64,
 }
 
-fn fetch_live_weather() -> Result<WeatherSnapshot, String> {
-    let loc = fetch_location()?;
+fn fetch_live_weather(custom: Option<&WeatherLocation>) -> Result<WeatherSnapshot, String> {
+    let (loc, is_custom) = match custom {
+        Some(c) => (
+            GeoLocation {
+                city: c.city.clone(),
+                region: c.region.clone(),
+                lat: c.lat,
+                lon: c.lon,
+            },
+            true,
+        ),
+        None => (fetch_location()?, false),
+    };
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=6",
         loc.lat, loc.lon
@@ -304,7 +592,116 @@ fn fetch_live_weather() -> Result<WeatherSnapshot, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    parse_open_meteo_payload(&resp.body, &loc.city, &loc.region, now_unix)
+    let mut snap = parse_open_meteo_payload(&resp.body, &loc.city, &loc.region, now_unix)?;
+    snap.is_custom_location = is_custom;
+    Ok(snap)
+}
+
+pub fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn fetch_geocoding_locations(query: &str) -> Result<Vec<WeatherLocation>, String> {
+    let encoded = percent_encode_query(query.trim());
+    let url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count=5&language=en&format=json"
+    );
+    let resp = winhttp::request("GET", &url, &[], None)?;
+    if resp.status < 200 || resp.status >= 300 {
+        return Err(format!("Geocoding API HTTP {}", resp.status));
+    }
+    parse_geocoding_payload(&resp.body)
+}
+
+pub fn parse_geocoding_payload(body: &str) -> Result<Vec<WeatherLocation>, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("geocoding json: {e}"))?;
+    let Some(results_val) = v.get("results") else {
+        return Ok(Vec::new());
+    };
+    if results_val.is_null() {
+        return Ok(Vec::new());
+    }
+    let results = results_val
+        .as_array()
+        .ok_or("geocoding results is not an array")?;
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for entry in results {
+        let Some(city) = entry
+            .get("name")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(lat) = json_f64(entry.get("latitude")).filter(|x| x.is_finite()) else {
+            continue;
+        };
+        let Some(lon) = json_f64(entry.get("longitude")).filter(|x| x.is_finite()) else {
+            continue;
+        };
+        let region = entry
+            .get("admin1")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                entry
+                    .get("admin2")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("")
+            .to_string();
+        let country = entry
+            .get("country")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                entry
+                    .get("country_code")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("")
+            .to_string();
+
+        let key = (
+            city.to_lowercase(),
+            region.to_lowercase(),
+            country.to_lowercase(),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+
+        out.push(WeatherLocation {
+            city: city.to_string(),
+            region,
+            country,
+            lat,
+            lon,
+        });
+        if out.len() >= 5 {
+            break;
+        }
+    }
+
+    Ok(out)
 }
 
 fn fetch_location() -> Result<GeoLocation, String> {
@@ -683,6 +1080,7 @@ pub fn parse_open_meteo_payload(
         has_data: true,
         loading: false,
         error: None,
+        is_custom_location: false,
     })
 }
 
@@ -1013,5 +1411,288 @@ mod tests {
         assert_eq!(forecast_today_iso(utc_02, -5 * 3600), "2026-11-28");
         // Leap day check: 2024-02-29T12:00:00Z = 1709208000
         assert_eq!(forecast_today_iso(1_709_208_000, 0), "2024-02-29");
+    }
+
+    #[test]
+    fn weather_location_subtitle_formats_non_empty_parts_cleanly() {
+        let full = WeatherLocation {
+            city: "Calamba".into(),
+            region: "Calabarzon".into(),
+            country: "Philippines".into(),
+            lat: 14.2117,
+            lon: 121.1653,
+        };
+        assert_eq!(full.subtitle(), "Calabarzon, Philippines");
+
+        let country_only = WeatherLocation {
+            city: "Tokyo".into(),
+            region: "".into(),
+            country: "Japan".into(),
+            lat: 35.6762,
+            lon: 139.6503,
+        };
+        assert_eq!(country_only.subtitle(), "Japan");
+
+        let region_only = WeatherLocation {
+            city: "Austin".into(),
+            region: "Texas".into(),
+            country: "   ".into(),
+            lat: 30.2672,
+            lon: -97.7431,
+        };
+        assert_eq!(region_only.subtitle(), "Texas");
+
+        let duplicate = WeatherLocation {
+            city: "Singapore".into(),
+            region: "Singapore".into(),
+            country: "Singapore".into(),
+            lat: 1.3521,
+            lon: 103.8198,
+        };
+        assert_eq!(duplicate.subtitle(), "Singapore");
+
+        let empty = WeatherLocation {
+            city: "Local".into(),
+            region: "".into(),
+            country: "".into(),
+            lat: 0.0,
+            lon: 0.0,
+        };
+        assert_eq!(empty.subtitle(), "");
+    }
+
+    #[test]
+    fn percent_encode_query_preserves_unreserved_and_encodes_spaces_and_utf8() {
+        assert_eq!(percent_encode_query("Tokyo"), "Tokyo");
+        assert_eq!(percent_encode_query("aZ09-_.~"), "aZ09-_.~");
+        assert_eq!(percent_encode_query("New York"), "New%20York");
+        assert_eq!(
+            percent_encode_query("São Paulo, BR"),
+            "S%C3%A3o%20Paulo%2C%20BR"
+        );
+        assert_eq!(percent_encode_query("a&b=c?d"), "a%26b%3Dc%3Fd");
+    }
+
+    #[test]
+    fn parse_geocoding_payload_handles_valid_empty_dedup_and_limit_5() {
+        // Missing results key (Open-Meteo "no match" response)
+        assert_eq!(
+            parse_geocoding_payload(r#"{"generationtime_ms": 0.31}"#)
+                .expect("missing results should succeed"),
+            Vec::<WeatherLocation>::new()
+        );
+
+        // Empty or null results
+        assert_eq!(
+            parse_geocoding_payload(r#"{"results": []}"#).expect("empty results"),
+            Vec::<WeatherLocation>::new()
+        );
+        assert_eq!(
+            parse_geocoding_payload(r#"{"results": null}"#).expect("null results"),
+            Vec::<WeatherLocation>::new()
+        );
+
+        // Invalid JSON returns Err
+        assert!(parse_geocoding_payload("not-json").is_err());
+
+        // Valid results with duplicates, missing fields, admin2 fallback, and >5 items capped at 5
+        let payload = r#"{
+            "results": [
+                {"name": "Manila", "latitude": 14.6042, "longitude": 120.9822, "admin1": "Metro Manila", "country": "Philippines"},
+                {"name": "manila", "latitude": 14.6000, "longitude": 120.9800, "admin1": "Metro Manila", "country": "Philippines"},
+                {"name": "", "latitude": 1.0, "longitude": 2.0, "country": "Ignored"},
+                {"name": "NoCoords", "country": "Ignored"},
+                {"name": "Tokyo", "latitude": 35.6762, "longitude": 139.6503, "country": "Japan"},
+                {"name": "Paris", "latitude": 48.8566, "longitude": 2.3522, "admin1": "Île-de-France", "country": "France"},
+                {"name": "Cebu City", "latitude": 10.3157, "longitude": 123.8854, "admin2": "Cebu", "country": "Philippines"},
+                {"name": "London", "latitude": 51.5072, "longitude": -0.1276, "admin1": "England", "country_code": "GB"},
+                {"name": "Berlin", "latitude": 52.52, "longitude": 13.405, "admin1": "Berlin", "country": "Germany"}
+            ]
+        }"#;
+
+        let parsed = parse_geocoding_payload(payload).expect("valid payload should parse");
+        assert_eq!(parsed.len(), 5, "results must be capped at 5 after dedup");
+        assert_eq!(
+            parsed[0],
+            WeatherLocation {
+                city: "Manila".into(),
+                region: "Metro Manila".into(),
+                country: "Philippines".into(),
+                lat: 14.6042,
+                lon: 120.9822,
+            }
+        );
+        assert_eq!(parsed[1].city, "Tokyo");
+        assert_eq!(parsed[1].subtitle(), "Japan");
+        assert_eq!(parsed[2].city, "Paris");
+        assert_eq!(parsed[2].subtitle(), "Île-de-France, France");
+        assert_eq!(parsed[3].city, "Cebu City");
+        assert_eq!(parsed[3].region, "Cebu");
+        assert_eq!(parsed[4].city, "London");
+        assert_eq!(parsed[4].country, "GB");
+    }
+
+    #[test]
+    fn weather_service_short_query_and_clear_search_reset_state_synchronously() {
+        let svc = WeatherService::start_if(false);
+        assert!(!svc.snapshot().is_custom_location);
+
+        // Short query (< 2 chars) immediately clears results and stays non-loading
+        svc.search_locations(" a ");
+        let st = svc.search_snapshot();
+        assert_eq!(st.query, "a");
+        assert!(st.results.is_empty());
+        assert!(!st.loading);
+        assert!(st.error.is_none());
+        assert!(st.version >= 1);
+
+        // Clearing search resets query & bumps version
+        let v_before = st.version;
+        svc.clear_search();
+        let st2 = svc.search_snapshot();
+        assert!(st2.query.is_empty());
+        assert!(st2.results.is_empty());
+        assert!(!st2.loading);
+        assert!(st2.version > v_before);
+
+        // set_custom_location sets loading + is_custom_location and clears error
+        let tokyo = WeatherLocation {
+            city: "Tokyo".into(),
+            region: "Tokyo".into(),
+            country: "Japan".into(),
+            lat: 35.6762,
+            lon: 139.6503,
+        };
+        svc.set_custom_location(Some(tokyo));
+        let snap = svc.snapshot();
+        assert!(snap.is_custom_location);
+        assert!(snap.loading);
+        assert!(snap.error.is_none());
+
+        svc.set_custom_location(None);
+        let snap2 = svc.snapshot();
+        assert!(!snap2.is_custom_location);
+        assert!(snap2.loading);
+    }
+
+    #[test]
+    fn switching_location_resets_stale_forecast_and_discards_old_generation_fetches() {
+        let svc = WeatherService::start_if(false);
+        // Seed existing valid forecast for Manila
+        {
+            let mut guard = svc.state.lock().unwrap();
+            guard.city = "Manila".into();
+            guard.region = "Metro Manila".into();
+            guard.temp_c = 32;
+            guard.feels_like_c = 36;
+            guard.has_data = true;
+            guard.hourly.push(HourlyForecast {
+                label: "2 PM".into(),
+                temp_c: 32,
+                kind: WeatherKind::ClearDay,
+            });
+            guard.daily.push(DailyForecast {
+                iso_date: "2026-12-09".into(),
+                label: "Today".into(),
+                low_c: 26,
+                high_c: 33,
+                kind: WeatherKind::ClearDay,
+            });
+        }
+        let gen_manila = svc.location_gen.load(Ordering::SeqCst);
+
+        // Switch to Tokyo -> immediately wipes old Manila forecast and pre-fills Tokyo metadata
+        let tokyo = WeatherLocation {
+            city: "Tokyo".into(),
+            region: "Kanto".into(),
+            country: "Japan".into(),
+            lat: 35.6762,
+            lon: 139.6503,
+        };
+        svc.set_custom_location(Some(tokyo));
+        let snap = svc.snapshot();
+        assert!(!snap.has_data);
+        assert!(snap.hourly.is_empty());
+        assert!(snap.daily.is_empty());
+        assert_eq!(snap.temp_c, 0);
+        assert_eq!(snap.city, "Tokyo");
+        assert_eq!(snap.region, "Kanto");
+        assert!(snap.loading);
+        assert!(snap.error.is_none());
+        assert!(snap.is_custom_location);
+
+        // A stale in-flight fetch (both Ok and Err) from Manila's generation MUST be ignored
+        let stale_ok = WeatherSnapshot {
+            city: "Manila".into(),
+            temp_c: 33,
+            has_data: true,
+            ..Default::default()
+        };
+        assert!(!apply_weather_fetch_result(
+            &svc.state,
+            &svc.location_gen,
+            &svc.version,
+            gen_manila,
+            false,
+            Ok(stale_ok),
+            false,
+        ));
+        assert!(!apply_weather_fetch_result(
+            &svc.state,
+            &svc.location_gen,
+            &svc.version,
+            gen_manila,
+            false,
+            Err("stale network timeout".into()),
+            false,
+        ));
+        let after_stale = svc.snapshot();
+        assert!(!after_stale.has_data);
+        assert_eq!(after_stale.city, "Tokyo");
+        assert!(after_stale.loading);
+        assert!(after_stale.error.is_none());
+
+        // If Tokyo's own fetch fails, error is recorded WITHOUT resurrecting Manila's forecast
+        let gen_tokyo = svc.location_gen.load(Ordering::SeqCst);
+        assert!(apply_weather_fetch_result(
+            &svc.state,
+            &svc.location_gen,
+            &svc.version,
+            gen_tokyo,
+            true,
+            Err("offline".into()),
+            false,
+        ));
+        let after_fail = svc.snapshot();
+        assert!(!after_fail.has_data);
+        assert_eq!(after_fail.city, "Tokyo");
+        assert!(!after_fail.loading);
+        assert_eq!(after_fail.error.as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn search_locations_immediately_clears_previous_results_on_query_change() {
+        let svc = WeatherService::start_if(false);
+        let tokyo = WeatherLocation {
+            city: "Tokyo".into(),
+            region: "Tokyo".into(),
+            country: "Japan".into(),
+            lat: 35.6762,
+            lon: 139.6503,
+        };
+        {
+            let mut guard = svc.search_state.lock().unwrap();
+            guard.query = "To".into();
+            guard.results = vec![tokyo];
+            guard.loading = false;
+            guard.version = 3;
+        }
+
+        // Changing query immediately wipes prior results and bumps version
+        svc.search_locations("Tok");
+        let st = svc.search_snapshot();
+        assert_eq!(st.query, "Tok");
+        assert!(st.results.is_empty());
+        assert!(st.version > 3);
     }
 }

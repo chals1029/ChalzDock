@@ -3,8 +3,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(has_precompiled_liquid_glass)");
     println!("cargo:rerun-if-changed=assets/chalzdock.ico");
     println!("cargo:rerun-if-changed=assets/chalzdock.rc");
+    println!("cargo:rerun-if-changed=src/gfx/shaders/liquid_glass.hlsl");
     println!("cargo:rerun-if-changed=.env.local");
     println!("cargo:rerun-if-env-changed=ANTIGRAVITY_CLIENT_SECRET");
 
@@ -32,12 +34,58 @@ fn main() {
             println!("cargo:rustc-link-arg-bin=ChalzDock={}", res_path.display());
         }
     }
+
+    if let Some(fxc) = find_fxc_exe() {
+        let vs_out = out_dir.join("liquid_glass_vs.cso");
+        let ps_out = out_dir.join("liquid_glass_ps.cso");
+        let vs_status = Command::new(&fxc)
+            .args([
+                "/nologo",
+                "/T",
+                "vs_5_0",
+                "/E",
+                "VSMain",
+                "/O3",
+                "/Fo",
+                vs_out.to_str().unwrap(),
+                "src/gfx/shaders/liquid_glass.hlsl",
+            ])
+            .status();
+        let ps_status = Command::new(&fxc)
+            .args([
+                "/nologo",
+                "/T",
+                "ps_5_0",
+                "/E",
+                "PSMain",
+                "/O3",
+                "/Fo",
+                ps_out.to_str().unwrap(),
+                "src/gfx/shaders/liquid_glass.hlsl",
+            ])
+            .status();
+        if matches!(vs_status, Ok(s) if s.success())
+            && matches!(ps_status, Ok(s) if s.success())
+            && vs_out.exists()
+            && ps_out.exists()
+        {
+            println!("cargo:rustc-cfg=has_precompiled_liquid_glass");
+        }
+    }
 }
 
 fn find_rc_exe() -> Option<PathBuf> {
+    find_sdk_tool("rc.exe")
+}
+
+fn find_fxc_exe() -> Option<PathBuf> {
+    find_sdk_tool("fxc.exe")
+}
+
+fn find_sdk_tool(exe_name: &str) -> Option<PathBuf> {
     if let Ok(path) = env::var("PATH") {
         for dir in env::split_paths(&path) {
-            let cand = dir.join("rc.exe");
+            let cand = dir.join(exe_name);
             if cand.is_file() {
                 return Some(cand);
             }
@@ -47,7 +95,7 @@ fn find_rc_exe() -> Option<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(&kits) {
         let mut versions: Vec<PathBuf> = entries
             .flatten()
-            .map(|e| e.path().join("x64").join("rc.exe"))
+            .map(|e| e.path().join("x64").join(exe_name))
             .filter(|p| p.is_file())
             .collect();
         versions.sort();

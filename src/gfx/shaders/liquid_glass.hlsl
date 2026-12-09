@@ -14,7 +14,7 @@ cbuffer GlassParams : register(b0) {
     float4 frost_and_tint;   // (frost_amount, tint_intensity, role_id, hovered)
     float4 bulge_params;     // (bulge_x_px, bulge_sigma_px, bulge_amp_px, master_opacity)
     float4 accent_params;    // (accent_r, accent_g, accent_b, accent_strength)
-    float4 mode_params;      // (use_backdrop_tex, bulge_vertical, 0, 0)
+    float4 mode_params;      // (backdrop_mode: 0=none, 1=desktop, 2=local_surface, bulge_vertical, 0, 0)
 };
 
 struct VSOut {
@@ -55,6 +55,35 @@ float2 clampUv(float2 uv) {
     return clamp(uv, float2(0.001, 0.001), float2(0.999, 0.999));
 }
 
+float2 clampUvRt(float2 uv, float2 rt_size) {
+    float2 half_px = 0.5 / max(rt_size, float2(1.0, 1.0));
+    return clamp(uv, half_px, 1.0 - half_px);
+}
+
+float3 unpremulSafe(float4 s) {
+    return (s.a > 1e-3) ? saturate(s.rgb / max(s.a, 1e-4)) : float3(0.0, 0.0, 0.0);
+}
+
+float4 samplePremulDispersed(
+    float2 uv_center,
+    float2 disp_uv,
+    float2 rt_size,
+    bool split_rgb
+) {
+    float4 s_g = g_backdrop.SampleLevel(g_linear_clamp, clampUvRt(uv_center, rt_size), 0.0);
+    if (!split_rgb) {
+        return s_g;
+    }
+    float4 s_r = g_backdrop.SampleLevel(g_linear_clamp, clampUvRt(uv_center + disp_uv, rt_size), 0.0);
+    float4 s_b = g_backdrop.SampleLevel(g_linear_clamp, clampUvRt(uv_center - disp_uv, rt_size), 0.0);
+    float center_a = saturate(s_g.a);
+    float3 r_col = unpremulSafe(s_r);
+    float3 g_col = unpremulSafe(s_g);
+    float3 b_col = unpremulSafe(s_b);
+    float3 dispersed_rgb = float3(r_col.r, g_col.g, b_col.b);
+    return float4(dispersed_rgb * center_a, center_a);
+}
+
 float3 boostSaturation(float3 c, float sat) {
     float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
     return saturate(lerp(float3(luma, luma, luma), c, sat));
@@ -92,7 +121,8 @@ float4 PSMain(VSOut input) : SV_Target {
 
     float3 accent_rgb = saturate(accent_params.rgb);
     float accent_str = saturate(accent_params.w);
-    bool use_backdrop_tex = (mode_params.x > 0.5);
+    bool in_surface_refract = (mode_params.x > 1.5);
+    bool use_backdrop_tex = (mode_params.x > 0.5) && !in_surface_refract;
     bool bulge_vertical = (mode_params.y > 0.5);
 
     // 1. Analytical Rounded-Box SDF (with optional Dock membrane surface-tension bulge) & crisp 1px AA silhouette
@@ -119,7 +149,7 @@ float4 PSMain(VSOut input) : SV_Target {
     float eff_radius = clamp(radius, 0.0, eff_min_half);
     float sd = sdRoundedBox(p, eff_half_size, eff_radius);
     float alpha = saturate(0.5 - sd);
-    if (alpha <= 0.001) {
+    if (!in_surface_refract && alpha <= 0.001) {
         discard;
     }
 
@@ -171,7 +201,142 @@ float4 PSMain(VSOut input) : SV_Target {
     float caustic_align = saturate(dot(grad, normalize(float2(0.44, 0.90))) * 0.5 + 0.5);
 
     // -------------------------------------------------------------------------
-    // Default Screen-Share-Safe Transparent Optical Glass (use_backdrop_tex == 0)
+    // Local Surface-UV Refraction Mode (mode_params.x == 2.0)
+    // Samples a GPU snapshot of the current swapchain backbuffer so dragged
+    // slider lenses, traveling tab capsules, and switches visibly bend, magnify,
+    // and chromatically disperse the live UI right underneath them at 120 FPS
+    // (100% screen-share-safe even when Live Desktop Refraction is OFF).
+    // -------------------------------------------------------------------------
+    if (in_surface_refract) {
+        float2 rt_size = max(surface_and_win.xy, float2(1.0, 1.0));
+        int2 load_px = clamp(int2(px), int2(0, 0), int2(rt_size) - int2(1, 1));
+
+        // Analytical grounded contact shadow outside the lens silhouette (never refracted by the lens itself)
+        float2 shadow_p = p - float2(0.0, 2.0 * dpi);
+        float2 shadow_half = max(eff_half_size - float2(0.4 * dpi, 0.4 * dpi), float2(1.0, 1.0));
+        float shadow_r = max(eff_radius - 0.4 * dpi, 0.0);
+        float sd_sh = sdRoundedBox(shadow_p, shadow_half, shadow_r);
+        float sh_falloff = smoothstep(5.5 * dpi, -1.0 * dpi, sd_sh);
+        float sh_a = sh_falloff * sh_falloff * 0.24 * master_opacity;
+
+        if (alpha <= 0.001 && sh_a <= 0.001) {
+            discard;
+        }
+
+        float4 dst_exact = g_backdrop.Load(int3(load_px, 0));
+        float4 base_dst = (sh_a > 0.001)
+            ? compositeOver(dst_exact, float3(0.0, 0.0, 0.02), sh_a)
+            : dst_exact;
+
+        if (alpha <= 0.001) {
+            return base_dst;
+        }
+
+        float2 uv_base = px / rt_size;
+        float2 inv_rt = 1.0 / rt_size;
+
+        // Smooth convex meniscus normal: flat-to-gently-magnifying crystal center (u_edge < 0.25),
+        // steep curved refracting meniscus rim (u_edge >= 0.25).
+        float rim_curve = smoothstep(0.22, 1.0, u_edge);
+        float meniscus_slope = pow(rim_curve, 1.45) * 1.18 + pow(u_edge, 3.2) * 0.42;
+        float2 local_n_xy = grad * meniscus_slope;
+        float3 local_N = normalize(float3(local_n_xy, 1.0));
+        float local_fresnel = pow(saturate(1.0 - local_N.z), 2.1);
+
+        // Snell-inspired refractive displacement inward toward lens center + gentle center magnification
+        float refract_scale = min(14.0 * dpi * (0.55 + 0.65 * refraction), eff_min_half * 1.18);
+        float aspect_damp = 1.0 / (1.0 + max(0.0, length(p) / max(eff_min_half * 3.5, 1.0) - 1.0));
+        float2 center_mag_px = -p * (0.14 * (1.0 - u_edge) * aspect_damp);
+        float2 refract_px = -local_n_xy * refract_scale + center_mag_px;
+        float2 uv_refract = uv_base + refract_px * inv_rt;
+
+        // RGB chromatic dispersion across the curved meniscus (R outward, G center, B inward)
+        float2 disp_px = local_n_xy * (2.6 * dpi * dispersion * (0.35 + 0.9 * u_edge));
+        float2 disp_uv = disp_px * inv_rt;
+        bool split_local_rgb = (dispersion > 0.02) && (dot(disp_px, disp_px) > 0.04);
+
+        // Razor-crisp crystal center; lightweight 5-tap micro-softening ONLY near outer rim (u_edge > 0.55)
+        float rim_soft = smoothstep(0.55, 0.98, u_edge);
+        float rim_blur_px = rim_soft * (1.35 * dpi + frost * 1.25 * dpi);
+        float4 refr_sample;
+        if (rim_blur_px < 0.15) {
+            refr_sample = samplePremulDispersed(uv_refract, disp_uv, rt_size, split_local_rgb);
+        } else {
+            float2 step_uv = rim_blur_px * inv_rt;
+            float4 c0 = samplePremulDispersed(uv_refract, disp_uv, rt_size, split_local_rgb);
+            float4 c1 = samplePremulDispersed(uv_refract + float2(-step_uv.x, -step_uv.y), disp_uv, rt_size, split_local_rgb);
+            float4 c2 = samplePremulDispersed(uv_refract + float2( step_uv.x, -step_uv.y), disp_uv, rt_size, split_local_rgb);
+            float4 c3 = samplePremulDispersed(uv_refract + float2(-step_uv.x,  step_uv.y), disp_uv, rt_size, split_local_rgb);
+            float4 c4 = samplePremulDispersed(uv_refract + float2( step_uv.x,  step_uv.y), disp_uv, rt_size, split_local_rgb);
+            refr_sample = c0 * 0.40 + (c1 + c2 + c3 + c4) * 0.15;
+        }
+
+        // Preserve sampled premultiplied alpha cleanly while lifting crown-glass vibrancy
+        float refr_a = saturate(refr_sample.a);
+        float3 refr_premul = refr_sample.rgb;
+        if (refr_a > 1e-3) {
+            float3 straight = saturate(refr_premul / max(refr_a, 1e-4));
+            straight = boostSaturation(straight, 1.12);
+            refr_premul = straight * refr_a;
+        } else {
+            refr_premul = float3(0.0, 0.0, 0.0);
+        }
+
+        float4 out_p = float4(refr_premul, refr_a);
+
+        // Subtle interior depth tint (0.04 crystal center -> 0.08..0.14 smoked glass edges)
+        float tint_mod = lerp(0.88, 1.14, saturate((tint_intensity - 0.5) / 0.85));
+        float edge_depth = lerp(0.04, 0.13, pow(u_edge, 1.5)) * tint_mod;
+        out_p = compositeOver(out_p, float3(0.055, 0.072, 0.105), edge_depth);
+
+        // Subtle convex top dome crystal sheen
+        float dome_sheen_a = pow(1.0 - v_grad, 2.4) * 0.085;
+        out_p = compositeOver(out_p, float3(0.96, 0.98, 1.0), dome_sheen_a);
+
+        // Curved meniscus Fresnel scatter
+        float meniscus_a = local_fresnel * smoothstep(0.25, 1.0, u_edge) * 0.20;
+        out_p = compositeOver(out_p, float3(0.95, 0.98, 1.0), meniscus_a);
+
+        // Optional accent color bleed catching the meniscus rim where a colored track enters the lens
+        if (accent_str > 0.01) {
+            float rim_catch = pow(u_edge, 1.45) * (0.35 + 0.65 * saturate(abs(grad.x) * 0.72 + saturate(-grad.y) * 0.50));
+            out_p = compositeOver(out_p, accent_rgb, rim_catch * 0.28 * accent_str);
+        }
+
+        // Studio directional Fresnel specular rim: bright silver-white top-left arc + soft bottom-right counter-reflection
+        float tl_arc = saturate(dot(grad, normalize(float2(-0.65, -0.76))));
+        float br_arc = saturate(dot(grad, normalize(float2(0.65, 0.76))));
+        float outer_rim = smoothstep(1.75 * dpi, 0.0, dist_in);
+        float inner_line = smoothstep(2.45 * dpi, 1.15 * dpi, dist_in) * smoothstep(0.35 * dpi, 1.15 * dpi, dist_in);
+
+        float3 spec_tint = float3(0.97, 0.99, 1.0);
+        if (accent_str > 0.01) {
+            float3 soft_accent = lerp(accent_rgb, float3(1.0, 1.0, 1.0), 0.45);
+            spec_tint = lerp(spec_tint, soft_accent, saturate(0.45 * accent_str));
+        }
+        if (dispersion > 0.02) {
+            float prism = saturate(dispersion * 0.55) * 0.22;
+            float warm_side = saturate(-grad.x - grad.y * 0.35);
+            float cool_side = saturate(grad.x + grad.y * 0.35);
+            spec_tint = saturate(spec_tint + float3(
+                prism * warm_side - prism * 0.15 * cool_side,
+                prism * 0.05,
+                prism * cool_side - prism * 0.15 * warm_side
+            ));
+        }
+
+        float inner_rim_a = inner_line * (0.10 + 0.26 * pow(tl_arc, 1.45) + 0.14 * pow(br_arc, 1.8));
+        out_p = compositeOver(out_p, float3(1.0, 1.0, 1.0), inner_rim_a);
+
+        float rim_spec_a = outer_rim * (0.24 + 0.68 * pow(tl_arc, 1.65) + 0.38 * pow(br_arc, 1.9));
+        out_p = compositeOver(out_p, spec_tint, rim_spec_a);
+
+        // Seamless premultiplied replacement over base_dst (zero ghosting of un-refracted track, zero dark halo)
+        return lerp(base_dst, out_p, alpha * master_opacity);
+    }
+
+    // -------------------------------------------------------------------------
+    // Default Screen-Share-Safe Transparent Optical Glass (mode_params.x == 0.0)
     // True premultiplied alpha shell so Windows' live compositor shows open windows
     // (light or dark) directly through the glass without stamping static wallpaper.
     // -------------------------------------------------------------------------

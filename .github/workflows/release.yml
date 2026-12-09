@@ -28,10 +28,12 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release binary
+        shell: pwsh
         env:
           ANTIGRAVITY_CLIENT_SECRET: ${{ secrets.ANTIGRAVITY_CLIENT_SECRET }}
-          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${{ env.USERPROFILE }}=/user
-        run: cargo build --release --workspace
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src --remap-path-prefix=$($env:USERPROFILE)=/user"
+          cargo build --release --workspace
 
       - name: Upload unsigned artifact
         id: upload_unsigned

@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
-    LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
+    GlassButtonStyle, LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
 use crate::sys::audio::{AppAudioSession, AudioController, AudioDeviceInfo, AudioState};
@@ -12,7 +12,8 @@ use crate::sys::quick_controls::{
     QuickControlsSnapshot, WifiSecurity,
 };
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -23,27 +24,50 @@ use windows::Win32::Graphics::DirectWrite::{
 pub const AUDIO_W: u32 = 376;
 pub const AUDIO_H: u32 = 592;
 
-const HEADER_DIVIDER_Y: f32 = 46.0;
+const SHELL_PAD_X: f32 = 16.0;
+#[cfg(test)]
+const HEADER_BOTTOM_Y: f32 = 48.0;
 const CONTENT_TOP_Y: f32 = 54.0;
-const FOOTER_H: f32 = 40.0;
+const FOOTER_H: f32 = 48.0;
+
+// Quick toggles 2x3 GlassButtonGroup grid
 const TILE_GAP: f32 = 10.0;
-const TILE_BOX_H: f32 = 38.0;
+const TILE_BOX_H: f32 = 40.0;
 const TILE_CAP_GAP: f32 = 4.0;
-const TILE_CAP_H: f32 = 15.0;
-const TILE_ROW_STRIDE: f32 = TILE_BOX_H + TILE_CAP_GAP + TILE_CAP_H + 8.0;
-const SLIDER_CAPSULE_H: f32 = 28.0;
+const TILE_CAP_H: f32 = 14.0;
+const TILE_ROW_GAP: f32 = 8.0;
+const TILE_ROW_STRIDE: f32 = TILE_BOX_H + TILE_CAP_GAP + TILE_CAP_H + TILE_ROW_GAP;
+
+// Unified translucent sliders plate (Display, Output, Input)
+const SLIDER_PLATE_PAD_Y: f32 = 10.0;
 const SLIDER_HEADER_H: f32 = 16.0;
-const SLIDER_SEC_GAP: f32 = 4.0;
-const SLIDER_ROW_STRIDE: f32 = SLIDER_HEADER_H + SLIDER_SEC_GAP + SLIDER_CAPSULE_H + 10.0;
-const SLIDER_CARD_PAD_Y: f32 = 10.0;
+const SLIDER_TRACK_BAND_H: f32 = 22.0;
+const SLIDER_ROW_STRIDE: f32 = 47.0;
+const SLIDER_TRACK_H: f32 = 7.0;
+const SLIDER_THUMB_INSET: f32 = 10.0;
+const COMPACT_SLIDER_THUMB_INSET: f32 = 8.0;
+const LIVE_CAPTIONS_PULSE_SECS: f32 = 0.6;
+
+// App Volume Mixer (single clean translucent plate, no per-row heavy borders)
+const APP_PLATE_PAD_Y: f32 = 8.0;
 const APP_ROW_H: f32 = 44.0;
-const APP_ROW_STRIDE: f32 = 49.0;
-const APP_CAPSULE_H: f32 = 16.0;
+const APP_ROW_GAP: f32 = 5.0;
+const APP_ROW_STRIDE: f32 = APP_ROW_H + APP_ROW_GAP;
+const APP_TRACK_H: f32 = 6.0;
+
+// Subpages
 const WIFI_ROW_H: f32 = 46.0;
-const WIFI_ROW_STRIDE: f32 = 52.0;
-const WIFI_PASSWORD_CARD_H: f32 = 116.0;
-const BT_ROW_H: f32 = 42.0;
-const BT_ROW_STRIDE: f32 = 48.0;
+const WIFI_ROW_STRIDE: f32 = 48.0;
+const WIFI_PASSWORD_CARD_H: f32 = 118.0;
+const BT_ROW_H: f32 = 44.0;
+const BT_ROW_STRIDE: f32 = 46.0;
+const DEVICE_ROW_H: f32 = 36.0;
+const DEVICE_ROW_STRIDE: f32 = 38.0;
+
+// Liquid Glass accent colors
+const APPLE_BLUE_RGBA: (f32, f32, f32, f32) = (38.0 / 255.0, 132.0 / 255.0, 1.0, 0.96);
+const APPLE_BLUE_RGB: (f32, f32, f32) = (0.15, 0.52, 1.0);
+const LIGHT_GLASS_INK: (f32, f32, f32, f32) = (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, 0.98);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioPopupOutcome {
@@ -99,6 +123,8 @@ enum HitAction {
         address: u64,
         connected: bool,
     },
+    ToggleOutputMute,
+    ToggleMicMute,
     OpenBatterySettings,
     OpenWindowsSettings,
     ToggleAppMute(usize),
@@ -116,8 +142,46 @@ enum DragTarget {
 
 #[derive(Debug, Clone, Copy)]
 struct SliderAnimState {
-    pos: Spring,
-    active: Spring,
+    thumb_pos: Spring,
+    lens_open: Spring,
+    drag_vel_smooth: f32,
+    last_track_w: f32,
+}
+
+impl SliderAnimState {
+    fn new(initial_val: f32, track_w: f32) -> Self {
+        Self {
+            thumb_pos: Spring::liquid_thumb(initial_val),
+            lens_open: Spring::liquid_morph(0.0),
+            drag_vel_smooth: 0.0,
+            last_track_w: track_w.max(1.0),
+        }
+    }
+
+    fn step(&mut self, dt: f32) -> bool {
+        let mut moved = false;
+        if self.thumb_pos.step(dt) {
+            moved = true;
+        }
+        if self.lens_open.step(dt) {
+            moved = true;
+        }
+        let inst_vel = self.thumb_pos.velocity * self.last_track_w;
+        let alpha = (dt.clamp(0.001, 0.033) * 18.0).min(1.0);
+        self.drag_vel_smooth += (inst_vel - self.drag_vel_smooth) * alpha;
+        if self.drag_vel_smooth.abs() < 1.5 && self.thumb_pos.velocity.abs() < 0.02 {
+            self.drag_vel_smooth = 0.0;
+        } else {
+            moved = true;
+        }
+        moved
+    }
+
+    fn is_settled(&self) -> bool {
+        self.thumb_pos.is_settled()
+            && self.lens_open.is_settled()
+            && self.drag_vel_smooth.abs() < 1.5
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,7 +192,50 @@ struct ToggleAnimState {
 
 struct SliderTrack {
     rect: D2D_RECT_F,
+    hit_rect: D2D_RECT_F,
     target: DragTarget,
+    thumb_inset: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UnfoldTransform {
+    scale: f32,
+    offset_y: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+}
+
+impl UnfoldTransform {
+    fn identity(w: f32, h: f32) -> Self {
+        Self {
+            scale: 1.0,
+            offset_y: 0.0,
+            pivot_x: w * 0.5,
+            pivot_y: h * 0.5,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.scale < 0.999 || self.offset_y.abs() > 0.01
+    }
+
+    fn to_logical(self, x: f32, y: f32) -> (f32, f32) {
+        if !self.is_active() || self.scale <= 0.01 {
+            return (x, y);
+        }
+        (
+            (x - self.pivot_x) / self.scale + self.pivot_x,
+            (y - self.offset_y - self.pivot_y) / self.scale + self.pivot_y,
+        )
+    }
+
+    #[cfg(test)]
+    fn to_rendered(self, lx: f32, ly: f32) -> (f32, f32) {
+        (
+            (lx - self.pivot_x) * self.scale + self.pivot_x,
+            (ly - self.pivot_y) * self.scale + self.pivot_y + self.offset_y,
+        )
+    }
 }
 
 fn wipe_password(s: &mut String) {
@@ -229,6 +336,78 @@ impl WifiPasswordPrompt {
     }
 }
 
+/// Computes the exact morphing thumb dimensions `(width, height)` and opaque white fill opacity
+/// for a `liquidglass.onemorethink.dev` `RangeSlider`.
+///
+/// - Standard slider: `30×17px` crisp white stadium pill at rest (`lens_open = 0`), morphing to
+///   `52×28px` clear HLSL refracting crystal lens while held/dragged (`lens_open = 1`), with
+///   liquid velocity squash & stretch (`+min(|vel|*0.012, 8.0)` width, `-min(|vel|*0.005, 3.0)` height).
+/// - Compact App Mixer slider: `24×14px` at rest → `44×24px` refracting lens while dragged.
+fn range_slider_thumb_geometry(lens_open: f32, drag_vel_px: f32, compact: bool) -> (f32, f32, f32) {
+    let t = lens_open.clamp(0.0, 1.0);
+    let speed = drag_vel_px.abs();
+    let (rest_w, rest_h, drag_w, drag_h, stretch_w, squash_h) = if compact {
+        (
+            24.0_f32,
+            14.0_f32,
+            44.0_f32,
+            24.0_f32,
+            (speed * 0.010).min(6.5) * t,
+            (speed * 0.004).min(2.5) * t,
+        )
+    } else {
+        (
+            30.0_f32,
+            17.0_f32,
+            52.0_f32,
+            28.0_f32,
+            (speed * 0.012).min(8.0) * t,
+            (speed * 0.005).min(3.0) * t,
+        )
+    };
+    let w = rest_w + (drag_w - rest_w) * t + stretch_w;
+    let h = (rest_h + (drag_h - rest_h) * t - squash_h).max(10.0);
+    let white_alpha = (1.0 - t * 1.15).clamp(0.0, 1.0);
+    (w, h, white_alpha)
+}
+
+/// Computes the Control Center popover unfold scale, vertical offset, and outer glass shell rect
+/// for an `open_anim` progress in `0.0..=1.0`.
+fn open_unfold_layout(open_t: f32, w: f32, h: f32) -> (f32, f32, D2D_RECT_F) {
+    let t = open_t.clamp(0.0, 1.0);
+    let scale = 0.94 + 0.06 * t;
+    let y_off = 12.0 * (1.0 - t);
+    let sw = w * scale;
+    let sh = h * scale;
+    let left = (w - sw) * 0.5;
+    let top = (h - sh) * 0.5 + y_off;
+    (scale, y_off, rect_f(left, top, sw, sh))
+}
+
+/// Computes the traveling `GlassTabs` pill geometry (`rect`, `in_flight` 0..1) from `tab_lens_x`.
+fn glass_tabs_lens_geometry(
+    seg_bg: D2D_RECT_F,
+    tab_lens_x: &Spring,
+) -> (D2D_RECT_F, f32) {
+    let pad = 3.0;
+    let inner_w = (seg_bg.right - seg_bg.left) - pad * 2.0;
+    let tab_w = inner_w * 0.5;
+    let tab_h = (seg_bg.bottom - seg_bg.top) - pad * 2.0;
+    let t = tab_lens_x.value.clamp(-0.08, 1.08);
+    let in_flight = (((tab_lens_x.value - tab_lens_x.target).abs() * 2.6)
+        + (tab_lens_x.velocity.abs() * 0.14))
+        .clamp(0.0, 1.0);
+
+    let extra_w = 5.5 * in_flight;
+    let extra_h = 3.0 * in_flight;
+    let pill_w = tab_w + extra_w;
+    let pill_h = tab_h + extra_h;
+    let cx = seg_bg.left + pad + tab_w * 0.5 + t * tab_w;
+    let cy = (seg_bg.top + seg_bg.bottom) * 0.5;
+    let lens_rect = rect_f(cx - pill_w * 0.5, cy - pill_h * 0.5, pill_w, pill_h);
+    (lens_rect, in_flight)
+}
+
 pub struct AudioPopupView {
     pub visible: bool,
     pub surface: CompositionSurface,
@@ -248,8 +427,28 @@ pub struct AudioPopupView {
     dragging: Option<DragTarget>,
     drag_start_pos: Option<(f32, f32)>,
     drag_moved: bool,
+    live_captions_pulse_until: Option<Instant>,
+    list_scroll_y: f32,
+    max_list_scroll_y: f32,
+    unfold_transform: UnfoldTransform,
+
+    // Liquid Glass spring physics
+    open_anim: Spring,
+    needs_open_unfold: bool,
+    tab_lens_x: Spring,
+    tab_hover: Spring,
+    tile_hover: [Spring; 6],
+    tile_press: [Spring; 6],
+    tile_active: [Spring; 6],
+    footer_left_hover: Spring,
+    footer_left_press: Spring,
+    footer_group_hover: Spring,
+    footer_group_press: Spring,
+    sub_back_hover: Spring,
+    sub_scan_hover: Spring,
     slider_anims: HashMap<DragTarget, SliderAnimState>,
     toggle_anims: HashMap<&'static str, ToggleAnimState>,
+
     pressed_action: Option<HitAction>,
     mouse_pos: Option<(f32, f32)>,
     fmt_hdr: IDWriteTextFormat,
@@ -275,6 +474,10 @@ impl AudioPopupView {
             apply_dwm_acrylic(hwnd, true);
         }
 
+        let hover_spring = || Spring::new(0.0, 380.0, 30.0);
+        let press_spring = || Spring::new(0.0, 520.0, 34.0);
+        let active_spring = || Spring::liquid_morph(0.0);
+
         Ok(Self {
             visible: false,
             surface,
@@ -294,24 +497,119 @@ impl AudioPopupView {
             dragging: None,
             drag_start_pos: None,
             drag_moved: false,
+            live_captions_pulse_until: None,
+            list_scroll_y: 0.0,
+            max_list_scroll_y: 0.0,
+            unfold_transform: UnfoldTransform::identity(AUDIO_W as f32, AUDIO_H as f32),
+            open_anim: Spring::new(1.0, 340.0, 36.0),
+            needs_open_unfold: true,
+            tab_lens_x: Spring::new(0.0, 360.0, 29.0),
+            tab_hover: hover_spring(),
+            tile_hover: [
+                hover_spring(),
+                hover_spring(),
+                hover_spring(),
+                hover_spring(),
+                hover_spring(),
+                hover_spring(),
+            ],
+            tile_press: [
+                press_spring(),
+                press_spring(),
+                press_spring(),
+                press_spring(),
+                press_spring(),
+                press_spring(),
+            ],
+            tile_active: [
+                active_spring(),
+                active_spring(),
+                active_spring(),
+                active_spring(),
+                active_spring(),
+                active_spring(),
+            ],
+            footer_left_hover: hover_spring(),
+            footer_left_press: press_spring(),
+            footer_group_hover: hover_spring(),
+            footer_group_press: press_spring(),
+            sub_back_hover: hover_spring(),
+            sub_scan_hover: hover_spring(),
             slider_anims: HashMap::new(),
             toggle_anims: HashMap::new(),
             pressed_action: None,
             mouse_pos: None,
-            fmt_hdr: gfx.create_text_format(13.5, FontWeight::SemiBold, TextAlign::Left, false)?,
+            fmt_hdr: gfx.create_text_format(15.5, FontWeight::SemiBold, TextAlign::Left, false)?,
             fmt_sec: gfx.create_text_format(10.5, FontWeight::SemiBold, TextAlign::Left, false)?,
             fmt_name: gfx.create_text_format(12.0, FontWeight::SemiBold, TextAlign::Left, false)?,
             fmt_sub: gfx.create_text_format(10.5, FontWeight::Normal, TextAlign::Left, false)?,
             fmt_pct: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Right, false)?,
-            fmt_tab: gfx.create_text_format(11.0, FontWeight::SemiBold, TextAlign::Center, false)?,
-            fmt_cap: gfx.create_text_format(10.5, FontWeight::Normal, TextAlign::Center, false)?,
+            fmt_tab: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Center, false)?,
+            fmt_cap: gfx.create_text_format(11.0, FontWeight::Normal, TextAlign::Center, false)?,
         })
+    }
+
+    /// Triggers the smooth Popover spring unfold animation (`0.94 -> 1.0` scale, `12px -> 0px` Y).
+    pub fn on_open(&mut self) {
+        self.open_anim.value = 0.0;
+        self.open_anim.velocity = 0.0;
+        self.open_anim.target = 1.0;
+        self.needs_open_unfold = false;
+        let (scale, offset_y, _) = open_unfold_layout(0.0, self.w, self.h);
+        self.unfold_transform = UnfoldTransform {
+            scale,
+            offset_y,
+            pivot_x: self.w * 0.5,
+            pivot_y: self.h * 0.5,
+        };
+        self.list_scroll_y = 0.0;
+        self.max_list_scroll_y = 0.0;
+        self.tab_lens_x
+            .snap(if self.tab == AudioTab::Devices { 1.0 } else { 0.0 });
+        for i in 0..6 {
+            self.tile_hover[i].snap(0.0);
+            self.tile_press[i].snap(0.0);
+        }
+        self.footer_left_hover.snap(0.0);
+        self.footer_left_press.snap(0.0);
+        self.footer_group_hover.snap(0.0);
+        self.footer_group_press.snap(0.0);
+        self.sub_back_hover.snap(0.0);
+        self.sub_scan_hover.snap(0.0);
     }
 
     pub fn reset_page(&mut self) {
         self.page = ControlPage::Main;
         self.pressed_action = None;
+        self.list_scroll_y = 0.0;
+        self.max_list_scroll_y = 0.0;
+        self.live_captions_pulse_until = None;
+        self.tile_active[4].snap(0.0);
         self.cancel_password();
+        if !self.visible {
+            self.needs_open_unfold = true;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn on_scroll(&mut self, delta: f32) -> bool {
+        let step = match (self.tab, self.page) {
+            (AudioTab::Devices, _) => DEVICE_ROW_STRIDE,
+            (AudioTab::Controls, ControlPage::WifiPicker) => WIFI_ROW_STRIDE,
+            (AudioTab::Controls, ControlPage::BluetoothPicker) => BT_ROW_STRIDE,
+            (AudioTab::Controls, ControlPage::Main) => APP_ROW_STRIDE,
+        };
+        let next = apply_scroll_delta(self.list_scroll_y, self.max_list_scroll_y, delta, step);
+        if (next - self.list_scroll_y).abs() > 0.01 {
+            self.list_scroll_y = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn live_captions_pulse_active(&self) -> bool {
+        is_momentary_pulse_active(self.live_captions_pulse_until, Instant::now())
     }
 
     pub fn has_password_prompt(&self) -> bool {
@@ -361,21 +659,66 @@ impl AudioPopupView {
     }
 
     pub fn step_animations(&mut self, dt: f32) -> bool {
+        if self.visible && self.needs_open_unfold {
+            self.on_open();
+        }
         let mut animating = false;
+
+        if self.open_anim.step(dt) {
+            animating = true;
+        }
+        if self.tab_lens_x.step(dt) {
+            animating = true;
+        }
+        if self.tab_hover.step(dt) {
+            animating = true;
+        }
+        if let Some(until) = self.live_captions_pulse_until {
+            if Instant::now() >= until {
+                self.live_captions_pulse_until = None;
+                self.tile_active[4].target = 0.0;
+                animating = true;
+            } else {
+                self.tile_active[4].target = 1.0;
+                animating = true;
+            }
+        }
+        for i in 0..6 {
+            if self.tile_hover[i].step(dt) {
+                animating = true;
+            }
+            if self.tile_press[i].step(dt) {
+                animating = true;
+            }
+            if self.tile_active[i].step(dt) {
+                animating = true;
+            }
+        }
+        for sp in [
+            &mut self.footer_left_hover,
+            &mut self.footer_left_press,
+            &mut self.footer_group_hover,
+            &mut self.footer_group_press,
+            &mut self.sub_back_hover,
+            &mut self.sub_scan_hover,
+        ] {
+            if sp.step(dt) {
+                animating = true;
+            }
+        }
+
         let active_drag = if self.drag_moved { self.dragging } else { None };
         for (target, anim) in &mut self.slider_anims {
-            anim.active.target = if active_drag == Some(*target) {
+            anim.lens_open.target = if active_drag == Some(*target) {
                 1.0
             } else {
                 0.0
             };
-            if anim.pos.step(dt) {
-                animating = true;
-            }
-            if anim.active.step(dt) {
+            if anim.step(dt) {
                 animating = true;
             }
         }
+
         for anim in self.toggle_anims.values_mut() {
             if anim.pos.step(dt) {
                 animating = true;
@@ -391,9 +734,20 @@ impl AudioPopupView {
     }
 
     pub fn has_active_animations(&self) -> bool {
-        self.slider_anims
-            .values()
-            .any(|a| !a.pos.is_settled() || !a.active.is_settled())
+        !self.open_anim.is_settled()
+            || self.live_captions_pulse_until.is_some()
+            || !self.tab_lens_x.is_settled()
+            || !self.tab_hover.is_settled()
+            || self.tile_hover.iter().any(|s| !s.is_settled())
+            || self.tile_press.iter().any(|s| !s.is_settled())
+            || self.tile_active.iter().any(|s| !s.is_settled())
+            || !self.footer_left_hover.is_settled()
+            || !self.footer_left_press.is_settled()
+            || !self.footer_group_hover.is_settled()
+            || !self.footer_group_press.is_settled()
+            || !self.sub_back_hover.is_settled()
+            || !self.sub_scan_hover.is_settled()
+            || self.slider_anims.values().any(|a| !a.is_settled())
             || self
                 .toggle_anims
                 .values()
@@ -408,9 +762,12 @@ impl AudioPopupView {
         self.drag_start_pos = None;
         self.drag_moved = false;
         for anim in self.slider_anims.values_mut() {
-            anim.active.target = 0.0;
+            anim.lens_open.target = 0.0;
         }
         self.pressed_action = None;
+        if !self.visible {
+            self.needs_open_unfold = true;
+        }
     }
 
     pub fn on_mouse_move(
@@ -421,11 +778,12 @@ impl AudioPopupView {
         brightness: &BrightnessController,
     ) -> bool {
         self.mouse_pos = Some((x, y));
+        let (lx, ly) = self.unfold_transform.to_logical(x, y);
         if let Some(target) = self.dragging {
             if !self.drag_moved {
                 let moved = self
                     .drag_start_pos
-                    .map(|(sx, sy)| (x - sx).hypot(y - sy) >= 3.0)
+                    .map(|(sx, sy)| (lx - sx).hypot(ly - sy) >= 3.0)
                     .unwrap_or(true);
                 if !moved {
                     return false;
@@ -434,16 +792,16 @@ impl AudioPopupView {
             }
             for sl in &self.sliders {
                 if sl.target == target {
-                    let frac = slider_x_to_frac(x, sl.rect);
+                    let frac = slider_x_to_frac(lx, sl.rect, sl.thumb_inset);
+                    let (min_x, max_x) = slider_travel_bounds(sl.rect, sl.thumb_inset);
+                    let travel_w = (max_x - min_x).max(1.0);
                     let anim = self
                         .slider_anims
                         .entry(target)
-                        .or_insert_with(|| SliderAnimState {
-                            pos: Spring::liquid_thumb(frac),
-                            active: Spring::liquid_morph(0.0),
-                        });
-                    anim.pos.target = frac;
-                    anim.active.target = 1.0;
+                        .or_insert_with(|| SliderAnimState::new(frac, travel_w));
+                    anim.last_track_w = travel_w;
+                    anim.thumb_pos.target = frac;
+                    anim.lens_open.target = 1.0;
                     self.apply_slider(target, frac, audio, brightness);
                     return true;
                 }
@@ -461,7 +819,7 @@ impl AudioPopupView {
         self.drag_start_pos = None;
         self.drag_moved = false;
         for anim in self.slider_anims.values_mut() {
-            anim.active.target = 0.0;
+            anim.lens_open.target = 0.0;
         }
         self.pressed_action = None;
     }
@@ -473,46 +831,35 @@ impl AudioPopupView {
         audio: &mut AudioController,
         brightness: &BrightnessController,
     ) -> bool {
+        self.mouse_pos = Some((x, y));
+        let (lx, ly) = self.unfold_transform.to_logical(x, y);
         self.pressed_action = None;
         if self.tab == AudioTab::Controls && self.page == ControlPage::Main {
             for sl in &self.sliders {
                 if matches!(sl.target, DragTarget::Brightness) && !brightness.supported() {
                     continue;
                 }
-                let expanded = rect_f(
-                    sl.rect.left - 4.0,
-                    sl.rect.top - 5.0,
-                    (sl.rect.right - sl.rect.left) + 8.0,
-                    (sl.rect.bottom - sl.rect.top) + 10.0,
-                );
-                if point_in_rect(x, y, expanded) {
+                if point_in_rect(lx, ly, sl.hit_rect) {
                     self.dragging = Some(sl.target);
-                    self.drag_start_pos = Some((x, y));
-                    // Clicking the embedded left icon on Output/Mic toggles mute on release if not dragged.
-                    if matches!(sl.target, DragTarget::Output | DragTarget::Mic)
-                        && x <= sl.rect.left + 28.0
-                    {
-                        self.drag_moved = false;
-                        return false;
-                    }
+                    self.drag_start_pos = Some((lx, ly));
                     self.drag_moved = true;
-                    let frac = slider_x_to_frac(x, sl.rect);
+                    let frac = slider_x_to_frac(lx, sl.rect, sl.thumb_inset);
+                    let (min_x, max_x) = slider_travel_bounds(sl.rect, sl.thumb_inset);
+                    let travel_w = (max_x - min_x).max(1.0);
                     let anim = self
                         .slider_anims
                         .entry(sl.target)
-                        .or_insert_with(|| SliderAnimState {
-                            pos: Spring::liquid_thumb(frac),
-                            active: Spring::liquid_morph(0.0),
-                        });
-                    anim.pos.target = frac;
-                    anim.active.target = 1.0;
+                        .or_insert_with(|| SliderAnimState::new(frac, travel_w));
+                    anim.last_track_w = travel_w;
+                    anim.thumb_pos.target = frac;
+                    anim.lens_open.target = 1.0;
                     self.apply_slider(sl.target, frac, audio, brightness);
                     return true;
                 }
             }
         }
         for (r, act) in self.hits.iter().rev() {
-            if point_in_rect(x, y, *r) {
+            if point_in_rect(lx, ly, *r) {
                 self.pressed_action = Some(act.clone());
                 break;
             }
@@ -528,15 +875,16 @@ impl AudioPopupView {
         audio: &mut AudioController,
         qc: &QuickControlsController,
     ) -> AudioPopupOutcome {
+        let (lx, ly) = self.unfold_transform.to_logical(x, y);
         let pressed = self.pressed_action.take();
         if let Some(target) = self.dragging.take() {
             let moved = self.drag_moved;
             let start_pos = self.drag_start_pos.take();
             self.drag_moved = false;
             if let Some(anim) = self.slider_anims.get_mut(&target) {
-                anim.active.target = 0.0;
+                anim.lens_open.target = 0.0;
             }
-            if should_toggle_slider_icon_mute(target, moved, start_pos, x, y, &self.sliders) {
+            if should_toggle_slider_icon_mute(target, moved, start_pos, lx, ly, &self.sliders) {
                 match target {
                     DragTarget::Output => audio.toggle_mute(),
                     DragTarget::Mic => audio.toggle_mic_mute(),
@@ -545,23 +893,30 @@ impl AudioPopupView {
             }
             return AudioPopupOutcome::None;
         }
-        let Some(matched) = resolve_release_action(pressed, &self.hits, x, y) else {
+        let Some(matched) = resolve_release_action(pressed, &self.hits, lx, ly) else {
             return AudioPopupOutcome::None;
         };
         let mut outcome = AudioPopupOutcome::None;
         match matched {
             HitAction::SwitchTab(t) => {
                 self.tab = t;
+                self.tab_lens_x.target = if t == AudioTab::Devices { 1.0 } else { 0.0 };
                 self.page = ControlPage::Main;
+                self.list_scroll_y = 0.0;
+                self.max_list_scroll_y = 0.0;
                 self.cancel_password();
             }
             HitAction::BackToMain => {
                 self.page = ControlPage::Main;
+                self.list_scroll_y = 0.0;
+                self.max_list_scroll_y = 0.0;
                 self.cancel_password();
             }
             HitAction::ToggleWifi => qc.toggle_wifi(),
             HitAction::OpenWifiPicker => {
                 self.page = ControlPage::WifiPicker;
+                self.list_scroll_y = 0.0;
+                self.max_list_scroll_y = 0.0;
                 self.cancel_password();
                 qc.request_wifi_scan();
             }
@@ -625,18 +980,28 @@ impl AudioPopupView {
             HitAction::ToggleBluetooth => qc.toggle_bluetooth(),
             HitAction::OpenBluetoothPicker => {
                 self.page = ControlPage::BluetoothPicker;
+                self.list_scroll_y = 0.0;
+                self.max_list_scroll_y = 0.0;
                 qc.request_refresh();
             }
             HitAction::RefreshQuickControls => qc.request_refresh(),
             HitAction::ToggleNightLight => qc.toggle_night_light(),
             HitAction::ToggleEnergySaver => qc.toggle_energy_saver(),
-            HitAction::TriggerLiveCaptions => trigger_live_captions(),
+            HitAction::TriggerLiveCaptions => {
+                self.live_captions_pulse_until = Some(
+                    Instant::now() + Duration::from_secs_f32(LIVE_CAPTIONS_PULSE_SECS),
+                );
+                self.tile_active[4].target = 1.0;
+                trigger_live_captions();
+            }
             HitAction::OpenAccessibilitySettings => open_accessibility_settings(),
             HitAction::OpenWifiSettings => open_wifi_settings(),
             HitAction::OpenBluetoothSettings => open_bluetooth_settings(),
             HitAction::ToggleBluetoothDevice { address, connected } => {
                 qc.toggle_bluetooth_device(address, connected);
             }
+            HitAction::ToggleOutputMute => audio.toggle_mute(),
+            HitAction::ToggleMicMute => audio.toggle_mic_mute(),
             HitAction::OpenBatterySettings => open_battery_settings(),
             HitAction::OpenWindowsSettings => open_windows_settings(),
             HitAction::ToggleAppMute(i) => {
@@ -679,8 +1044,15 @@ impl AudioPopupView {
 
     fn is_hovered(&self, r: D2D_RECT_F) -> bool {
         self.mouse_pos
-            .map(|(mx, my)| point_in_rect(mx, my, r))
+            .map(|(mx, my)| {
+                let (lx, ly) = self.unfold_transform.to_logical(mx, my);
+                point_in_rect(lx, ly, r)
+            })
             .unwrap_or(false)
+    }
+
+    fn is_action_pressed(&self, action: &HitAction) -> bool {
+        self.pressed_action.as_ref() == Some(action)
     }
 
     pub fn render(
@@ -691,6 +1063,10 @@ impl AudioPopupView {
         brightness_pct: Option<u8>,
         qc: &QuickControlsSnapshot,
     ) {
+        if self.visible && self.needs_open_unfold {
+            self.on_open();
+        }
+
         for s in &self.sessions {
             if !self.gpu_icons.contains_key(&s.id) {
                 if let Some(ref raw) = s.icon {
@@ -707,32 +1083,46 @@ impl AudioPopupView {
         self.sliders.clear();
         self.surface.begin_draw();
 
+        let open_t = self.open_anim.value.clamp(0.0, 1.0);
+        let (unfold_scale, unfold_y_off, shell_rect) = open_unfold_layout(open_t, self.w, self.h);
+        self.unfold_transform = UnfoldTransform {
+            scale: unfold_scale,
+            offset_y: unfold_y_off,
+            pivot_x: self.w * 0.5,
+            pivot_y: self.h * 0.5,
+        };
+
         let alpha = if cfg.acrylic_backdrop {
             0.20
         } else {
             cfg.dock_opacity.clamp(0.42, 0.90)
         };
-        let radius = if cfg.acrylic_backdrop { 10.0 } else { 16.0 };
+        let base_radius = if cfg.acrylic_backdrop { 12.0 } else { 24.0 };
         self.surface.draw_themed_glass(
             cfg,
             SurfaceRole::ControlCenterTray,
-            rect_f(0.0, 0.0, self.w, self.h),
-            radius,
+            shell_rect,
+            base_radius * unfold_scale,
             alpha,
             false,
         );
 
-        self.draw_header(cfg, qc);
-        if !cfg.is_liquid_glass() {
-            self.surface.draw_line(
-                14.0,
-                HEADER_DIVIDER_Y,
-                self.w - 14.0,
-                HEADER_DIVIDER_Y,
-                1.0,
-                (1.0, 1.0, 1.0, 0.12),
-            );
+        let apply_transform = self.unfold_transform.is_active();
+        if apply_transform {
+            let mat = Matrix3x2 {
+                M11: unfold_scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: unfold_scale,
+                M31: self.unfold_transform.pivot_x * (1.0 - unfold_scale),
+                M32: self.unfold_transform.pivot_y * (1.0 - unfold_scale) + unfold_y_off,
+            };
+            unsafe {
+                self.surface.dc.SetTransform(&mat);
+            }
         }
+
+        self.draw_header(cfg, qc);
 
         match (self.tab, self.page) {
             (AudioTab::Devices, _) => self.draw_devices_tab(cfg),
@@ -740,76 +1130,138 @@ impl AudioPopupView {
                 self.draw_controls_tab(cfg, state, brightness_pct, qc);
             }
             (AudioTab::Controls, ControlPage::WifiPicker) => self.draw_wifi_picker(cfg, qc),
-            (AudioTab::Controls, ControlPage::BluetoothPicker) => self.draw_bluetooth_picker(cfg, qc),
+            (AudioTab::Controls, ControlPage::BluetoothPicker) => {
+                self.draw_bluetooth_picker(cfg, qc)
+            }
         }
 
         self.draw_footer(cfg, qc);
+
+        if apply_transform {
+            unsafe {
+                self.surface.dc.SetTransform(&Matrix3x2::identity());
+            }
+        }
         self.surface.end_draw();
+    }
+
+    fn draw_list_scrollbar(&self, viewport: D2D_RECT_F, scroll_y: f32, max_scroll: f32) {
+        if max_scroll <= 0.5 {
+            return;
+        }
+        let vp_h = (viewport.bottom - viewport.top).max(1.0);
+        let track_pad = 8.0;
+        let track_h = (vp_h - track_pad * 2.0).max(16.0);
+        let total_h = vp_h + max_scroll;
+        let thumb_h = ((vp_h / total_h) * track_h).clamp(20.0, track_h);
+        let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = viewport.top + track_pad + frac * (track_h - thumb_h);
+        self.surface.fill_rounded_rect(
+            rect_f(viewport.right - 5.0, thumb_y, 2.5, thumb_h),
+            1.25,
+            (1.0, 1.0, 1.0, 0.28),
+        );
+    }
+
+    fn draw_glass_plate(&self, rect: D2D_RECT_F, radius: f32) {
+        // Decluttered translucent glass plate: subtle 0.10 dark glass fill + faint 1px specular hairline
+        self.surface
+            .fill_rounded_rect(rect, radius, (0.04, 0.05, 0.08, 0.11));
+        self.surface
+            .stroke_rounded_rect(rect, radius, 0.9, (1.0, 1.0, 1.0, 0.10));
+        let sheen_l = rect.left + radius * 0.8;
+        let sheen_r = rect.right - radius * 0.8;
+        if sheen_r > sheen_l + 4.0 {
+            self.surface.draw_line(
+                sheen_l,
+                rect.top + 1.0,
+                sheen_r,
+                rect.top + 1.0,
+                0.8,
+                (1.0, 1.0, 1.0, 0.16),
+            );
+        }
     }
 
     fn draw_header(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
         let tokens = ThemeTokens::from_config(cfg);
+
         if self.tab == AudioTab::Controls && self.page != ControlPage::Main {
             let (title, is_wifi) = match self.page {
                 ControlPage::WifiPicker => ("Wi-Fi", true),
                 ControlPage::BluetoothPicker => ("Bluetooth", false),
                 ControlPage::Main => unreachable!(),
             };
-            let back_r = rect_f(12.0, 13.0, 132.0, 26.0);
-            if self.is_hovered(back_r) {
-                self.surface
-                    .fill_rounded_rect(back_r, 9.0, (1.0, 1.0, 1.0, 0.09));
-            }
-            // Crisp back arrow vector
-            let ax = back_r.left + 12.0;
-            let ay = back_r.top + 13.0;
-            let arrow_col = (0.94, 0.96, 1.0, 0.96);
+
+            // Back GlassButton capsule
+            let back_r = rect_f(SHELL_PAD_X, 12.0, 126.0, 28.0);
+            let back_hov = self.is_hovered(back_r);
+            let back_press = self.is_action_pressed(&HitAction::BackToMain);
+            self.sub_back_hover.target = if back_hov { 1.0 } else { 0.0 };
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                back_r,
+                14.0,
+                GlassButtonStyle::DarkGlass,
+                self.sub_back_hover.value,
+                if back_press { 1.0 } else { 0.0 },
+                1.0,
+            );
+            let ax = back_r.left + 14.0;
+            let ay = back_r.top + 14.0;
+            let arrow_col = (0.96, 0.98, 1.0, 0.98);
             self.surface
-                .draw_line(ax - 4.0, ay, ax + 4.5, ay, 1.5, arrow_col);
+                .draw_line(ax - 3.5, ay, ax + 4.5, ay, 1.5, arrow_col);
             self.surface
-                .draw_line(ax - 4.0, ay, ax, ay - 4.0, 1.5, arrow_col);
+                .draw_line(ax - 3.5, ay, ax + 0.5, ay - 3.8, 1.5, arrow_col);
             self.surface
-                .draw_line(ax - 4.0, ay, ax, ay + 4.0, 1.5, arrow_col);
-            self.surface.draw_text(
+                .draw_line(ax - 3.5, ay, ax + 0.5, ay + 3.8, 1.5, arrow_col);
+            self.surface.draw_text_themed(
+                cfg,
                 title,
-                &self.fmt_hdr,
-                rect_f(back_r.left + 24.0, back_r.top + 1.0, 102.0, 24.0),
-                (0.97, 0.98, 1.0, 1.0),
+                &self.fmt_name,
+                rect_f(back_r.left + 26.0, back_r.top + 5.0, 92.0, 18.0),
+                (0.98, 0.99, 1.0, 1.0),
             );
             self.hits.push((back_r, HitAction::BackToMain));
 
-            // Right-side icon-only circular reload arrow button (Scan / Refresh)
-            let scan_r = rect_f(self.w - 98.0, 13.0, 26.0, 26.0);
-            if self.is_hovered(scan_r) {
-                self.surface
-                    .fill_rounded_rect(scan_r, 8.0, (1.0, 1.0, 1.0, 0.12));
-            }
-            let rcx = scan_r.left + 13.0;
-            let rcy = scan_r.top + 13.0;
-            let rcol = if is_wifi && qc.wifi_scanning {
-                (0.45, 0.82, 1.0, 0.95)
+            // Right-side icon-only circular Scan / Refresh GlassButton
+            let scan_r = rect_f(self.w - SHELL_PAD_X - 78.0, 12.0, 28.0, 28.0);
+            let scan_hov = self.is_hovered(scan_r);
+            let scan_act = if is_wifi {
+                HitAction::WifiScan
             } else {
-                (0.88, 0.92, 0.98, 0.94)
+                HitAction::RefreshQuickControls
             };
-            self.surface.draw_arc(rcx, rcy, 5.5, -55.0, 275.0, 1.45, rcol);
-            // Small arrowhead at top-right (-55°: cos=0.5736, sin=-0.8192)
-            let tip_x = rcx + 5.5 * 0.5736;
-            let tip_y = rcy - 5.5 * 0.8192;
-            self.surface
-                .draw_line(tip_x - 3.6, tip_y + 0.4, tip_x + 0.3, tip_y + 0.2, 1.4, rcol);
-            self.surface
-                .draw_line(tip_x + 0.3, tip_y - 3.3, tip_x + 0.3, tip_y + 0.2, 1.4, rcol);
-            self.hits.push((
+            let scan_press = self.is_action_pressed(&scan_act);
+            self.sub_scan_hover.target = if scan_hov { 1.0 } else { 0.0 };
+            self.surface.draw_glass_button_capsule(
+                cfg,
                 scan_r,
-                if is_wifi {
-                    HitAction::WifiScan
-                } else {
-                    HitAction::RefreshQuickControls
-                },
-            ));
+                14.0,
+                GlassButtonStyle::DarkGlass,
+                self.sub_scan_hover.value,
+                if scan_press { 1.0 } else { 0.0 },
+                1.0,
+            );
+            let rcx = scan_r.left + 14.0;
+            let rcy = scan_r.top + 14.0;
+            let rcol = if is_wifi && qc.wifi_scanning {
+                APPLE_BLUE_RGBA
+            } else {
+                (0.94, 0.96, 1.0, 0.96)
+            };
+            self.surface.draw_arc(rcx, rcy, 5.4, -55.0, 275.0, 1.45, rcol);
+            let tip_x = rcx + 5.4 * 0.5736;
+            let tip_y = rcy - 5.4 * 0.8192;
+            self.surface
+                .draw_line(tip_x - 3.5, tip_y + 0.4, tip_x + 0.3, tip_y + 0.2, 1.4, rcol);
+            self.surface
+                .draw_line(tip_x + 0.3, tip_y - 3.2, tip_x + 0.3, tip_y + 0.2, 1.4, rcol);
+            self.hits.push((scan_r, scan_act));
 
-            // Right-side On/Off spring toggle switch with Liquid Glass knob morph
-            let toggle_r = rect_f(self.w - 58.0, 15.0, 42.0, 22.0);
+            // Right-side On/Off spring toggle switch with live HLSL Liquid Glass lens morph
+            let toggle_r = rect_f(self.w - SHELL_PAD_X - 44.0, 14.0, 44.0, 24.0);
             let is_on = if is_wifi { qc.wifi_on } else { qc.bt_on };
             let toggle_key = if is_wifi { "sub_wifi" } else { "sub_bt" };
             let target = if is_on { 1.0 } else { 0.0 };
@@ -826,60 +1278,63 @@ impl AudioPopupView {
             anim.pos.target = target;
             let t = anim.pos.value.clamp(0.0, 1.0);
             let morph = anim.morph.value.clamp(0.0, 1.0);
-            let stretch_x = ((anim.pos.velocity * 20.0).abs() / 320.0).clamp(0.0, 0.30);
+            let stretch_x = ((anim.pos.velocity * 20.0).abs() / 320.0).clamp(0.0, 0.32);
 
             let toggle_hov = self.is_hovered(toggle_r);
             let off_col = if toggle_hov {
+                (1.0, 1.0, 1.0, 0.22)
+            } else {
                 (1.0, 1.0, 1.0, 0.14)
-            } else {
-                (1.0, 1.0, 1.0, 0.08)
             };
-            let on_col = if toggle_hov {
-                (0.32, 0.74, 1.0, 0.96)
-            } else {
-                (0.26, 0.70, 0.98, 0.90)
-            };
-            let swell = morph * 1.1;
+            let on_col = APPLE_BLUE_RGBA;
+            let swell = morph * 1.0;
             let pill = rect_f(
                 toggle_r.left - swell * 0.5,
                 toggle_r.top - swell * 0.5,
-                42.0 + swell,
-                22.0 + swell,
+                44.0 + swell,
+                24.0 + swell,
             );
-            let pill_r = (22.0 + swell) * 0.5;
+            let pill_r = (24.0 + swell) * 0.5;
             self.surface
                 .fill_rounded_rect(pill, pill_r, lerp_rgba(off_col, on_col, t));
             self.surface.stroke_rounded_rect(
                 pill,
                 pill_r,
-                1.0,
+                0.9,
                 (1.0, 1.0, 1.0, 0.18 + 0.18 * morph),
             );
 
-            let knob_cx = toggle_r.left + 11.0 + t * 20.0;
-            let knob_cy = toggle_r.top + 11.0;
-            let disc_a = (1.0 - morph).powf(1.25);
+            let knob_cx = toggle_r.left + 12.0 + t * 20.0;
+            let knob_cy = toggle_r.top + 12.0;
+            let disc_a = (1.0 - morph * 1.15).clamp(0.0, 1.0);
             if disc_a > 0.01 {
                 self.surface.fill_ellipse(
                     knob_cx,
+                    knob_cy + 0.8,
+                    8.6,
+                    8.6,
+                    (0.0, 0.0, 0.02, 0.20 * disc_a),
+                );
+                self.surface.fill_ellipse(
+                    knob_cx,
                     knob_cy,
-                    7.8,
-                    7.8,
-                    (0.98, 0.99, 1.0, 0.96 * disc_a),
+                    8.4,
+                    8.4,
+                    (0.98, 0.99, 1.0, 0.98 * disc_a),
                 );
             }
-            if morph > 0.01 {
-                let rx = (8.0 + morph * 3.8) * (1.0 + stretch_x);
-                let ry = (8.0 + morph * 2.2) / (1.0 + stretch_x * 0.58);
+            if morph > 0.04 {
+                let rx = (8.8 + morph * 5.0) * (1.0 + stretch_x);
+                let ry = (8.8 + morph * 3.0) / (1.0 + stretch_x * 0.55);
                 let drop_rect = rect_f(knob_cx - rx, knob_cy - ry, rx * 2.0, ry * 2.0);
-                self.surface.draw_liquid_droplet(
+                self.surface.draw_liquid_lens_over_surface(
                     cfg,
                     LiquidDropletParams {
                         rect: drop_rect,
                         radius: ry.min(rx),
                         opacity: morph,
-                        accent_rgb: (0.45, 0.82, 1.0),
-                        accent_strength: 0.55 * morph,
+                        accent_rgb: APPLE_BLUE_RGB,
+                        accent_strength: 0.44 * morph,
                         sheer_center: 1.0,
                     },
                 );
@@ -895,54 +1350,86 @@ impl AudioPopupView {
             return;
         }
 
+        // Main Header: Crisp "Control Center" (15.5px SemiBold) on left + GlassTabs ("Travel") on right
         self.surface.draw_text_themed(
             cfg,
             "Control Center",
             &self.fmt_hdr,
-            rect_f(16.0, 14.0, 160.0, 24.0),
+            rect_f(SHELL_PAD_X + 2.0, 14.0, 168.0, 26.0),
             tokens.text_primary,
         );
 
-        let seg_bg = rect_f(self.w - 150.0, 14.0, 134.0, 24.0);
-        if tokens.is_liquid {
-            self.surface.draw_themed_card(cfg, seg_bg, 12.0, false);
+        let seg_bg = rect_f(self.w - SHELL_PAD_X - 150.0, 13.0, 150.0, 28.0);
+        let seg_hov = self.is_hovered(seg_bg);
+        self.tab_hover.target = if seg_hov { 1.0 } else { 0.0 };
+        self.tab_lens_x.target = if self.tab == AudioTab::Devices {
+            1.0
         } else {
-            self.surface
-                .fill_rounded_rect(seg_bg, 12.0, (1.0, 1.0, 1.0, 0.06));
-            self.surface
-                .stroke_rounded_rect(seg_bg, 12.0, 0.8, (1.0, 1.0, 1.0, 0.08));
+            0.0
+        };
+
+        // Sleek smoked glass track for GlassTabs
+        self.surface
+            .fill_rounded_rect(seg_bg, 14.0, (0.06, 0.07, 0.10, 0.34));
+        self.surface
+            .stroke_rounded_rect(seg_bg, 14.0, 0.9, (1.0, 1.0, 1.0, 0.14));
+
+        let tab_controls = rect_f(seg_bg.left + 3.0, seg_bg.top + 3.0, 72.0, 22.0);
+        let tab_dev = rect_f(seg_bg.left + 75.0, seg_bg.top + 3.0, 72.0, 22.0);
+
+        let (lens_rect, in_flight) = glass_tabs_lens_geometry(seg_bg, &self.tab_lens_x);
+        let lens_r = ((lens_rect.bottom - lens_rect.top) * 0.5).max(1.0);
+
+        // Resting LightGlass pill fades slightly as the traveling HLSL crystal lens takes over in flight
+        let rest_pill_op = (1.0 - in_flight * 0.72).clamp(0.0, 1.0);
+        if rest_pill_op > 0.02 {
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                lens_rect,
+                lens_r,
+                GlassButtonStyle::LightGlass,
+                self.tab_hover.value * 0.7,
+                0.0,
+                rest_pill_op,
+            );
         }
-        let tab_controls = rect_f(seg_bg.left + 2.0, seg_bg.top + 2.0, 64.0, 20.0);
-        let tab_dev = rect_f(seg_bg.left + 68.0, seg_bg.top + 2.0, 64.0, 20.0);
+
+        // Draw tab labels cleanly before in-flight optical lens refraction
         for (r, label, kind) in [
             (tab_controls, "Controls", AudioTab::Controls),
             (tab_dev, "Devices", AudioTab::Devices),
         ] {
             let active = self.tab == kind;
             let hov = self.is_hovered(r);
-            if active {
+            if !active && hov {
                 self.surface
-                    .fill_rounded_rect(r, 10.0, tokens.active_pill_fill);
-                if tokens.is_liquid {
-                    self.surface
-                        .stroke_rounded_rect(r, 10.0, 0.8, tokens.active_pill_rim);
-                }
-            } else if hov {
-                self.surface
-                    .fill_rounded_rect(r, 10.0, tokens.hover_fill);
+                    .fill_rounded_rect(r, 11.0, (1.0, 1.0, 1.0, 0.08));
             }
-            self.surface.draw_text_themed(
+            let text_col = if active {
+                lerp_rgba(LIGHT_GLASS_INK, (1.0, 1.0, 1.0, 0.96), in_flight * 0.75)
+            } else if hov {
+                (0.96, 0.98, 1.0, 0.94)
+            } else {
+                (0.84, 0.88, 0.95, 0.82)
+            };
+            self.surface
+                .draw_text(label, &self.fmt_tab, r, text_col);
+            self.hits.push((r, HitAction::SwitchTab(kind)));
+        }
+
+        // Live HLSL refracting lens glides physically over the tab bar while traveling
+        if in_flight > 0.04 {
+            self.surface.draw_liquid_lens_over_surface(
                 cfg,
-                label,
-                &self.fmt_tab,
-                r,
-                if active {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
+                LiquidDropletParams {
+                    rect: lens_rect,
+                    radius: lens_r,
+                    opacity: in_flight,
+                    accent_rgb: (0.86, 0.93, 1.0),
+                    accent_strength: 0.36,
+                    sheer_center: 1.0,
                 },
             );
-            self.hits.push((r, HitAction::SwitchTab(kind)));
         }
     }
 
@@ -955,10 +1442,11 @@ impl AudioPopupView {
     ) {
         let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
-        let tile_w = (self.w - 24.0 - TILE_GAP * 2.0) / 3.0;
+        let content_w = self.w - SHELL_PAD_X * 2.0;
+        let tile_w = (content_w - TILE_GAP * 2.0) / 3.0;
         let mut y = CONTENT_TOP_Y;
 
-        // Row 1: Wi-Fi (split), Bluetooth (split), Night light (toggle)
+        // 1. Quick Toggles 2x3 Grid — GlassButtonGroup ("Press & Swell")
         let wifi_cap = if qc.wifi_on {
             qc.wifi_ssid
                 .as_deref()
@@ -976,12 +1464,19 @@ impl AudioPopupView {
             "Bluetooth".to_string()
         };
 
+        // Row 1: Wi-Fi | >, Bluetooth | >, Night light
         self.draw_split_tile(
             cfg,
-            12.0,
+            0,
+            SHELL_PAD_X,
             y,
             tile_w,
             qc.wifi_on,
+            GlassButtonStyle::TintedGlass {
+                r: 28,
+                g: 132,
+                b: 255,
+            },
             0,
             &wifi_cap,
             HitAction::ToggleWifi,
@@ -989,10 +1484,16 @@ impl AudioPopupView {
         );
         self.draw_split_tile(
             cfg,
-            12.0 + tile_w + TILE_GAP,
+            1,
+            SHELL_PAD_X + tile_w + TILE_GAP,
             y,
             tile_w,
             qc.bt_on,
+            GlassButtonStyle::TintedGlass {
+                r: 28,
+                g: 132,
+                b: 255,
+            },
             1,
             &bt_cap,
             HitAction::ToggleBluetooth,
@@ -1000,61 +1501,63 @@ impl AudioPopupView {
         );
         self.draw_single_tile(
             cfg,
-            12.0 + (tile_w + TILE_GAP) * 2.0,
+            2,
+            SHELL_PAD_X + (tile_w + TILE_GAP) * 2.0,
             y,
             tile_w,
             qc.night_light,
-            true,
-            false,
+            GlassButtonStyle::TintedGlass {
+                r: 229,
+                g: 149,
+                b: 26,
+            },
             2,
             "Night light",
-            false,
             HitAction::ToggleNightLight,
         );
         y += TILE_ROW_STRIDE;
 
-        // Row 2: Energy saver (toggle), Live captions (action), Accessibility (shortcut)
+        // Row 2: Energy saver, Live captions, Accessibility | >
         self.draw_single_tile(
             cfg,
-            12.0,
+            3,
+            SHELL_PAD_X,
             y,
             tile_w,
             qc.energy_saver,
-            false,
-            true,
+            GlassButtonStyle::LightGlass,
             3,
             "Energy saver",
-            false,
             HitAction::ToggleEnergySaver,
         );
         self.draw_single_tile(
             cfg,
-            12.0 + tile_w + TILE_GAP,
+            4,
+            SHELL_PAD_X + tile_w + TILE_GAP,
             y,
             tile_w,
-            false,
-            false,
-            false,
+            self.live_captions_pulse_active(),
+            GlassButtonStyle::LightGlass,
             4,
             "Live captions",
-            false,
             HitAction::TriggerLiveCaptions,
         );
-        self.draw_single_tile(
+        self.draw_split_tile(
             cfg,
-            12.0 + (tile_w + TILE_GAP) * 2.0,
+            5,
+            SHELL_PAD_X + (tile_w + TILE_GAP) * 2.0,
             y,
             tile_w,
             false,
-            false,
-            false,
+            GlassButtonStyle::LightGlass,
             5,
             "Accessibility",
-            true,
+            HitAction::OpenAccessibilitySettings,
             HitAction::OpenAccessibilitySettings,
         );
-        y += TILE_ROW_STRIDE + 4.0;
+        y += TILE_ROW_STRIDE - TILE_ROW_GAP + 10.0;
 
+        // 2. Sliders Plate (DISPLAY, OUTPUT, INPUT) — ONE clean translucent glass plate, NO nested boxes
         let bri_supported = brightness_pct.is_some();
         let bri_pct_txt = brightness_pct
             .map(|p| format!("{p}%"))
@@ -1087,158 +1590,156 @@ impl AudioPopupView {
             format!("{}%", (mic_level * 100.0).round() as i32)
         };
 
-        if cfg.is_liquid_glass() {
-            // 3 individual floating glass capsules (16px radius, 6px gap)
-            let cap_h = 50.0;
-            let cap_gap = 6.0;
-            let cap_w = self.w - 24.0;
-            let inner_x = 22.0;
-            let inner_w = self.w - 44.0;
-            let slider_rows = [
-                ("DISPLAY", "Brightness", bri_pct_txt.as_str(), bri_level, !bri_supported, 0u8, DragTarget::Brightness),
-                ("OUTPUT", def_out.as_str(), out_pct_txt.as_str(), state.volume, state.muted, 1u8, DragTarget::Output),
-                ("INPUT", def_in.as_str(), mic_pct_txt.as_str(), mic_level, mic_muted, 2u8, DragTarget::Mic),
-            ];
-            for (i, (sec_lbl, sub_lbl, pct_lbl, val, muted_flag, icon_k, drag_t)) in
-                slider_rows.into_iter().enumerate()
-            {
-                let row_y = y + i as f32 * (cap_h + cap_gap);
-                let cap_r = rect_f(12.0, row_y, cap_w, cap_h);
-                let track_hint = rect_f(inner_x, row_y + 18.0, inner_w, SLIDER_CAPSULE_H);
-                let cap_hov = self.dragging == Some(drag_t)
-                    || self.is_hovered(cap_r)
-                    || self.is_hovered(track_hint);
-                self.surface.draw_themed_card(cfg, cap_r, 16.0, cap_hov);
-                self.draw_capsule_slider_section(
-                    cfg,
-                    inner_x,
-                    row_y + 3.0,
-                    inner_w,
-                    sec_lbl,
-                    sub_lbl,
-                    pct_lbl,
-                    val,
-                    muted_flag,
-                    icon_k,
-                    drag_t,
-                );
-            }
-            y += cap_h * 3.0 + cap_gap * 2.0 + 10.0;
-        } else {
-            // Cohesive Frosted Bento Card for Display, Output, and Input capsule sliders
-            let card_h = SLIDER_CARD_PAD_Y * 2.0 + SLIDER_ROW_STRIDE * 3.0 - 10.0;
-            let card_r = rect_f(12.0, y, self.w - 24.0, card_h);
-            self.surface
-                .fill_rounded_rect(card_r, 12.0, (1.0, 1.0, 1.0, 0.045));
-            self.surface
-                .stroke_rounded_rect(card_r, 12.0, 1.0, (1.0, 1.0, 1.0, 0.08));
+        let plate_h = SLIDER_PLATE_PAD_Y * 2.0 + SLIDER_ROW_STRIDE * 2.0 + SLIDER_HEADER_H + 3.0 + SLIDER_TRACK_BAND_H;
+        let plate_r = rect_f(SHELL_PAD_X, y, content_w, plate_h);
+        self.draw_glass_plate(plate_r, 16.0);
 
-            let mut sy = y + SLIDER_CARD_PAD_Y;
-            let inner_x = 22.0;
-            let inner_w = self.w - 44.0;
+        let inner_x = plate_r.left + 14.0;
+        let inner_w = content_w - 28.0;
+        let mut sy = plate_r.top + SLIDER_PLATE_PAD_Y;
 
-            self.draw_capsule_slider_section(
-                cfg,
-                inner_x,
-                sy,
-                inner_w,
-                "DISPLAY",
-                "Brightness",
-                &bri_pct_txt,
-                bri_level,
-                !bri_supported,
-                0,
-                DragTarget::Brightness,
-            );
-            sy += SLIDER_ROW_STRIDE;
+        self.draw_range_slider_section(
+            cfg,
+            inner_x,
+            sy,
+            inner_w,
+            "DISPLAY",
+            "Brightness",
+            &bri_pct_txt,
+            bri_level,
+            !bri_supported,
+            0,
+            DragTarget::Brightness,
+        );
+        sy += SLIDER_ROW_STRIDE;
 
-            self.draw_capsule_slider_section(
-                cfg,
-                inner_x,
-                sy,
-                inner_w,
-                "OUTPUT",
-                &def_out,
-                &out_pct_txt,
-                state.volume,
-                state.muted,
-                1,
-                DragTarget::Output,
-            );
-            sy += SLIDER_ROW_STRIDE;
+        self.draw_range_slider_section(
+            cfg,
+            inner_x,
+            sy,
+            inner_w,
+            "OUTPUT",
+            &def_out,
+            &out_pct_txt,
+            state.volume,
+            state.muted,
+            1,
+            DragTarget::Output,
+        );
+        sy += SLIDER_ROW_STRIDE;
 
-            self.draw_capsule_slider_section(
-                cfg,
-                inner_x,
-                sy,
-                inner_w,
-                "INPUT",
-                &def_in,
-                &mic_pct_txt,
-                mic_level,
-                mic_muted,
-                2,
-                DragTarget::Mic,
-            );
+        self.draw_range_slider_section(
+            cfg,
+            inner_x,
+            sy,
+            inner_w,
+            "INPUT",
+            &def_in,
+            &mic_pct_txt,
+            mic_level,
+            mic_muted,
+            2,
+            DragTarget::Mic,
+        );
 
-            y += card_h + 10.0;
-        }
+        y = plate_r.bottom + 10.0;
 
-        // Per-App Volume Mixer (strictly bounded above footer_y - 8.0)
+        // 3. App Volume Mixer — ONE clean translucent container, hairline dividers, RangeSliders
         self.surface.draw_text_themed(
             cfg,
             "APP VOLUME MIXER",
             &self.fmt_sec,
-            rect_f(16.0, y, 160.0, 15.0),
-            if tokens.is_liquid {
-                tokens.text_secondary
-            } else {
-                (0.65, 0.70, 0.78, 0.9)
-            },
+            rect_f(SHELL_PAD_X + 2.0, y, 180.0, 15.0),
+            (0.76, 0.82, 0.90, 0.86),
         );
-        y += 20.0;
+        y += 19.0;
 
         let max_bottom = footer_y - 8.0;
         if self.sessions.is_empty() {
-            if y + 20.0 <= max_bottom {
+            self.max_list_scroll_y = 0.0;
+            self.list_scroll_y = 0.0;
+            let empty_h = (max_bottom - y).clamp(44.0, 56.0);
+            if y + empty_h <= max_bottom + 0.5 {
+                let empty_plate = rect_f(SHELL_PAD_X, y, content_w, empty_h);
+                self.draw_glass_plate(empty_plate, 16.0);
                 self.surface.draw_text_themed(
                     cfg,
                     "No active audio apps right now",
                     &self.fmt_sub,
-                    rect_f(16.0, y + 6.0, self.w - 32.0, 20.0),
+                    rect_f(
+                        empty_plate.left + 14.0,
+                        empty_plate.top + (empty_h - 18.0) * 0.5,
+                        content_w - 28.0,
+                        18.0,
+                    ),
                     tokens.text_muted,
                 );
             }
             return;
         }
 
-        for idx in 0..self.sessions.len() {
-            if y + APP_ROW_H > max_bottom {
-                break;
+        let avail_h = (max_bottom - y).max(0.0);
+        if avail_h < APP_PLATE_PAD_Y * 2.0 + APP_ROW_H {
+            self.max_list_scroll_y = 0.0;
+            self.list_scroll_y = 0.0;
+            return;
+        }
+
+        let session_count = self.sessions.len();
+        let content_h = APP_PLATE_PAD_Y * 2.0
+            + (session_count as f32) * APP_ROW_H
+            + (session_count.saturating_sub(1) as f32) * APP_ROW_GAP;
+        let mixer_h = content_h.min(avail_h);
+        let max_scroll = (content_h - mixer_h).max(0.0);
+        self.max_list_scroll_y = max_scroll;
+        self.list_scroll_y = self.list_scroll_y.clamp(0.0, max_scroll);
+
+        let mixer_plate = rect_f(SHELL_PAD_X, y, content_w, mixer_h);
+        self.draw_glass_plate(mixer_plate, 16.0);
+
+        let clipped = self.surface.push_rounded_clip(mixer_plate, 16.0);
+        let row_left = mixer_plate.left + 12.0;
+        let row_w = content_w - 24.0;
+
+        for idx in 0..session_count {
+            let ry = mixer_plate.top + APP_PLATE_PAD_Y - self.list_scroll_y
+                + (idx as f32) * APP_ROW_STRIDE;
+            let row_bounds = rect_f(row_left, ry, row_w, APP_ROW_H);
+            if clip_rect_to_viewport(row_bounds, mixer_plate).is_none() {
+                continue;
             }
+            if idx > 0 {
+                let div_y = ry - APP_ROW_GAP * 0.5;
+                self.surface.draw_line(
+                    row_left + 32.0,
+                    div_y,
+                    row_left + row_w,
+                    div_y,
+                    0.75,
+                    (1.0, 1.0, 1.0, 0.07),
+                );
+            }
+
             let (id, name, vol, muted) = {
                 let s = &self.sessions[idx];
                 (s.id.clone(), s.name.clone(), s.volume, s.muted)
             };
 
-            let row_bg = rect_f(12.0, y, self.w - 24.0, APP_ROW_H);
-            if tokens.is_liquid {
-                let row_hov = self.is_hovered(row_bg);
-                self.surface.draw_themed_card(cfg, row_bg, 12.0, row_hov);
-            } else {
-                self.surface
-                    .fill_rounded_rect(row_bg, 11.0, (1.0, 1.0, 1.0, 0.05));
-                self.surface
-                    .stroke_rounded_rect(row_bg, 11.0, 0.8, (1.0, 1.0, 1.0, 0.07));
+            let icon_r = rect_f(row_left, ry + 10.0, 24.0, 24.0);
+            let icon_hit = clip_rect_to_viewport(icon_r, mixer_plate);
+            if icon_hit.is_some_and(|hr| self.is_hovered(hr)) {
+                self.surface.fill_rounded_rect(
+                    rect_f(icon_r.left - 2.0, icon_r.top - 2.0, 28.0, 28.0),
+                    8.0,
+                    (1.0, 1.0, 1.0, 0.12),
+                );
             }
-
-            let icon_r = rect_f(row_bg.left + 9.0, row_bg.top + 9.0, 26.0, 26.0);
             if let Some(bmp) = self.gpu_icons.get(&id) {
                 self.surface
-                    .draw_bitmap(bmp, icon_r, if muted { 0.42 } else { 1.0 });
+                    .draw_bitmap(bmp, icon_r, if muted { 0.40 } else { 1.0 });
             } else {
                 self.surface
-                    .fill_rounded_rect(icon_r, 7.0, (1.0, 1.0, 1.0, 0.12));
+                    .fill_rounded_rect(icon_r, 6.0, (1.0, 1.0, 1.0, 0.12));
                 self.surface.draw_text_themed(
                     cfg,
                     &name.chars().next().unwrap_or('A').to_string(),
@@ -1247,13 +1748,32 @@ impl AudioPopupView {
                     tokens.text_primary,
                 );
             }
-            self.hits.push((icon_r, HitAction::ToggleAppMute(idx)));
+            if muted {
+                // Crisp muted indicator dot + slash on bottom-right corner of app icon
+                let bx = icon_r.right - 3.5;
+                let by = icon_r.bottom - 3.5;
+                self.surface
+                    .fill_ellipse(bx, by, 5.2, 5.2, (0.90, 0.28, 0.30, 0.96));
+                self.surface.draw_line(
+                    bx - 2.2,
+                    by - 2.2,
+                    bx + 2.2,
+                    by + 2.2,
+                    1.3,
+                    (1.0, 1.0, 1.0, 0.98),
+                );
+            }
+            if let Some(hr) = icon_hit {
+                self.hits.push((hr, HitAction::ToggleAppMute(idx)));
+            }
 
+            let text_x = row_left + 34.0;
+            let text_w = row_w - 34.0;
             self.surface.draw_text_themed(
                 cfg,
                 &name,
                 &self.fmt_name,
-                rect_f(row_bg.left + 43.0, row_bg.top + 4.0, 196.0, 17.0),
+                rect_f(text_x, ry + 3.0, text_w - 50.0, 16.0),
                 if muted {
                     tokens.text_muted
                 } else {
@@ -1269,168 +1789,152 @@ impl AudioPopupView {
                 cfg,
                 &pct_txt,
                 &self.fmt_pct,
-                rect_f(row_bg.right - 56.0, row_bg.top + 4.0, 46.0, 17.0),
+                rect_f(text_x + text_w - 48.0, ry + 3.0, 48.0, 16.0),
                 if muted {
-                    (0.95, 0.45, 0.45, 1.0)
+                    (0.95, 0.45, 0.45, 0.96)
                 } else {
                     tokens.text_secondary
                 },
             );
 
-            let track = rect_f(
-                row_bg.left + 43.0,
-                row_bg.top + 23.0,
-                row_bg.right - row_bg.left - 55.0,
-                APP_CAPSULE_H,
+            let track = rect_f(text_x, ry + 28.0, text_w - 2.0, APP_TRACK_H);
+            self.draw_range_slider_track(
+                cfg,
+                track,
+                vol,
+                muted,
+                DragTarget::App(idx),
+                true,
+                Some(mixer_plate),
             );
-            self.draw_compact_capsule_slider(cfg, track, vol, muted, DragTarget::App(idx));
-
-            y += APP_ROW_STRIDE;
         }
+
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.draw_list_scrollbar(mixer_plate, self.list_scroll_y, max_scroll);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_split_tile(
         &mut self,
         cfg: &AppConfig,
+        idx: usize,
         x: f32,
         y: f32,
         w: f32,
         active: bool,
+        active_style: GlassButtonStyle,
         icon_kind: u8,
         caption: &str,
         left_act: HitAction,
         right_act: HitAction,
     ) {
         let box_r = rect_f(x, y, w, TILE_BOX_H);
-        let split_x = x + (w * 0.65).round();
-        let left_r = rect_f(x, y, split_x - x, TILE_BOX_H);
-        let right_r = rect_f(split_x, y, x + w - split_x, TILE_BOX_H);
+        let (split_x, left_r, right_r) = split_button_bounds(box_r, 0.64);
         let hov_l = self.is_hovered(left_r);
         let hov_r = self.is_hovered(right_r);
         let hov_any = hov_l || hov_r;
-        let is_liquid = cfg.is_liquid_glass();
+        let press_any = self.is_action_pressed(&left_act) || self.is_action_pressed(&right_act);
 
-        let tile_key = if icon_kind == 0 {
-            "tile_wifi"
-        } else {
-            "tile_bt"
-        };
-        let target = if active { 1.0 } else { 0.0 };
-        let anim = self
-            .toggle_anims
-            .entry(tile_key)
-            .or_insert_with(|| ToggleAnimState {
-                pos: Spring::liquid_thumb(target),
-                morph: Spring::liquid_morph(0.0),
-            });
-        if (anim.pos.target - target).abs() > 0.5 {
-            anim.morph.target = 1.0;
+        self.tile_hover[idx].target = if hov_any { 1.0 } else { 0.0 };
+        self.tile_press[idx].target = if press_any { 1.0 } else { 0.0 };
+        self.tile_active[idx].target = if active { 1.0 } else { 0.0 };
+
+        let hover_t = self.tile_hover[idx].value.clamp(0.0, 1.0);
+        let press_t = self.tile_press[idx].value.clamp(0.0, 1.0);
+        let active_t = self.tile_active[idx].value.clamp(0.0, 1.0);
+        let radius = TILE_BOX_H * 0.5;
+
+        if active_t < 0.99 {
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                box_r,
+                radius,
+                GlassButtonStyle::DarkGlass,
+                hover_t,
+                press_t,
+                1.0 - active_t * 0.55,
+            );
         }
-        anim.pos.target = target;
-        let t = anim.pos.value.clamp(0.0, 1.0);
-        let morph = anim.morph.value.clamp(0.0, 1.0);
+        if active_t > 0.01 {
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                box_r,
+                radius,
+                active_style,
+                hover_t,
+                press_t,
+                active_t,
+            );
+        }
 
-        if is_liquid {
-            if t < 0.99 {
-                self.surface.draw_themed_card(cfg, box_r, 19.0, hov_any);
-            }
-            if t > 0.01 {
-                self.surface.fill_rounded_rect(
-                    box_r,
-                    19.0,
-                    (0.18, 0.54, 0.94, (if hov_any { 0.90 } else { 0.82 }) * t),
-                );
-                self.surface.stroke_lg_rim(box_r, 19.0, 1.25, 0.6, t);
-            }
-        } else {
-            let off_fill = if hov_any {
-                (1.0, 1.0, 1.0, 0.12)
+        // Compute exact scaled capsule rect while sharing the exact hit-test divider X (`split_x`)
+        let scale = 1.0 + 0.025 * hover_t - 0.020 * press_t;
+        let cx = x + w * 0.5;
+        let cy = y + TILE_BOX_H * 0.5;
+        let sw = w * scale;
+        let sh = TILE_BOX_H * scale;
+        let scaled_r = rect_f(cx - sw * 0.5, cy - sh * 0.5, sw, sh);
+        let scaled_rad = (radius * scale).clamp(0.0, sh * 0.5);
+
+        // Subtle inner specular highlight following whichever half is hovered
+        if hover_t > 0.02 && (hov_l || hov_r) {
+            let clipped = self.surface.push_rounded_clip(scaled_r, scaled_rad);
+            let half_rect = if hov_l {
+                rect_f(scaled_r.left, scaled_r.top, (split_x - scaled_r.left).max(0.0), sh)
             } else {
-                (1.0, 1.0, 1.0, 0.065)
-            };
-            let on_fill = if hov_any {
-                (0.28, 0.72, 1.0, 0.96)
-            } else {
-                (0.24, 0.68, 0.98, 0.92)
+                rect_f(split_x, scaled_r.top, (scaled_r.right - split_x).max(0.0), sh)
             };
             self.surface
-                .fill_rounded_rect(box_r, 12.0, lerp_rgba(off_fill, on_fill, t));
-            self.surface.stroke_rounded_rect(
-                box_r,
-                12.0,
-                0.9,
-                (1.0, 1.0, 1.0, 0.10 + 0.16 * t + 0.12 * morph),
-            );
-            // Subtle top-edge glass sheen
-            self.surface.draw_line(
-                x + 10.0,
-                y + 1.0,
-                x + w - 10.0,
-                y + 1.0,
-                0.9,
-                (1.0, 1.0, 1.0, 0.14 + 0.20 * t),
-            );
-        }
-        if morph > 0.02 {
-            let r = if is_liquid { 19.0 } else { 12.0 };
-            self.surface.draw_liquid_droplet(
-                cfg,
-                LiquidDropletParams {
-                    rect: box_r,
-                    radius: r,
-                    opacity: morph * 0.55,
-                    accent_rgb: (0.45, 0.82, 1.0),
-                    accent_strength: 0.65,
-                    sheer_center: 1.0,
-                },
-            );
+                .fill_rounded_rect(half_rect, 0.0, (1.0, 1.0, 1.0, 0.095 * hover_t));
+            if clipped {
+                self.surface.pop_rounded_clip();
+            }
         }
 
-        let ink = if is_liquid {
-            (1.0, 1.0, 1.0, 0.98)
-        } else if active {
-            (0.05, 0.08, 0.12, 0.98)
+        let is_light_active = matches!(active_style, GlassButtonStyle::LightGlass) && active_t > 0.5;
+        let ink = if is_light_active {
+            LIGHT_GLASS_INK
         } else {
-            (0.94, 0.96, 1.0, 0.96)
+            (0.97, 0.98, 1.0, 0.98)
         };
-        let div_col = if is_liquid {
-            (1.0, 1.0, 1.0, if active { 0.28 } else { 0.18 })
-        } else if active {
-            (0.05, 0.08, 0.12, 0.20)
+        let div_col = if is_light_active {
+            (0.08, 0.10, 0.14, 0.18)
         } else {
-            (1.0, 1.0, 1.0, 0.12)
+            (1.0, 1.0, 1.0, 0.18 + 0.12 * active_t)
         };
+
+        // Delicate 1px vertical GlassButtonGroupSeparator hairline at shared `split_x`
         self.surface.draw_line(
             split_x,
-            y + 7.0,
+            scaled_r.top + 8.0,
             split_x,
-            y + TILE_BOX_H - 7.0,
+            scaled_r.bottom - 8.0,
             1.0,
             div_col,
         );
 
-        let icx = x + (split_x - x) * 0.5;
-        let icy = y + TILE_BOX_H * 0.5;
-        self.draw_tile_icon(icx, icy, icon_kind, ink);
+        let icx = scaled_r.left + (split_x - scaled_r.left) * 0.5;
+        self.draw_tile_icon(icx, cy, icon_kind, ink);
 
         // Right chevron '>'
-        let chx = split_x + (x + w - split_x) * 0.5 - 1.5;
+        let chx = split_x + (scaled_r.right - split_x) * 0.5 - 1.5;
         self.surface
-            .draw_line(chx, icy - 4.0, chx + 4.0, icy, 1.45, ink);
+            .draw_line(chx, cy - 3.8, chx + 3.8, cy, 1.45, ink);
         self.surface
-            .draw_line(chx + 4.0, icy, chx, icy + 4.0, 1.45, ink);
+            .draw_line(chx + 3.8, cy, chx, cy + 3.8, 1.45, ink);
 
-        let cap_col = if is_liquid {
-            (1.0, 1.0, 1.0, 0.96)
+        let cap_col = if active {
+            (0.98, 0.99, 1.0, 0.96)
         } else {
-            (0.86, 0.90, 0.96, 0.94)
+            (0.84, 0.88, 0.95, 0.84)
         };
         self.surface.draw_text_themed(
             cfg,
             caption,
             &self.fmt_cap,
-            rect_f(x + 2.0, y + TILE_BOX_H + TILE_CAP_GAP, w - 4.0, TILE_CAP_H),
+            rect_f(x + 1.0, y + TILE_BOX_H + TILE_CAP_GAP, w - 2.0, TILE_CAP_H),
             cap_col,
         );
 
@@ -1442,155 +1946,72 @@ impl AudioPopupView {
     fn draw_single_tile(
         &mut self,
         cfg: &AppConfig,
+        idx: usize,
         x: f32,
         y: f32,
         w: f32,
         active: bool,
-        warm_amber: bool,
-        emerald: bool,
+        active_style: GlassButtonStyle,
         icon_kind: u8,
         caption: &str,
-        show_chevron: bool,
         act: HitAction,
     ) {
         let box_r = rect_f(x, y, w, TILE_BOX_H);
         let hov = self.is_hovered(box_r);
-        let is_liquid = cfg.is_liquid_glass();
+        let pressed = self.is_action_pressed(&act);
 
-        let tile_key = match icon_kind {
-            2 => "tile_night",
-            3 => "tile_energy",
-            4 => "tile_captions",
-            _ => "tile_access",
-        };
-        let target = if active { 1.0 } else { 0.0 };
-        let anim = self
-            .toggle_anims
-            .entry(tile_key)
-            .or_insert_with(|| ToggleAnimState {
-                pos: Spring::liquid_thumb(target),
-                morph: Spring::liquid_morph(0.0),
-            });
-        if (anim.pos.target - target).abs() > 0.5 {
-            anim.morph.target = 1.0;
-        }
-        anim.pos.target = target;
-        let t = anim.pos.value.clamp(0.0, 1.0);
-        let morph = anim.morph.value.clamp(0.0, 1.0);
+        self.tile_hover[idx].target = if hov { 1.0 } else { 0.0 };
+        self.tile_press[idx].target = if pressed { 1.0 } else { 0.0 };
+        self.tile_active[idx].target = if active { 1.0 } else { 0.0 };
 
-        let accent_rgb = if warm_amber {
-            (0.98, 0.72, 0.28)
-        } else if emerald {
-            (0.30, 0.82, 0.56)
-        } else {
-            (0.45, 0.82, 1.0)
-        };
+        let hover_t = self.tile_hover[idx].value.clamp(0.0, 1.0);
+        let press_t = self.tile_press[idx].value.clamp(0.0, 1.0);
+        let active_t = self.tile_active[idx].value.clamp(0.0, 1.0);
+        let radius = TILE_BOX_H * 0.5;
 
-        if is_liquid {
-            if t < 0.99 {
-                self.surface.draw_themed_card(cfg, box_r, 19.0, hov);
-            }
-            if t > 0.01 {
-                let on_fill = if warm_amber {
-                    (0.92, 0.62, 0.18, (if hov { 0.90 } else { 0.82 }) * t)
-                } else if emerald {
-                    (0.20, 0.72, 0.48, (if hov { 0.90 } else { 0.82 }) * t)
-                } else {
-                    (0.18, 0.54, 0.94, (if hov { 0.90 } else { 0.82 }) * t)
-                };
-                self.surface.fill_rounded_rect(box_r, 19.0, on_fill);
-                self.surface.stroke_lg_rim(box_r, 19.0, 1.25, 0.6, t);
-            }
-        } else {
-            let off_fill = if hov {
-                (1.0, 1.0, 1.0, 0.12)
-            } else {
-                (1.0, 1.0, 1.0, 0.065)
-            };
-            let on_fill = if warm_amber {
-                if hov {
-                    (0.99, 0.76, 0.32, 0.96)
-                } else {
-                    (0.96, 0.72, 0.26, 0.92)
-                }
-            } else if emerald {
-                if hov {
-                    (0.32, 0.84, 0.58, 0.96)
-                } else {
-                    (0.28, 0.80, 0.54, 0.92)
-                }
-            } else if hov {
-                (0.28, 0.72, 1.0, 0.96)
-            } else {
-                (0.24, 0.68, 0.98, 0.92)
-            };
-            self.surface
-                .fill_rounded_rect(box_r, 12.0, lerp_rgba(off_fill, on_fill, t));
-            self.surface.stroke_rounded_rect(
-                box_r,
-                12.0,
-                0.9,
-                (1.0, 1.0, 1.0, 0.10 + 0.16 * t + 0.12 * morph),
-            );
-            // Subtle top-edge glass sheen
-            self.surface.draw_line(
-                x + 10.0,
-                y + 1.0,
-                x + w - 10.0,
-                y + 1.0,
-                0.9,
-                (1.0, 1.0, 1.0, 0.14 + 0.20 * t),
-            );
-        }
-        if morph > 0.02 {
-            let r = if is_liquid { 19.0 } else { 12.0 };
-            self.surface.draw_liquid_droplet(
+        if active_t < 0.99 {
+            self.surface.draw_glass_button_capsule(
                 cfg,
-                LiquidDropletParams {
-                    rect: box_r,
-                    radius: r,
-                    opacity: morph * 0.55,
-                    accent_rgb,
-                    accent_strength: 0.70,
-                    sheer_center: 1.0,
-                },
+                box_r,
+                radius,
+                GlassButtonStyle::DarkGlass,
+                hover_t,
+                press_t,
+                1.0 - active_t * 0.55,
+            );
+        }
+        if active_t > 0.01 {
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                box_r,
+                radius,
+                active_style,
+                hover_t,
+                press_t,
+                active_t,
             );
         }
 
-        let ink = if is_liquid {
-            (1.0, 1.0, 1.0, 0.98)
-        } else if active {
-            (0.05, 0.08, 0.12, 0.98)
+        let ink = if matches!(active_style, GlassButtonStyle::LightGlass) {
+            lerp_rgba((0.97, 0.98, 1.0, 0.98), LIGHT_GLASS_INK, active_t)
         } else {
-            (0.94, 0.96, 1.0, 0.96)
+            (0.97, 0.98, 1.0, 0.98)
         };
 
-        let icx = if show_chevron {
-            x + w * 0.5 - 7.0
-        } else {
-            x + w * 0.5
-        };
+        let icx = x + w * 0.5;
         let icy = y + TILE_BOX_H * 0.5;
         self.draw_tile_icon(icx, icy, icon_kind, ink);
 
-        if show_chevron {
-            let chx = icx + 15.0;
-            self.surface
-                .draw_line(chx, icy - 3.6, chx + 3.6, icy, 1.4, ink);
-            self.surface
-                .draw_line(chx + 3.6, icy, chx, icy + 3.6, 1.4, ink);
-        }
-
-        let cap_col = if is_liquid {
-            (1.0, 1.0, 1.0, 0.96)
+        let cap_col = if active {
+            (0.98, 0.99, 1.0, 0.96)
         } else {
-            (0.86, 0.90, 0.96, 0.94)
+            (0.84, 0.88, 0.95, 0.84)
         };
         self.surface.draw_text_themed(
             cfg,
             caption,
             &self.fmt_cap,
-            rect_f(x + 2.0, y + TILE_BOX_H + TILE_CAP_GAP, w - 4.0, TILE_CAP_H),
+            rect_f(x + 1.0, y + TILE_BOX_H + TILE_CAP_GAP, w - 2.0, TILE_CAP_H),
             cap_col,
         );
 
@@ -1621,7 +2042,7 @@ impl AudioPopupView {
                     .draw_line(icx + 3.8, icy + 2.8, icx - 3.4, icy - 3.2, 1.4, col);
             }
             2 => {
-                // Night light: warm crescent / half-moon + small rays
+                // Night light: warm crescent moon
                 self.surface
                     .draw_arc(icx - 1.0, icy, 6.2, 42.0, 276.0, 1.5, col);
                 self.surface
@@ -1637,7 +2058,6 @@ impl AudioPopupView {
                 );
                 self.surface
                     .fill_rounded_rect(rect_f(icx + 6.5, icy - 2.0, 1.8, 4.0), 0.9, col);
-                // Inner leaf diagonal
                 self.surface
                     .draw_line(icx - 3.5, icy + 1.8, icx + 2.5, icy - 2.0, 1.35, col);
                 self.surface
@@ -1676,64 +2096,397 @@ impl AudioPopupView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_range_slider_section(
+        &mut self,
+        cfg: &AppConfig,
+        x: f32,
+        y: f32,
+        w: f32,
+        sec_label: &str,
+        sub_label: &str,
+        pct_txt: &str,
+        val: f32,
+        muted_or_unsupported: bool,
+        icon_kind: u8,
+        target: DragTarget,
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
+        let sec_w = sec_label.len() as f32 * 6.8 + 8.0;
+        self.surface.draw_text_themed(
+            cfg,
+            sec_label,
+            &self.fmt_sec,
+            rect_f(x, y, sec_w, SLIDER_HEADER_H),
+            (0.76, 0.82, 0.90, 0.86),
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            &format!("·  {sub_label}"),
+            &self.fmt_sub,
+            rect_f(x + sec_w, y, (w - sec_w - 50.0).max(20.0), SLIDER_HEADER_H),
+            (0.92, 0.95, 1.0, 0.92),
+        );
+        let pct_col = if muted_or_unsupported && icon_kind != 0 {
+            (0.95, 0.45, 0.45, 0.96)
+        } else if muted_or_unsupported {
+            (0.62, 0.66, 0.74, 0.60)
+        } else {
+            tokens.text_primary
+        };
+        self.surface.draw_text_themed(
+            cfg,
+            pct_txt,
+            &self.fmt_pct,
+            rect_f(x + w - 48.0, y - 0.5, 48.0, SLIDER_HEADER_H + 1.0),
+            pct_col,
+        );
+
+        let row_cy = y + SLIDER_HEADER_H + 3.0 + SLIDER_TRACK_BAND_H * 0.5;
+
+        // Flanking left icon (clickable to mute/unmute for Output & Input)
+        let left_icon_r = rect_f(x - 3.0, row_cy - 11.0, 22.0, 22.0);
+        let left_hov = self.is_hovered(left_icon_r);
+        let mute_action = match target {
+            DragTarget::Output => Some(HitAction::ToggleOutputMute),
+            DragTarget::Mic => Some(HitAction::ToggleMicMute),
+            _ => None,
+        };
+        if mute_action.is_some() && left_hov {
+            self.surface
+                .fill_rounded_rect(left_icon_r, 11.0, (1.0, 1.0, 1.0, 0.13));
+        }
+        let left_col = if muted_or_unsupported && icon_kind != 0 {
+            (0.96, 0.45, 0.45, 0.96)
+        } else if left_hov && mute_action.is_some() {
+            (1.0, 1.0, 1.0, 0.98)
+        } else {
+            (0.84, 0.89, 0.96, 0.82)
+        };
+        self.draw_slider_flank_icon(x + 8.0, row_cy, icon_kind, false, left_col);
+        if let Some(act) = mute_action {
+            self.hits.push((left_icon_r, act));
+        }
+
+        // Flanking right icon
+        let right_col = if muted_or_unsupported {
+            (0.64, 0.69, 0.78, 0.52)
+        } else {
+            (0.92, 0.96, 1.0, 0.90)
+        };
+        self.draw_slider_flank_icon(x + w - 8.0, row_cy, icon_kind, true, right_col);
+
+        // Slim 7px rounded track between the flanking icons
+        let track_left = x + 26.0;
+        let track_w = (w - 52.0).max(40.0);
+        let track = rect_f(
+            track_left,
+            row_cy - SLIDER_TRACK_H * 0.5,
+            track_w,
+            SLIDER_TRACK_H,
+        );
+        self.draw_range_slider_track(cfg, track, val, muted_or_unsupported, target, false, None);
+    }
+
+    fn draw_slider_flank_icon(
+        &self,
+        cx: f32,
+        cy: f32,
+        icon_kind: u8,
+        is_max_side: bool,
+        col: (f32, f32, f32, f32),
+    ) {
+        match (icon_kind, is_max_side) {
+            (0, false) => {
+                // Dim / moon icon on left of Brightness
+                self.surface.draw_arc(cx + 0.5, cy, 4.6, 52.0, 260.0, 1.35, col);
+                self.surface
+                    .draw_arc(cx + 2.8, cy - 1.1, 3.2, 82.0, 175.0, 1.2, col);
+            }
+            (0, true) => {
+                // Radiant sun icon on right of Brightness
+                self.surface.stroke_ellipse(cx, cy, 2.7, 2.7, 1.3, col);
+                for i in 0..8 {
+                    let a = (i as f32 * 45.0).to_radians();
+                    self.surface.draw_line(
+                        cx + 4.3 * a.cos(),
+                        cy + 4.3 * a.sin(),
+                        cx + 5.9 * a.cos(),
+                        cy + 5.9 * a.sin(),
+                        1.25,
+                        col,
+                    );
+                }
+            }
+            (1, false) => {
+                // Mute speaker icon on left of Output
+                self.surface.draw_speaker_icon(cx - 7.5, cy, 0.0, true, col);
+            }
+            (1, true) => {
+                // Speaker with sound waves on right of Output
+                self.surface.draw_speaker_icon(cx - 7.5, cy, 0.85, false, col);
+            }
+            (_, false) => {
+                // Mic-off icon on left of Input
+                self.draw_mic_vector(cx, cy, true, col);
+            }
+            (_, true) => {
+                // Active mic icon on right of Input
+                self.draw_mic_vector(cx, cy, false, col);
+            }
+        }
+    }
+
+    fn draw_mic_vector(&self, cx: f32, cy: f32, muted: bool, col: (f32, f32, f32, f32)) {
+        self.surface
+            .fill_rounded_rect(rect_f(cx - 2.2, cy - 5.4, 4.4, 7.2), 2.2, col);
+        self.surface.stroke_rounded_rect(
+            rect_f(cx - 4.1, cy - 2.3, 8.2, 6.8),
+            3.8,
+            1.2,
+            col,
+        );
+        self.surface
+            .draw_line(cx, cy + 4.5, cx, cy + 6.8, 1.2, col);
+        self.surface
+            .draw_line(cx - 2.6, cy + 6.8, cx + 2.6, cy + 6.8, 1.2, col);
+        if muted {
+            self.surface
+                .draw_line(cx - 4.8, cy - 4.8, cx + 4.8, cy + 5.6, 1.4, col);
+        }
+    }
+
+    /// Renders an authentic `liquidglass.onemorethink.dev` `RangeSlider` track + morphing thumb:
+    /// - Slim dark translucent unfilled rail + vibrant `#2684FF` Apple Liquid Glass active fill
+    /// - Crisp luminous white stadium pill at rest (`30×17px` / compact `24×14px`)
+    /// - Morphs into a live D3D11 HLSL refracting crystal lens (`52×28px` / compact `44×24px`)
+    ///   with velocity squash & stretch via `draw_liquid_lens_over_surface`, bending the real
+    ///   blue/dark track underneath at 120 FPS!
+    #[allow(clippy::too_many_arguments)]
+    fn draw_range_slider_track(
+        &mut self,
+        cfg: &AppConfig,
+        track: D2D_RECT_F,
+        val: f32,
+        muted_or_unsupported: bool,
+        target: DragTarget,
+        compact: bool,
+        clip_viewport: Option<D2D_RECT_F>,
+    ) {
+        let track_w = (track.right - track.left).max(1.0);
+        let track_h = track.bottom - track.top;
+        let track_r = track_h * 0.5;
+        let track_cy = track.top + track_h * 0.5;
+        let thumb_inset = if compact {
+            COMPACT_SLIDER_THUMB_INSET
+        } else {
+            SLIDER_THUMB_INSET
+        };
+        let (min_x, max_x) = slider_travel_bounds(track, thumb_inset);
+        let travel_w = (max_x - min_x).max(1.0);
+        let v = if muted_or_unsupported {
+            0.0
+        } else {
+            val.clamp(0.0, 1.0)
+        };
+        let is_active_drag = self.dragging == Some(target) && self.drag_moved;
+
+        let anim = self
+            .slider_anims
+            .entry(target)
+            .or_insert_with(|| SliderAnimState::new(v, travel_w));
+        anim.last_track_w = travel_w;
+        anim.thumb_pos.target = v;
+        anim.lens_open.target = if is_active_drag { 1.0 } else { 0.0 };
+
+        let vis_v = anim.thumb_pos.value.clamp(0.0, 1.0);
+        let lens_open = anim.lens_open.value.clamp(0.0, 1.0);
+        let drag_vel = anim.drag_vel_smooth;
+
+        // 1. Slim unfilled translucent track
+        self.surface
+            .fill_rounded_rect(track, track_r, (1.0, 1.0, 1.0, 0.16));
+
+        // 2. Vibrant Apple blue active fill (reaches exact thumb center so HLSL lens refracts the live edge!)
+        let thumb_cx = slider_frac_to_x(vis_v, track, thumb_inset);
+        let fill_w = if vis_v >= 0.995 {
+            track_w
+        } else if vis_v > 0.004 {
+            (thumb_cx - track.left).clamp(track_h, track_w)
+        } else {
+            0.0
+        };
+        if fill_w > 0.0 {
+            let fill_col = if muted_or_unsupported {
+                (1.0, 1.0, 1.0, 0.22)
+            } else {
+                APPLE_BLUE_RGBA
+            };
+            self.surface.fill_rounded_rect(
+                rect_f(track.left, track.top, fill_w, track_h),
+                track_r,
+                fill_col,
+            );
+        }
+
+        // 3. Morphing RangeSlider Thumb (Rest White Pill <-> Live HLSL Refracting Liquid Glass Lens)
+        let (thumb_w, thumb_h, white_alpha) =
+            range_slider_thumb_geometry(lens_open, drag_vel, compact);
+        let thumb_r = thumb_h * 0.5;
+        let thumb_rect = rect_f(
+            thumb_cx - thumb_w * 0.5,
+            track_cy - thumb_h * 0.5,
+            thumb_w,
+            thumb_h,
+        );
+
+        // Grounded soft shadow beneath thumb
+        let shadow_op = (1.0 - lens_open * 0.35).clamp(0.4, 1.0);
+        self.surface.fill_rounded_rect(
+            rect_f(
+                thumb_rect.left - 1.2,
+                thumb_rect.top + 1.4,
+                thumb_w + 2.4,
+                thumb_h + 1.6,
+            ),
+            thumb_r + 1.2,
+            (0.0, 0.0, 0.03, 0.22 * shadow_op),
+        );
+
+        // Rest luminous white stadium pill (fades out cleanly as lens_open rises)
+        if white_alpha > 0.01 {
+            let pill_op = if muted_or_unsupported {
+                0.78 * white_alpha
+            } else {
+                0.98 * white_alpha
+            };
+            self.surface
+                .fill_rounded_rect(thumb_rect, thumb_r, (0.98, 0.99, 1.0, pill_op));
+            self.surface.stroke_rounded_rect(
+                thumb_rect,
+                thumb_r,
+                0.85,
+                (1.0, 1.0, 1.0, 0.72 * white_alpha),
+            );
+            let lip_l = thumb_rect.left + thumb_r * 0.65;
+            let lip_r = thumb_rect.right - thumb_r * 0.65;
+            if lip_r > lip_l + 2.0 {
+                self.surface.draw_line(
+                    lip_l,
+                    thumb_rect.top + 1.1,
+                    lip_r,
+                    thumb_rect.top + 1.1,
+                    0.8,
+                    (1.0, 1.0, 1.0, 0.85 * white_alpha),
+                );
+            }
+        }
+
+        // Live HLSL Backbuffer-Refracting Liquid Glass Lens while held / dragged!
+        if lens_open > 0.05 && !muted_or_unsupported {
+            self.surface.draw_liquid_lens_over_surface(
+                cfg,
+                LiquidDropletParams {
+                    rect: thumb_rect,
+                    radius: thumb_r,
+                    opacity: lens_open,
+                    accent_rgb: APPLE_BLUE_RGB,
+                    accent_strength: 0.42,
+                    sheer_center: 1.0,
+                },
+            );
+        }
+
+        // Generous grab band covering the rendered 0%/100% thumb while staying clear of flanking mute icons
+        let grab_rect = rect_f(
+            track.left - 5.0,
+            track.top - 9.0,
+            (track.right - track.left) + 10.0,
+            (track.bottom - track.top) + 18.0,
+        );
+        let clipped_grab = match clip_viewport {
+            Some(vp) => clip_rect_to_viewport(grab_rect, vp),
+            None => Some(grab_rect),
+        };
+        if let Some(hit_rect) = clipped_grab {
+            self.sliders.push(SliderTrack {
+                rect: track,
+                hit_rect,
+                target,
+                thumb_inset,
+            });
+        }
+    }
+
     fn draw_wifi_picker(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
         let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
         let max_bottom = footer_y - 8.0;
+        let content_w = self.w - SHELL_PAD_X * 2.0;
         let mut y = CONTENT_TOP_Y;
 
         if let Some(ref ssid) = qc.wifi_connecting_ssid {
-            let banner = rect_f(12.0, y, self.w - 24.0, 24.0);
+            let banner = rect_f(SHELL_PAD_X, y, content_w, 26.0);
             self.surface
-                .fill_rounded_rect(banner, 8.0, (0.26, 0.70, 0.98, 0.20));
+                .fill_rounded_rect(banner, 12.0, (0.15, 0.52, 1.0, 0.22));
+            self.surface
+                .stroke_rounded_rect(banner, 12.0, 0.8, (0.45, 0.76, 1.0, 0.35));
             self.surface.draw_text_themed(
                 cfg,
-                &format!("Connecting to {ssid}..."),
+                &format!("Connecting to {ssid}…"),
                 &self.fmt_sub,
-                rect_f(banner.left + 10.0, banner.top + 3.0, banner.right - banner.left - 20.0, 18.0),
-                (0.84, 0.94, 1.0, 0.98),
+                rect_f(banner.left + 12.0, banner.top + 4.0, content_w - 24.0, 18.0),
+                (0.90, 0.96, 1.0, 0.98),
             );
-            y += 30.0;
+            y += 32.0;
         } else if let Some(ref note) = qc.status_note {
-            let banner = rect_f(12.0, y, self.w - 24.0, 24.0);
-            self.surface
-                .fill_rounded_rect(banner, 8.0, (1.0, 1.0, 1.0, 0.08));
+            let banner = rect_f(SHELL_PAD_X, y, content_w, 26.0);
+            self.draw_glass_plate(banner, 12.0);
             self.surface.draw_text_themed(
                 cfg,
                 note,
                 &self.fmt_sub,
-                rect_f(banner.left + 10.0, banner.top + 3.0, banner.right - banner.left - 20.0, 18.0),
+                rect_f(banner.left + 12.0, banner.top + 4.0, content_w - 24.0, 18.0),
                 tokens.text_secondary,
             );
-            y += 30.0;
+            y += 32.0;
         }
 
         if !qc.wifi_on {
-            let empty_y = y + 36.0;
+            self.max_list_scroll_y = 0.0;
+            self.list_scroll_y = 0.0;
+            let empty_plate = rect_f(SHELL_PAD_X, y + 16.0, content_w, 108.0);
+            self.draw_glass_plate(empty_plate, 16.0);
             self.surface.draw_text_themed(
                 cfg,
                 "Wi-Fi is turned off",
                 &self.fmt_name,
-                rect_f(24.0, empty_y, self.w - 48.0, 20.0),
+                rect_f(
+                    empty_plate.left + 18.0,
+                    empty_plate.top + 22.0,
+                    content_w - 36.0,
+                    20.0,
+                ),
                 tokens.text_secondary,
             );
-            let btn = rect_f(24.0, empty_y + 28.0, 136.0, 32.0);
+            let btn = rect_f(empty_plate.left + 18.0, empty_plate.top + 54.0, 144.0, 34.0);
             let hov = self.is_hovered(btn);
-            self.surface.fill_rounded_rect(
+            let pressed = self.is_action_pressed(&HitAction::ToggleWifi);
+            self.surface.draw_glass_button_capsule(
+                cfg,
                 btn,
-                10.0,
-                if hov {
-                    (0.30, 0.74, 1.0, 0.94)
-                } else {
-                    (0.26, 0.70, 0.98, 0.88)
+                17.0,
+                GlassButtonStyle::TintedGlass {
+                    r: 28,
+                    g: 132,
+                    b: 255,
                 },
+                if hov { 1.0 } else { 0.0 },
+                if pressed { 1.0 } else { 0.0 },
+                1.0,
             );
-            self.surface.draw_text(
-                "Turn On Wi-Fi",
-                &self.fmt_tab,
-                btn,
-                (0.05, 0.08, 0.12, 0.98),
-            );
+            self.surface
+                .draw_text("Turn On Wi-Fi", &self.fmt_tab, btn, (1.0, 1.0, 1.0, 0.98));
             self.hits.push((btn, HitAction::ToggleWifi));
             return;
         }
@@ -1745,38 +2498,30 @@ impl AudioPopupView {
             let show_password = prompt.show_password;
             let can_submit = prompt.can_submit();
 
-            let card = rect_f(12.0, y, self.w - 24.0, WIFI_PASSWORD_CARD_H);
-            self.surface
-                .fill_rounded_rect(card, 12.0, (0.10, 0.11, 0.14, 0.88));
-            self.surface
-                .stroke_rounded_rect(card, 12.0, 1.0, (1.0, 1.0, 1.0, 0.12));
+            let card = rect_f(SHELL_PAD_X, y, content_w, WIFI_PASSWORD_CARD_H);
+            self.draw_glass_plate(card, 16.0);
 
             self.surface.draw_text(
                 &format!("Join {ssid}"),
                 &self.fmt_name,
-                rect_f(card.left + 12.0, card.top + 9.0, card.right - card.left - 24.0, 20.0),
-                (0.96, 0.97, 1.0, 1.0),
+                rect_f(card.left + 14.0, card.top + 10.0, content_w - 28.0, 18.0),
+                (0.97, 0.98, 1.0, 1.0),
             );
 
-            let input_r = rect_f(
-                card.left + 10.0,
-                card.top + 35.0,
-                card.right - card.left - 20.0,
-                32.0,
-            );
+            let input_r = rect_f(card.left + 12.0, card.top + 35.0, content_w - 24.0, 32.0);
             self.surface
-                .fill_rounded_rect(input_r, 8.0, (0.06, 0.07, 0.09, 0.92));
+                .fill_rounded_rect(input_r, 10.0, (0.04, 0.05, 0.08, 0.56));
             self.surface
-                .stroke_rounded_rect(input_r, 8.0, 1.0, (0.89, 0.90, 0.92, 0.36));
+                .stroke_rounded_rect(input_r, 10.0, 0.9, (1.0, 1.0, 1.0, 0.22));
 
             let eye_r = rect_f(input_r.right - 30.0, input_r.top + 2.0, 28.0, 28.0);
             if self.is_hovered(eye_r) {
                 self.surface
-                    .fill_rounded_rect(eye_r, 6.0, (1.0, 1.0, 1.0, 0.10));
+                    .fill_rounded_rect(eye_r, 8.0, (1.0, 1.0, 1.0, 0.12));
             }
             let ecx = (eye_r.left + eye_r.right) * 0.5;
             let ecy = (eye_r.top + eye_r.bottom) * 0.5;
-            let ecol = (0.86, 0.90, 0.96, 0.92);
+            let ecol = (0.88, 0.92, 0.98, 0.94);
             self.surface
                 .draw_arc(ecx, ecy + 3.0, 7.5, -135.0, 90.0, 1.3, ecol);
             self.surface
@@ -1794,13 +2539,18 @@ impl AudioPopupView {
                 input_r.right - input_r.left - 44.0,
                 20.0,
             );
-            let caret_visible = (self.caret_epoch.elapsed().as_millis() / 530) % 2 == 0;
+            let caret_visible = (self.caret_epoch.elapsed().as_millis() / 530).is_multiple_of(2);
             if is_empty {
                 self.surface.draw_text(
                     "Enter network password",
                     &self.fmt_sub,
-                    rect_f(text_r.left, input_r.top + 7.5, text_r.right - text_r.left, 18.0),
-                    (0.58, 0.62, 0.70, 0.85),
+                    rect_f(
+                        text_r.left,
+                        input_r.top + 7.5,
+                        text_r.right - text_r.left,
+                        18.0,
+                    ),
+                    (0.62, 0.66, 0.74, 0.85),
                 );
                 if caret_visible {
                     self.surface.draw_line(
@@ -1814,10 +2564,11 @@ impl AudioPopupView {
                 }
             } else {
                 let text_w_avail = (text_r.right - text_r.left - 4.0).max(20.0);
-                let (mut shown, measured_w) = fit_password_tail(&display_text, text_w_avail, |s| {
-                    measure_text_width(&self.dwrite, &self.fmt_name, s)
-                        .unwrap_or_else(|| s.chars().count() as f32 * 7.2)
-                });
+                let (mut shown, measured_w) =
+                    fit_password_tail(&display_text, text_w_avail, |s| {
+                        measure_text_width(&self.dwrite, &self.fmt_name, s)
+                            .unwrap_or_else(|| s.chars().count() as f32 * 7.2)
+                    });
                 self.surface.draw_text_sensitive(
                     &shown,
                     &self.fmt_name,
@@ -1839,48 +2590,58 @@ impl AudioPopupView {
                 }
             }
 
-            let btn_y = card.top + 77.0;
-            let connect_r = rect_f(card.right - 102.0, btn_y, 92.0, 28.0);
-            let cancel_r = rect_f(connect_r.left - 90.0, btn_y, 82.0, 28.0);
+            let btn_y = card.top + 78.0;
+            let connect_r = rect_f(card.right - 104.0, btn_y, 92.0, 28.0);
+            let cancel_r = rect_f(connect_r.left - 36.0, btn_y, 28.0, 28.0);
 
             let cancel_hov = self.is_hovered(cancel_r);
-            self.surface.fill_rounded_rect(
+            let cancel_press = self.is_action_pressed(&HitAction::CancelWifiPassword);
+            self.surface.draw_glass_button_capsule(
+                cfg,
                 cancel_r,
-                8.0,
-                if cancel_hov {
-                    (1.0, 1.0, 1.0, 0.14)
-                } else {
-                    (1.0, 1.0, 1.0, 0.08)
-                },
+                14.0,
+                GlassButtonStyle::DarkGlass,
+                if cancel_hov { 1.0 } else { 0.0 },
+                if cancel_press { 1.0 } else { 0.0 },
+                1.0,
             );
+            let ccx = (cancel_r.left + cancel_r.right) * 0.5;
+            let ccy = (cancel_r.top + cancel_r.bottom) * 0.5;
+            let ccol = if cancel_hov {
+                (0.98, 0.99, 1.0, 1.0)
+            } else {
+                (0.90, 0.94, 1.0, 0.92)
+            };
             self.surface
-                .stroke_rounded_rect(cancel_r, 8.0, 1.0, (1.0, 1.0, 1.0, 0.14));
-            self.surface.draw_text(
-                "Cancel",
-                &self.fmt_tab,
-                cancel_r,
-                (0.90, 0.92, 0.96, 0.96),
-            );
+                .draw_line(ccx - 4.2, ccy - 4.2, ccx + 4.2, ccy + 4.2, 1.5, ccol);
+            self.surface
+                .draw_line(ccx + 4.2, ccy - 4.2, ccx - 4.2, ccy + 4.2, 1.5, ccol);
             self.hits.push((cancel_r, HitAction::CancelWifiPassword));
 
             let connect_hov = can_submit && self.is_hovered(connect_r);
-            let (conn_bg, conn_fg) = if can_submit {
-                (
-                    if connect_hov {
-                        (0.97, 0.98, 1.0, 1.0)
-                    } else {
-                        (0.89, 0.90, 0.93, 0.96)
-                    },
-                    (0.07, 0.08, 0.11, 0.98),
-                )
-            } else {
-                ((1.0, 1.0, 1.0, 0.05), (0.62, 0.66, 0.74, 0.50))
-            };
-            self.surface.fill_rounded_rect(connect_r, 8.0, conn_bg);
-            self.surface
-                .draw_text("Connect", &self.fmt_tab, connect_r, conn_fg);
+            let connect_press = can_submit && self.is_action_pressed(&HitAction::SubmitWifiPassword);
             if can_submit {
+                self.surface.draw_glass_button_capsule(
+                    cfg,
+                    connect_r,
+                    14.0,
+                    GlassButtonStyle::LightGlass,
+                    if connect_hov { 1.0 } else { 0.0 },
+                    if connect_press { 1.0 } else { 0.0 },
+                    1.0,
+                );
+                self.surface
+                    .draw_text("Connect", &self.fmt_tab, connect_r, LIGHT_GLASS_INK);
                 self.hits.push((connect_r, HitAction::SubmitWifiPassword));
+            } else {
+                self.surface
+                    .fill_rounded_rect(connect_r, 14.0, (1.0, 1.0, 1.0, 0.06));
+                self.surface.draw_text(
+                    "Connect",
+                    &self.fmt_tab,
+                    connect_r,
+                    (0.64, 0.68, 0.76, 0.50),
+                );
             }
 
             y += WIFI_PASSWORD_CARD_H + 8.0;
@@ -1888,6 +2649,10 @@ impl AudioPopupView {
         }
 
         if qc.wifi_networks.is_empty() {
+            self.max_list_scroll_y = 0.0;
+            self.list_scroll_y = 0.0;
+            let empty_plate = rect_f(SHELL_PAD_X, y, content_w, 52.0);
+            self.draw_glass_plate(empty_plate, 16.0);
             self.surface.draw_text(
                 if qc.wifi_scanning {
                     "Scanning for nearby Wi-Fi networks…"
@@ -1895,48 +2660,74 @@ impl AudioPopupView {
                     "No Wi-Fi networks found"
                 },
                 &self.fmt_sub,
-                rect_f(16.0, y + 14.0, self.w - 32.0, 20.0),
-                (0.72, 0.76, 0.84, 0.92),
+                rect_f(empty_plate.left + 14.0, empty_plate.top + 17.0, content_w - 28.0, 18.0),
+                (0.76, 0.80, 0.88, 0.92),
             );
             return;
         }
 
-        for net in &qc.wifi_networks {
-            if y + WIFI_ROW_H > max_bottom {
-                break;
+        let avail_h = (max_bottom - y).max(0.0);
+        if avail_h < 12.0 + WIFI_ROW_H {
+            self.max_list_scroll_y = 0.0;
+            self.list_scroll_y = 0.0;
+            return;
+        }
+
+        let content_h = 12.0
+            + (qc.wifi_networks.len() as f32) * WIFI_ROW_STRIDE
+            - (WIFI_ROW_STRIDE - WIFI_ROW_H);
+        let list_h = content_h.min(avail_h);
+        let max_scroll = (content_h - list_h).max(0.0);
+        self.max_list_scroll_y = max_scroll;
+        self.list_scroll_y = self.list_scroll_y.clamp(0.0, max_scroll);
+
+        let list_plate = rect_f(SHELL_PAD_X, y, content_w, list_h);
+        self.draw_glass_plate(list_plate, 16.0);
+
+        let clipped = self.surface.push_rounded_clip(list_plate, 16.0);
+        for (i, net) in qc.wifi_networks.iter().enumerate() {
+            let ry = list_plate.top + 6.0 - self.list_scroll_y + (i as f32) * WIFI_ROW_STRIDE;
+            let r = rect_f(list_plate.left + 6.0, ry, content_w - 12.0, WIFI_ROW_H);
+            let Some(hit_r) = clip_rect_to_viewport(r, list_plate) else {
+                continue;
+            };
+            if i > 0 {
+                self.surface.draw_line(
+                    list_plate.left + 44.0,
+                    ry - 1.0,
+                    list_plate.right - 12.0,
+                    ry - 1.0,
+                    0.75,
+                    (1.0, 1.0, 1.0, 0.07),
+                );
             }
-            let r = rect_f(12.0, y, self.w - 24.0, WIFI_ROW_H);
-            let hov = self.is_hovered(r);
-            if tokens.is_liquid && !net.connected {
-                self.surface.draw_themed_card(cfg, r, 12.0, hov);
-            } else {
-                let bg = if net.connected {
+            let hov = self.is_hovered(hit_r);
+            if net.connected {
+                self.surface.fill_rounded_rect(
+                    r,
+                    11.0,
                     if hov {
-                        (0.26, 0.70, 0.98, 0.24)
+                        (0.15, 0.52, 1.0, 0.30)
                     } else {
-                        (0.26, 0.70, 0.98, 0.18)
-                    }
-                } else if hov {
-                    (1.0, 1.0, 1.0, 0.10)
-                } else {
-                    (1.0, 1.0, 1.0, 0.05)
-                };
-                self.surface.fill_rounded_rect(r, 10.0, bg);
-                if net.connected {
-                    self.surface
-                        .stroke_rounded_rect(r, 10.0, 0.9, (0.26, 0.70, 0.98, 0.55));
-                }
+                        (0.15, 0.52, 1.0, 0.22)
+                    },
+                );
+                self.surface
+                    .stroke_rounded_rect(r, 11.0, 0.85, (0.45, 0.76, 1.0, 0.44));
+            } else if hov {
+                self.surface
+                    .fill_rounded_rect(r, 11.0, (1.0, 1.0, 1.0, 0.09));
             }
 
-            // Signal strength arcs (1-3 arcs by signal_pct)
-            let icx = r.left + 20.0;
+            // Signal strength arcs
+            let icx = r.left + 18.0;
             let icy = r.top + WIFI_ROW_H * 0.5 + 5.0;
             let active_col = if net.connected {
-                (0.45, 0.82, 1.0, 1.0)
+                (0.55, 0.84, 1.0, 1.0)
             } else {
-                (0.92, 0.95, 1.0, 0.95)
+                (0.94, 0.96, 1.0, 0.95)
             };
-            let dim_col = (1.0, 1.0, 1.0, 0.22);
+            let dim_col = (1.0, 1.0, 1.0, 0.20);
             self.surface.fill_ellipse(icx, icy, 1.3, 1.3, active_col);
             self.surface.draw_arc(
                 icx,
@@ -1966,45 +2757,44 @@ impl AudioPopupView {
                 if net.signal_pct >= 80 { active_col } else { dim_col },
             );
 
-            // Small lock icon if secured
             if net.secured {
-                let lx = r.right - 22.0;
+                let lx = r.right - 18.0;
                 let ly = r.top + 16.0;
-                let lcol = (0.76, 0.80, 0.88, 0.85);
+                let lcol = (0.78, 0.83, 0.92, 0.85);
                 self.surface
                     .draw_arc(lx, ly - 1.5, 2.6, -180.0, 180.0, 1.15, lcol);
                 self.surface
                     .fill_rounded_rect(rect_f(lx - 3.5, ly - 0.5, 7.0, 5.5), 1.2, lcol);
             }
 
-            let text_w = r.right - r.left - if net.secured { 74.0 } else { 52.0 };
+            let text_w = r.right - r.left - if net.secured { 70.0 } else { 48.0 };
             self.surface.draw_text(
                 &net.ssid,
                 &self.fmt_name,
-                rect_f(r.left + 40.0, r.top + 5.0, text_w, 18.0),
-                (0.96, 0.97, 1.0, 1.0),
+                rect_f(r.left + 38.0, r.top + 5.0, text_w, 18.0),
+                (0.97, 0.98, 1.0, 1.0),
             );
 
             let (sub_txt, sub_col) = if net.connected {
-                ("Connected · Click to disconnect", (0.45, 0.82, 1.0, 0.98))
+                ("Connected · Click to disconnect", (0.55, 0.84, 1.0, 0.98))
             } else if net.has_profile {
-                ("Saved · Click to connect", (0.72, 0.76, 0.84, 0.92))
+                ("Saved · Click to connect", (0.76, 0.80, 0.88, 0.90))
             } else if net.security == WifiSecurity::Open {
-                ("Open · Click to connect", (0.72, 0.76, 0.84, 0.92))
+                ("Open · Click to connect", (0.76, 0.80, 0.88, 0.90))
             } else if net.security == WifiSecurity::Enterprise {
-                ("Enterprise · Click to connect", (0.64, 0.68, 0.76, 0.85))
+                ("Enterprise · Click to connect", (0.68, 0.72, 0.80, 0.84))
             } else {
-                ("Secured · Click to enter password", (0.64, 0.68, 0.76, 0.85))
+                ("Secured · Click to enter password", (0.68, 0.72, 0.80, 0.84))
             };
             self.surface.draw_text(
                 sub_txt,
                 &self.fmt_sub,
-                rect_f(r.left + 40.0, r.top + 24.0, text_w, 16.0),
+                rect_f(r.left + 38.0, r.top + 24.0, text_w, 16.0),
                 sub_col,
             );
 
             self.hits.push((
-                r,
+                hit_r,
                 if net.connected {
                     HitAction::DisconnectWifi {
                         interface_guid: net.interface_guid,
@@ -2021,97 +2811,149 @@ impl AudioPopupView {
                     }
                 },
             ));
-            y += WIFI_ROW_STRIDE;
         }
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.draw_list_scrollbar(list_plate, self.list_scroll_y, max_scroll);
     }
 
     fn draw_bluetooth_picker(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
         let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
         let max_bottom = footer_y - 8.0;
-        let mut y = CONTENT_TOP_Y;
+        let content_w = self.w - SHELL_PAD_X * 2.0;
+        let y = CONTENT_TOP_Y;
 
         if !qc.bt_on {
-            let empty_y = y + 36.0;
+            self.max_list_scroll_y = 0.0;
+            self.list_scroll_y = 0.0;
+            let empty_plate = rect_f(SHELL_PAD_X, y + 16.0, content_w, 108.0);
+            self.draw_glass_plate(empty_plate, 16.0);
             self.surface.draw_text_themed(
                 cfg,
                 "Bluetooth is turned off",
                 &self.fmt_name,
-                rect_f(24.0, empty_y, self.w - 48.0, 20.0),
+                rect_f(
+                    empty_plate.left + 18.0,
+                    empty_plate.top + 22.0,
+                    content_w - 36.0,
+                    20.0,
+                ),
                 tokens.text_secondary,
             );
-            let btn = rect_f(24.0, empty_y + 28.0, 158.0, 32.0);
+            let btn = rect_f(empty_plate.left + 18.0, empty_plate.top + 54.0, 162.0, 34.0);
             let hov = self.is_hovered(btn);
-            self.surface.fill_rounded_rect(
+            let pressed = self.is_action_pressed(&HitAction::ToggleBluetooth);
+            self.surface.draw_glass_button_capsule(
+                cfg,
                 btn,
-                10.0,
-                if hov {
-                    (0.30, 0.74, 1.0, 0.94)
-                } else {
-                    (0.26, 0.70, 0.98, 0.88)
+                17.0,
+                GlassButtonStyle::TintedGlass {
+                    r: 28,
+                    g: 132,
+                    b: 255,
                 },
+                if hov { 1.0 } else { 0.0 },
+                if pressed { 1.0 } else { 0.0 },
+                1.0,
             );
             self.surface.draw_text(
                 "Turn On Bluetooth",
                 &self.fmt_tab,
                 btn,
-                (0.05, 0.08, 0.12, 0.98),
+                (1.0, 1.0, 1.0, 0.98),
             );
             self.hits.push((btn, HitAction::ToggleBluetooth));
             return;
         }
 
         if qc.bt_devices.is_empty() {
+            self.max_list_scroll_y = 0.0;
+            self.list_scroll_y = 0.0;
+            let empty_plate = rect_f(SHELL_PAD_X, y, content_w, 52.0);
+            self.draw_glass_plate(empty_plate, 16.0);
             self.surface.draw_text(
                 "No paired Bluetooth devices",
                 &self.fmt_sub,
-                rect_f(16.0, y + 14.0, self.w - 32.0, 20.0),
-                (0.72, 0.76, 0.84, 0.92),
+                rect_f(
+                    empty_plate.left + 14.0,
+                    empty_plate.top + 17.0,
+                    content_w - 28.0,
+                    18.0,
+                ),
+                (0.76, 0.80, 0.88, 0.92),
             );
             return;
         }
 
-        for dev in &qc.bt_devices {
-            if y + BT_ROW_H > max_bottom {
-                break;
+        let avail_h = (max_bottom - y).max(0.0);
+        if avail_h < 12.0 + BT_ROW_H {
+            self.max_list_scroll_y = 0.0;
+            self.list_scroll_y = 0.0;
+            return;
+        }
+
+        let content_h = 12.0
+            + (qc.bt_devices.len() as f32) * BT_ROW_STRIDE
+            - (BT_ROW_STRIDE - BT_ROW_H);
+        let list_h = content_h.min(avail_h);
+        let max_scroll = (content_h - list_h).max(0.0);
+        self.max_list_scroll_y = max_scroll;
+        self.list_scroll_y = self.list_scroll_y.clamp(0.0, max_scroll);
+
+        let list_plate = rect_f(SHELL_PAD_X, y, content_w, list_h);
+        self.draw_glass_plate(list_plate, 16.0);
+
+        let clipped = self.surface.push_rounded_clip(list_plate, 16.0);
+        for (i, dev) in qc.bt_devices.iter().enumerate() {
+            let ry = list_plate.top + 6.0 - self.list_scroll_y + (i as f32) * BT_ROW_STRIDE;
+            let r = rect_f(list_plate.left + 6.0, ry, content_w - 12.0, BT_ROW_H);
+            let Some(hit_r) = clip_rect_to_viewport(r, list_plate) else {
+                continue;
+            };
+            if i > 0 {
+                self.surface.draw_line(
+                    list_plate.left + 44.0,
+                    ry - 1.0,
+                    list_plate.right - 12.0,
+                    ry - 1.0,
+                    0.75,
+                    (1.0, 1.0, 1.0, 0.07),
+                );
             }
-            let r = rect_f(12.0, y, self.w - 24.0, BT_ROW_H);
-            let hov = self.is_hovered(r);
-            if tokens.is_liquid && !dev.connected {
-                self.surface.draw_themed_card(cfg, r, 12.0, hov);
-            } else {
-                let bg = if dev.connected {
+            let hov = self.is_hovered(hit_r);
+            if dev.connected {
+                self.surface.fill_rounded_rect(
+                    r,
+                    11.0,
                     if hov {
-                        (0.26, 0.70, 0.98, 0.24)
+                        (0.15, 0.52, 1.0, 0.30)
                     } else {
-                        (0.26, 0.70, 0.98, 0.17)
-                    }
-                } else if hov {
-                    (1.0, 1.0, 1.0, 0.10)
-                } else {
-                    (1.0, 1.0, 1.0, 0.05)
-                };
-                self.surface.fill_rounded_rect(r, 10.0, bg);
-                if dev.connected {
-                    self.surface
-                        .stroke_rounded_rect(r, 10.0, 0.9, (0.26, 0.70, 0.98, 0.55));
-                }
+                        (0.15, 0.52, 1.0, 0.22)
+                    },
+                );
+                self.surface
+                    .stroke_rounded_rect(r, 11.0, 0.85, (0.45, 0.76, 1.0, 0.44));
+            } else if hov {
+                self.surface
+                    .fill_rounded_rect(r, 11.0, (1.0, 1.0, 1.0, 0.09));
             }
 
-            let icx = r.left + 20.0;
+            let icx = r.left + 18.0;
             let icy = r.top + BT_ROW_H * 0.5;
             let bt_col = if dev.connected {
-                (0.45, 0.82, 1.0, 1.0)
+                (0.55, 0.84, 1.0, 1.0)
             } else {
-                (0.88, 0.92, 0.98, 0.92)
+                (0.90, 0.93, 0.98, 0.92)
             };
             self.draw_tile_icon(icx, icy, 1, bt_col);
 
             self.surface.draw_text(
                 &dev.name,
                 &self.fmt_name,
-                rect_f(r.left + 38.0, r.top + 4.0, r.right - r.left - 50.0, 18.0),
-                (0.96, 0.97, 1.0, 1.0),
+                rect_f(r.left + 38.0, r.top + 5.0, r.right - r.left - 48.0, 18.0),
+                (0.97, 0.98, 1.0, 1.0),
             );
 
             let is_busy = qc.bt_busy_address == Some(dev.address);
@@ -2122,111 +2964,331 @@ impl AudioPopupView {
                     } else {
                         "Connecting…"
                     },
-                    (0.45, 0.82, 1.0, 0.98),
+                    (0.55, 0.84, 1.0, 0.98),
                 )
             } else if dev.connected {
-                ("Connected · Click to disconnect", (0.45, 0.82, 1.0, 0.98))
+                ("Connected · Click to disconnect", (0.55, 0.84, 1.0, 0.98))
             } else {
-                ("Paired · Click to connect", (0.70, 0.74, 0.82, 0.90))
+                ("Paired · Click to connect", (0.74, 0.78, 0.86, 0.88))
             };
             self.surface.draw_text(
                 sub_txt,
                 &self.fmt_sub,
-                rect_f(r.left + 38.0, r.top + 22.0, r.right - r.left - 50.0, 16.0),
+                rect_f(r.left + 38.0, r.top + 23.0, r.right - r.left - 48.0, 16.0),
                 sub_col,
             );
 
             self.hits.push((
-                r,
+                hit_r,
                 HitAction::ToggleBluetoothDevice {
                     address: dev.address,
                     connected: dev.connected,
                 },
             ));
-            y += BT_ROW_STRIDE;
         }
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.draw_list_scrollbar(list_plate, self.list_scroll_y, max_scroll);
+    }
+
+    fn draw_devices_tab(&mut self, cfg: &AppConfig) {
+        let footer_y = self.h - FOOTER_H;
+        let max_bottom = footer_y - 8.0;
+        let content_w = self.w - SHELL_PAD_X * 2.0;
+        let avail_h = (max_bottom - CONTENT_TOP_Y).max(0.0);
+        let viewport = rect_f(SHELL_PAD_X, CONTENT_TOP_Y, content_w, avail_h);
+
+        let group_plate_h = |count: usize| -> f32 {
+            if count == 0 {
+                42.0
+            } else {
+                12.0 + (count as f32) * DEVICE_ROW_STRIDE - (DEVICE_ROW_STRIDE - DEVICE_ROW_H)
+            }
+        };
+        let outs = self.outputs.clone();
+        let ins = self.inputs.clone();
+        let total_h =
+            2.0 + 20.0 + group_plate_h(outs.len()) + 14.0 + 20.0 + group_plate_h(ins.len()) + 4.0;
+        let max_scroll = (total_h - avail_h).max(0.0);
+        self.max_list_scroll_y = max_scroll;
+        self.list_scroll_y = self.list_scroll_y.clamp(0.0, max_scroll);
+
+        let clip_r = rect_f(SHELL_PAD_X - 2.0, CONTENT_TOP_Y, content_w + 4.0, avail_h);
+        let clipped = self.surface.push_rounded_clip(clip_r, 14.0);
+        let mut y = CONTENT_TOP_Y + 2.0 - self.list_scroll_y;
+
+        self.surface.draw_text_themed(
+            cfg,
+            "OUTPUT DEVICES",
+            &self.fmt_sec,
+            rect_f(SHELL_PAD_X + 2.0, y, content_w, 15.0),
+            (0.76, 0.82, 0.90, 0.86),
+        );
+        y += 20.0;
+
+        y = self.draw_device_group_plate(cfg, y, viewport, content_w, &outs);
+        y += 14.0;
+
+        self.surface.draw_text_themed(
+            cfg,
+            "INPUT DEVICES",
+            &self.fmt_sec,
+            rect_f(SHELL_PAD_X + 2.0, y, content_w, 15.0),
+            (0.76, 0.82, 0.90, 0.86),
+        );
+        y += 20.0;
+
+        let _ = self.draw_device_group_plate(cfg, y, viewport, content_w, &ins);
+
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.draw_list_scrollbar(viewport, self.list_scroll_y, max_scroll);
+    }
+
+    fn draw_device_group_plate(
+        &mut self,
+        cfg: &AppConfig,
+        y: f32,
+        viewport: D2D_RECT_F,
+        content_w: f32,
+        devices: &[AudioDeviceInfo],
+    ) -> f32 {
+        let tokens = ThemeTokens::from_config(cfg);
+        if devices.is_empty() {
+            let empty_plate = rect_f(SHELL_PAD_X, y, content_w, 42.0);
+            if clip_rect_to_viewport(empty_plate, viewport).is_some() {
+                self.draw_glass_plate(empty_plate, 16.0);
+                self.surface.draw_text_themed(
+                    cfg,
+                    "No devices available",
+                    &self.fmt_sub,
+                    rect_f(
+                        empty_plate.left + 14.0,
+                        empty_plate.top + 12.0,
+                        content_w - 28.0,
+                        18.0,
+                    ),
+                    tokens.text_muted,
+                );
+            }
+            return empty_plate.bottom;
+        }
+
+        let plate_h = 12.0
+            + (devices.len() as f32) * DEVICE_ROW_STRIDE
+            - (DEVICE_ROW_STRIDE - DEVICE_ROW_H);
+        let plate_r = rect_f(SHELL_PAD_X, y, content_w, plate_h);
+        if clip_rect_to_viewport(plate_r, viewport).is_none() {
+            return plate_r.bottom;
+        }
+        self.draw_glass_plate(plate_r, 16.0);
+
+        for (i, dev) in devices.iter().enumerate() {
+            let ry = plate_r.top + 6.0 + (i as f32) * DEVICE_ROW_STRIDE;
+            let r = rect_f(plate_r.left + 6.0, ry, content_w - 12.0, DEVICE_ROW_H);
+            let Some(hit_r) = clip_rect_to_viewport(r, viewport) else {
+                continue;
+            };
+            if i > 0 {
+                self.surface.draw_line(
+                    plate_r.left + 32.0,
+                    ry - 1.0,
+                    plate_r.right - 12.0,
+                    ry - 1.0,
+                    0.75,
+                    (1.0, 1.0, 1.0, 0.07),
+                );
+            }
+            let hov = self.is_hovered(hit_r);
+            if dev.is_default {
+                self.surface.fill_rounded_rect(
+                    r,
+                    11.0,
+                    if hov {
+                        (0.15, 0.52, 1.0, 0.30)
+                    } else {
+                        (0.15, 0.52, 1.0, 0.22)
+                    },
+                );
+                self.surface
+                    .stroke_rounded_rect(r, 11.0, 0.85, (0.45, 0.76, 1.0, 0.44));
+            } else if hov {
+                self.surface
+                    .fill_rounded_rect(r, 11.0, (1.0, 1.0, 1.0, 0.09));
+            }
+
+            if dev.is_default {
+                self.surface.fill_rounded_rect(
+                    rect_f(r.left + 10.0, r.top + 14.0, 8.0, 8.0),
+                    4.0,
+                    APPLE_BLUE_RGBA,
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(r.left + 10.0, r.top + 14.0, 8.0, 8.0),
+                    4.0,
+                    1.0,
+                    (0.85, 0.94, 1.0, 0.90),
+                );
+            } else {
+                self.surface.stroke_rounded_rect(
+                    rect_f(r.left + 10.0, r.top + 14.0, 8.0, 8.0),
+                    4.0,
+                    1.2,
+                    (1.0, 1.0, 1.0, 0.34),
+                );
+            }
+
+            self.surface.draw_text_themed(
+                cfg,
+                &dev.name,
+                &self.fmt_name,
+                rect_f(r.left + 26.0, r.top + 9.0, r.right - r.left - 36.0, 18.0),
+                if dev.is_default {
+                    (1.0, 1.0, 1.0, 1.0)
+                } else {
+                    tokens.text_secondary
+                },
+            );
+            self.hits.push((hit_r, HitAction::SelectDevice(dev.id.clone())));
+        }
+        plate_r.bottom
     }
 
     fn draw_footer(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
         let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
-        if !tokens.is_liquid {
-            self.surface.draw_line(
-                14.0,
-                footer_y,
-                self.w - 14.0,
-                footer_y,
-                1.0,
-                (1.0, 1.0, 1.0, 0.10),
-            );
+        let btn_h = 32.0;
+        let btn_y = footer_y + (FOOTER_H - btn_h) * 0.5;
+        let btn_r = btn_h * 0.5;
+
+        // Right-side Unified Icon-Only GlassButtonGroup (Sound Mixer | Windows Settings)
+        let group_w = 76.0;
+        let group_r = rect_f(self.w - SHELL_PAD_X - group_w, btn_y, group_w, btn_h);
+        let (group_split_x, snd_r, gear_r) = split_button_bounds(group_r, 0.5);
+        let snd_hov = self.is_hovered(snd_r);
+        let gear_hov = self.is_hovered(gear_r);
+        let grp_hov = snd_hov || gear_hov;
+        let grp_press = self.is_action_pressed(&HitAction::OpenSoundSettings)
+            || self.is_action_pressed(&HitAction::OpenWindowsSettings);
+
+        self.footer_group_hover.target = if grp_hov { 1.0 } else { 0.0 };
+        self.footer_group_press.target = if grp_press { 1.0 } else { 0.0 };
+        let g_hov_t = self.footer_group_hover.value.clamp(0.0, 1.0);
+        let g_press_t = self.footer_group_press.value.clamp(0.0, 1.0);
+
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            group_r,
+            btn_r,
+            GlassButtonStyle::DarkGlass,
+            g_hov_t,
+            g_press_t,
+            1.0,
+        );
+
+        let scale = 1.0 + 0.025 * g_hov_t - 0.020 * g_press_t;
+        let gcx_mid = (group_r.left + group_r.right) * 0.5;
+        let gcy_mid = (group_r.top + group_r.bottom) * 0.5;
+        let sw = group_w * scale;
+        let sh = btn_h * scale;
+        let scaled_grp = rect_f(gcx_mid - sw * 0.5, gcy_mid - sh * 0.5, sw, sh);
+        let scaled_rad = (btn_r * scale).clamp(0.0, sh * 0.5);
+
+        // Subtle per-half specular hover sheen inside unified GlassButtonGroup using shared `group_split_x`
+        if g_hov_t > 0.02 && grp_hov {
+            let clipped = self.surface.push_rounded_clip(scaled_grp, scaled_rad);
+            let half = if snd_hov {
+                rect_f(
+                    scaled_grp.left,
+                    scaled_grp.top,
+                    (group_split_x - scaled_grp.left).max(0.0),
+                    sh,
+                )
+            } else {
+                rect_f(
+                    group_split_x,
+                    scaled_grp.top,
+                    (scaled_grp.right - group_split_x).max(0.0),
+                    sh,
+                )
+            };
+            self.surface
+                .fill_rounded_rect(half, 0.0, (1.0, 1.0, 1.0, 0.11 * g_hov_t));
+            if clipped {
+                self.surface.pop_rounded_clip();
+            }
         }
 
-        let btn_y = footer_y + 6.0;
-        // Right-side Sound Settings icon + Windows Settings gear
-        let gear_r = rect_f(self.w - 42.0, btn_y, 28.0, 28.0);
-        let gear_hov = self.is_hovered(gear_r);
-        if tokens.is_liquid {
-            self.surface.draw_themed_card(cfg, gear_r, 14.0, gear_hov);
-        } else if gear_hov {
-            self.surface
-                .fill_rounded_rect(gear_r, 8.0, (1.0, 1.0, 1.0, 0.11));
-        }
-        let gcx = gear_r.left + 14.0;
-        let gcy = gear_r.top + 14.0;
-        let gcol = if tokens.is_liquid {
-            (1.0, 1.0, 1.0, 0.98)
-        } else {
-            (0.86, 0.90, 0.96, 0.95)
-        };
-        self.surface.stroke_ellipse(gcx, gcy, 4.1, 4.1, 1.45, gcol);
+        // Delicate 1px inner separator hairline at shared `group_split_x`
+        self.surface.draw_line(
+            group_split_x,
+            scaled_grp.top + 7.0,
+            group_split_x,
+            scaled_grp.bottom - 7.0,
+            1.0,
+            (1.0, 1.0, 1.0, 0.18),
+        );
+
+        let gcol = (0.95, 0.97, 1.0, 0.96);
+        // Sound Mixer sliders glyph (left half)
+        let scx = scaled_grp.left + sw * 0.25;
+        let scy = gcy_mid;
+        self.surface
+            .draw_line(scx - 6.2, scy - 3.3, scx + 6.2, scy - 3.3, 1.35, gcol);
+        self.surface
+            .fill_ellipse(scx - 2.0, scy - 3.3, 1.9, 1.9, gcol);
+        self.surface
+            .draw_line(scx - 6.2, scy + 3.3, scx + 6.2, scy + 3.3, 1.35, gcol);
+        self.surface
+            .fill_ellipse(scx + 2.0, scy + 3.3, 1.9, 1.9, gcol);
+        self.hits.push((snd_r, HitAction::OpenSoundSettings));
+
+        // Windows Settings gear glyph (right half)
+        let gear_cx = scaled_grp.left + sw * 0.75;
+        let gear_cy = gcy_mid;
+        self.surface
+            .stroke_ellipse(gear_cx, gear_cy, 3.9, 3.9, 1.4, gcol);
         for i in 0..8 {
             let a = (i as f32 * 45.0).to_radians();
             self.surface.draw_line(
-                gcx + 5.2 * a.cos(),
-                gcy + 5.2 * a.sin(),
-                gcx + 7.2 * a.cos(),
-                gcy + 7.2 * a.sin(),
-                1.5,
+                gear_cx + 5.0 * a.cos(),
+                gear_cy + 5.0 * a.sin(),
+                gear_cx + 6.9 * a.cos(),
+                gear_cy + 6.9 * a.sin(),
+                1.45,
                 gcol,
             );
         }
         self.hits.push((gear_r, HitAction::OpenWindowsSettings));
 
-        let snd_r = rect_f(self.w - 76.0, btn_y, 28.0, 28.0);
-        let snd_hov = self.is_hovered(snd_r);
-        if tokens.is_liquid {
-            self.surface.draw_themed_card(cfg, snd_r, 14.0, snd_hov);
-        } else if snd_hov {
-            self.surface
-                .fill_rounded_rect(snd_r, 8.0, (1.0, 1.0, 1.0, 0.11));
-        }
-        // Compact mixer sliders icon for Sound Settings
-        let scx = snd_r.left + 14.0;
-        let scy = snd_r.top + 14.0;
-        self.surface
-            .draw_line(scx - 6.5, scy - 3.5, scx + 6.5, scy - 3.5, 1.35, gcol);
-        self.surface
-            .fill_ellipse(scx - 2.2, scy - 3.5, 2.0, 2.0, gcol);
-        self.surface
-            .draw_line(scx - 6.5, scy + 3.5, scx + 6.5, scy + 3.5, 1.35, gcol);
-        self.surface
-            .fill_ellipse(scx + 2.2, scy + 3.5, 2.0, 2.0, gcol);
-        self.hits.push((snd_r, HitAction::OpenSoundSettings));
-
+        // Left-side contextual GlassButton pill
         if self.tab == AudioTab::Controls && self.page == ControlPage::WifiPicker {
-            let link_r = rect_f(12.0, btn_y, self.w - 94.0, 28.0);
-            let link_hov = self.is_hovered(link_r);
-            if tokens.is_liquid {
-                self.surface.draw_themed_card(cfg, link_r, 14.0, link_hov);
-            } else if link_hov {
-                self.surface
-                    .fill_rounded_rect(link_r, 8.0, (1.0, 1.0, 1.0, 0.10));
-            }
+            let link_r = rect_f(SHELL_PAD_X, btn_y, group_r.left - SHELL_PAD_X - 10.0, btn_h);
+            let hov = self.is_hovered(link_r);
+            let press = self.is_action_pressed(&HitAction::OpenWifiSettings);
+            self.footer_left_hover.target = if hov { 1.0 } else { 0.0 };
+            self.footer_left_press.target = if press { 1.0 } else { 0.0 };
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                link_r,
+                btn_r,
+                GlassButtonStyle::DarkGlass,
+                self.footer_left_hover.value,
+                self.footer_left_press.value,
+                1.0,
+            );
             self.surface.draw_text_themed(
                 cfg,
                 "More Wi-Fi Settings  ↗",
                 &self.fmt_sub,
-                rect_f(link_r.left + 8.0, link_r.top + 4.0, link_r.right - link_r.left - 16.0, 20.0),
+                rect_f(
+                    link_r.left + 12.0,
+                    link_r.top + 6.0,
+                    link_r.right - link_r.left - 24.0,
+                    20.0,
+                ),
                 tokens.text_secondary,
             );
             self.hits.push((link_r, HitAction::OpenWifiSettings));
@@ -2234,19 +3296,30 @@ impl AudioPopupView {
         }
 
         if self.tab == AudioTab::Controls && self.page == ControlPage::BluetoothPicker {
-            let link_r = rect_f(12.0, btn_y, self.w - 94.0, 28.0);
-            let link_hov = self.is_hovered(link_r);
-            if tokens.is_liquid {
-                self.surface.draw_themed_card(cfg, link_r, 14.0, link_hov);
-            } else if link_hov {
-                self.surface
-                    .fill_rounded_rect(link_r, 8.0, (1.0, 1.0, 1.0, 0.10));
-            }
+            let link_r = rect_f(SHELL_PAD_X, btn_y, group_r.left - SHELL_PAD_X - 10.0, btn_h);
+            let hov = self.is_hovered(link_r);
+            let press = self.is_action_pressed(&HitAction::OpenBluetoothSettings);
+            self.footer_left_hover.target = if hov { 1.0 } else { 0.0 };
+            self.footer_left_press.target = if press { 1.0 } else { 0.0 };
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                link_r,
+                btn_r,
+                GlassButtonStyle::DarkGlass,
+                self.footer_left_hover.value,
+                self.footer_left_press.value,
+                1.0,
+            );
             self.surface.draw_text_themed(
                 cfg,
                 "Manage Bluetooth Devices  ↗",
                 &self.fmt_sub,
-                rect_f(link_r.left + 8.0, link_r.top + 4.0, link_r.right - link_r.left - 16.0, 20.0),
+                rect_f(
+                    link_r.left + 12.0,
+                    link_r.top + 6.0,
+                    link_r.right - link_r.left - 24.0,
+                    20.0,
+                ),
                 tokens.text_secondary,
             );
             self.hits.push((link_r, HitAction::OpenBluetoothSettings));
@@ -2254,21 +3327,24 @@ impl AudioPopupView {
         }
 
         if let Some(pct) = qc.battery_pct {
-            let bat_r = rect_f(12.0, btn_y, 82.0, 28.0);
+            let bat_r = rect_f(SHELL_PAD_X, btn_y, 84.0, btn_h);
             let bat_hov = self.is_hovered(bat_r);
-            if tokens.is_liquid {
-                self.surface.draw_themed_card(cfg, bat_r, 14.0, bat_hov);
-            } else if bat_hov {
-                self.surface
-                    .fill_rounded_rect(bat_r, 8.0, (1.0, 1.0, 1.0, 0.10));
-            }
-            let bx = bat_r.left + 8.0;
-            let by = bat_r.top + 8.5;
-            let b_col = if tokens.is_liquid {
-                (1.0, 1.0, 1.0, 0.98)
-            } else {
-                (0.90, 0.93, 0.98, 0.95)
-            };
+            let bat_press = self.is_action_pressed(&HitAction::OpenBatterySettings);
+            self.footer_left_hover.target = if bat_hov { 1.0 } else { 0.0 };
+            self.footer_left_press.target = if bat_press { 1.0 } else { 0.0 };
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                bat_r,
+                btn_r,
+                GlassButtonStyle::DarkGlass,
+                self.footer_left_hover.value,
+                self.footer_left_press.value,
+                1.0,
+            );
+
+            let bx = bat_r.left + 11.0;
+            let by = bat_r.top + 10.5;
+            let b_col = (0.96, 0.98, 1.0, 0.96);
             self.surface
                 .stroke_rounded_rect(rect_f(bx, by, 19.0, 11.0), 2.5, 1.2, b_col);
             self.surface
@@ -2279,7 +3355,7 @@ impl AudioPopupView {
             } else if pct <= 20 {
                 (0.95, 0.40, 0.40, 0.96)
             } else {
-                (0.94, 0.96, 1.0, 0.94)
+                (0.96, 0.98, 1.0, 0.95)
             };
             self.surface
                 .fill_rounded_rect(rect_f(bx + 2.0, by + 2.0, fill_w, 7.0), 1.2, fill_col);
@@ -2300,494 +3376,68 @@ impl AudioPopupView {
                 cfg,
                 &format!("{pct}%"),
                 &self.fmt_name,
-                rect_f(bx + 25.0, bat_r.top + 4.0, 46.0, 20.0),
+                rect_f(bx + 25.0, bat_r.top + 6.5, 44.0, 20.0),
                 b_col,
             );
             self.hits.push((bat_r, HitAction::OpenBatterySettings));
 
             if let Some(ref note) = qc.status_note {
-                let note_r = rect_f(98.0, btn_y + 2.0, (self.w - 82.0) - 98.0, 24.0);
-                self.surface
-                    .fill_rounded_rect(note_r, 8.0, (1.0, 1.0, 1.0, 0.06));
-                self.surface.draw_text_themed(
-                    cfg,
-                    note,
-                    &self.fmt_sub,
-                    rect_f(note_r.left + 8.0, note_r.top + 3.0, note_r.right - note_r.left - 16.0, 18.0),
-                    tokens.text_secondary,
-                );
+                let note_l = bat_r.right + 8.0;
+                let note_w = (group_r.left - 8.0 - note_l).max(0.0);
+                if note_w > 40.0 {
+                    let note_r = rect_f(note_l, btn_y + 3.0, note_w, 26.0);
+                    self.surface
+                        .fill_rounded_rect(note_r, 13.0, (1.0, 1.0, 1.0, 0.07));
+                    self.surface.draw_text_themed(
+                        cfg,
+                        note,
+                        &self.fmt_sub,
+                        rect_f(note_r.left + 8.0, note_r.top + 4.0, note_w - 16.0, 18.0),
+                        tokens.text_secondary,
+                    );
+                }
             }
         } else {
-            let link_r = rect_f(12.0, btn_y, 138.0, 28.0);
+            let link_r = rect_f(SHELL_PAD_X, btn_y, 138.0, btn_h);
             let link_hov = self.is_hovered(link_r);
-            if tokens.is_liquid {
-                self.surface.draw_themed_card(cfg, link_r, 14.0, link_hov);
-            } else if link_hov {
-                self.surface
-                    .fill_rounded_rect(link_r, 8.0, (1.0, 1.0, 1.0, 0.10));
-            }
+            let link_press = self.is_action_pressed(&HitAction::OpenSoundSettings);
+            self.footer_left_hover.target = if link_hov { 1.0 } else { 0.0 };
+            self.footer_left_press.target = if link_press { 1.0 } else { 0.0 };
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                link_r,
+                btn_r,
+                GlassButtonStyle::DarkGlass,
+                self.footer_left_hover.value,
+                self.footer_left_press.value,
+                1.0,
+            );
             self.surface.draw_text_themed(
                 cfg,
                 "Sound Settings  ↗",
                 &self.fmt_sub,
-                rect_f(link_r.left + 8.0, link_r.top + 4.0, 124.0, 20.0),
+                rect_f(link_r.left + 12.0, link_r.top + 6.0, 116.0, 20.0),
                 tokens.text_secondary,
             );
             self.hits.push((link_r, HitAction::OpenSoundSettings));
 
             if let Some(ref note) = qc.status_note {
-                let note_r = rect_f(154.0, btn_y + 2.0, (self.w - 82.0) - 154.0, 24.0);
-                self.surface
-                    .fill_rounded_rect(note_r, 8.0, (1.0, 1.0, 1.0, 0.06));
-                self.surface.draw_text_themed(
-                    cfg,
-                    note,
-                    &self.fmt_sub,
-                    rect_f(note_r.left + 8.0, note_r.top + 3.0, note_r.right - note_r.left - 16.0, 18.0),
-                    tokens.text_secondary,
-                );
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_capsule_slider_section(
-        &mut self,
-        cfg: &AppConfig,
-        x: f32,
-        y: f32,
-        w: f32,
-        sec_label: &str,
-        sub_label: &str,
-        pct_txt: &str,
-        val: f32,
-        muted_or_unsupported: bool,
-        icon_kind: u8,
-        target: DragTarget,
-    ) {
-        let tokens = ThemeTokens::from_config(cfg);
-        let sec_w = sec_label.len() as f32 * 6.8 + 10.0;
-        self.surface.draw_text_themed(
-            cfg,
-            sec_label,
-            &self.fmt_sec,
-            rect_f(x + 2.0, y, sec_w, SLIDER_HEADER_H),
-            if tokens.is_liquid {
-                tokens.text_secondary
-            } else {
-                (0.65, 0.70, 0.78, 0.92)
-            },
-        );
-        self.surface.draw_text_themed(
-            cfg,
-            &format!("·  {sub_label}"),
-            &self.fmt_sub,
-            rect_f(x + 2.0 + sec_w, y, w - sec_w - 52.0, SLIDER_HEADER_H),
-            if tokens.is_liquid {
-                tokens.text_primary
-            } else {
-                (0.76, 0.80, 0.88, 0.90)
-            },
-        );
-        let pct_col = if muted_or_unsupported && icon_kind != 0 {
-            (0.95, 0.45, 0.45, 0.96)
-        } else if muted_or_unsupported {
-            (0.62, 0.66, 0.74, 0.60)
-        } else {
-            tokens.text_primary
-        };
-        self.surface.draw_text_themed(
-            cfg,
-            pct_txt,
-            &self.fmt_pct,
-            rect_f(x + w - 48.0, y - 0.5, 46.0, SLIDER_HEADER_H + 1.0),
-            pct_col,
-        );
-
-        let track_top = if tokens.is_liquid {
-            y + 15.0
-        } else {
-            y + SLIDER_HEADER_H + SLIDER_SEC_GAP
-        };
-        let track = rect_f(x, track_top, w, SLIDER_CAPSULE_H);
-        let is_active_drag = self.dragging == Some(target) && self.drag_moved;
-        let is_hov = self.is_hovered(track);
-
-        let v = val.clamp(0.0, 1.0);
-        let anim = self
-            .slider_anims
-            .entry(target)
-            .or_insert_with(|| SliderAnimState {
-                pos: Spring::liquid_thumb(v),
-                active: Spring::liquid_morph(0.0),
-            });
-        anim.pos.target = v;
-        anim.active.target = if is_active_drag { 1.0 } else { 0.0 };
-        let vis_v = anim.pos.value.clamp(0.0, 1.0);
-        let morph = anim.active.value.clamp(0.0, 1.0);
-        let vel_px = anim.pos.velocity * w;
-        let stretch_x = (vel_px.abs() / 1200.0).clamp(0.0, 0.30);
-
-        // Subtle capsule track swell while grabbing & gliding the Liquid Glass thumb
-        let swell = morph * 1.8;
-        let dyn_h = SLIDER_CAPSULE_H + swell * 2.0;
-        let dyn_track = rect_f(track.left, track.top - swell, w, dyn_h);
-        let r = dyn_h * 0.5;
-
-        let track_fill = if tokens.is_liquid {
-            if is_active_drag || is_hov {
-                (0.05, 0.08, 0.14, 0.52)
-            } else {
-                (0.05, 0.08, 0.14, 0.44)
-            }
-        } else if is_active_drag || is_hov {
-            (1.0, 1.0, 1.0, 0.13)
-        } else {
-            (1.0, 1.0, 1.0, 0.085)
-        };
-        let track_border = if tokens.is_liquid {
-            (1.0, 1.0, 1.0, 0.18 + 0.16 * morph)
-        } else {
-            (1.0, 1.0, 1.0, 0.14 + 0.14 * morph)
-        };
-        self.surface.fill_rounded_rect(dyn_track, r, track_fill);
-        self.surface
-            .stroke_rounded_rect(dyn_track, r, 1.0, track_border);
-
-        let fill_w = if vis_v > 0.001 {
-            (w * vis_v).clamp(dyn_h, w)
-        } else {
-            0.0
-        };
-        if fill_w > 0.0 {
-            let fill_col = if muted_or_unsupported {
-                (1.0, 1.0, 1.0, 0.24)
-            } else if tokens.is_liquid {
-                if is_active_drag {
-                    (0.99, 1.0, 1.0, 0.98)
-                } else {
-                    (0.97, 0.99, 1.0, 0.94)
-                }
-            } else if is_active_drag {
-                (1.0, 1.0, 1.0, 0.99)
-            } else {
-                (0.95, 0.96, 0.99, 0.94)
-            };
-            self.surface.fill_rounded_rect(
-                rect_f(dyn_track.left, dyn_track.top, fill_w, dyn_h),
-                r,
-                fill_col,
-            );
-        }
-
-        // Morphing clear refractive Liquid Glass thumb at the leading edge while dragging
-        if morph > 0.01 && !muted_or_unsupported {
-            let thumb_cx = (dyn_track.left + w * vis_v)
-                .clamp(dyn_track.left + 14.0, dyn_track.right - 14.0);
-            let thumb_cy = dyn_track.top + dyn_h * 0.5;
-            let base_rx = 14.0 + morph * 6.0;
-            let base_ry = 13.0 + morph * 3.5;
-            let rx = base_rx * (1.0 + stretch_x);
-            let ry = base_ry / (1.0 + stretch_x * 0.55);
-            let drop_rect = rect_f(thumb_cx - rx, thumb_cy - ry, rx * 2.0, ry * 2.0);
-            let accent_rgb = match icon_kind {
-                0 => (1.0, 0.88, 0.68), // subtle warm sunlight rim on Brightness
-                1 => (0.92, 0.96, 1.0), // crisp platinum crystal rim on Volume
-                _ => (0.86, 0.94, 1.0), // cool silver rim on Mic
-            };
-            self.surface.draw_liquid_droplet(
-                cfg,
-                LiquidDropletParams {
-                    rect: drop_rect,
-                    radius: ry.min(rx),
-                    opacity: morph,
-                    accent_rgb,
-                    accent_strength: 0.48 + 0.28 * morph,
-                    sheer_center: 1.0,
-                },
-            );
-        }
-
-        let covered = !muted_or_unsupported && fill_w >= 26.0;
-        let icon_col = if covered {
-            if tokens.is_liquid {
-                (0.039, 0.059, 0.094, 0.98) // #0A0F18
-            } else {
-                (0.07, 0.09, 0.13, 0.95)
-            }
-        } else if tokens.is_liquid {
-            (0.96, 0.98, 1.0, 0.96)
-        } else {
-            (0.90, 0.93, 0.98, 0.92)
-        };
-        let icx = track.left + 14.0;
-        let icy = track.top + 14.0;
-        match icon_kind {
-            0 => {
-                // Sun icon inside Brightness capsule
-                self.surface.stroke_ellipse(icx, icy, 3.0, 3.0, 1.4, icon_col);
-                for i in 0..8 {
-                    let a = (i as f32 * 45.0).to_radians();
-                    self.surface.draw_line(
-                        icx + 4.8 * a.cos(),
-                        icy + 4.8 * a.sin(),
-                        icx + 6.5 * a.cos(),
-                        icy + 6.5 * a.sin(),
-                        1.35,
-                        icon_col,
+                let note_l = link_r.right + 8.0;
+                let note_w = (group_r.left - 8.0 - note_l).max(0.0);
+                if note_w > 40.0 {
+                    let note_r = rect_f(note_l, btn_y + 3.0, note_w, 26.0);
+                    self.surface
+                        .fill_rounded_rect(note_r, 13.0, (1.0, 1.0, 1.0, 0.07));
+                    self.surface.draw_text_themed(
+                        cfg,
+                        note,
+                        &self.fmt_sub,
+                        rect_f(note_r.left + 8.0, note_r.top + 4.0, note_w - 16.0, 18.0),
+                        tokens.text_secondary,
                     );
                 }
             }
-            1 => {
-                // Speaker icon inside Output capsule
-                self.surface.draw_speaker_icon(
-                    icx - 7.5,
-                    icy,
-                    val,
-                    muted_or_unsupported,
-                    icon_col,
-                );
-            }
-            _ => {
-                // Mic icon inside Input capsule
-                self.surface.fill_rounded_rect(
-                    rect_f(icx - 2.6, icy - 6.2, 5.2, 8.6),
-                    2.6,
-                    icon_col,
-                );
-                self.surface.stroke_rounded_rect(
-                    rect_f(icx - 4.8, icy - 2.8, 9.6, 8.0),
-                    4.4,
-                    1.3,
-                    icon_col,
-                );
-                self.surface
-                    .draw_line(icx, icy + 5.2, icx, icy + 8.0, 1.3, icon_col);
-                self.surface
-                    .draw_line(icx - 3.0, icy + 8.0, icx + 3.0, icy + 8.0, 1.3, icon_col);
-                if muted_or_unsupported {
-                    self.surface
-                        .draw_line(icx - 5.5, icy - 5.5, icx + 5.5, icy + 6.5, 1.5, icon_col);
-                }
-            }
         }
-
-        self.sliders.push(SliderTrack { rect: track, target });
-    }
-
-    fn draw_compact_capsule_slider(
-        &mut self,
-        cfg: &AppConfig,
-        track: D2D_RECT_F,
-        val: f32,
-        muted: bool,
-        target: DragTarget,
-    ) {
-        let is_liquid = cfg.is_liquid_glass();
-        let w = track.right - track.left;
-        let h = track.bottom - track.top;
-        let v = if muted { 0.0 } else { val.clamp(0.0, 1.0) };
-        let is_active_drag = self.dragging == Some(target) && self.drag_moved;
-        let is_hov = self.is_hovered(track);
-
-        let anim = self
-            .slider_anims
-            .entry(target)
-            .or_insert_with(|| SliderAnimState {
-                pos: Spring::liquid_thumb(v),
-                active: Spring::liquid_morph(0.0),
-            });
-        anim.pos.target = v;
-        anim.active.target = if is_active_drag { 1.0 } else { 0.0 };
-        let vis_v = anim.pos.value.clamp(0.0, 1.0);
-        let morph = anim.active.value.clamp(0.0, 1.0);
-        let stretch_x = ((anim.pos.velocity * w).abs() / 1200.0).clamp(0.0, 0.30);
-
-        let swell = morph * 1.2;
-        let dyn_h = h + swell * 2.0;
-        let dyn_track = rect_f(track.left, track.top - swell, w, dyn_h);
-        let r = dyn_h * 0.5;
-
-        self.surface.fill_rounded_rect(
-            dyn_track,
-            r,
-            if is_liquid {
-                if is_active_drag || is_hov {
-                    (0.05, 0.08, 0.14, 0.52)
-                } else {
-                    (0.05, 0.08, 0.14, 0.44)
-                }
-            } else if is_active_drag || is_hov {
-                (1.0, 1.0, 1.0, 0.13)
-            } else {
-                (1.0, 1.0, 1.0, 0.085)
-            },
-        );
-        self.surface.stroke_rounded_rect(
-            dyn_track,
-            r,
-            0.9,
-            if is_liquid {
-                (1.0, 1.0, 1.0, 0.18 + 0.16 * morph)
-            } else {
-                (1.0, 1.0, 1.0, 0.13 + 0.14 * morph)
-            },
-        );
-
-        let fill_w = if vis_v > 0.001 {
-            (w * vis_v).clamp(dyn_h, w)
-        } else {
-            0.0
-        };
-        if fill_w > 0.0 {
-            self.surface.fill_rounded_rect(
-                rect_f(dyn_track.left, dyn_track.top, fill_w, dyn_h),
-                r,
-                if muted {
-                    (1.0, 1.0, 1.0, 0.24)
-                } else if is_liquid {
-                    if is_active_drag {
-                        (0.99, 1.0, 1.0, 0.98)
-                    } else {
-                        (0.97, 0.99, 1.0, 0.94)
-                    }
-                } else if is_active_drag {
-                    (1.0, 1.0, 1.0, 0.98)
-                } else {
-                    (0.95, 0.96, 0.99, 0.92)
-                },
-            );
-        }
-        if morph > 0.01 && !muted {
-            let thumb_cx = (dyn_track.left + w * vis_v)
-                .clamp(dyn_track.left + 9.0, dyn_track.right - 9.0);
-            let thumb_cy = dyn_track.top + dyn_h * 0.5;
-            let rx = (9.5 + morph * 4.0) * (1.0 + stretch_x);
-            let ry = (8.5 + morph * 2.5) / (1.0 + stretch_x * 0.55);
-            let drop_rect = rect_f(thumb_cx - rx, thumb_cy - ry, rx * 2.0, ry * 2.0);
-            self.surface.draw_liquid_droplet(
-                cfg,
-                LiquidDropletParams {
-                    rect: drop_rect,
-                    radius: ry.min(rx),
-                    opacity: morph,
-                    accent_rgb: (0.90, 0.95, 1.0),
-                    accent_strength: 0.45 + 0.25 * morph,
-                    sheer_center: 1.0,
-                },
-            );
-        }
-        self.sliders.push(SliderTrack { rect: track, target });
-    }
-
-    fn draw_devices_tab(&mut self, cfg: &AppConfig) {
-        let tokens = ThemeTokens::from_config(cfg);
-        let footer_y = self.h - FOOTER_H;
-        let max_bottom = footer_y - 8.0;
-        let mut y = CONTENT_TOP_Y + 2.0;
-        self.surface.draw_text_themed(
-            cfg,
-            "OUTPUT DEVICES (SPEAKERS / HEADPHONES)",
-            &self.fmt_sec,
-            rect_f(16.0, y, self.w - 32.0, 16.0),
-            if tokens.is_liquid {
-                tokens.text_secondary
-            } else {
-                (0.65, 0.70, 0.78, 0.9)
-            },
-        );
-        y += 22.0;
-
-        let outs = self.outputs.clone();
-        for dev in outs.iter().take(4) {
-            if y + 34.0 > max_bottom {
-                break;
-            }
-            y = self.draw_device_row(cfg, y, dev);
-        }
-
-        y += 10.0;
-        if y + 30.0 > max_bottom {
-            return;
-        }
-        if !tokens.is_liquid {
-            self.surface
-                .draw_line(14.0, y - 4.0, self.w - 14.0, y - 4.0, 1.0, (1.0, 1.0, 1.0, 0.10));
-        }
-        self.surface.draw_text_themed(
-            cfg,
-            "INPUT DEVICES (MICROPHONES)",
-            &self.fmt_sec,
-            rect_f(16.0, y + 4.0, self.w - 32.0, 16.0),
-            if tokens.is_liquid {
-                tokens.text_secondary
-            } else {
-                (0.65, 0.70, 0.78, 0.9)
-            },
-        );
-        y += 26.0;
-
-        let ins = self.inputs.clone();
-        for dev in ins.iter().take(4) {
-            if y + 34.0 > max_bottom {
-                break;
-            }
-            y = self.draw_device_row(cfg, y, dev);
-        }
-    }
-
-    fn draw_device_row(&mut self, cfg: &AppConfig, y: f32, dev: &AudioDeviceInfo) -> f32 {
-        let tokens = ThemeTokens::from_config(cfg);
-        let r = rect_f(12.0, y, self.w - 24.0, 34.0);
-        let hov = self.is_hovered(r);
-        if tokens.is_liquid {
-            if dev.is_default {
-                self.surface.fill_rounded_rect(r, 12.0, (0.18, 0.54, 0.94, 0.34));
-                self.surface.stroke_lg_rim(r, 12.0, 1.15, 0.55, 0.95);
-            } else {
-                self.surface.draw_themed_card(cfg, r, 12.0, hov);
-            }
-        } else {
-            let bg = if dev.is_default {
-                (1.0, 1.0, 1.0, 0.16)
-            } else if hov {
-                (1.0, 1.0, 1.0, 0.10)
-            } else {
-                (1.0, 1.0, 1.0, 0.04)
-            };
-            self.surface.fill_rounded_rect(r, 9.0, bg);
-            if dev.is_default {
-                self.surface
-                    .stroke_rounded_rect(r, 9.0, 1.0, (1.0, 1.0, 1.0, 0.22));
-            }
-        }
-        if dev.is_default {
-            self.surface.fill_rounded_rect(
-                rect_f(r.left + 10.0, r.top + 13.0, 8.0, 8.0),
-                4.0,
-                (0.42, 0.90, 0.62, 1.0),
-            );
-        } else {
-            self.surface.stroke_rounded_rect(
-                rect_f(r.left + 10.0, r.top + 13.0, 8.0, 8.0),
-                4.0,
-                1.2,
-                (1.0, 1.0, 1.0, 0.35),
-            );
-        }
-        self.surface.draw_text_themed(
-            cfg,
-            &dev.name,
-            &self.fmt_name,
-            rect_f(r.left + 26.0, r.top + 7.0, r.right - r.left - 36.0, 20.0),
-            if dev.is_default {
-                (1.0, 1.0, 1.0, 1.0)
-            } else {
-                tokens.text_secondary
-            },
-        );
-        self.hits.push((r, HitAction::SelectDevice(dev.id.clone())));
-        y + 39.0
     }
 }
 
@@ -2839,9 +3489,69 @@ fn should_toggle_slider_icon_mute(
     point_in_rect(sx, sy, icon_rect) && point_in_rect(release_x, release_y, icon_rect)
 }
 
-fn slider_x_to_frac(x: f32, track: D2D_RECT_F) -> f32 {
-    let w = (track.right - track.left).max(1.0);
-    ((x - track.left) / w).clamp(0.0, 1.0)
+/// Shared slider thumb travel start/end X coordinates `(min_x, max_x)` used identically
+/// by thumb rendering and pointer-to-value conversion so clicking the rendered `0%` / `100%`
+/// thumb centers maps cleanly to `0.0` / `1.0`.
+fn slider_travel_bounds(track: D2D_RECT_F, inset: f32) -> (f32, f32) {
+    let w = (track.right - track.left).max(0.0);
+    let eff_inset = inset.clamp(0.0, w * 0.5);
+    (track.left + eff_inset, track.right - eff_inset)
+}
+
+fn slider_frac_to_x(frac: f32, track: D2D_RECT_F, inset: f32) -> f32 {
+    let (min_x, max_x) = slider_travel_bounds(track, inset);
+    min_x + frac.clamp(0.0, 1.0) * (max_x - min_x)
+}
+
+fn slider_x_to_frac(x: f32, track: D2D_RECT_F, inset: f32) -> f32 {
+    let (min_x, max_x) = slider_travel_bounds(track, inset);
+    let span = max_x - min_x;
+    if span <= f32::EPSILON {
+        return if x >= max_x { 1.0 } else { 0.0 };
+    }
+    ((x - min_x) / span).clamp(0.0, 1.0)
+}
+
+/// Shared split-button divider X and `(left_rect, right_rect)` used identically for
+/// hairline painting, half-hover highlighting, and hit-testing.
+fn split_button_bounds(rect: D2D_RECT_F, ratio: f32) -> (f32, D2D_RECT_F, D2D_RECT_F) {
+    let w = (rect.right - rect.left).max(0.0);
+    let h = (rect.bottom - rect.top).max(0.0);
+    let split_x = (rect.left + w * ratio.clamp(0.0, 1.0)).round();
+    let left_r = rect_f(rect.left, rect.top, (split_x - rect.left).max(0.0), h);
+    let right_r = rect_f(split_x, rect.top, (rect.right - split_x).max(0.0), h);
+    (split_x, left_r, right_r)
+}
+
+/// Clips `rect` strictly to `viewport`, returning `None` when completely outside.
+fn clip_rect_to_viewport(rect: D2D_RECT_F, viewport: D2D_RECT_F) -> Option<D2D_RECT_F> {
+    let left = rect.left.max(viewport.left);
+    let top = rect.top.max(viewport.top);
+    let right = rect.right.min(viewport.right);
+    let bottom = rect.bottom.min(viewport.bottom);
+    if right > left + 0.5 && bottom > top + 0.5 {
+        Some(D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+/// Applies a mouse-wheel `delta` (Win32 `WHEEL_DELTA = 120` units) to `scroll_y` clamped
+/// within `0.0..=max_scroll`.
+fn apply_scroll_delta(scroll_y: f32, max_scroll: f32, delta: f32, step_px: f32) -> f32 {
+    if !delta.is_finite() || max_scroll <= 0.0 {
+        return 0.0;
+    }
+    (scroll_y - (delta / 120.0) * step_px).clamp(0.0, max_scroll)
+}
+
+fn is_momentary_pulse_active(pulse_until: Option<Instant>, now: Instant) -> bool {
+    pulse_until.is_some_and(|until| now < until)
 }
 
 fn lerp_rgba(
@@ -2904,13 +3614,115 @@ mod tests {
 
     #[test]
     fn slider_hit_math_matches_thumb_travel_bounds() {
-        let track = rect_f(22.0, 200.0, 332.0, SLIDER_CAPSULE_H);
-        assert_eq!(slider_x_to_frac(track.left - 10.0, track), 0.0);
-        assert_eq!(slider_x_to_frac(track.left, track), 0.0);
-        assert_eq!(slider_x_to_frac(track.right, track), 1.0);
-        assert_eq!(slider_x_to_frac(track.right + 10.0, track), 1.0);
-        let mid_x = (track.left + track.right) * 0.5;
-        assert!((slider_x_to_frac(mid_x, track) - 0.5).abs() < 1e-5);
+        let track = rect_f(56.0, 200.0, 264.0, SLIDER_TRACK_H);
+        for inset in [SLIDER_THUMB_INSET, COMPACT_SLIDER_THUMB_INSET] {
+            let (min_x, max_x) = slider_travel_bounds(track, inset);
+            assert!((min_x - (track.left + inset)).abs() < 1e-5);
+            assert!((max_x - (track.right - inset)).abs() < 1e-5);
+
+            // Clicking the exact rendered 0% thumb center must map strictly to 0.0 (never unmute/bump)
+            let zero_thumb_cx = slider_frac_to_x(0.0, track, inset);
+            assert_eq!(zero_thumb_cx, min_x);
+            assert_eq!(slider_x_to_frac(zero_thumb_cx, track, inset), 0.0);
+            assert_eq!(slider_x_to_frac(track.left, track, inset), 0.0);
+            assert_eq!(slider_x_to_frac(track.left - 10.0, track, inset), 0.0);
+
+            // Clicking the exact rendered 100% thumb center must map strictly to 1.0
+            let full_thumb_cx = slider_frac_to_x(1.0, track, inset);
+            assert_eq!(full_thumb_cx, max_x);
+            assert_eq!(slider_x_to_frac(full_thumb_cx, track, inset), 1.0);
+            assert_eq!(slider_x_to_frac(track.right, track, inset), 1.0);
+            assert_eq!(slider_x_to_frac(track.right + 10.0, track, inset), 1.0);
+
+            // Midpoint round-trips cleanly
+            let mid_x = slider_frac_to_x(0.5, track, inset);
+            assert!((slider_x_to_frac(mid_x, track, inset) - 0.5).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn unfold_transform_inverse_maps_pointer_back_to_exact_logical_target() {
+        let w = AUDIO_W as f32;
+        let h = AUDIO_H as f32;
+        let (scale, offset_y, _) = open_unfold_layout(0.25, w, h);
+        let tf = UnfoldTransform {
+            scale,
+            offset_y,
+            pivot_x: w * 0.5,
+            pivot_y: h * 0.5,
+        };
+        assert!(tf.is_active());
+
+        for (lx, ly) in [(24.0, 62.0), (188.0, 296.0), (350.0, 560.0)] {
+            let (rx, ry) = tf.to_rendered(lx, ly);
+            let (inv_x, inv_y) = tf.to_logical(rx, ry);
+            assert!((inv_x - lx).abs() < 1e-4, "expected x={lx}, got {inv_x}");
+            assert!((inv_y - ly).abs() < 1e-4, "expected y={ly}, got {inv_y}");
+        }
+
+        let ident = UnfoldTransform::identity(w, h);
+        assert!(!ident.is_active());
+        assert_eq!(ident.to_logical(123.5, 456.25), (123.5, 456.25));
+    }
+
+    #[test]
+    fn split_button_bounds_share_exact_divider_between_paint_and_hits() {
+        let tile = rect_f(16.0, 54.0, 108.0, TILE_BOX_H);
+        let (split_x, left_r, right_r) = split_button_bounds(tile, 0.64);
+        assert_eq!(left_r.left, tile.left);
+        assert_eq!(left_r.right, split_x);
+        assert_eq!(right_r.left, split_x);
+        assert_eq!(right_r.right, tile.right);
+        assert!(point_in_rect(split_x - 0.25, tile.top + 10.0, left_r));
+        assert!(!point_in_rect(split_x - 0.25, tile.top + 10.0, right_r));
+        assert!(point_in_rect(split_x + 0.25, tile.top + 10.0, right_r));
+        assert!(!point_in_rect(split_x + 0.25, tile.top + 10.0, left_r));
+    }
+
+    #[test]
+    fn list_scroll_and_viewport_clip_block_offscreen_rows() {
+        let viewport = rect_f(16.0, 54.0, 344.0, 200.0);
+        // Row completely above viewport -> clipped away (unclickable)
+        let above = rect_f(22.0, 4.0, 332.0, WIFI_ROW_H);
+        assert!(clip_rect_to_viewport(above, viewport).is_none());
+
+        // Row completely below viewport -> clipped away (unclickable)
+        let below = rect_f(22.0, 260.0, 332.0, WIFI_ROW_H);
+        assert!(clip_rect_to_viewport(below, viewport).is_none());
+
+        // Partially visible row crossing bottom edge -> hit rect strictly clamped to viewport.bottom
+        let partial = rect_f(22.0, 232.0, 332.0, WIFI_ROW_H);
+        let clipped = clip_rect_to_viewport(partial, viewport).expect("partially visible");
+        assert_eq!(clipped.top, 232.0);
+        assert_eq!(clipped.bottom, viewport.bottom);
+        assert!(!point_in_rect(100.0, viewport.bottom + 2.0, clipped));
+        assert!(point_in_rect(100.0, viewport.bottom - 2.0, clipped));
+
+        // Wheel scroll clamps cleanly to [0, max_scroll]
+        let mut scroll_y = 0.0;
+        let max_scroll = 144.0;
+        scroll_y = apply_scroll_delta(scroll_y, max_scroll, -120.0, WIFI_ROW_STRIDE);
+        assert!((scroll_y - WIFI_ROW_STRIDE).abs() < 1e-4);
+        scroll_y = apply_scroll_delta(scroll_y, max_scroll, -1200.0, WIFI_ROW_STRIDE);
+        assert_eq!(scroll_y, max_scroll);
+        scroll_y = apply_scroll_delta(scroll_y, max_scroll, 1200.0, WIFI_ROW_STRIDE);
+        assert_eq!(scroll_y, 0.0);
+    }
+
+    #[test]
+    fn live_captions_pulse_is_momentary_and_expires() {
+        let t0 = Instant::now();
+        let until = Some(t0 + Duration::from_secs_f32(LIVE_CAPTIONS_PULSE_SECS));
+        assert!(is_momentary_pulse_active(until, t0));
+        assert!(is_momentary_pulse_active(
+            until,
+            t0 + Duration::from_millis(300)
+        ));
+        assert!(!is_momentary_pulse_active(
+            until,
+            t0 + Duration::from_millis(650)
+        ));
+        assert!(!is_momentary_pulse_active(None, t0));
     }
 
     #[test]
@@ -2919,30 +3731,122 @@ mod tests {
         let h = AUDIO_H as f32;
         let footer_y = h - FOOTER_H;
         let max_bottom = footer_y - 8.0;
+        let content_w = w - SHELL_PAD_X * 2.0;
 
         // 2x3 quick toggle grid horizontal + vertical fit
-        let tile_w = (w - 24.0 - TILE_GAP * 2.0) / 3.0;
-        assert!(tile_w > 95.0);
-        assert!(12.0 + tile_w * 3.0 + TILE_GAP * 2.0 <= w - 12.0 + 0.01);
+        let tile_w = (content_w - TILE_GAP * 2.0) / 3.0;
+        assert!(tile_w >= 100.0, "tile_w should be generous, got {tile_w}");
+        assert!(SHELL_PAD_X + tile_w * 3.0 + TILE_GAP * 2.0 <= w - SHELL_PAD_X + 0.01);
 
         let mut y = CONTENT_TOP_Y;
-        assert!(y > HEADER_DIVIDER_Y);
-        y += TILE_ROW_STRIDE * 2.0; // 2 rows
-        y += 4.0; // gap before slider bento card
+        assert!(y > HEADER_BOTTOM_Y);
+        y += TILE_ROW_STRIDE * 2.0 - TILE_ROW_GAP + 10.0;
 
-        // Cohesive Bento card containing 3 capsule slider sections (Display, Output, Input)
-        let card_h = SLIDER_CARD_PAD_Y * 2.0 + SLIDER_ROW_STRIDE * 3.0 - 10.0;
-        y += card_h + 10.0;
-        y += 20.0; // APP VOLUME MIXER header
+        // Single translucent sliders plate (Display, Output, Input)
+        let plate_h = SLIDER_PLATE_PAD_Y * 2.0
+            + SLIDER_ROW_STRIDE * 2.0
+            + SLIDER_HEADER_H
+            + 3.0
+            + SLIDER_TRACK_BAND_H;
+        y += plate_h + 10.0;
+        y += 19.0; // APP VOLUME MIXER header
 
-        // At least 2 app rows fit cleanly above footer without overlapping
-        assert!(y + APP_ROW_H * 2.0 + (APP_ROW_STRIDE - APP_ROW_H) <= max_bottom);
+        // At least 3 app rows fit cleanly inside the mixer plate above the footer
+        let mixer_3_h = APP_PLATE_PAD_Y * 2.0 + APP_ROW_H * 3.0 + APP_ROW_GAP * 2.0;
+        assert!(
+            y + mixer_3_h <= max_bottom,
+            "3 app mixer rows ({}) must fit above max_bottom ({max_bottom})",
+            y + mixer_3_h
+        );
 
         // Subpage rows fit strictly above footer (including inline Wi-Fi password card)
-        assert!(CONTENT_TOP_Y + 30.0 + WIFI_ROW_H <= max_bottom);
-        assert!(CONTENT_TOP_Y + 30.0 + WIFI_PASSWORD_CARD_H + 8.0 + WIFI_ROW_H <= max_bottom);
-        assert!(CONTENT_TOP_Y + BT_ROW_H <= max_bottom);
-        assert!(footer_y + 6.0 + 28.0 <= h);
+        assert!(CONTENT_TOP_Y + 32.0 + 12.0 + WIFI_ROW_H <= max_bottom);
+        assert!(
+            CONTENT_TOP_Y + 32.0 + WIFI_PASSWORD_CARD_H + 8.0 + 12.0 + WIFI_ROW_H <= max_bottom
+        );
+        assert!(CONTENT_TOP_Y + 12.0 + BT_ROW_H <= max_bottom);
+        assert!(footer_y + (FOOTER_H - 32.0) * 0.5 + 32.0 <= h);
+    }
+
+    #[test]
+    fn range_slider_thumb_morphs_from_rest_pill_to_refracting_lens_with_velocity_stretch() {
+        // Standard slider at rest: exact 30x17 white pill
+        let (rw, rh, r_white) = range_slider_thumb_geometry(0.0, 0.0, false);
+        assert!((rw - 30.0).abs() < 1e-4);
+        assert!((rh - 17.0).abs() < 1e-4);
+        assert!((r_white - 1.0).abs() < 1e-4);
+
+        // Standard slider held stationary: 52x28 transparent refracting glass lens
+        let (dw, dh, d_white) = range_slider_thumb_geometry(1.0, 0.0, false);
+        assert!((dw - 52.0).abs() < 1e-4);
+        assert!((dh - 28.0).abs() < 1e-4);
+        assert_eq!(d_white, 0.0);
+
+        // Standard slider dragged fast: liquid squash & stretch clamped at +8px W, -3px H
+        let (vw, vh, _) = range_slider_thumb_geometry(1.0, 2000.0, false);
+        assert!((vw - 60.0).abs() < 1e-4, "expected 52+8=60, got {vw}");
+        assert!((vh - 25.0).abs() < 1e-4, "expected 28-3=25, got {vh}");
+
+        // Compact App Mixer slider: 24x14 rest -> 44x24 drag
+        let (crw, crh, _) = range_slider_thumb_geometry(0.0, 0.0, true);
+        assert!((crw - 24.0).abs() < 1e-4);
+        assert!((crh - 14.0).abs() < 1e-4);
+        let (cdw, cdh, _) = range_slider_thumb_geometry(1.0, 0.0, true);
+        assert!((cdw - 44.0).abs() < 1e-4);
+        assert!((cdh - 24.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn glass_tabs_spring_travels_expands_in_flight_and_settles_cleanly() {
+        let seg_bg = rect_f(AUDIO_W as f32 - SHELL_PAD_X - 150.0, 13.0, 150.0, 28.0);
+        let mut tab_x = Spring::new(0.0, 360.0, 29.0);
+
+        let (rest_rect, rest_flight) = glass_tabs_lens_geometry(seg_bg, &tab_x);
+        let rest_w = rest_rect.right - rest_rect.left;
+        assert_eq!(rest_flight, 0.0);
+        assert!((rest_w - 72.0).abs() < 1e-3);
+
+        // Trigger switch to Devices (target = 1.0)
+        tab_x.target = 1.0;
+        let mut saw_expanded_flight = false;
+        for _ in 0..120 {
+            tab_x.step(1.0 / 60.0);
+            let (cur_rect, flight) = glass_tabs_lens_geometry(seg_bg, &tab_x);
+            if flight > 0.4 && (cur_rect.right - cur_rect.left) > rest_w + 2.0 {
+                saw_expanded_flight = true;
+            }
+        }
+        assert!(
+            saw_expanded_flight,
+            "GlassTabs lens should expand and engage refraction while traveling"
+        );
+        assert!(tab_x.is_settled());
+        let (end_rect, end_flight) = glass_tabs_lens_geometry(seg_bg, &tab_x);
+        assert_eq!(end_flight, 0.0);
+        assert!(end_rect.left > rest_rect.left + 70.0);
+    }
+
+    #[test]
+    fn open_unfold_transform_stays_within_popup_bounds_and_settles() {
+        let w = AUDIO_W as f32;
+        let h = AUDIO_H as f32;
+        let mut open = Spring::new(0.0, 340.0, 36.0);
+        open.target = 1.0;
+
+        for _ in 0..150 {
+            let (scale, y_off, rect) = open_unfold_layout(open.value, w, h);
+            assert!((0.94..=1.0).contains(&scale));
+            assert!((0.0..=12.0).contains(&y_off));
+            assert!(rect.left >= -0.01 && rect.top >= -0.01);
+            assert!(rect.right <= w + 0.01 && rect.bottom <= h + 0.01);
+            open.step(1.0 / 60.0);
+        }
+        assert!(open.is_settled());
+        let (scale, y_off, rect) = open_unfold_layout(open.value, w, h);
+        assert!((scale - 1.0).abs() < 1e-4);
+        assert!(y_off.abs() < 1e-4);
+        assert!((rect.left).abs() < 1e-4 && (rect.top).abs() < 1e-4);
+        assert!((rect.right - w).abs() < 1e-4 && (rect.bottom - h).abs() < 1e-4);
     }
 
     #[test]
@@ -2970,14 +3874,12 @@ mod tests {
         let click_x = 120.0;
         let click_y = row0.top + 18.0;
 
-        // Before reorder: pressing and releasing on row0 fires CorpWiFi.
         let initial_hits = vec![(row0, corp.clone()), (row1, guest.clone())];
         assert_eq!(
             resolve_release_action(Some(corp.clone()), &initial_hits, click_x, click_y),
             Some(corp.clone())
         );
 
-        // Background refresh reorders GuestWiFi into row0 before mouse_up: must NOT fire GuestWiFi!
         let reordered_hits = vec![(row0, guest), (row1, corp.clone())];
         assert_eq!(
             resolve_release_action(Some(corp), &reordered_hits, click_x, click_y),
@@ -2987,13 +3889,14 @@ mod tests {
 
     #[test]
     fn slider_icon_mute_requires_release_within_3px_and_inside_icon_rect() {
-        let out_track = rect_f(22.0, 260.0, 332.0, SLIDER_CAPSULE_H);
+        let out_track = rect_f(22.0, 260.0, 332.0, 28.0);
         let sliders = vec![SliderTrack {
             rect: out_track,
+            hit_rect: out_track,
             target: DragTarget::Output,
+            thumb_inset: SLIDER_THUMB_INSET,
         }];
 
-        // Clean click inside icon rect within <3px toggles mute
         assert!(should_toggle_slider_icon_mute(
             DragTarget::Output,
             false,
@@ -3002,8 +3905,6 @@ mod tests {
             274.5,
             &sliders
         ));
-
-        // Dragged >3px during move does NOT toggle mute
         assert!(!should_toggle_slider_icon_mute(
             DragTarget::Output,
             true,
@@ -3012,8 +3913,6 @@ mod tests {
             274.0,
             &sliders
         ));
-
-        // Released >= 3px away (even inside icon rect) does NOT toggle mute
         assert!(!should_toggle_slider_icon_mute(
             DragTarget::Output,
             false,
@@ -3022,8 +3921,6 @@ mod tests {
             274.0,
             &sliders
         ));
-
-        // Released < 3px away from press, but outside the 28px icon rect does NOT toggle mute
         assert!(!should_toggle_slider_icon_mute(
             DragTarget::Output,
             false,
@@ -3032,8 +3929,6 @@ mod tests {
             274.0,
             &sliders
         ));
-
-        // Pressed 1px outside icon rect (in expanded hitbox) and released 1px inside does NOT toggle mute
         assert!(!should_toggle_slider_icon_mute(
             DragTarget::Output,
             false,
@@ -3042,8 +3937,6 @@ mod tests {
             274.0,
             &sliders
         ));
-
-        // Brightness slider has no mute toggle
         assert!(!should_toggle_slider_icon_mute(
             DragTarget::Brightness,
             false,
@@ -3065,39 +3958,33 @@ mod tests {
             WifiSecurity::Wpa2Psk,
         ));
 
-        // Typing characters and backspace
         for ch in "pass123".chars() {
             assert!(prompt.as_mut().unwrap().handle_char(ch));
         }
         assert_eq!(prompt.as_ref().unwrap().password, "pass123");
         assert!(!prompt.as_ref().unwrap().can_submit(), "7 chars < 8");
 
-        // Control chars and non-ASCII chars are rejected
         assert!(!prompt.as_mut().unwrap().handle_char('\n'));
         assert!(!prompt.as_mut().unwrap().handle_char('\t'));
         assert!(!prompt.as_mut().unwrap().handle_char('é'));
         assert!(!prompt.as_mut().unwrap().handle_char('🔒'));
         assert!(!prompt.as_mut().unwrap().handle_char('中'));
 
-        // Backspace removes one char and zeroes the removed byte in spare capacity
         let buf_ptr = prompt.as_ref().unwrap().password.as_ptr();
         let old_len = prompt.as_ref().unwrap().password.len();
         assert!(prompt.as_mut().unwrap().handle_char('\x08'));
         assert_eq!(prompt.as_ref().unwrap().password, "pass12");
         assert_eq!(unsafe { *buf_ptr.add(old_len - 1) }, 0);
 
-        // Masked vs revealed display text
         assert_eq!(prompt.as_ref().unwrap().display_text(), "••••••");
         prompt.as_mut().unwrap().show_password = true;
         assert_eq!(prompt.as_ref().unwrap().display_text(), "pass12");
         prompt.as_mut().unwrap().show_password = false;
 
-        // Add enough chars to reach >= 8
         assert!(prompt.as_mut().unwrap().handle_char('3'));
         assert!(prompt.as_mut().unwrap().handle_char('4'));
         assert!(prompt.as_ref().unwrap().can_submit());
 
-        // Enter submits when len >= 8 and clears prompt
         let handle_key = |state: &mut Option<WifiPasswordPrompt>, vk: u16| -> Option<String> {
             if vk == VK_ESCAPE.0 {
                 if let Some(mut p) = state.take() {
@@ -3115,10 +4002,12 @@ mod tests {
             }
         };
 
-        assert_eq!(handle_key(&mut prompt, VK_RETURN.0).as_deref(), Some("pass1234"));
+        assert_eq!(
+            handle_key(&mut prompt, VK_RETURN.0).as_deref(),
+            Some("pass1234")
+        );
         assert!(prompt.is_none());
 
-        // Esc cancels and clears password
         let mut esc_prompt = Some(WifiPasswordPrompt::new(
             [7u8; 16],
             b"HomeNet".to_vec(),
@@ -3144,16 +4033,17 @@ mod tests {
             assert!(wpa2.handle_char(ch));
         }
         assert_eq!(wpa2.password.len(), 64);
-        assert!(wpa2.can_submit(), "valid 64-hex WPA2 key must be submittable");
+        assert!(
+            wpa2.can_submit(),
+            "valid 64-hex WPA2 key must be submittable"
+        );
         assert!(!wpa2.handle_char('f'), "65th char must be rejected");
 
-        // 64 non-hex ASCII chars are rejected for WPA2-PSK
         let mut non_hex64 = "z".repeat(64);
         assert!(!can_submit_password(WifiSecurity::Wpa2Psk, &non_hex64));
         wipe_password(&mut non_hex64);
         assert!(non_hex64.is_empty());
 
-        // WPA3-SAE caps at 63 chars even for hex
         let mut wpa3 = WifiPasswordPrompt::new(
             [2u8; 16],
             b"SaeNet".to_vec(),
@@ -3168,7 +4058,6 @@ mod tests {
         assert!(wpa3.can_submit());
         assert!(!can_submit_password(WifiSecurity::Wpa3Sae, hex64));
 
-        // Verify wipe_password overwrites underlying buffer bytes with 0 before clear
         let mut secret = String::from("SuperSecretKey!");
         let ptr = secret.as_ptr();
         let cap = secret.capacity();
