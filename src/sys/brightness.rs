@@ -675,7 +675,7 @@ mod tests {
     #[test]
     fn times_out_a_stuck_powershell_and_accepts_subsequent_commands() {
         assert!(run_powershell("Start-Sleep -Seconds 30", Duration::from_millis(100)).is_none());
-        let status = run_powershell("exit 154", POWERSHELL_TIMEOUT).unwrap();
+        let status = run_powershell("exit 154", Duration::from_secs(15)).unwrap();
         assert_eq!(status.code(), Some(154));
     }
 

@@ -25,7 +25,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Run unit tests
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=4
 
       - name: Build release binary
         shell: pwsh
