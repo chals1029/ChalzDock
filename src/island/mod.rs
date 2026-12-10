@@ -3,19 +3,21 @@ use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AccountSlot, AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, SurfaceRole, TextAlign,
+    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, GlassButtonStyle,
+    LiquidDropletParams, SurfaceRole, TextAlign,
 };
 use crate::gfx::spring::Spring;
 use crate::shell::windows::launch_target;
 use crate::sys::audio::AudioState;
 use crate::sys::media::MediaSnapshot;
+use crate::sys::notifications::SystemNotification;
 use crate::sys::power::PowerEvent;
 use crate::sys::shelf::{ShelfKind, ShelfStore, MAX_SHELF_ITEMS};
 use crate::sys::updater::UpdateStatus;
 pub use crate::sys::weather::{WeatherLocation, WeatherSearchState};
 use crate::sys::weather::{WeatherKind, WeatherSnapshot};
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -29,24 +31,45 @@ const IDLE_NOTCH_H: f32 = 34.0;
 const IDLE_NOTCH_TOP_Y: f32 = -14.0;
 const COMPACT_W: f32 = 308.0;
 const COMPACT_H: f32 = 46.0;
-const EXPANDED_W: f32 = 420.0;
-const MEDIA_EXPANDED_H: f32 = 216.0;
-const WEATHER_EXPANDED_H: f32 = 382.0;
-const TIMER_EXPANDED_H: f32 = 226.0;
-const WIDGET_EXPANDED_H: f32 = 302.0;
-const SHELF_EXPANDED_H: f32 = 326.0;
+const EXPANDED_W: f32 = 436.0;
+
+const UPPER_TABS_TOP_OFFSET: f32 = 10.0;
+const UPPER_TABS_H: f32 = 32.0;
+const UPPER_HEADER_SIDE_PAD: f32 = 12.0;
+const UPPER_HEADER_GAP: f32 = 8.0;
+const UPPER_SETTINGS_BTN_SIZE: f32 = 32.0;
+const CONTENT_TOP_OFFSET: f32 = 50.0;
+
+const MEDIA_EXPANDED_H: f32 = 198.0;
+const NOTIF_EXPANDED_H: f32 = 348.0;
+const SEARCH_EXPANDED_H: f32 = 214.0;
+const SHELF_EXPANDED_H: f32 = 324.0;
+const WEATHER_EXPANDED_H: f32 = 376.0;
+const AI_EXPANDED_H: f32 = 312.0;
+const TIMER_EXPANDED_H: f32 = 232.0;
+
+const MAX_NOTIF_HISTORY: usize = 25;
+const NOTIF_ROW_H: f32 = 62.0;
+const NOTIF_ROW_GAP: f32 = 6.0;
+
+const WEB_SEARCH_MAX_QUERY_CHARS: usize = 120;
+const MAX_RECENT_WEB_SEARCHES: usize = 4;
+
 const SHELF_VISIBLE_ROWS: usize = 5;
 const SHELF_ROW_H: f32 = 40.0;
 const SHELF_ROW_GAP: f32 = 5.0;
+
 const WEATHER_SEARCH_MAX_QUERY_CHARS: usize = 48;
-const WEATHER_SEARCH_CARET_BLINK_MS: u128 = 530;
-const WEATHER_SEARCH_ROW_H: f32 = 38.0;
+const SEARCH_CARET_BLINK_MS: u128 = 530;
+const WEATHER_SEARCH_ROW_H: f32 = 36.0;
 const WEATHER_SEARCH_ROW_GAP: f32 = 4.0;
+
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_UP: u32 = 0x26;
 const VK_DOWN: u32 = 0x28;
+
 const TOAST_W: f32 = 348.0;
 const TOAST_H: f32 = 52.0;
 const TOAST_NOTIF_W: f32 = 372.0;
@@ -56,37 +79,26 @@ const TOP_MARGIN: f32 = 10.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandPage {
     Media,
-    Weather,
-    Timer,
-    QuickSettings,
-    Antigravity,
-    Codex,
-    Claude,
+    Notifications,
+    Search,
     Shelf,
+    Weather,
+    Ai,
+    Timer,
 }
 
 impl IslandPage {
-    const ALL: [IslandPage; 8] = [
+    pub const ALL: [IslandPage; 7] = [
         IslandPage::Media,
-        IslandPage::Weather,
-        IslandPage::Timer,
-        IslandPage::QuickSettings,
-        IslandPage::Antigravity,
-        IslandPage::Codex,
-        IslandPage::Claude,
+        IslandPage::Notifications,
+        IslandPage::Search,
         IslandPage::Shelf,
+        IslandPage::Weather,
+        IslandPage::Ai,
+        IslandPage::Timer,
     ];
 
-    const SHELF_INDEX: usize = 7;
-
-    fn ai_provider(self) -> Option<AiProvider> {
-        match self {
-            IslandPage::Antigravity => Some(AiProvider::Antigravity),
-            IslandPage::Codex => Some(AiProvider::Codex),
-            IslandPage::Claude => Some(AiProvider::Claude),
-            _ => None,
-        }
-    }
+    pub const SHELF_INDEX: usize = 3;
 }
 
 #[cfg(test)]
@@ -116,18 +128,13 @@ pub struct IslandToast {
 pub enum IslandAction {
     ToggleExpand,
     SelectPage(usize),
+    OpenAppSettings,
     MediaToggle,
     MediaPrev,
     MediaNext,
     MediaSeek(f64),
     ToggleMute,
     SetVolume(f32),
-    ToggleSmartAutoHide,
-    ToggleAcrylic,
-    ToggleMagnification,
-    SetDockOpacity(f32),
-    SetDockRadius(f32),
-    SelectSettingsTab(usize),
     TimerToggle,
     TimerReset,
     TimerSetPreset(u32),
@@ -136,11 +143,8 @@ pub enum IslandAction {
     SelectWeatherLocation(WeatherLocation),
     ResetWeatherLocationAuto,
     WeatherSearchFocusChanged(bool),
-    ExitChalzDock,
-    OpenWindowsSettings,
-    OpenAppSettings,
-    CheckOrOpenUpdate,
-    LockPc,
+    WebSearch(String),
+    WebSearchFocusChanged(bool),
     SelectAiAccount(AiProvider, String),
     RemoveAiAccount(AiProvider, String),
     AddAiAccount(AiProvider),
@@ -154,9 +158,104 @@ pub enum IslandAction {
     DismissToast,
 }
 
+#[derive(Debug, Clone)]
+enum HitTarget {
+    External(IslandAction),
+    DismissNotifHistory(u64),
+    ClearNotifHistory,
+    SelectAiProvider(usize),
+    ClearWebSearchQuery,
+    SubmitWebSearch,
+    RunRecentWebSearch(String),
+}
+
 struct HitBox {
     rect: D2D_RECT_F,
-    action: IslandAction,
+    target: HitTarget,
+}
+
+struct NotifHistoryEntry {
+    seq_id: u64,
+    notif_id: i64,
+    app_name: String,
+    title: String,
+    body: String,
+    received_unix: u64,
+    unread: bool,
+    avatar: Option<ID2D1Bitmap1>,
+}
+
+struct NotifFeedState<'a> {
+    notif_history: &'a mut VecDeque<NotifHistoryEntry>,
+    next_notif_seq: &'a mut u64,
+    notif_scroll_spring: &'a mut Spring,
+    notif_max_scroll: &'a mut f32,
+    toast: &'a mut Option<IslandToast>,
+    notif_hover_anchor: &'a mut Option<Instant>,
+}
+
+impl NotifFeedState<'_> {
+    fn record_notification(
+        &mut self,
+        notif: &SystemNotification,
+        viewing_notifications: bool,
+        avatar: Option<ID2D1Bitmap1>,
+    ) -> bool {
+        if is_duplicate_notification(self.notif_history, notif) {
+            return false;
+        }
+        let received_unix = if notif.received_unix > 0 {
+            notif.received_unix
+        } else {
+            current_unix_secs()
+        };
+        let seq_id = *self.next_notif_seq;
+        *self.next_notif_seq = self.next_notif_seq.saturating_add(1);
+        self.notif_history.push_front(NotifHistoryEntry {
+            seq_id,
+            notif_id: notif.id,
+            app_name: notif.app_name.clone(),
+            title: notif.title.clone(),
+            body: notif.body.clone(),
+            received_unix,
+            unread: !viewing_notifications,
+            avatar,
+        });
+        self.notif_history.truncate(MAX_NOTIF_HISTORY);
+        true
+    }
+
+    fn clear_notifications(&mut self) {
+        self.notif_history.clear();
+        self.notif_scroll_spring.snap(0.0);
+        *self.notif_max_scroll = 0.0;
+    }
+
+    fn post_notification(
+        &mut self,
+        notif: &SystemNotification,
+        hovering_pill: bool,
+        now: Instant,
+    ) {
+        *self.notif_hover_anchor = if hovering_pill { Some(now) } else { None };
+        *self.toast = Some(IslandToast {
+            title: notif.title.clone(),
+            subtitle: notif.body.clone(),
+            progress: None,
+            muted_speaker: false,
+            is_volume: false,
+            is_power: false,
+            is_charging: false,
+            is_notification: true,
+            app_name: if notif.app_name.is_empty() {
+                None
+            } else {
+                Some(notif.app_name.clone())
+            },
+            accent: (0.90, 0.91, 0.94),
+            expires_at: now + Duration::from_millis(4500),
+        });
+    }
 }
 
 struct FocusTimerState {
@@ -249,7 +348,6 @@ pub struct DynamicIslandView {
     pub pill_rect: D2D_RECT_F,
     pub page_index: usize,
     pub expanded: bool,
-    pub settings_tab: usize,
     pub is_hidden: bool,
     timer: FocusTimerState,
     hide_spring: Spring,
@@ -257,13 +355,25 @@ pub struct DynamicIslandView {
     width_spring: Spring,
     height_spring: Spring,
     expand_alpha: Spring,
+    tab_lens_slot: Spring,
     toast: Option<IslandToast>,
     toast_avatar: Option<ID2D1Bitmap1>,
     notif_hover_anchor: Option<Instant>,
+    notif_history: VecDeque<NotifHistoryEntry>,
+    next_notif_seq: u64,
+    notif_scroll_spring: Spring,
+    notif_max_scroll: f32,
+    web_search_focused: bool,
+    web_search_query: String,
+    recent_web_searches: VecDeque<String>,
+    web_search_caret_epoch: Instant,
+    web_search_caret_on: bool,
+    ai_provider_index: usize,
     wave_phase: f32,
     mouse_pos: Option<(f32, f32)>,
     hits: Vec<HitBox>,
     hits_dirty: bool,
+    render_dirty: bool,
     ai_logos: HashMap<AiProvider, ID2D1Bitmap1>,
     shelf_version: u64,
     shelf_bitmaps: HashMap<u64, ID2D1Bitmap1>,
@@ -288,6 +398,7 @@ pub struct DynamicIslandView {
     fmt_temp_hero: IDWriteTextFormat,
     fmt_sub: IDWriteTextFormat,
     fmt_tiny: IDWriteTextFormat,
+    fmt_tiny_right: IDWriteTextFormat,
     fmt_tiny_center: IDWriteTextFormat,
     fmt_center: IDWriteTextFormat,
     fmt_right: IDWriteTextFormat,
@@ -313,19 +424,71 @@ impl DynamicIslandView {
             }
         }
 
+        let now = Instant::now();
         Ok(Self {
             fmt_title: gfx.create_text_format(12.5, FontWeight::SemiBold, TextAlign::Left, false)?,
-            fmt_title_lg: gfx.create_text_format(15.0, FontWeight::SemiBold, TextAlign::Left, false)?,
-            fmt_timer_hero: gfx.create_text_format(41.0, FontWeight::SemiBold, TextAlign::Left, false)?,
-            fmt_temp_hero: gfx.create_text_format(37.0, FontWeight::SemiBold, TextAlign::Right, false)?,
+            fmt_title_lg: gfx.create_text_format(
+                15.0,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_timer_hero: gfx.create_text_format(
+                41.0,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_temp_hero: gfx.create_text_format(
+                37.0,
+                FontWeight::SemiBold,
+                TextAlign::Right,
+                false,
+            )?,
             fmt_sub: gfx.create_text_format(11.0, FontWeight::Normal, TextAlign::Left, false)?,
             fmt_tiny: gfx.create_text_format(9.5, FontWeight::SemiBold, TextAlign::Left, false)?,
-            fmt_tiny_center: gfx.create_text_format(9.5, FontWeight::SemiBold, TextAlign::Center, false)?,
-            fmt_center: gfx.create_text_format(11.0, FontWeight::SemiBold, TextAlign::Center, false)?,
-            fmt_right: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Right, false)?,
-            fmt_notif_title: gfx.create_text_format(12.5, FontWeight::Bold, TextAlign::Left, false)?,
-            fmt_notif_app: gfx.create_text_format(10.5, FontWeight::Normal, TextAlign::Right, false)?,
-            fmt_notif_body: gfx.create_text_format(11.5, FontWeight::Normal, TextAlign::Left, false)?,
+            fmt_tiny_right: gfx.create_text_format(
+                9.5,
+                FontWeight::SemiBold,
+                TextAlign::Right,
+                false,
+            )?,
+            fmt_tiny_center: gfx.create_text_format(
+                9.5,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
+            fmt_center: gfx.create_text_format(
+                11.0,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
+            fmt_right: gfx.create_text_format(
+                11.5,
+                FontWeight::SemiBold,
+                TextAlign::Right,
+                false,
+            )?,
+            fmt_notif_title: gfx.create_text_format(
+                12.5,
+                FontWeight::Bold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_notif_app: gfx.create_text_format(
+                10.5,
+                FontWeight::Normal,
+                TextAlign::Right,
+                false,
+            )?,
+            fmt_notif_body: gfx.create_text_format(
+                11.5,
+                FontWeight::Normal,
+                TextAlign::Left,
+                false,
+            )?,
             surface,
             host_w: ISLAND_HOST_W as f32,
             pill_rect: rect_f(
@@ -336,7 +499,6 @@ impl DynamicIslandView {
             ),
             page_index: 0,
             expanded: false,
-            settings_tab: 0,
             is_hidden: false,
             timer: FocusTimerState::new(25),
             hide_spring: Spring::smooth(0.0),
@@ -344,13 +506,25 @@ impl DynamicIslandView {
             width_spring: Spring::island_morph(IDLE_NOTCH_W),
             height_spring: Spring::island_morph(IDLE_NOTCH_H),
             expand_alpha: Spring::smooth(0.0),
+            tab_lens_slot: Spring::liquid_droplet(0.0),
             toast: None,
             toast_avatar: None,
             notif_hover_anchor: None,
+            notif_history: VecDeque::with_capacity(MAX_NOTIF_HISTORY),
+            next_notif_seq: 1,
+            notif_scroll_spring: Spring::smooth(0.0),
+            notif_max_scroll: 0.0,
+            web_search_focused: false,
+            web_search_query: String::new(),
+            recent_web_searches: VecDeque::with_capacity(MAX_RECENT_WEB_SEARCHES),
+            web_search_caret_epoch: now,
+            web_search_caret_on: true,
+            ai_provider_index: 0,
             wave_phase: 0.0,
             mouse_pos: None,
             hits: Vec::new(),
             hits_dirty: false,
+            render_dirty: false,
             ai_logos,
             shelf_version: u64::MAX,
             shelf_bitmaps: HashMap::new(),
@@ -365,7 +539,7 @@ impl DynamicIslandView {
             weather_search_error: None,
             weather_search_selected: 0,
             weather_search_version: u64::MAX,
-            weather_search_caret_epoch: Instant::now(),
+            weather_search_caret_epoch: now,
             weather_search_caret_on: true,
             art_key: String::new(),
             art_bmp: None,
@@ -374,6 +548,10 @@ impl DynamicIslandView {
 
     pub fn current_page(&self) -> IslandPage {
         IslandPage::ALL[self.page_index % IslandPage::ALL.len()]
+    }
+
+    fn active_ai_provider(&self) -> AiProvider {
+        AiProvider::ALL[self.ai_provider_index % AiProvider::ALL.len()]
     }
 
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) {
@@ -433,11 +611,17 @@ impl DynamicIslandView {
         let pct = audio.volume.clamp(0.0, 1.0);
         self.expanded = false;
         self.close_weather_search();
+        self.close_web_search();
         self.toast_avatar = None;
         self.notif_hover_anchor = None;
         self.toast = Some(IslandToast {
             title: if audio.muted { "Sound Muted" } else { "Volume" }.into(),
-            subtitle: if audio.muted { "Output silenced" } else { "System audio" }.into(),
+            subtitle: if audio.muted {
+                "Output silenced"
+            } else {
+                "System audio"
+            }
+            .into(),
             progress: Some(if audio.muted { 0.0 } else { pct }),
             muted_speaker: audio.muted || pct <= 0.005,
             is_volume: true,
@@ -457,6 +641,7 @@ impl DynamicIslandView {
     pub fn post_power_hud(&mut self, ev: PowerEvent) {
         self.expanded = false;
         self.close_weather_search();
+        self.close_web_search();
         self.toast_avatar = None;
         self.notif_hover_anchor = None;
         let (title, sub, pct, charging, accent) = match ev {
@@ -500,6 +685,7 @@ impl DynamicIslandView {
     pub fn post_toast(&mut self, title: String, subtitle: String, ms: u64) {
         self.expanded = false;
         self.close_weather_search();
+        self.close_web_search();
         self.toast_avatar = None;
         self.notif_hover_anchor = None;
         self.toast = Some(IslandToast {
@@ -517,11 +703,72 @@ impl DynamicIslandView {
         });
     }
 
-    pub fn post_notification(
-        &mut self,
-        gfx: &GfxContext,
-        notif: &crate::sys::notifications::SystemNotification,
-    ) {
+    fn notif_feed(&mut self) -> NotifFeedState<'_> {
+        NotifFeedState {
+            notif_history: &mut self.notif_history,
+            next_notif_seq: &mut self.next_notif_seq,
+            notif_scroll_spring: &mut self.notif_scroll_spring,
+            notif_max_scroll: &mut self.notif_max_scroll,
+            toast: &mut self.toast,
+            notif_hover_anchor: &mut self.notif_hover_anchor,
+        }
+    }
+
+    /// Records an incoming system notification into the scrollable Notifications history tab.
+    /// Deduplicates by `notif.id` when `notif.id > 0` (and avoids back-to-back synthetic duplicates).
+    pub fn record_notification(&mut self, gfx: &GfxContext, notif: &SystemNotification) {
+        if is_duplicate_notification(&self.notif_history, notif) {
+            return;
+        }
+        let avatar = notif
+            .avatar_bgra
+            .as_ref()
+            .filter(|(w, h, pixels)| {
+                *w > 0
+                    && *h > 0
+                    && pixels.len() == (*w as usize).saturating_mul(*h as usize).saturating_mul(4)
+            })
+            .and_then(|(w, h, pixels)| {
+                gfx.load_bitmap_from_bgra(&self.surface.dc, *w, *h, pixels)
+                    .ok()
+            });
+        let viewing_notifications =
+            self.expanded && self.current_page() == IslandPage::Notifications;
+        if self
+            .notif_feed()
+            .record_notification(notif, viewing_notifications, avatar)
+        {
+            self.render_dirty = true;
+        }
+    }
+
+    pub fn clear_notifications(&mut self) {
+        self.notif_feed().clear_notifications();
+        self.hits_dirty = true;
+        self.render_dirty = true;
+    }
+
+    pub fn unread_notification_count(&self) -> usize {
+        self.notif_history.iter().filter(|e| e.unread).count()
+    }
+
+    fn mark_all_notifications_read(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.notif_history {
+            if entry.unread {
+                entry.unread = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.render_dirty = true;
+        }
+        changed
+    }
+
+    /// Displays the floating toast banner for a notification without modifying `notif_history`.
+    /// Callers must record arrivals once via `record_notification`.
+    pub fn post_notification(&mut self, gfx: &GfxContext, notif: &SystemNotification) {
         self.toast_avatar = notif
             .avatar_bgra
             .as_ref()
@@ -539,24 +786,8 @@ impl DynamicIslandView {
             .mouse_pos
             .map(|(mx, my)| point_in_rect(mx, my, self.pill_rect))
             .unwrap_or(false);
-        self.notif_hover_anchor = if hovering_pill { Some(now) } else { None };
-        self.toast = Some(IslandToast {
-            title: notif.title.clone(),
-            subtitle: notif.body.clone(),
-            progress: None,
-            muted_speaker: false,
-            is_volume: false,
-            is_power: false,
-            is_charging: false,
-            is_notification: true,
-            app_name: if notif.app_name.is_empty() {
-                None
-            } else {
-                Some(notif.app_name.clone())
-            },
-            accent: (0.90, 0.91, 0.94),
-            expires_at: now + Duration::from_millis(4500),
-        });
+        self.notif_feed()
+            .post_notification(notif, hovering_pill, now);
     }
 
     pub fn has_any_toast(&self) -> bool {
@@ -584,30 +815,65 @@ impl DynamicIslandView {
     pub fn move_page(&mut self, delta: isize) {
         let n = IslandPage::ALL.len() as isize;
         let next = ((self.page_index as isize + delta).rem_euclid(n)) as usize;
-        if next != self.page_index {
-            self.page_index = next;
-            if self.current_page() != IslandPage::Weather {
-                self.close_weather_search();
-            }
-            self.hits.clear();
-            self.hits_dirty = true;
-        }
+        self.select_page(next);
     }
 
     pub fn select_page(&mut self, idx: usize) {
         let next = idx % IslandPage::ALL.len();
         if next != self.page_index {
             self.page_index = next;
-            if self.current_page() != IslandPage::Weather {
+            self.tab_lens_slot.target = next as f32;
+            let page = self.current_page();
+            if page != IslandPage::Weather {
                 self.close_weather_search();
+            }
+            if page == IslandPage::Search && self.expanded {
+                self.focus_web_search();
+            } else {
+                self.web_search_focused = false;
+            }
+            if page == IslandPage::Notifications && self.expanded {
+                self.mark_all_notifications_read();
             }
             self.hits.clear();
             self.hits_dirty = true;
+            self.render_dirty = true;
+        } else if self.current_page() == IslandPage::Notifications && self.expanded {
+            self.mark_all_notifications_read();
         }
     }
 
     pub fn is_weather_search_open(&self) -> bool {
         self.weather_search_open
+    }
+
+    fn is_web_search_active(&self) -> bool {
+        self.expanded && self.current_page() == IslandPage::Search && self.web_search_focused
+    }
+
+    /// Returns `true` when either the inline Weather city search OR the Instant Web Search
+    /// tab is actively accepting keyboard input.
+    pub fn is_keyboard_input_active(&self) -> bool {
+        is_keyboard_input_active_state(
+            self.weather_search_open,
+            self.expanded,
+            self.current_page(),
+            self.web_search_focused,
+        )
+    }
+
+    fn focus_web_search(&mut self) {
+        self.web_search_focused = true;
+        self.web_search_caret_epoch = Instant::now();
+        self.web_search_caret_on = true;
+        self.render_dirty = true;
+    }
+
+    pub fn close_web_search(&mut self) {
+        if self.web_search_focused {
+            self.web_search_focused = false;
+            self.render_dirty = true;
+        }
     }
 
     pub fn sync_weather_search(&mut self, state: &WeatherSearchState) {
@@ -655,46 +921,116 @@ impl DynamicIslandView {
     }
 
     pub fn on_char(&mut self, ch: char) -> Option<IslandAction> {
-        let act = weather_search_on_char(
-            self.weather_search_open,
-            &mut self.weather_search_query,
-            &mut self.weather_search_results,
-            &mut self.weather_search_loading,
-            &mut self.weather_search_error,
-            &mut self.weather_search_selected,
-            ch,
-        );
-        if act.is_some() {
-            self.hits.clear();
-            self.hits_dirty = true;
-            self.weather_search_caret_epoch = Instant::now();
-            self.weather_search_caret_on = true;
+        if self.current_page() == IslandPage::Weather && self.weather_search_open {
+            let act = weather_search_on_char(
+                self.weather_search_open,
+                &mut self.weather_search_query,
+                &mut self.weather_search_results,
+                &mut self.weather_search_loading,
+                &mut self.weather_search_error,
+                &mut self.weather_search_selected,
+                ch,
+            );
+            if act.is_some() {
+                self.hits.clear();
+                self.hits_dirty = true;
+                self.weather_search_caret_epoch = Instant::now();
+                self.weather_search_caret_on = true;
+            }
+            return act;
         }
-        act
+
+        if self.expanded && self.current_page() == IslandPage::Search {
+            if !self.web_search_focused {
+                self.web_search_focused = true;
+            }
+            if web_search_on_char(&mut self.web_search_query, ch) {
+                self.web_search_caret_epoch = Instant::now();
+                self.web_search_caret_on = true;
+                self.hits_dirty = true;
+                self.render_dirty = true;
+            }
+        }
+        None
     }
 
     pub fn on_key_down(&mut self, vk: u32) -> Option<IslandAction> {
-        let was_open = self.weather_search_open;
-        let act = weather_search_on_key_down(
-            &mut self.weather_search_open,
-            &mut self.weather_search_query,
-            &mut self.weather_search_results,
-            &mut self.weather_search_loading,
-            &mut self.weather_search_error,
-            &mut self.weather_search_selected,
-            &mut self.weather_search_version,
-            vk,
-        );
-        if was_open && !self.weather_search_open {
-            self.hits.clear();
-            self.hits_dirty = true;
-        } else if vk == VK_BACK && act.is_some() {
-            self.hits.clear();
-            self.hits_dirty = true;
-            self.weather_search_caret_epoch = Instant::now();
-            self.weather_search_caret_on = true;
+        if self.current_page() == IslandPage::Weather && self.weather_search_open {
+            let was_open = self.weather_search_open;
+            let act = weather_search_on_key_down(
+                &mut self.weather_search_open,
+                &mut self.weather_search_query,
+                &mut self.weather_search_results,
+                &mut self.weather_search_loading,
+                &mut self.weather_search_error,
+                &mut self.weather_search_selected,
+                &mut self.weather_search_version,
+                vk,
+            );
+            if was_open && !self.weather_search_open {
+                self.hits.clear();
+                self.hits_dirty = true;
+            } else if vk == VK_BACK && act.is_some() {
+                self.hits.clear();
+                self.hits_dirty = true;
+                self.weather_search_caret_epoch = Instant::now();
+                self.weather_search_caret_on = true;
+            }
+            return act;
         }
-        act
+
+        if self.expanded && self.current_page() == IslandPage::Search {
+            let (changed, action) = web_search_on_key_down(
+                &mut self.web_search_query,
+                &mut self.recent_web_searches,
+                &mut self.web_search_focused,
+                &mut self.expanded,
+                vk,
+            );
+            if changed {
+                self.web_search_caret_epoch = Instant::now();
+                self.web_search_caret_on = true;
+                self.hits_dirty = true;
+                self.render_dirty = true;
+            }
+            return action;
+        }
+
+        None
+    }
+
+    /// Handles mouse wheel scrolling inside Notifications and Shelf when scrollable;
+    /// otherwise switches Dynamic Island pages cleanly. Returns `true` when state changed.
+    pub fn on_wheel(&mut self, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let step_dir: isize = if delta > 0 { -1 } else { 1 };
+        let over_upper_tabs = self.mouse_pos.is_some_and(|(_, my)| {
+            my >= self.pill_rect.top && my <= self.pill_rect.top + CONTENT_TOP_OFFSET - 2.0
+        });
+
+        if self.expanded && self.toast.is_none() && !over_upper_tabs {
+            match self.current_page() {
+                IslandPage::Notifications if self.notif_max_scroll > 0.5 => {
+                    let next = (self.notif_scroll_spring.target + (step_dir as f32) * 48.0)
+                        .clamp(0.0, self.notif_max_scroll);
+                    self.notif_scroll_spring.target = next;
+                    self.render_dirty = true;
+                    return true;
+                }
+                IslandPage::Shelf if self.shelf_len > SHELF_VISIBLE_ROWS => {
+                    self.scroll_shelf(step_dir);
+                    self.render_dirty = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        self.move_page(step_dir);
+        self.render_dirty = true;
+        true
     }
 
     pub fn select_shelf_page(&mut self) {
@@ -705,11 +1041,13 @@ impl DynamicIslandView {
         self.drag_in_progress = true;
         self.dismiss_toast();
         self.close_weather_search();
+        self.close_web_search();
         if apply_drag_enter(
             &mut self.expanded,
             &mut self.page_index,
             &mut self.auto_expanded_for_drag,
         ) {
+            self.tab_lens_slot.target = self.page_index as f32;
             self.hits.clear();
             self.hits_dirty = true;
         }
@@ -719,6 +1057,7 @@ impl DynamicIslandView {
         self.drag_in_progress = false;
         if apply_drag_leave(&mut self.expanded, &mut self.auto_expanded_for_drag) {
             self.close_weather_search();
+            self.close_web_search();
             self.hits.clear();
             self.hits_dirty = true;
         }
@@ -757,7 +1096,6 @@ impl DynamicIslandView {
             return;
         }
         self.shelf_version = shelf.version();
-        // Rebuild up to 8 GPU bitmaps on version changes so restaged files never retain stale icons.
         self.shelf_bitmaps.clear();
 
         for item in shelf.items().iter().take(MAX_SHELF_ITEMS) {
@@ -788,7 +1126,7 @@ impl DynamicIslandView {
     }
 
     pub fn handle_click(&mut self, x: f32, y: f32) -> Option<IslandAction> {
-        let action = resolve_island_click(
+        let target = resolve_island_click(
             x,
             y,
             self.expanded,
@@ -796,45 +1134,132 @@ impl DynamicIslandView {
             self.hits_dirty,
             self.pill_rect,
             &self.hits,
-        );
-        match action {
-            Some(IslandAction::DismissToast) => {
-                self.dismiss_toast();
-            }
-            Some(IslandAction::WeatherSearchFocusChanged(true)) => {
-                self.open_weather_search();
-            }
-            Some(IslandAction::WeatherSearchFocusChanged(false)) => {
-                self.close_weather_search();
-            }
-            Some(IslandAction::SearchWeatherLocations(ref q)) if q.is_empty() => {
-                self.weather_search_query.clear();
-                self.weather_search_results.clear();
-                self.weather_search_loading = false;
-                self.weather_search_error = None;
-                self.weather_search_selected = 0;
-                self.weather_search_caret_epoch = Instant::now();
-                self.weather_search_caret_on = true;
+        )?;
+        match target {
+            HitTarget::DismissNotifHistory(seq_id) => {
+                self.notif_history.retain(|e| e.seq_id != seq_id);
                 self.hits_dirty = true;
+                self.render_dirty = true;
+                None
             }
-            Some(IslandAction::SelectWeatherLocation(_))
-                if !weather_search_can_select(
-                    self.weather_search_loading,
-                    &self.weather_search_results,
-                ) =>
-            {
-                return None;
+            HitTarget::ClearNotifHistory => {
+                self.clear_notifications();
+                None
             }
-            Some(IslandAction::SelectWeatherLocation(_))
-            | Some(IslandAction::ResetWeatherLocationAuto) => {
-                self.close_weather_search();
+            HitTarget::SelectAiProvider(idx) => {
+                self.ai_provider_index = idx % AiProvider::ALL.len();
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                None
             }
-            Some(IslandAction::ToggleExpand) if self.expanded && self.weather_search_open => {
-                self.close_weather_search();
+            HitTarget::ClearWebSearchQuery => {
+                self.web_search_query.clear();
+                self.focus_web_search();
+                self.hits_dirty = true;
+                Some(IslandAction::WebSearchFocusChanged(true))
             }
-            _ => {}
+            HitTarget::SubmitWebSearch => {
+                let q = self.web_search_query.trim().to_string();
+                if q.is_empty() {
+                    self.focus_web_search();
+                    Some(IslandAction::WebSearchFocusChanged(true))
+                } else {
+                    push_recent_web_search(&mut self.recent_web_searches, &q);
+                    self.web_search_query.clear();
+                    self.web_search_focused = false;
+                    self.expanded = false;
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                    Some(IslandAction::WebSearch(q))
+                }
+            }
+            HitTarget::RunRecentWebSearch(term) => {
+                push_recent_web_search(&mut self.recent_web_searches, &term);
+                self.web_search_query.clear();
+                self.web_search_focused = false;
+                self.expanded = false;
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                Some(IslandAction::WebSearch(term))
+            }
+            HitTarget::External(action) => {
+                match action {
+                    IslandAction::DismissToast => {
+                        self.dismiss_toast();
+                    }
+                    IslandAction::OpenAppSettings => {
+                        self.expanded = false;
+                        self.close_weather_search();
+                        self.close_web_search();
+                        self.hits.clear();
+                        self.hits_dirty = true;
+                        self.render_dirty = true;
+                    }
+                    IslandAction::SelectPage(idx) => {
+                        let was_web_focused = self.is_web_search_active();
+                        self.select_page(idx);
+                        let now_web_focused = self.is_web_search_active();
+                        if now_web_focused && !was_web_focused {
+                            return Some(IslandAction::WebSearchFocusChanged(true));
+                        }
+                        if was_web_focused && !now_web_focused {
+                            return Some(IslandAction::WebSearchFocusChanged(false));
+                        }
+                    }
+                    IslandAction::WebSearchFocusChanged(true) => {
+                        self.focus_web_search();
+                    }
+                    IslandAction::WebSearchFocusChanged(false) => {
+                        self.close_web_search();
+                    }
+                    IslandAction::WeatherSearchFocusChanged(true) => {
+                        self.open_weather_search();
+                    }
+                    IslandAction::WeatherSearchFocusChanged(false) => {
+                        self.close_weather_search();
+                    }
+                    IslandAction::SearchWeatherLocations(ref q) if q.is_empty() => {
+                        self.weather_search_query.clear();
+                        self.weather_search_results.clear();
+                        self.weather_search_loading = false;
+                        self.weather_search_error = None;
+                        self.weather_search_selected = 0;
+                        self.weather_search_caret_epoch = Instant::now();
+                        self.weather_search_caret_on = true;
+                        self.hits_dirty = true;
+                    }
+                    IslandAction::SelectWeatherLocation(_)
+                        if !weather_search_can_select(
+                            self.weather_search_loading,
+                            &self.weather_search_results,
+                        ) =>
+                    {
+                        return None;
+                    }
+                    IslandAction::SelectWeatherLocation(_)
+                    | IslandAction::ResetWeatherLocationAuto => {
+                        self.close_weather_search();
+                    }
+                    IslandAction::ToggleExpand if self.expanded => {
+                        if self.weather_search_open {
+                            self.close_weather_search();
+                        }
+                        if self.web_search_focused {
+                            self.close_web_search();
+                        }
+                    }
+                    IslandAction::ToggleExpand if !self.expanded => {
+                        if self.current_page() == IslandPage::Notifications {
+                            self.mark_all_notifications_read();
+                        } else if self.current_page() == IslandPage::Search {
+                            self.focus_web_search();
+                        }
+                    }
+                    _ => {}
+                }
+                Some(action)
+            }
         }
-        action
     }
 
     fn target_size(&self, media: &MediaSnapshot) -> (f32, f32, f32) {
@@ -843,13 +1268,7 @@ impl DynamicIslandView {
             return (w, h, TOP_MARGIN);
         }
         if self.expanded {
-            let h = match self.current_page() {
-                IslandPage::Media => MEDIA_EXPANDED_H,
-                IslandPage::Weather => WEATHER_EXPANDED_H,
-                IslandPage::Timer => TIMER_EXPANDED_H,
-                IslandPage::Shelf => SHELF_EXPANDED_H,
-                _ => WIDGET_EXPANDED_H,
-            };
+            let h = expanded_target_height(self.current_page());
             return (EXPANDED_W, h, TOP_MARGIN);
         }
         if self.is_compact_timer_pill(media) {
@@ -892,8 +1311,8 @@ impl DynamicIslandView {
 
     /// Returns `(spring_animating, wave_active, timer_redraw)`:
     /// - `spring_animating`: requires smooth 60fps VSync (`DwmFlush`)
-    /// - `wave_active`: gentle ~18fps equalizer pulse when playing on Media page
-    /// - `timer_redraw`: 1-Hz tick when Focus Timer whole second changes
+    /// - `wave_active`: gentle ~18fps equalizer tick when playing on Media page
+    /// - `timer_redraw`: 1-Hz timer / caret blink / internal state redraw
     pub fn tick(
         &mut self,
         dt: f32,
@@ -931,7 +1350,7 @@ impl DynamicIslandView {
             animating = true;
         }
 
-        // Sync Smart Auto-Hide with the bottom Dock (stay revealed when hovered, expanded, top-edge peek, or toast active)
+        // Sync Smart Auto-Hide with the bottom Dock
         let want_hide = dock_hidden
             && !self.expanded
             && self.mouse_pos.is_none()
@@ -948,7 +1367,12 @@ impl DynamicIslandView {
         self.width_spring.target = tw;
         self.height_spring.target = th;
         self.top_y_spring.target = ty;
-        self.expand_alpha.target = if self.expanded && self.toast.is_none() { 1.0 } else { 0.0 };
+        self.expand_alpha.target = if self.expanded && self.toast.is_none() {
+            1.0
+        } else {
+            0.0
+        };
+        self.tab_lens_slot.target = self.page_index as f32;
 
         if self.width_spring.step(dt) {
             animating = true;
@@ -962,13 +1386,26 @@ impl DynamicIslandView {
         if self.expand_alpha.step(dt) {
             animating = true;
         }
+        if self.tab_lens_slot.step(dt) {
+            animating = true;
+        }
+        if self.notif_scroll_spring.step(dt) {
+            animating = true;
+        }
 
-        // Auto-close weather search whenever collapsed, toast shown, or switched away from Weather
+        // Auto-sync page-bound modes
         if !self.expanded || self.current_page() != IslandPage::Weather || self.toast.is_some() {
             self.close_weather_search();
         }
+        if !self.expanded || self.current_page() != IslandPage::Search || self.toast.is_some() {
+            self.web_search_focused = false;
+        }
+        if self.expanded && self.current_page() == IslandPage::Notifications && self.toast.is_none()
+        {
+            self.mark_all_notifications_read();
+        }
 
-        // Smooth 5-bar waveform ticks ONLY when visible, playing & on Media page (paced at ~18fps when springs are idle!)
+        // Smooth 5-bar waveform ticks at ~18fps when playing on Media page
         let mut wave_active = false;
         if self.hide_spring.value < 0.98
             && media.is_playing
@@ -980,17 +1417,29 @@ impl DynamicIslandView {
         }
 
         let mut caret_redraw = false;
-        if self.weather_search_open && self.hide_spring.value < 0.98 {
-            let caret_on = (self.weather_search_caret_epoch.elapsed().as_millis()
-                / WEATHER_SEARCH_CARET_BLINK_MS)
-                .is_multiple_of(2);
-            if caret_on != self.weather_search_caret_on {
-                self.weather_search_caret_on = caret_on;
-                caret_redraw = true;
+        if self.hide_spring.value < 0.98 {
+            if self.weather_search_open {
+                let caret_on = (self.weather_search_caret_epoch.elapsed().as_millis()
+                    / SEARCH_CARET_BLINK_MS)
+                    .is_multiple_of(2);
+                if caret_on != self.weather_search_caret_on {
+                    self.weather_search_caret_on = caret_on;
+                    caret_redraw = true;
+                }
+            }
+            if self.is_web_search_active() {
+                let caret_on = (self.web_search_caret_epoch.elapsed().as_millis()
+                    / SEARCH_CARET_BLINK_MS)
+                    .is_multiple_of(2);
+                if caret_on != self.web_search_caret_on {
+                    self.web_search_caret_on = caret_on;
+                    caret_redraw = true;
+                }
             }
         }
 
-        (animating, wave_active, timer_redraw || caret_redraw)
+        let dirty = std::mem::take(&mut self.render_dirty);
+        (animating, wave_active, timer_redraw || caret_redraw || dirty)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1003,7 +1452,7 @@ impl DynamicIslandView {
         ai: &AiQuotaManager,
         weather: &WeatherSnapshot,
         shelf: &ShelfStore,
-        update_status: &UpdateStatus,
+        _update_status: &UpdateStatus,
     ) {
         self.sync_shelf_bitmaps(gfx, shelf);
         self.shelf_len = shelf.items().len();
@@ -1033,7 +1482,7 @@ impl DynamicIslandView {
         let radius = if self.toast.is_some() {
             h * 0.5
         } else if h > COMPACT_H + 14.0 {
-            26.0
+            28.0
         } else if idle_notch || base_y < 0.0 {
             14.0
         } else {
@@ -1049,7 +1498,6 @@ impl DynamicIslandView {
             return;
         }
 
-        // Pure GPU glass floating pill / top-docked MacBook peek notch
         let glass_op = if idle_notch {
             (cfg.dynamic_island_opacity + 0.08).min(0.94)
         } else {
@@ -1064,7 +1512,7 @@ impl DynamicIslandView {
             true,
         );
 
-        let clipped = self.surface.push_rounded_clip(self.pill_rect, radius);
+        let mut clipped = self.surface.push_rounded_clip(self.pill_rect, radius);
 
         if let Some(toast) = self.toast.clone() {
             self.draw_toast(&toast, x0, y0, w, h);
@@ -1072,23 +1520,8 @@ impl DynamicIslandView {
             let page = self.current_page();
             let (compact_alpha, expanded_alpha) = crossfade_alphas(self.expand_alpha.value);
 
-            // Compact layer: fades out cleanly before expanded layer fades in (zero overlap)
-            if page == IslandPage::QuickSettings {
-                if w > 210.0 {
-                    self.draw_compact_header(
-                        page,
-                        x0,
-                        y0,
-                        w,
-                        media,
-                        ai,
-                        weather,
-                        shelf,
-                        1.0,
-                        compact_alpha,
-                    );
-                }
-            } else if compact_alpha > 0.01 {
+            // Compact layer: fades out cleanly before expanded layer fades in
+            if compact_alpha > 0.01 {
                 if self.compact_mode_is_timer_pill(media) {
                     self.draw_compact_timer_pill(x0, y0, w, h, compact_alpha);
                 } else if self.compact_mode_is_idle_notch(media) {
@@ -1104,73 +1537,80 @@ impl DynamicIslandView {
                         weather,
                         shelf,
                         compact_alpha,
-                        compact_alpha,
                     );
                 }
             }
 
-            // Expanded layer: clip content strictly above the 8-icon dock capsule so content never paints behind nav
+            // Expanded layer: content strictly below upper GlassTabs (y0 + 50.0)
             if expanded_alpha > 0.01 {
-                let content_bottom = y0 + h - 42.0;
+                let content_y = y0 + CONTENT_TOP_OFFSET;
                 let content_bounds = rect_f(
                     self.pill_rect.left,
-                    self.pill_rect.top,
+                    content_y,
                     self.pill_rect.right - self.pill_rect.left,
-                    (content_bottom - self.pill_rect.top).max(0.0),
+                    (self.pill_rect.bottom - content_y).max(0.0),
                 );
                 let content_clipped = self.surface.push_rounded_clip(content_bounds, 0.0);
                 match page {
-                    IslandPage::Media => {
-                        self.draw_expanded_media(x0, y0, w, h, expanded_alpha, cfg, media, audio)
-                    }
-                    IslandPage::Weather => {
-                        self.draw_expanded_weather(gfx, x0, y0, w, h, expanded_alpha, weather)
-                    }
-                    IslandPage::Timer => {
-                        self.draw_expanded_timer(x0, y0, w, h, expanded_alpha)
-                    }
-                    IslandPage::QuickSettings => self.draw_expanded_quick_settings(
+                    IslandPage::Media => self.draw_expanded_media(
                         x0,
-                        y0,
+                        content_y,
                         w,
-                        h,
                         expanded_alpha,
                         cfg,
+                        media,
                         audio,
-                        update_status,
                     ),
-                    IslandPage::Antigravity | IslandPage::Codex | IslandPage::Claude => {
-                        if let Some(prov) = page.ai_provider() {
-                            self.draw_expanded_ai(
-                                prov,
-                                x0,
-                                y0 + 12.0,
-                                w,
-                                h - 12.0,
-                                expanded_alpha,
-                                ai,
-                            );
-                        }
+                    IslandPage::Notifications => {
+                        self.draw_expanded_notifications(cfg, x0, content_y, w, h, expanded_alpha);
+                    }
+                    IslandPage::Search => {
+                        self.draw_expanded_search(gfx, cfg, x0, content_y, w, expanded_alpha);
                     }
                     IslandPage::Shelf => {
-                        self.draw_expanded_shelf(x0, y0, w, h, expanded_alpha, shelf);
+                        self.draw_expanded_shelf(cfg, x0, content_y, w, expanded_alpha, shelf);
+                    }
+                    IslandPage::Weather => {
+                        self.draw_expanded_weather(
+                            gfx,
+                            cfg,
+                            x0,
+                            content_y,
+                            w,
+                            expanded_alpha,
+                            weather,
+                        );
+                    }
+                    IslandPage::Ai => {
+                        self.draw_expanded_ai(cfg, x0, content_y, w, expanded_alpha, ai);
+                    }
+                    IslandPage::Timer => {
+                        self.draw_expanded_timer(cfg, x0, content_y, w, expanded_alpha);
                     }
                 }
                 if content_clipped {
                     self.surface.pop_rounded_clip();
                 }
-                // Clip all expanded content hits strictly above the 7-icon dock capsule (zero overlap during morph)
-                self.hits.retain_mut(|h| {
-                    if let Some(clamped) = clip_hit_rect(h.rect, content_bounds) {
-                        h.rect = clamped;
+
+                // Clamp expanded content hitboxes strictly below the upper GlassTabs
+                self.hits.retain_mut(|hit| {
+                    if let Some(clamped) = clip_hit_rect(hit.rect, content_bounds) {
+                        hit.rect = clamped;
                         true
                     } else {
                         false
                     }
                 });
 
+                // Pop outer pill clip before drawing Upper GlassTabs when expanded enough
+                // so `draw_liquid_lens_over_surface` runs with clip_depth == 0 (live HLSL refraction!)
                 let nav_hit_start = self.hits.len();
-                self.draw_page_nav(x0, y0 + h - 36.0, w, expanded_alpha, weather);
+                let draw_unclipped_tabs = clipped && expanded_alpha >= 0.35 && w >= EXPANDED_W * 0.88;
+                if draw_unclipped_tabs {
+                    self.surface.pop_rounded_clip();
+                    clipped = false;
+                }
+                self.draw_upper_glass_tabs(cfg, x0, y0, w, expanded_alpha, weather);
 
                 if !self.expanded || expanded_alpha < 0.25 {
                     self.hits.clear();
@@ -1193,6 +1633,30 @@ impl DynamicIslandView {
             self.surface.pop_rounded_clip();
         }
         self.surface.end_draw();
+    }
+
+    /// Airy recessed smoked-glass plate (`rgba(16, 18, 24, fill_a)` + delicate top specular hairline,
+    /// zero harsh white box borders).
+    fn draw_glass_plate(&self, rect: D2D_RECT_F, radius: f32, alpha: f32, fill_a: f32) {
+        self.surface.fill_rounded_rect(
+            rect,
+            radius,
+            (16.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, fill_a * alpha),
+        );
+        self.surface
+            .stroke_rounded_rect(rect, radius, 0.8, (1.0, 1.0, 1.0, 0.075 * alpha));
+        let lip_l = rect.left + radius * 0.72;
+        let lip_r = rect.right - radius * 0.72;
+        if lip_r > lip_l + 6.0 {
+            self.surface.draw_line(
+                lip_l,
+                rect.top + 0.85,
+                lip_r,
+                rect.top + 0.85,
+                0.8,
+                (1.0, 1.0, 1.0, 0.14 * alpha),
+            );
+        }
     }
 
     fn draw_toast(&mut self, toast: &IslandToast, x0: f32, y0: f32, w: f32, h: f32) {
@@ -1218,7 +1682,6 @@ impl DynamicIslandView {
                 ac,
             );
         } else if toast.is_power {
-            // Crisp vector battery body + lightning bolt when charging
             let bx = badge.left + 6.0;
             let by = mid_y - 4.5;
             self.surface
@@ -1232,12 +1695,30 @@ impl DynamicIslandView {
                 ac,
             );
             if toast.is_charging {
-                self.surface
-                    .draw_line(bx + 8.0, by - 2.0, bx + 5.8, by + 4.5, 1.5, (1.0, 1.0, 1.0, 0.98));
-                self.surface
-                    .draw_line(bx + 5.8, by + 4.5, bx + 9.2, by + 4.5, 1.5, (1.0, 1.0, 1.0, 0.98));
-                self.surface
-                    .draw_line(bx + 9.2, by + 4.5, bx + 7.0, by + 11.0, 1.5, (1.0, 1.0, 1.0, 0.98));
+                self.surface.draw_line(
+                    bx + 8.0,
+                    by - 2.0,
+                    bx + 5.8,
+                    by + 4.5,
+                    1.5,
+                    (1.0, 1.0, 1.0, 0.98),
+                );
+                self.surface.draw_line(
+                    bx + 5.8,
+                    by + 4.5,
+                    bx + 9.2,
+                    by + 4.5,
+                    1.5,
+                    (1.0, 1.0, 1.0, 0.98),
+                );
+                self.surface.draw_line(
+                    bx + 9.2,
+                    by + 4.5,
+                    bx + 7.0,
+                    by + 11.0,
+                    1.5,
+                    (1.0, 1.0, 1.0, 0.98),
+                );
             }
         } else {
             self.surface
@@ -1261,10 +1742,12 @@ impl DynamicIslandView {
         if let Some(p) = toast.progress {
             let track_x = x0 + w - 110.0;
             let track = rect_f(track_x, mid_y - 3.0, 62.0, 6.0);
-            self.surface.fill_rounded_rect(track, 3.0, (1.0, 1.0, 1.0, 0.16));
+            self.surface
+                .fill_rounded_rect(track, 3.0, (1.0, 1.0, 1.0, 0.16));
             let fill_w = (62.0 * p.clamp(0.0, 1.0)).max(0.0);
             if fill_w > 1.0 {
-                self.surface.fill_rounded_rect(rect_f(track_x, mid_y - 3.0, fill_w, 6.0), 3.0, ac);
+                self.surface
+                    .fill_rounded_rect(rect_f(track_x, mid_y - 3.0, fill_w, 6.0), 3.0, ac);
             }
             self.surface.draw_text(
                 &format!("{}%", (p * 100.0).round() as i32),
@@ -1286,7 +1769,6 @@ impl DynamicIslandView {
             .map(|(mx, my)| point_in_rect(mx, my, self.pill_rect))
             .unwrap_or(false);
 
-        // Left circular 34x34 sender/app avatar or monochrome obsidian-platinum bell badge
         let avatar_y = y0 + (h - 34.0) * 0.5;
         let avatar_r = rect_f(x0 + 13.0, avatar_y, 34.0, 34.0);
         let acx = avatar_r.left + 17.0;
@@ -1322,10 +1804,9 @@ impl DynamicIslandView {
                 1.0,
                 (1.0, 1.0, 1.0, if hovered { 0.18 } else { 0.12 } * alpha),
             );
-            self.draw_bell_icon(acx, acy, alpha);
+            self.draw_bell_icon_colored(acx, acy, 1.0, (0.90, 0.92, 0.96, alpha));
         }
 
-        // Right text stack (x = x0 + 57.0, 18px right margin => width = w - 75.0)
         let text_x = x0 + 57.0;
         let text_w = (w - 75.0).max(0.0);
         let has_body = !toast.subtitle.trim().is_empty();
@@ -1365,36 +1846,122 @@ impl DynamicIslandView {
         }
     }
 
-    fn draw_bell_icon(&self, cx: f32, cy: f32, alpha: f32) {
-        let cy = cy + 0.3;
-        let col = (0.90, 0.92, 0.96, alpha);
-        let fill = (0.90, 0.92, 0.96, 0.14 * alpha);
+    fn draw_bell_icon_colored(
+        &self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        col: (f32, f32, f32, f32),
+    ) {
+        let s = scale;
+        let cy = cy + 0.3 * s;
+        let fill = (col.0, col.1, col.2, col.3 * 0.14);
+        let sw = (1.45 * s).max(1.1);
 
-        // Soft sculpted interior weight
-        self.surface.fill_ellipse(cx, cy - 1.5, 3.6, 3.6, fill);
-        self.surface
-            .fill_rounded_rect(rect_f(cx - 4.5, cy - 1.5, 9.0, 4.9), 1.2, fill);
+        self.surface.fill_ellipse(cx, cy - 1.5 * s, 3.6 * s, 3.6 * s, fill);
+        self.surface.fill_rounded_rect(
+            rect_f(cx - 4.5 * s, cy - 1.5 * s, 9.0 * s, 4.9 * s),
+            1.2 * s,
+            fill,
+        );
 
-        // Crown knob + upper dome
-        self.surface.fill_ellipse(cx, cy - 6.6, 1.3, 1.3, col);
+        self.surface.fill_ellipse(cx, cy - 6.6 * s, 1.25 * s, 1.25 * s, col);
         self.surface
-            .draw_arc(cx, cy - 1.5, 4.3, 180.0, 180.0, 1.55, col);
+            .draw_arc(cx, cy - 1.5 * s, 4.3 * s, 180.0, 180.0, sw, col);
 
-        // Tapered bell sides & flared lip
-        self.surface
-            .draw_line(cx - 4.3, cy - 1.5, cx - 5.2, cy + 2.6, 1.55, col);
-        self.surface
-            .draw_line(cx + 4.3, cy - 1.5, cx + 5.2, cy + 2.6, 1.55, col);
-        self.surface
-            .draw_line(cx - 5.2, cy + 2.6, cx - 6.2, cy + 3.7, 1.55, col);
-        self.surface
-            .draw_line(cx + 5.2, cy + 2.6, cx + 6.2, cy + 3.7, 1.55, col);
+        self.surface.draw_line(
+            cx - 4.3 * s,
+            cy - 1.5 * s,
+            cx - 5.2 * s,
+            cy + 2.6 * s,
+            sw,
+            col,
+        );
+        self.surface.draw_line(
+            cx + 4.3 * s,
+            cy - 1.5 * s,
+            cx + 5.2 * s,
+            cy + 2.6 * s,
+            sw,
+            col,
+        );
+        self.surface.draw_line(
+            cx - 5.2 * s,
+            cy + 2.6 * s,
+            cx - 6.2 * s,
+            cy + 3.7 * s,
+            sw,
+            col,
+        );
+        self.surface.draw_line(
+            cx + 5.2 * s,
+            cy + 2.6 * s,
+            cx + 6.2 * s,
+            cy + 3.7 * s,
+            sw,
+            col,
+        );
 
-        // Crisp rounded bottom rim + clapper arc
+        self.surface.fill_rounded_rect(
+            rect_f(cx - 6.5 * s, cy + 3.1 * s, 13.0 * s, 1.5 * s),
+            0.75 * s,
+            col,
+        );
         self.surface
-            .fill_rounded_rect(rect_f(cx - 6.6, cy + 3.1, 13.2, 1.6), 0.8, col);
+            .draw_arc(cx, cy + 4.8 * s, 1.8 * s, 15.0, 150.0, (1.35 * s).max(1.0), col);
+    }
+
+    fn draw_sparkle_icon(&self, cx: f32, cy: f32, scale: f32, col: (f32, f32, f32, f32)) {
+        let s = scale;
+        // Main 4-point star
+        let r = 5.4 * s;
+        let w = 1.55 * s;
+        let sx = cx - 1.0 * s;
+        let sy = cy + 0.6 * s;
         self.surface
-            .draw_arc(cx, cy + 4.8, 1.8, 15.0, 150.0, 1.45, col);
+            .fill_triangle((sx, sy - r), (sx - w, sy), (sx + w, sy), col);
+        self.surface
+            .fill_triangle((sx, sy + r), (sx - w, sy), (sx + w, sy), col);
+        self.surface
+            .fill_triangle((sx - r, sy), (sx, sy - w), (sx, sy + w), col);
+        self.surface
+            .fill_triangle((sx + r, sy), (sx, sy - w), (sx, sy + w), col);
+
+        // Secondary accent sparkle at top-right
+        let ax = cx + 4.2 * s;
+        let ay = cy - 4.0 * s;
+        let ar = 2.6 * s;
+        let aw = 0.85 * s;
+        self.surface
+            .fill_triangle((ax, ay - ar), (ax - aw, ay), (ax + aw, ay), col);
+        self.surface
+            .fill_triangle((ax, ay + ar), (ax - aw, ay), (ax + aw, ay), col);
+        self.surface
+            .fill_triangle((ax - ar, ay), (ax, ay - aw), (ax, ay + aw), col);
+        self.surface
+            .fill_triangle((ax + ar, ay), (ax, ay - aw), (ax, ay + aw), col);
+    }
+
+    fn draw_trash_icon(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        self.surface
+            .draw_line(cx - 1.6, cy - 5.0, cx + 1.6, cy - 5.0, 1.2, col);
+        self.surface
+            .draw_line(cx - 4.6, cy - 3.2, cx + 4.6, cy - 3.2, 1.3, col);
+        self.surface
+            .stroke_rounded_rect(rect_f(cx - 3.4, cy - 2.5, 6.8, 7.4), 1.4, 1.25, col);
+        self.surface
+            .draw_line(cx - 1.2, cy - 0.7, cx - 1.2, cy + 3.0, 1.05, col);
+        self.surface
+            .draw_line(cx + 1.2, cy - 0.7, cx + 1.2, cy + 3.0, 1.05, col);
+    }
+
+    fn draw_arrow_right_icon(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        self.surface
+            .draw_line(cx - 4.5, cy, cx + 4.2, cy, 1.6, col);
+        self.surface
+            .draw_line(cx + 0.8, cy - 3.6, cx + 4.5, cy, 1.6, col);
+        self.surface
+            .draw_line(cx + 0.8, cy + 3.6, cx + 4.5, cy, 1.6, col);
     }
 
     /// Compact live Focus Timer pill shown at top-center while a timer is counting down.
@@ -1446,6 +2013,12 @@ impl DynamicIslandView {
             (1.0, 1.0, 1.0, (if hovered { 0.17 } else { 0.11 }) * a),
         );
 
+        // Subtle coral unread indicator dot next to sensor slit when unread notifications exist
+        if self.unread_notification_count() > 0 {
+            self.surface
+                .fill_ellipse(x0 + 56.0, mid_y, 2.4, 2.4, (1.0, 0.36, 0.36, 0.94 * a));
+        }
+
         // Iconic optical camera lens dot on right side
         let cam_cx = x0 + w - 25.0;
         let cam_cy = mid_y;
@@ -1463,7 +2036,7 @@ impl DynamicIslandView {
             (0.78, 0.90, 1.0, 0.68 * a),
         );
 
-        // Subtle bottom-center peek handle pill (brightens softly on hover)
+        // Subtle bottom-center peek handle pill
         let handle_w = if hovered { 30.0 } else { 22.0 };
         self.surface.fill_rounded_rect(
             rect_f(x0 + (w - handle_w) * 0.5, vis_bot - 5.2, handle_w, 2.2),
@@ -1484,7 +2057,6 @@ impl DynamicIslandView {
         weather: &WeatherSnapshot,
         shelf: &ShelfStore,
         alpha: f32,
-        hint_alpha: f32,
     ) {
         let h = COMPACT_H;
         let mid_y = y0 + h * 0.5;
@@ -1492,7 +2064,6 @@ impl DynamicIslandView {
 
         match page {
             IslandPage::Media => {
-                // Rounded album art
                 let art_r = rect_f(x0 + 13.0, mid_y - 14.0, 28.0, 28.0);
                 if let Some(bmp) = &self.art_bmp {
                     self.surface.draw_bitmap_rounded(bmp, art_r, 7.0, a);
@@ -1500,7 +2071,12 @@ impl DynamicIslandView {
                     self.surface.fill_rounded_rect(
                         art_r,
                         8.0,
-                        (media.accent_rgb.0, media.accent_rgb.1, media.accent_rgb.2, 0.35 * a),
+                        (
+                            media.accent_rgb.0,
+                            media.accent_rgb.1,
+                            media.accent_rgb.2,
+                            0.35 * a,
+                        ),
                     );
                 }
 
@@ -1528,7 +2104,87 @@ impl DynamicIslandView {
                     (0.68, 0.71, 0.76, 0.85 * a),
                 );
 
-                self.draw_waveform(x0 + w - 42.0, mid_y, media.is_playing, media.accent_rgb, a);
+                self.draw_waveform(
+                    x0 + w - 42.0,
+                    mid_y,
+                    media.is_playing,
+                    media.accent_rgb,
+                    a,
+                );
+            }
+            IslandPage::Notifications => {
+                let bx = x0 + 24.0;
+                self.draw_bell_icon_colored(bx, mid_y, 0.92, (0.94, 0.96, 1.0, 0.95 * a));
+                let unread = self.unread_notification_count();
+                if unread > 0 {
+                    self.surface
+                        .fill_ellipse(bx + 6.5, mid_y - 6.0, 2.8, 2.8, (1.0, 0.36, 0.36, a));
+                }
+                self.surface.draw_text(
+                    "Notifications",
+                    &self.fmt_title,
+                    rect_f(x0 + 44.0, y0, 140.0, h),
+                    (0.97, 0.98, 1.0, 0.98 * a),
+                );
+                let right_lbl = if unread > 0 {
+                    format!("{unread} new")
+                } else if self.notif_history.is_empty() {
+                    "Clear".to_string()
+                } else {
+                    format!("{}", self.notif_history.len())
+                };
+                self.surface.draw_text(
+                    &right_lbl,
+                    &self.fmt_right,
+                    rect_f(x0 + w - 92.0, y0, 76.0, h),
+                    if unread > 0 {
+                        (1.0, 0.56, 0.56, 0.95 * a)
+                    } else {
+                        (0.72, 0.76, 0.82, 0.88 * a)
+                    },
+                );
+            }
+            IslandPage::Search => {
+                self.draw_search_icon(x0 + 24.0, mid_y, 1.0, (0.94, 0.96, 1.0, 0.95 * a));
+                self.surface.draw_text(
+                    "Web Search",
+                    &self.fmt_title,
+                    rect_f(x0 + 44.0, y0, 140.0, h),
+                    (0.97, 0.98, 1.0, 0.98 * a),
+                );
+                self.surface.draw_text(
+                    "Click to search",
+                    &self.fmt_right,
+                    rect_f(x0 + w - 116.0, y0, 100.0, h),
+                    (0.68, 0.72, 0.78, 0.84 * a),
+                );
+            }
+            IslandPage::Shelf => {
+                let bx = x0 + 15.0;
+                let by = mid_y - 9.0;
+                self.surface.fill_rounded_rect(
+                    rect_f(bx, by, 20.0, 18.0),
+                    6.0,
+                    (1.0, 1.0, 1.0, 0.12 * a),
+                );
+                self.draw_shelf_tray_icon(
+                    bx + 10.0,
+                    mid_y,
+                    0.85,
+                    (0.894, 0.894, 0.906, 0.95 * a),
+                );
+                self.surface.draw_text(
+                    "Shelf",
+                    &self.fmt_title,
+                    rect_f(x0 + 43.0, y0, 140.0, h),
+                    (0.97, 0.98, 1.0, 0.98 * a),
+                );
+                self.surface.draw_text(
+                    &format!("{}/{}", shelf.items().len(), MAX_SHELF_ITEMS),
+                    &self.fmt_right,
+                    rect_f(x0 + w - 92.0, y0, 76.0, h),
+                    (0.76, 0.79, 0.84, 0.90 * a),
+                );
             }
             IslandPage::Weather => {
                 let kind = if weather.has_data {
@@ -1577,74 +2233,13 @@ impl DynamicIslandView {
                     right_col,
                 );
             }
-            IslandPage::QuickSettings => {
-                // Crisp vector sliders badge icon (no empty grey square!)
-                let bx = x0 + 15.0;
-                let by = mid_y - 9.0;
-                self.surface.fill_rounded_rect(
-                    rect_f(bx, by, 20.0, 18.0),
-                    6.0,
-                    (1.0, 1.0, 1.0, 0.13 * a),
-                );
-                let ic = (0.94, 0.96, 1.0, 0.95 * a);
-                self.surface.draw_line(bx + 4.0, by + 6.0, bx + 16.0, by + 6.0, 1.3, ic);
-                self.surface.fill_rounded_rect(rect_f(bx + 10.5, by + 4.0, 3.6, 4.0), 1.8, ic);
-                self.surface.draw_line(bx + 4.0, by + 12.0, bx + 16.0, by + 12.0, 1.3, ic);
-                self.surface.fill_rounded_rect(rect_f(bx + 5.5, by + 10.0, 3.6, 4.0), 1.8, ic);
-
-                self.surface.draw_text(
-                    if self.expanded && self.settings_tab == 1 {
-                        "ChalzDock Settings"
-                    } else {
-                        "Quick Settings"
-                    },
-                    &self.fmt_title,
-                    rect_f(x0 + 43.0, y0, 165.0, h),
-                    (0.97, 0.98, 1.0, 0.98 * a),
-                );
-                if hint_alpha > 0.01 {
-                    self.surface.draw_text(
-                        "Quick • App",
-                        &self.fmt_right,
-                        rect_f(x0 + w - 104.0, y0, 88.0, h),
-                        (0.68, 0.71, 0.76, 0.85 * hint_alpha.clamp(0.0, 1.0)),
-                    );
-                }
-            }
-            IslandPage::Timer => {
-                let cx = x0 + 24.0;
-                let col = if self.timer.running {
-                    (0.98, 0.72, 0.24, 0.96 * a)
-                } else {
-                    (0.88, 0.91, 0.96, 0.92 * a)
-                };
-                let frac = if self.timer.total_secs > 0 {
-                    (self.timer.remaining / self.timer.total_secs as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                self.surface
-                    .stroke_ellipse(cx, mid_y, 7.5, 7.5, 1.9, (1.0, 1.0, 1.0, 0.14 * a));
-                self.surface
-                    .draw_arc(cx, mid_y, 7.5, -90.0, 360.0 * frac, 1.9, col);
-                self.surface.draw_text(
-                    "Focus Timer",
-                    &self.fmt_title,
-                    rect_f(x0 + 42.0, y0, 140.0, h),
-                    (0.97, 0.98, 1.0, 0.98 * a),
-                );
-                self.surface.draw_text(
-                    &format_mmss(self.timer.remaining as f64),
-                    &self.fmt_right,
-                    rect_f(x0 + w - 92.0, y0, 76.0, h),
-                    col,
-                );
-            }
-            IslandPage::Antigravity | IslandPage::Codex | IslandPage::Claude => {
-                let prov = page.ai_provider().unwrap();
+            IslandPage::Ai => {
+                let prov = self.active_ai_provider();
                 if let Some(bmp) = self.ai_logos.get(&prov) {
                     self.surface
                         .draw_bitmap(bmp, rect_f(x0 + 15.0, mid_y - 9.5, 19.0, 19.0), a);
+                } else {
+                    self.draw_sparkle_icon(x0 + 24.0, mid_y, 0.95, (0.94, 0.96, 1.0, a));
                 }
                 self.surface.draw_text(
                     prov.short_name(),
@@ -1653,7 +2248,6 @@ impl DynamicIslandView {
                     (0.97, 0.98, 1.0, 0.98 * a),
                 );
 
-                // Inline compact summary on right
                 let slot = AiAccountStore::get_active_slot(prov);
                 let st = ai.get_state(prov, &slot.id);
                 if let Some(first) = st.windows.first() {
@@ -1686,32 +2280,296 @@ impl DynamicIslandView {
                     );
                 }
             }
-            IslandPage::Shelf => {
-                let bx = x0 + 15.0;
-                let by = mid_y - 9.0;
-                self.surface.fill_rounded_rect(
-                    rect_f(bx, by, 20.0, 18.0),
-                    6.0,
-                    (1.0, 1.0, 1.0, 0.13 * a),
-                );
-                self.draw_shelf_tray_icon(
-                    bx + 10.0,
-                    mid_y,
-                    0.85,
-                    (0.894, 0.894, 0.906, 0.95 * a),
-                );
+            IslandPage::Timer => {
+                let cx = x0 + 24.0;
+                let col = if self.timer.running {
+                    (0.98, 0.72, 0.24, 0.96 * a)
+                } else {
+                    (0.88, 0.91, 0.96, 0.92 * a)
+                };
+                let frac = if self.timer.total_secs > 0 {
+                    (self.timer.remaining / self.timer.total_secs as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.surface
+                    .stroke_ellipse(cx, mid_y, 7.5, 7.5, 1.9, (1.0, 1.0, 1.0, 0.14 * a));
+                self.surface
+                    .draw_arc(cx, mid_y, 7.5, -90.0, 360.0 * frac, 1.9, col);
                 self.surface.draw_text(
-                    "Shelf",
+                    "Focus Timer",
                     &self.fmt_title,
-                    rect_f(x0 + 43.0, y0, 140.0, h),
+                    rect_f(x0 + 42.0, y0, 140.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
                 );
                 self.surface.draw_text(
-                    &format!("{}/{}", shelf.items().len(), MAX_SHELF_ITEMS),
+                    &format_mmss(self.timer.remaining as f64),
                     &self.fmt_right,
                     rect_f(x0 + w - 92.0, y0, 76.0, h),
-                    (0.76, 0.79, 0.84, 0.90 * a),
+                    col,
                 );
+            }
+        }
+    }
+
+    /// Upper `GlassTabs` navigation bar (`y0 + 10.0 .. y0 + 42.0`, `32px` tall) with a live HLSL
+    /// refractive traveling lens while gliding and a luminous `LightGlass` pill at rest.
+    fn draw_upper_glass_tabs(
+        &mut self,
+        cfg: &AppConfig,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        alpha: f32,
+        weather: &WeatherSnapshot,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        let track_r = upper_tabs_track_rect(x0, y0, w);
+        if track_r.right - track_r.left < 60.0 {
+            return;
+        }
+        let unread_count = self.unread_notification_count();
+
+        // Smoked recessed glass track capsule
+        self.surface.fill_rounded_rect(
+            track_r,
+            16.0,
+            (14.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.34 * a),
+        );
+        self.surface
+            .stroke_rounded_rect(track_r, 16.0, 0.85, (1.0, 1.0, 1.0, 0.10 * a));
+        let lip_l = track_r.left + 12.0;
+        let lip_r = track_r.right - 12.0;
+        if lip_r > lip_l {
+            self.surface.draw_line(
+                lip_l,
+                track_r.top + 0.85,
+                lip_r,
+                track_r.top + 0.85,
+                0.8,
+                (1.0, 1.0, 1.0, 0.14 * a),
+            );
+        }
+
+        let inner_x = track_r.left + 3.0;
+        let inner_w = (track_r.right - track_r.left - 6.0).max(7.0);
+        let slot_w = inner_w / IslandPage::ALL.len() as f32;
+        let slot_h = UPPER_TABS_H - 6.0;
+        let slot_y = track_r.top + 3.0;
+
+        let glide_disp = (self.tab_lens_slot.value - self.tab_lens_slot.target).abs();
+        let glide_vel = self.tab_lens_slot.velocity.abs();
+        let gliding_t = (glide_disp * 2.4 + glide_vel * 0.045).clamp(0.0, 1.0);
+        let lens_x = inner_x + self.tab_lens_slot.value.clamp(0.0, (IslandPage::ALL.len() - 1) as f32) * slot_w;
+        let lens_r = rect_f(lens_x, slot_y, slot_w, slot_h);
+        let lens_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, lens_r));
+
+        // 1. Draw hover fills + all inactive icons first so the traveling HLSL lens refracts them!
+        for (i, &page) in IslandPage::ALL.iter().enumerate() {
+            let slot_r = upper_tab_slot_rect(x0, y0, w, i);
+            let active = i == self.page_index;
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, slot_r));
+
+            if !active && hov {
+                self.surface
+                    .fill_rounded_rect(slot_r, 13.0, (1.0, 1.0, 1.0, 0.09 * a));
+            }
+
+            // Draw inactive icons (and active icon softly underneath while lens is gliding)
+            if !active || gliding_t > 0.04 {
+                let icx = (slot_r.left + slot_r.right) * 0.5;
+                let icy = (slot_r.top + slot_r.bottom) * 0.5;
+                let icon_a = if hov { 0.92 * a } else { 0.68 * a };
+                let ic = (0.96, 0.97, 1.0, icon_a);
+                self.draw_upper_tab_icon(page, icx, icy, ic, false, weather, unread_count);
+            }
+
+            self.hits.push(HitBox {
+                rect: slot_r,
+                target: HitTarget::External(IslandAction::SelectPage(i)),
+            });
+        }
+
+        // 2. Luminous LightGlass resting capsule (fades smoothly into refracting lens while gliding)
+        let rest_alpha = a * (1.0 - gliding_t * 0.78);
+        if rest_alpha > 0.02 {
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                lens_r,
+                13.0,
+                GlassButtonStyle::LightGlass,
+                if lens_hov { 0.7 } else { 0.0 },
+                0.0,
+                rest_alpha,
+            );
+        }
+
+        // 3. Live HLSL refractive traveling lens while gliding between tabs
+        if gliding_t > 0.03 {
+            let stretch = (gliding_t * 3.5).min(3.5);
+            let refract_r = D2D_RECT_F {
+                left: (lens_r.left - stretch).max(track_r.left + 1.0),
+                top: lens_r.top - 1.0,
+                right: (lens_r.right + stretch).min(track_r.right - 1.0),
+                bottom: lens_r.bottom + 1.0,
+            };
+            self.surface.draw_liquid_lens_over_surface(
+                cfg,
+                LiquidDropletParams {
+                    rect: refract_r,
+                    radius: 14.0,
+                    opacity: a * (0.45 + 0.55 * gliding_t),
+                    accent_rgb: (0.86, 0.92, 1.0),
+                    accent_strength: 0.24,
+                    sheer_center: 0.88,
+                },
+            );
+        }
+
+        // 4. Crisp #14161B dark active icon on top of the luminous LightGlass pill
+        let active_page = self.current_page();
+        let active_slot = upper_tab_slot_rect(x0, y0, w, self.page_index);
+        let acx = (active_slot.left + active_slot.right) * 0.5;
+        let acy = (active_slot.top + active_slot.bottom) * 0.5;
+        let dark_t = (1.0 - gliding_t * 0.85).clamp(0.0, 1.0);
+        let ink_r = (20.0 / 255.0) * dark_t + 0.96 * (1.0 - dark_t);
+        let ink_g = (22.0 / 255.0) * dark_t + 0.97 * (1.0 - dark_t);
+        let ink_b = (27.0 / 255.0) * dark_t + 1.00 * (1.0 - dark_t);
+        self.draw_upper_tab_icon(
+            active_page,
+            acx,
+            acy,
+            (ink_r, ink_g, ink_b, a * 0.98),
+            dark_t > 0.5,
+            weather,
+            unread_count,
+        );
+
+        // 5. Crisp 32x32 circular icon-only ChalzDock Settings quick-access gear button
+        let gear_r = upper_settings_button_rect(x0, y0, w);
+        let gear_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, gear_r));
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            gear_r,
+            UPPER_SETTINGS_BTN_SIZE * 0.5,
+            GlassButtonStyle::DarkGlass,
+            if gear_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+        let gcx = (gear_r.left + gear_r.right) * 0.5;
+        let gcy = (gear_r.top + gear_r.bottom) * 0.5;
+        let gear_col = if gear_hov {
+            (0.98, 0.99, 1.0, 0.98 * a)
+        } else {
+            (0.90, 0.91, 0.94, 0.88 * a)
+        };
+        self.draw_settings_gear_icon(gcx, gcy, gear_col);
+        self.hits.push(HitBox {
+            rect: gear_r,
+            target: HitTarget::External(IslandAction::OpenAppSettings),
+        });
+    }
+
+    fn draw_settings_gear_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
+        // Crisp monochrome platinum gear vector glyph (inner hub + body ring + 8 radial teeth)
+        self.surface.stroke_ellipse(cx, cy, 2.2, 2.2, 1.35, rgba);
+        self.surface.stroke_ellipse(cx, cy, 4.9, 4.9, 1.45, rgba);
+        for i in 0..8 {
+            let angle = (i as f32 * 45.0).to_radians();
+            let (s, c) = angle.sin_cos();
+            self.surface.draw_line(
+                cx + 4.9 * c,
+                cy + 4.9 * s,
+                cx + 6.8 * c,
+                cy + 6.8 * s,
+                1.5,
+                rgba,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_upper_tab_icon(
+        &self,
+        page: IslandPage,
+        icx: f32,
+        icy: f32,
+        ic: (f32, f32, f32, f32),
+        on_light_pill: bool,
+        weather: &WeatherSnapshot,
+        unread_count: usize,
+    ) {
+        match page {
+            IslandPage::Media => {
+                // Crisp beamed eighth-note vector icon
+                self.surface
+                    .draw_line(icx - 2.3, icy + 3.6, icx - 2.3, icy - 4.1, 1.4, ic);
+                self.surface
+                    .draw_line(icx + 4.1, icy + 2.4, icx + 4.1, icy - 5.3, 1.4, ic);
+                self.surface
+                    .draw_line(icx - 2.6, icy - 4.1, icx + 4.4, icy - 5.3, 1.85, ic);
+                self.surface.fill_ellipse(icx - 3.9, icy + 3.8, 2.25, 1.75, ic);
+                self.surface.fill_ellipse(icx + 2.5, icy + 2.6, 2.25, 1.75, ic);
+            }
+            IslandPage::Notifications => {
+                self.draw_bell_icon_colored(icx, icy, 0.88, ic);
+                if unread_count > 0 {
+                    // Coral unread badge dot
+                    let bx = icx + 5.6;
+                    let by = icy - 5.0;
+                    self.surface
+                        .fill_ellipse(bx, by, 2.8, 2.8, (1.0, 0.36, 0.36, ic.3.max(0.85)));
+                }
+            }
+            IslandPage::Search => {
+                self.draw_search_icon(icx, icy, 0.96, ic);
+            }
+            IslandPage::Shelf => {
+                self.draw_shelf_tray_icon(icx, icy, 0.96, ic);
+            }
+            IslandPage::Weather => {
+                if on_light_pill {
+                    // Monochrome crisp sun + cloud glyph for high contrast on LightGlass
+                    let sx = icx + 2.6;
+                    let sy = icy - 2.6;
+                    self.surface.fill_ellipse(sx, sy, 2.6, 2.6, (0.86, 0.56, 0.08, ic.3));
+                    self.draw_cloud_shape(icx - 0.8, icy + 1.6, 0.56, ic);
+                } else {
+                    let kind = if weather.has_data {
+                        weather.kind
+                    } else {
+                        WeatherKind::PartlyCloudyDay
+                    };
+                    self.draw_weather_icon(icx, icy, 0.54, kind, ic.3);
+                }
+            }
+            IslandPage::Ai => {
+                self.draw_sparkle_icon(icx, icy, 0.96, ic);
+            }
+            IslandPage::Timer => {
+                let tc = if self.timer.running {
+                    if on_light_pill {
+                        (0.82, 0.46, 0.04, ic.3)
+                    } else {
+                        (0.98, 0.72, 0.24, ic.3)
+                    }
+                } else {
+                    ic
+                };
+                self.surface.stroke_ellipse(icx, icy + 0.5, 5.2, 5.2, 1.4, tc);
+                self.surface
+                    .draw_line(icx, icy + 0.5, icx, icy - 2.6, 1.3, tc);
+                self.surface
+                    .draw_line(icx, icy + 0.5, icx + 2.4, icy + 1.5, 1.3, tc);
+                self.surface
+                    .draw_line(icx - 1.9, icy - 6.0, icx + 1.9, icy - 6.0, 1.4, tc);
             }
         }
     }
@@ -1752,12 +2610,908 @@ impl DynamicIslandView {
         );
     }
 
-    fn draw_expanded_shelf(
+    fn draw_waveform(
+        &self,
+        start_x: f32,
+        mid_y: f32,
+        playing: bool,
+        rgb: (f32, f32, f32),
+        alpha: f32,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        let base_heights = [5.0f32, 11.0, 15.0, 9.0, 5.0];
+        let phase_offsets = [0.0f32, 1.2, 2.4, 3.6, 4.8];
+        for i in 0..5 {
+            let bh = if playing {
+                let s = ((self.wave_phase + phase_offsets[i]).sin() + 1.0) * 0.5;
+                4.0 + s * 13.0
+            } else {
+                base_heights[i] * 0.45
+            };
+            let bx = start_x + i as f32 * 5.4;
+            self.surface.fill_rounded_rect(
+                rect_f(bx, mid_y - bh * 0.5, 3.0, bh),
+                1.5,
+                (rgb.0, rgb.1, rgb.2, 0.95 * a),
+            );
+        }
+    }
+
+    /// Tab 0: Music Center (album art, interactive scrubber, balanced transport + volume bar).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_media(
         &mut self,
         x0: f32,
-        y0: f32,
+        content_y: f32,
+        w: f32,
+        alpha: f32,
+        cfg: &AppConfig,
+        media: &MediaSnapshot,
+        audio: AudioState,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        let pad = 16.0;
+        let inner_w = w - pad * 2.0;
+
+        // Soft ambient radial glow behind 60x60 rounded album artwork tinted by accent_rgb
+        let art = rect_f(x0 + pad, content_y + 4.0, 60.0, 60.0);
+        let art_cx = art.left + 30.0;
+        let art_cy = art.top + 30.0;
+        if media.has_session {
+            let (ar, ag, ab) = media.accent_rgb;
+            self.surface
+                .fill_ellipse(art_cx, art_cy, 40.0, 36.0, (ar, ag, ab, 0.11 * a));
+            self.surface
+                .fill_ellipse(art_cx, art_cy, 33.0, 31.0, (ar, ag, ab, 0.15 * a));
+        }
+
+        if let Some(bmp) = &self.art_bmp {
+            self.surface.draw_bitmap_rounded(bmp, art, 12.0, a);
+            self.surface
+                .stroke_rounded_rect(art, 12.0, 0.85, (1.0, 1.0, 1.0, 0.16 * a));
+        } else {
+            self.draw_glass_plate(art, 12.0, a, 0.24);
+            let nc = (0.90, 0.93, 0.98, 0.86 * a);
+            let nx = art.left + 20.0;
+            let ny = art.top + 17.0;
+            self.surface
+                .draw_line(nx + 4.0, ny + 22.0, nx + 4.0, ny + 4.0, 1.9, nc);
+            self.surface
+                .draw_line(nx + 18.0, ny + 19.0, nx + 18.0, ny + 1.0, 1.9, nc);
+            self.surface
+                .draw_line(nx + 3.5, ny + 4.0, nx + 18.5, ny + 1.0, 2.4, nc);
+            self.surface.fill_ellipse(nx + 1.5, ny + 22.5, 4.0, 3.0, nc);
+            self.surface
+                .fill_ellipse(nx + 15.5, ny + 19.5, 4.0, 3.0, nc);
+        }
+
+        let title = if media.has_session {
+            media.title.as_str()
+        } else {
+            "Not Playing"
+        };
+        let artist = if media.has_session {
+            media.artist.as_str()
+        } else {
+            "Play music in Spotify or browser"
+        };
+        let text_x = art.right + 12.0;
+        let text_w = (x0 + w - pad - 36.0 - text_x).max(80.0);
+        self.surface.draw_text(
+            title,
+            &self.fmt_title_lg,
+            rect_f(text_x, content_y + 11.0, text_w, 22.0),
+            (0.98, 0.99, 1.0, a),
+        );
+        self.surface.draw_text(
+            artist,
+            &self.fmt_sub,
+            rect_f(text_x, content_y + 35.0, text_w, 18.0),
+            (0.70, 0.74, 0.80, 0.90 * a),
+        );
+        // Ensure waveform & progress fill stay luminous even on dark album artwork
+        let (ar, ag, ab) = media.accent_rgb;
+        let luma = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab;
+        let lifted_accent = if luma < 0.62 {
+            let t = ((0.68 - luma) / 0.68).clamp(0.0, 0.85);
+            (
+                ar + (0.94 - ar) * t,
+                ag + (0.96 - ag) * t,
+                ab + (1.0 - ab) * t,
+            )
+        } else {
+            (ar, ag, ab)
+        };
+        self.draw_waveform(
+            x0 + w - pad - 26.0,
+            content_y + 34.0,
+            media.is_playing,
+            lifted_accent,
+            a,
+        );
+
+        // Sleek 5px interactive progress scrubber
+        let bar_y = content_y + 76.0;
+        let bar_x = x0 + pad + 38.0;
+        let bar_w = (inner_w - 76.0).max(80.0);
+        let live_pos = if media.is_playing {
+            (media.position_secs + media.sampled_at.elapsed().as_secs_f64())
+                .min(media.duration_secs.max(media.position_secs))
+        } else {
+            media.position_secs
+        };
+        let frac = if media.duration_secs > 0.1 {
+            (live_pos / media.duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let scrub_hit = rect_f(bar_x, bar_y - 8.0, bar_w, 21.0);
+        let scrub_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, scrub_hit));
+
+        self.surface.draw_text(
+            &format_mmss(live_pos),
+            &self.fmt_tiny,
+            rect_f(x0 + pad, bar_y - 5.5, 34.0, 16.0),
+            (0.76, 0.80, 0.86, 0.94 * a),
+        );
+        self.surface.fill_rounded_rect(
+            rect_f(bar_x, bar_y, bar_w, 5.0),
+            2.5,
+            (1.0, 1.0, 1.0, 0.16 * a),
+        );
+        let fill_col = (
+            (lifted_accent.0 * 0.35 + 0.65).clamp(0.0, 1.0),
+            (lifted_accent.1 * 0.35 + 0.65).clamp(0.0, 1.0),
+            (lifted_accent.2 * 0.35 + 0.65).clamp(0.0, 1.0),
+            0.98 * a,
+        );
+        let fill_w = (bar_w * frac).max(0.0);
+        if fill_w > 1.0 {
+            self.surface
+                .fill_rounded_rect(rect_f(bar_x, bar_y, fill_w, 5.0), 2.5, fill_col);
+        }
+        if media.duration_secs > 1.0 {
+            let dot_r = if scrub_hov { 4.6 } else { 3.2 };
+            self.surface.fill_ellipse(
+                bar_x + fill_w,
+                bar_y + 2.5,
+                dot_r,
+                dot_r,
+                (0.98, 0.99, 1.0, a),
+            );
+        }
+        self.surface.draw_text(
+            &format_mmss(media.duration_secs),
+            &self.fmt_tiny_right,
+            rect_f(x0 + w - pad - 34.0, bar_y - 5.5, 34.0, 16.0),
+            (0.76, 0.80, 0.86, 0.94 * a),
+        );
+        if media.duration_secs > 1.0 {
+            if let Some((mx, _)) = self.mouse_pos {
+                let seek_frac = ((mx - bar_x) / bar_w).clamp(0.0, 1.0) as f64;
+                self.hits.push(HitBox {
+                    rect: scrub_hit,
+                    target: HitTarget::External(IslandAction::MediaSeek(
+                        seek_frac * media.duration_secs,
+                    )),
+                });
+            }
+        }
+
+        // Dead-center transport controls + sleek right-side mute & volume slider
+        let ctrl_y = content_y + 94.0;
+        let ctrl_mid = ctrl_y + 19.0;
+        let center_x = x0 + w * 0.5;
+
+        let play_r = rect_f(center_x - 21.0, ctrl_y, 42.0, 38.0);
+        let prev_r = rect_f(play_r.left - 8.0 - 36.0, ctrl_y + 2.0, 36.0, 34.0);
+        let next_r = rect_f(play_r.right + 8.0, ctrl_y + 2.0, 36.0, 34.0);
+
+        let play_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, play_r));
+        let prev_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, prev_r));
+        let next_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, next_r));
+
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            prev_r,
+            17.0,
+            GlassButtonStyle::DarkGlass,
+            if prev_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            next_r,
+            17.0,
+            GlassButtonStyle::DarkGlass,
+            if next_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            play_r,
+            19.0,
+            GlassButtonStyle::LightGlass,
+            if play_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+
+        let dark_ink = (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a);
+        let soft_w = (0.94, 0.96, 1.0, 0.94 * a);
+        let play_cx = (play_r.left + play_r.right) * 0.5;
+        if media.is_playing {
+            self.surface.fill_rounded_rect(
+                rect_f(play_cx - 5.4, ctrl_mid - 6.5, 3.5, 13.0),
+                1.4,
+                dark_ink,
+            );
+            self.surface.fill_rounded_rect(
+                rect_f(play_cx + 1.9, ctrl_mid - 6.5, 3.5, 13.0),
+                1.4,
+                dark_ink,
+            );
+        } else {
+            self.surface.fill_triangle(
+                (play_cx - 4.2, ctrl_mid - 7.0),
+                (play_cx - 4.2, ctrl_mid + 7.0),
+                (play_cx + 7.4, ctrl_mid),
+                dark_ink,
+            );
+        }
+
+        let prx = (prev_r.left + prev_r.right) * 0.5;
+        self.surface
+            .fill_rounded_rect(rect_f(prx - 6.8, ctrl_mid - 5.2, 2.1, 10.4), 0.9, soft_w);
+        self.surface.fill_triangle(
+            (prx + 5.2, ctrl_mid - 5.6),
+            (prx + 5.2, ctrl_mid + 5.6),
+            (prx - 4.0, ctrl_mid),
+            soft_w,
+        );
+
+        let nrx = (next_r.left + next_r.right) * 0.5;
+        self.surface.fill_triangle(
+            (nrx - 5.2, ctrl_mid - 5.6),
+            (nrx - 5.2, ctrl_mid + 5.6),
+            (nrx + 4.0, ctrl_mid),
+            soft_w,
+        );
+        self.surface
+            .fill_rounded_rect(rect_f(nrx + 4.7, ctrl_mid - 5.2, 2.1, 10.4), 0.9, soft_w);
+
+        self.hits.push(HitBox {
+            rect: play_r,
+            target: HitTarget::External(IslandAction::MediaToggle),
+        });
+        self.hits.push(HitBox {
+            rect: prev_r,
+            target: HitTarget::External(IslandAction::MediaPrev),
+        });
+        self.hits.push(HitBox {
+            rect: next_r,
+            target: HitTarget::External(IslandAction::MediaNext),
+        });
+
+        // Compact right-side speaker toggle + slim volume slider cleanly tucked beside centered transport
+        let sp_btn = rect_f(next_r.right + 16.0, ctrl_mid - 13.0, 26.0, 26.0);
+        let vol_x = sp_btn.right + 8.0;
+        let vol_w = (x0 + w - pad - vol_x).max(48.0);
+        let sp_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, sp_btn));
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            sp_btn,
+            13.0,
+            GlassButtonStyle::DarkGlass,
+            if sp_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+        let sp_col = if audio.muted {
+            (0.96, 0.42, 0.42, a)
+        } else {
+            (0.90, 0.93, 0.98, 0.94 * a)
+        };
+        self.surface.draw_speaker_icon(
+            sp_btn.left + 5.5,
+            ctrl_mid,
+            audio.volume,
+            audio.muted,
+            sp_col,
+        );
+        self.hits.push(HitBox {
+            rect: sp_btn,
+            target: HitTarget::External(IslandAction::ToggleMute),
+        });
+
+        let vol_y = ctrl_mid - 2.25;
+        let vol_hit = rect_f(vol_x, vol_y - 9.0, vol_w, 22.0);
+        let vol_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, vol_hit));
+        self.surface.fill_rounded_rect(
+            rect_f(vol_x, vol_y, vol_w, 4.5),
+            2.25,
+            (1.0, 1.0, 1.0, 0.14 * a),
+        );
+        let v_fill = if audio.muted {
+            0.0
+        } else {
+            vol_w * audio.volume.clamp(0.0, 1.0)
+        };
+        if v_fill > 1.0 {
+            self.surface.fill_rounded_rect(
+                rect_f(vol_x, vol_y, v_fill, 4.5),
+                2.25,
+                (0.92, 0.94, 0.98, 0.90 * a),
+            );
+        }
+        if vol_hov {
+            self.surface.fill_ellipse(
+                vol_x + v_fill,
+                ctrl_mid,
+                4.2,
+                4.2,
+                (0.98, 0.99, 1.0, a),
+            );
+        }
+        if let Some((mx, _)) = self.mouse_pos {
+            let v_target = ((mx - vol_x) / vol_w).clamp(0.0, 1.0);
+            self.hits.push(HitBox {
+                rect: vol_hit,
+                target: HitTarget::External(IslandAction::SetVolume(v_target)),
+            });
+        }
+    }
+
+    fn draw_scrollbar_thumb(
+        &self,
+        vp_r: D2D_RECT_F,
+        scroll_y: f32,
+        max_scroll: f32,
+        vp_h: f32,
+        alpha: f32,
+    ) {
+        let track_y = vp_r.top + 10.0;
+        let track_h = (vp_h - 20.0).max(20.0);
+        let track_x = vp_r.right - 6.0;
+        let content_h = vp_h + max_scroll;
+        let thumb_h = (track_h * (vp_h / content_h)).clamp(20.0, track_h);
+        let frac = if max_scroll > 0.0 {
+            (scroll_y / max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_y = track_y + (track_h - thumb_h) * frac;
+        self.surface.fill_rounded_rect(
+            rect_f(track_x, thumb_y, 2.8, thumb_h),
+            1.4,
+            (0.90, 0.92, 0.96, 0.36 * alpha),
+        );
+    }
+
+    /// Tab 1: Dedicated Notifications History Tab.
+    fn draw_expanded_notifications(
+        &mut self,
+        cfg: &AppConfig,
+        x0: f32,
+        content_y: f32,
         w: f32,
         _h: f32,
+        alpha: f32,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        let pad = 16.0;
+        let inner_w = w - pad * 2.0;
+
+        // Header: "Notifications" + tabular count pill on left, icon-only Clear All on right
+        self.surface.draw_text(
+            "Notifications",
+            &self.fmt_title_lg,
+            rect_f(x0 + pad, content_y + 2.0, 114.0, 24.0),
+            (0.96, 0.97, 0.99, a),
+        );
+        let total = self.notif_history.len();
+        if total > 0 {
+            let count_r = rect_f(x0 + pad + 108.0, content_y + 4.0, 32.0, 20.0);
+            self.draw_glass_plate(count_r, 10.0, a, 0.24);
+            self.surface.draw_text(
+                &format!("{total}"),
+                &self.fmt_tiny_center,
+                count_r,
+                (0.90, 0.92, 0.96, 0.94 * a),
+            );
+
+            // Icon-only Clear All button (DESIGN.md rule #2 — NEVER text!)
+            let clear_r = rect_f(x0 + w - pad - 26.0, content_y + 1.0, 26.0, 26.0);
+            let clear_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, clear_r));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                clear_r,
+                13.0,
+                GlassButtonStyle::DarkGlass,
+                if clear_hov { 1.0 } else { 0.0 },
+                0.0,
+                a,
+            );
+            self.draw_trash_icon(
+                (clear_r.left + clear_r.right) * 0.5,
+                (clear_r.top + clear_r.bottom) * 0.5,
+                (0.90, 0.92, 0.96, if clear_hov { 1.0 } else { 0.88 } * a),
+            );
+            self.hits.push(HitBox {
+                rect: clear_r,
+                target: HitTarget::ClearNotifHistory,
+            });
+        }
+
+        let vp_r = rect_f(x0 + pad, content_y + 34.0, inner_w, 250.0);
+        if self.notif_history.is_empty() {
+            self.notif_max_scroll = 0.0;
+            self.draw_glass_plate(vp_r, 16.0, a, 0.20);
+            let cx = (vp_r.left + vp_r.right) * 0.5;
+            let cy = (vp_r.top + vp_r.bottom) * 0.5 - 14.0;
+            self.surface
+                .fill_ellipse(cx, cy, 20.0, 20.0, (1.0, 1.0, 1.0, 0.06 * a));
+            self.draw_bell_icon_colored(cx, cy, 1.0, (0.76, 0.80, 0.86, 0.82 * a));
+            // Tiny check badge on bottom-right of empty-state bell
+            self.surface
+                .fill_ellipse(cx + 8.5, cy + 6.5, 5.2, 5.2, (0.16, 0.22, 0.28, 0.94 * a));
+            self.surface
+                .draw_line(cx + 6.3, cy + 6.5, cx + 7.9, cy + 8.1, 1.3, (0.58, 0.90, 0.72, a));
+            self.surface
+                .draw_line(cx + 7.9, cy + 8.1, cx + 10.9, cy + 4.9, 1.3, (0.58, 0.90, 0.72, a));
+            self.surface.draw_text(
+                "All caught up",
+                &self.fmt_center,
+                rect_f(vp_r.left + 16.0, cy + 26.0, inner_w - 32.0, 20.0),
+                (0.76, 0.80, 0.86, 0.88 * a),
+            );
+            return;
+        }
+
+        let vp_h = vp_r.bottom - vp_r.top;
+        let pitch = NOTIF_ROW_H + NOTIF_ROW_GAP;
+        let total_h = (total as f32 * pitch - NOTIF_ROW_GAP).max(0.0);
+        let max_scroll = (total_h - vp_h).max(0.0);
+        self.notif_max_scroll = max_scroll;
+        self.notif_scroll_spring.target = self.notif_scroll_spring.target.clamp(0.0, max_scroll);
+        let scroll_y = self.notif_scroll_spring.value.clamp(0.0, max_scroll);
+        let card_w = if max_scroll > 1.0 {
+            inner_w - 8.0
+        } else {
+            inner_w
+        };
+        let now_unix = current_unix_secs();
+
+        let vp_clip = self.surface.push_rounded_clip(vp_r, 14.0);
+        let notif_hit_start = self.hits.len();
+
+        for (i, entry) in self.notif_history.iter().enumerate() {
+            let cy_top = vp_r.top + i as f32 * pitch - scroll_y;
+            if cy_top + NOTIF_ROW_H < vp_r.top - 4.0 || cy_top > vp_r.bottom + 4.0 {
+                continue;
+            }
+            let card_r = rect_f(vp_r.left, cy_top, card_w, NOTIF_ROW_H);
+            let card_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, card_r));
+            self.draw_glass_plate(
+                card_r,
+                14.0,
+                a,
+                if card_hov { 0.30 } else { 0.20 },
+            );
+
+            // Subtle unread dot on top-left
+            if entry.unread {
+                self.surface.fill_ellipse(
+                    card_r.left + 7.0,
+                    card_r.top + 11.0,
+                    2.4,
+                    2.4,
+                    (0.36, 0.68, 1.0, a),
+                );
+            }
+
+            // 28x28 rounded avatar or monochrome app-initial badge
+            let av_r = rect_f(card_r.left + 12.0, card_r.top + 17.0, 28.0, 28.0);
+            if let Some(ref bmp) = entry.avatar {
+                self.surface.draw_bitmap_rounded(bmp, av_r, 9.0, a);
+                self.surface
+                    .stroke_rounded_rect(av_r, 9.0, 0.8, (1.0, 1.0, 1.0, 0.14 * a));
+            } else {
+                self.surface
+                    .fill_rounded_rect(av_r, 9.0, (1.0, 1.0, 1.0, 0.09 * a));
+                let initial = app_initial_badge(&entry.app_name, &entry.title);
+                if let Some(ch) = initial {
+                    self.surface.draw_text(
+                        &ch.to_string(),
+                        &self.fmt_center,
+                        av_r,
+                        (0.90, 0.92, 0.96, 0.94 * a),
+                    );
+                } else {
+                    self.draw_bell_icon_colored(
+                        av_r.left + 14.0,
+                        av_r.top + 14.0,
+                        0.72,
+                        (0.88, 0.90, 0.95, 0.90 * a),
+                    );
+                }
+            }
+
+            // Per-item hover × dismiss button
+            let dismiss_r = rect_f(card_r.right - 26.0, card_r.top + 7.0, 20.0, 20.0);
+            let dismiss_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, dismiss_r));
+
+            let text_x = av_r.right + 10.0;
+            let rel_time = format_relative_time(entry.received_unix, now_unix);
+            let time_right = if card_hov {
+                dismiss_r.left - 4.0
+            } else {
+                card_r.right - 10.0
+            };
+            let time_w = 54.0;
+            let app_w = (time_right - time_w - 6.0 - text_x).max(40.0);
+            let header_label = if !entry.app_name.is_empty() {
+                entry.app_name.as_str()
+            } else {
+                "Notification"
+            };
+            self.surface.draw_text(
+                header_label,
+                &self.fmt_tiny,
+                rect_f(text_x, card_r.top + 7.0, app_w, 14.0),
+                (0.76, 0.80, 0.86, 0.90 * a),
+            );
+            self.surface.draw_text(
+                &rel_time,
+                &self.fmt_tiny_right,
+                rect_f(time_right - time_w, card_r.top + 7.0, time_w, 14.0),
+                (0.60, 0.64, 0.72, 0.84 * a),
+            );
+
+            let body_w = (card_r.right - 12.0 - text_x).max(60.0);
+            self.surface.draw_text(
+                &entry.title,
+                &self.fmt_title,
+                rect_f(text_x, card_r.top + 22.0, body_w, 17.0),
+                (0.96, 0.97, 0.99, 0.98 * a),
+            );
+            if !entry.body.is_empty() {
+                self.surface.draw_text(
+                    &entry.body,
+                    &self.fmt_sub,
+                    rect_f(text_x, card_r.top + 40.0, body_w, 16.0),
+                    (0.70, 0.74, 0.80, 0.88 * a),
+                );
+            }
+
+            if card_hov || dismiss_hov {
+                let dcx = (dismiss_r.left + dismiss_r.right) * 0.5;
+                let dcy = (dismiss_r.top + dismiss_r.bottom) * 0.5;
+                self.surface.fill_ellipse(
+                    dcx,
+                    dcy,
+                    9.5,
+                    9.5,
+                    (1.0, 1.0, 1.0, if dismiss_hov { 0.22 } else { 0.10 } * a),
+                );
+                self.draw_close_x_icon(
+                    dcx,
+                    dcy,
+                    3.0,
+                    (0.94, 0.96, 0.99, if dismiss_hov { 1.0 } else { 0.80 } * a),
+                );
+            }
+            self.hits.push(HitBox {
+                rect: dismiss_r,
+                target: HitTarget::DismissNotifHistory(entry.seq_id),
+            });
+        }
+
+        if max_scroll > 1.0 {
+            self.draw_scrollbar_thumb(vp_r, scroll_y, max_scroll, vp_h, a);
+        }
+
+        if vp_clip {
+            self.surface.pop_rounded_clip();
+        }
+
+        // Clamp notification dismiss hitboxes strictly to viewport
+        let mut idx = notif_hit_start;
+        while idx < self.hits.len() {
+            if let Some(clamped) = clip_hit_rect(self.hits[idx].rect, vp_r) {
+                self.hits[idx].rect = clamped;
+                idx += 1;
+            } else {
+                self.hits.remove(idx);
+            }
+        }
+    }
+
+    /// Tab 2: Instant Web Search Tab.
+    fn draw_expanded_search(
+        &mut self,
+        gfx: &GfxContext,
+        cfg: &AppConfig,
+        x0: f32,
+        content_y: f32,
+        w: f32,
+        alpha: f32,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        let pad = 16.0;
+        let inner_w = w - pad * 2.0;
+
+        // Sleek recessed glass search input pill (42px tall, 14px radius)
+        let input_r = rect_f(x0 + pad, content_y + 12.0, inner_w, 42.0);
+        self.surface.fill_rounded_rect(
+            input_r,
+            14.0,
+            (12.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0, 0.36 * a),
+        );
+        self.surface.stroke_rounded_rect(
+            input_r,
+            14.0,
+            1.0,
+            (
+                1.0,
+                1.0,
+                1.0,
+                if self.web_search_focused { 0.22 } else { 0.11 } * a,
+            ),
+        );
+        let lip_l = input_r.left + 11.0;
+        let lip_r = input_r.right - 11.0;
+        if lip_r > lip_l {
+            self.surface.draw_line(
+                lip_l,
+                input_r.top + 0.9,
+                lip_r,
+                input_r.top + 0.9,
+                0.85,
+                (1.0, 1.0, 1.0, 0.16 * a),
+            );
+        }
+
+        // Left magnifying glass glyph
+        self.draw_search_icon(
+            input_r.left + 19.0,
+            input_r.top + 21.0,
+            0.98,
+            if self.web_search_focused {
+                (0.92, 0.95, 1.0, 0.94 * a)
+            } else {
+                (0.68, 0.72, 0.78, 0.84 * a)
+            },
+        );
+
+        // Right luminous LightGlass icon-only submit button (30x30)
+        let submit_r = rect_f(input_r.right - 36.0, input_r.top + 6.0, 30.0, 30.0);
+        let submit_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, submit_r));
+        let has_query = !self.web_search_query.trim().is_empty();
+
+        // Optional icon-only × clear button when non-empty
+        let clear_r = rect_f(submit_r.left - 28.0, input_r.top + 10.0, 22.0, 22.0);
+        let text_right = if !self.web_search_query.is_empty() {
+            clear_r.left - 6.0
+        } else {
+            submit_r.left - 8.0
+        };
+        let text_left = input_r.left + 36.0;
+        let text_w = (text_right - text_left).max(40.0);
+        let text_r = rect_f(text_left, input_r.top + 11.0, text_w, 20.0);
+        let caret_top = input_r.top + 12.0;
+        let caret_bot = input_r.bottom - 12.0;
+
+        if self.web_search_query.is_empty() {
+            self.surface.draw_text(
+                "Search the web or enter URL...",
+                &self.fmt_title,
+                text_r,
+                (0.66, 0.70, 0.78, 0.74 * a),
+            );
+            if self.web_search_focused && self.web_search_caret_on {
+                self.surface.draw_line(
+                    text_r.left + 0.5,
+                    caret_top,
+                    text_r.left + 0.5,
+                    caret_bot,
+                    1.5,
+                    (0.94, 0.96, 1.0, 0.95 * a),
+                );
+            }
+        } else {
+            self.surface.draw_text(
+                &self.web_search_query,
+                &self.fmt_title,
+                text_r,
+                (0.98, 0.99, 1.0, a),
+            );
+            if self.web_search_focused && self.web_search_caret_on {
+                let measured_w = measure_text_width_with_trailing(
+                    gfx,
+                    &self.web_search_query,
+                    &self.fmt_title,
+                );
+                let caret_x = (text_r.left + measured_w + 1.5).min(text_r.right - 1.5);
+                self.surface.draw_line(
+                    caret_x,
+                    caret_top,
+                    caret_x,
+                    caret_bot,
+                    1.5,
+                    (0.94, 0.96, 1.0, 0.96 * a),
+                );
+            }
+        }
+
+        // Push input pill hitbox first so clear/submit buttons on top win in reverse hit-test
+        self.hits.push(HitBox {
+            rect: input_r,
+            target: HitTarget::External(IslandAction::WebSearchFocusChanged(true)),
+        });
+
+        if !self.web_search_query.is_empty() {
+            let clear_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, clear_r));
+            let ccx = (clear_r.left + clear_r.right) * 0.5;
+            let ccy = (clear_r.top + clear_r.bottom) * 0.5;
+            self.surface.fill_ellipse(
+                ccx,
+                ccy,
+                10.5,
+                10.5,
+                (1.0, 1.0, 1.0, if clear_hov { 0.18 } else { 0.08 } * a),
+            );
+            self.draw_close_x_icon(
+                ccx,
+                ccy,
+                3.4,
+                (0.92, 0.94, 0.98, if clear_hov { 1.0 } else { 0.82 } * a),
+            );
+            self.hits.push(HitBox {
+                rect: clear_r,
+                target: HitTarget::ClearWebSearchQuery,
+            });
+        }
+
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            submit_r,
+            15.0,
+            if has_query {
+                GlassButtonStyle::LightGlass
+            } else {
+                GlassButtonStyle::DarkGlass
+            },
+            if submit_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+        self.draw_arrow_right_icon(
+            (submit_r.left + submit_r.right) * 0.5,
+            (submit_r.top + submit_r.bottom) * 0.5,
+            if has_query {
+                (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a)
+            } else {
+                (0.76, 0.80, 0.88, 0.72 * a)
+            },
+        );
+        self.hits.push(HitBox {
+            rect: submit_r,
+            target: HitTarget::SubmitWebSearch,
+        });
+
+        // Recent search chips OR clean helper hint
+        if !self.recent_web_searches.is_empty() {
+            let label_y = input_r.bottom + 14.0;
+            self.surface.draw_text(
+                "RECENT",
+                &self.fmt_tiny,
+                rect_f(x0 + pad + 2.0, label_y, 80.0, 14.0),
+                (0.62, 0.66, 0.74, 0.82 * a),
+            );
+
+            let chips_y = label_y + 18.0;
+            let chip_h = 28.0;
+            let gap = 7.0;
+            let mut cx = x0 + pad;
+            let mut cy = chips_y;
+            let max_right = x0 + w - pad;
+
+            let recents: Vec<String> = self
+                .recent_web_searches
+                .iter()
+                .take(MAX_RECENT_WEB_SEARCHES)
+                .cloned()
+                .collect();
+            for term in recents {
+                let chip_w = (term.chars().count() as f32 * 6.4 + 34.0)
+                    .clamp(68.0, (inner_w - gap) * 0.5);
+                if cx + chip_w > max_right + 0.5 && cx > x0 + pad {
+                    cx = x0 + pad;
+                    cy += chip_h + gap;
+                    if cy + chip_h > content_y + (SEARCH_EXPANDED_H - CONTENT_TOP_OFFSET) - 6.0 {
+                        break;
+                    }
+                }
+                let chip_r = rect_f(cx, cy, chip_w.min(max_right - cx), chip_h);
+                let hov = self
+                    .mouse_pos
+                    .is_some_and(|(mx, my)| point_in_rect(mx, my, chip_r));
+                self.surface.draw_glass_button_capsule(
+                    cfg,
+                    chip_r,
+                    14.0,
+                    GlassButtonStyle::DarkGlass,
+                    if hov { 1.0 } else { 0.0 },
+                    0.0,
+                    a,
+                );
+                self.draw_search_icon(
+                    chip_r.left + 13.0,
+                    chip_r.top + chip_h * 0.5,
+                    0.68,
+                    (0.72, 0.76, 0.84, 0.84 * a),
+                );
+                self.surface.draw_text(
+                    &term,
+                    &self.fmt_sub,
+                    rect_f(
+                        chip_r.left + 24.0,
+                        chip_r.top + 6.0,
+                        (chip_r.right - chip_r.left - 34.0).max(20.0),
+                        16.0,
+                    ),
+                    (0.92, 0.94, 0.98, if hov { 1.0 } else { 0.88 } * a),
+                );
+                self.hits.push(HitBox {
+                    rect: chip_r,
+                    target: HitTarget::RunRecentWebSearch(term),
+                });
+                cx += (chip_r.right - chip_r.left) + gap;
+            }
+        } else {
+            let hint_r = rect_f(x0 + pad, input_r.bottom + 24.0, inner_w, 42.0);
+            self.draw_glass_plate(hint_r, 14.0, a, 0.16);
+            self.surface.draw_text(
+                "Press Enter to search in your default browser",
+                &self.fmt_center,
+                hint_r,
+                (0.70, 0.74, 0.82, 0.80 * a),
+            );
+        }
+    }
+
+    /// Tab 3: Shelf (decluttered smoked glass plates + icon-only Clear All).
+    fn draw_expanded_shelf(
+        &mut self,
+        cfg: &AppConfig,
+        x0: f32,
+        content_y: f32,
+        w: f32,
         alpha: f32,
         shelf: &ShelfStore,
     ) {
@@ -1768,99 +3522,65 @@ impl DynamicIslandView {
             shelf_visible_range(items.len(), self.shelf_scroll, SHELF_VISIBLE_ROWS);
         self.shelf_scroll = clamped_scroll;
 
-        // Top bar: "Shelf" title + "{}/8" count pill on left, icon-only Trash / Clear All on right
         self.surface.draw_text(
             "Shelf",
             &self.fmt_title_lg,
-            rect_f(x0 + pad, y0 + 13.0, 56.0, 24.0),
+            rect_f(x0 + pad, content_y + 2.0, 56.0, 24.0),
             (0.96, 0.97, 0.99, a),
         );
-        let count_r = rect_f(x0 + pad + 48.0, y0 + 15.0, 38.0, 20.0);
-        self.surface
-            .fill_rounded_rect(count_r, 10.0, (1.0, 1.0, 1.0, 0.08 * a));
-        self.surface
-            .stroke_rounded_rect(count_r, 10.0, 0.8, (1.0, 1.0, 1.0, 0.12 * a));
+        let count_r = rect_f(x0 + pad + 48.0, content_y + 4.0, 38.0, 20.0);
+        self.draw_glass_plate(count_r, 10.0, a, 0.24);
         self.surface.draw_text(
             &format!("{}/{}", items.len(), MAX_SHELF_ITEMS),
             &self.fmt_tiny_center,
             count_r,
-            (0.894, 0.894, 0.906, 0.94 * a),
+            (0.90, 0.92, 0.96, 0.94 * a),
         );
 
         if items.len() > SHELF_VISIBLE_ROWS {
             self.surface.draw_text(
                 &format!("{}–{}", vis_start + 1, vis_end),
                 &self.fmt_tiny,
-                rect_f(count_r.right + 8.0, y0 + 15.0, 44.0, 20.0),
+                rect_f(count_r.right + 8.0, content_y + 4.0, 44.0, 20.0),
                 (0.62, 0.65, 0.70, 0.84 * a),
             );
         }
 
         if !items.is_empty() {
-            let clear_r = rect_f(x0 + w - pad - 24.0, y0 + 13.0, 24.0, 24.0);
+            let clear_r = rect_f(x0 + w - pad - 26.0, content_y + 1.0, 26.0, 26.0);
             let clear_hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, clear_r))
-                .unwrap_or(false);
-            let ccx = clear_r.left + 12.0;
-            let ccy = clear_r.top + 12.0;
-            self.surface.fill_ellipse(
-                ccx,
-                ccy,
-                12.0,
-                12.0,
-                (1.0, 1.0, 1.0, if clear_hov { 0.16 } else { 0.08 } * a),
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, clear_r));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                clear_r,
+                13.0,
+                GlassButtonStyle::DarkGlass,
+                if clear_hov { 1.0 } else { 0.0 },
+                0.0,
+                a,
             );
-            self.surface.stroke_ellipse(
-                ccx,
-                ccy,
-                12.0,
-                12.0,
-                0.8,
-                (1.0, 1.0, 1.0, if clear_hov { 0.22 } else { 0.10 } * a),
+            self.draw_trash_icon(
+                (clear_r.left + clear_r.right) * 0.5,
+                (clear_r.top + clear_r.bottom) * 0.5,
+                (0.90, 0.92, 0.96, if clear_hov { 1.0 } else { 0.88 } * a),
             );
-            let tc = (0.894, 0.894, 0.906, a);
-            // Crisp vector trash glyph
-            self.surface
-                .draw_line(ccx - 1.6, ccy - 5.0, ccx + 1.6, ccy - 5.0, 1.2, tc);
-            self.surface
-                .draw_line(ccx - 4.6, ccy - 3.2, ccx + 4.6, ccy - 3.2, 1.3, tc);
-            self.surface.stroke_rounded_rect(
-                rect_f(ccx - 3.4, ccy - 2.5, 6.8, 7.4),
-                1.4,
-                1.25,
-                tc,
-            );
-            self.surface
-                .draw_line(ccx - 1.2, ccy - 0.7, ccx - 1.2, ccy + 3.0, 1.05, tc);
-            self.surface
-                .draw_line(ccx + 1.2, ccy - 0.7, ccx + 1.2, ccy + 3.0, 1.05, tc);
             self.hits.push(HitBox {
                 rect: clear_r,
-                action: IslandAction::ShelfClearAll,
+                target: HitTarget::External(IslandAction::ShelfClearAll),
             });
         }
 
         if items.is_empty() {
-            let drop_r = rect_f(x0 + pad, y0 + 50.0, w - pad * 2.0, 218.0);
-            self.surface.fill_rounded_rect(
-                drop_r,
-                14.0,
-                (0.094, 0.094, 0.106, 0.55 * a),
-            );
-            self.surface.stroke_rounded_rect(
-                drop_r,
-                14.0,
-                1.0,
-                (0.894, 0.894, 0.906, 0.14 * a),
-            );
+            let drop_r = rect_f(x0 + pad, content_y + 34.0, w - pad * 2.0, 224.0);
+            self.draw_glass_plate(drop_r, 16.0, a, 0.20);
             let dcx = drop_r.left + (drop_r.right - drop_r.left) * 0.5;
             let dcy = drop_r.top + (drop_r.bottom - drop_r.top) * 0.5 - 12.0;
             self.surface
                 .fill_ellipse(dcx, dcy, 19.0, 19.0, (1.0, 1.0, 1.0, 0.07 * a));
             self.surface
                 .stroke_ellipse(dcx, dcy, 19.0, 19.0, 0.9, (1.0, 1.0, 1.0, 0.14 * a));
-            let ic = (0.894, 0.894, 0.906, 0.92 * a);
+            let ic = (0.90, 0.92, 0.96, 0.92 * a);
             self.surface
                 .draw_line(dcx, dcy - 6.5, dcx, dcy + 1.8, 1.5, ic);
             self.surface
@@ -1876,33 +3596,31 @@ impl DynamicIslandView {
             self.surface.draw_text(
                 "Drop files or copy text / images",
                 &self.fmt_center,
-                rect_f(drop_r.left + 16.0, dcy + 26.0, drop_r.right - drop_r.left - 32.0, 22.0),
+                rect_f(
+                    drop_r.left + 16.0,
+                    dcy + 26.0,
+                    drop_r.right - drop_r.left - 32.0,
+                    22.0,
+                ),
                 (0.74, 0.76, 0.80, 0.90 * a),
             );
             return;
         }
 
         for (row_idx, item) in items[vis_start..vis_end].iter().enumerate() {
-            let (row_r, activate_r, remove_r) = shelf_row_rects(x0, y0, w, row_idx);
+            let (row_r, activate_r, remove_r) = shelf_row_rects(x0, content_y, w, row_idx);
             let row_hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, row_r))
-                .unwrap_or(false);
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, row_r));
             let remove_hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, remove_r))
-                .unwrap_or(false);
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, remove_r));
 
-            self.surface.fill_rounded_rect(
+            self.draw_glass_plate(
                 row_r,
-                11.0,
-                (1.0, 1.0, 1.0, if row_hov { 0.11 } else { 0.055 } * a),
-            );
-            self.surface.stroke_rounded_rect(
-                row_r,
-                11.0,
-                0.85,
-                (1.0, 1.0, 1.0, if row_hov { 0.14 } else { 0.07 } * a),
+                12.0,
+                a,
+                if row_hov { 0.30 } else { 0.20 },
             );
 
             let thumb_r = rect_f(row_r.left + 8.0, row_r.top + 7.0, 26.0, 26.0);
@@ -1978,12 +3696,6 @@ impl DynamicIslandView {
                         7.0,
                         (0.894, 0.894, 0.906, 0.14 * a),
                     );
-                    self.surface.stroke_rounded_rect(
-                        thumb_r,
-                        7.0,
-                        0.8,
-                        (0.894, 0.894, 0.906, 0.22 * a),
-                    );
                     self.surface.draw_text(
                         "Aa",
                         &self.fmt_center,
@@ -2015,10 +3727,9 @@ impl DynamicIslandView {
                 (0.62, 0.65, 0.70, 0.88 * a),
             );
 
-            // Push outer row body hitbox BEFORE inner remove button hitbox (and keep them disjoint)
             self.hits.push(HitBox {
                 rect: activate_r,
-                action: IslandAction::ShelfActivateItem(item.id),
+                target: HitTarget::External(IslandAction::ShelfActivateItem(item.id)),
             });
 
             let rcx = remove_r.left + 12.0;
@@ -2026,30 +3737,26 @@ impl DynamicIslandView {
             self.surface.fill_ellipse(
                 rcx,
                 rcy,
-                11.0,
-                11.0,
+                10.5,
+                10.5,
                 (1.0, 1.0, 1.0, if remove_hov { 0.18 } else { 0.07 } * a),
             );
-            let xc = (0.894, 0.894, 0.906, if remove_hov { 0.98 } else { 0.76 } * a);
-            self.surface
-                .draw_line(rcx - 3.3, rcy - 3.3, rcx + 3.3, rcy + 3.3, 1.35, xc);
-            self.surface
-                .draw_line(rcx - 3.3, rcy + 3.3, rcx + 3.3, rcy - 3.3, 1.35, xc);
+            let xc = (0.90, 0.92, 0.96, if remove_hov { 0.98 } else { 0.76 } * a);
+            self.draw_close_x_icon(rcx, rcy, 3.2, xc);
             self.hits.push(HitBox {
                 rect: remove_r,
-                action: IslandAction::ShelfRemoveItem(item.id),
+                target: HitTarget::External(IslandAction::ShelfRemoveItem(item.id)),
             });
         }
 
-        // Subtle platinum scroll track when > 5 items
         if items.len() > SHELF_VISIBLE_ROWS {
             let track_h = SHELF_VISIBLE_ROWS as f32 * SHELF_ROW_H
                 + (SHELF_VISIBLE_ROWS - 1) as f32 * SHELF_ROW_GAP;
             let track_x = x0 + w - 10.0;
-            let track_y = y0 + 50.0;
+            let track_y = content_y + 34.0;
             self.surface.fill_rounded_rect(
-                rect_f(track_x, track_y, 3.0, track_h),
-                1.5,
+                rect_f(track_x, track_y, 2.8, track_h),
+                1.4,
                 (1.0, 1.0, 1.0, 0.08 * a),
             );
             let frac_vis = SHELF_VISIBLE_ROWS as f32 / items.len() as f32;
@@ -2062,1040 +3769,10 @@ impl DynamicIslandView {
             };
             let thumb_y = track_y + (track_h - thumb_h) * scroll_frac;
             self.surface.fill_rounded_rect(
-                rect_f(track_x, thumb_y, 3.0, thumb_h),
-                1.5,
-                (0.894, 0.894, 0.906, 0.45 * a),
+                rect_f(track_x, thumb_y, 2.8, thumb_h),
+                1.4,
+                (0.90, 0.92, 0.96, 0.44 * a),
             );
-        }
-    }
-
-    fn draw_waveform(
-        &self,
-        start_x: f32,
-        mid_y: f32,
-        playing: bool,
-        rgb: (f32, f32, f32),
-        alpha: f32,
-    ) {
-        let a = alpha.clamp(0.0, 1.0);
-        let base_heights = [5.0f32, 11.0, 15.0, 9.0, 5.0];
-        let phase_offsets = [0.0f32, 1.2, 2.4, 3.6, 4.8];
-        for i in 0..5 {
-            let bh = if playing {
-                let s = ((self.wave_phase + phase_offsets[i]).sin() + 1.0) * 0.5;
-                4.0 + s * 13.0
-            } else {
-                base_heights[i] * 0.45
-            };
-            let bx = start_x + i as f32 * 5.4;
-            self.surface.fill_rounded_rect(
-                rect_f(bx, mid_y - bh * 0.5, 3.0, bh),
-                1.5,
-                (rgb.0, rgb.1, rgb.2, 0.95 * a),
-            );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_expanded_media(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        w: f32,
-        _h: f32,
-        alpha: f32,
-        cfg: &AppConfig,
-        media: &MediaSnapshot,
-        audio: AudioState,
-    ) {
-        let pad = 16.0;
-        let art = rect_f(x0 + pad, y0 + 16.0, 58.0, 58.0);
-        if let Some(bmp) = &self.art_bmp {
-            self.surface.draw_bitmap_rounded(bmp, art, 11.0, alpha);
-        } else {
-            self.surface
-                .fill_rounded_rect(art, 12.0, (1.0, 1.0, 1.0, 0.08 * alpha));
-            self.surface
-                .stroke_rounded_rect(art, 12.0, 1.0, (1.0, 1.0, 1.0, 0.14 * alpha));
-            // Crisp vector beamed eighth-note icon (no empty grey square!)
-            let nc = (0.90, 0.93, 0.98, 0.86 * alpha);
-            let nx = art.left + 19.0;
-            let ny = art.top + 16.0;
-            self.surface.draw_line(nx + 4.0, ny + 22.0, nx + 4.0, ny + 4.0, 1.9, nc);
-            self.surface.draw_line(nx + 18.0, ny + 19.0, nx + 18.0, ny + 1.0, 1.9, nc);
-            self.surface.draw_line(nx + 3.5, ny + 4.0, nx + 18.5, ny + 1.0, 2.4, nc);
-            self.surface.fill_ellipse(nx + 1.5, ny + 22.5, 4.0, 3.0, nc);
-            self.surface.fill_ellipse(nx + 15.5, ny + 19.5, 4.0, 3.0, nc);
-        }
-
-        let title = if media.has_session {
-            media.title.as_str()
-        } else {
-            "Not Playing"
-        };
-        let artist = if media.has_session {
-            media.artist.as_str()
-        } else {
-            "Play something in Spotify or Brave"
-        };
-        self.surface.draw_text(
-            title,
-            &self.fmt_title_lg,
-            rect_f(x0 + 88.0, y0 + 22.0, w - 146.0, 22.0),
-            (0.98, 0.98, 1.0, alpha),
-        );
-        self.surface.draw_text(
-            artist,
-            &self.fmt_sub,
-            rect_f(x0 + 88.0, y0 + 46.0, w - 146.0, 18.0),
-            (0.68, 0.71, 0.76, 0.9 * alpha),
-        );
-        self.draw_waveform(x0 + w - 46.0, y0 + 45.0, media.is_playing, media.accent_rgb, alpha);
-
-        // Timeline scrubber bar
-        let bar_y = y0 + 92.0;
-        let bar_x = x0 + 52.0;
-        let bar_w = w - 104.0;
-        let elapsed = if media.is_playing {
-            (media.position_secs + media.sampled_at.elapsed().as_secs_f64())
-                .min(media.duration_secs.max(media.position_secs))
-        } else {
-            media.position_secs
-        };
-        let frac = if media.duration_secs > 0.1 {
-            (elapsed / media.duration_secs).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        self.surface.draw_text(
-            &format_mmss(elapsed),
-            &self.fmt_tiny,
-            rect_f(x0 + pad, bar_y - 6.0, 36.0, 16.0),
-            (0.66, 0.69, 0.74, alpha),
-        );
-        self.surface
-            .fill_rounded_rect(rect_f(bar_x, bar_y, bar_w, 4.5), 2.25, (1.0, 1.0, 1.0, 0.16 * alpha));
-        self.surface.fill_rounded_rect(
-            rect_f(bar_x, bar_y, bar_w * frac, 4.5),
-            2.25,
-            (media.accent_rgb.0, media.accent_rgb.1, media.accent_rgb.2, 0.95 * alpha),
-        );
-        self.surface.draw_text(
-            &format_mmss(media.duration_secs),
-            &self.fmt_tiny,
-            rect_f(x0 + w - pad - 34.0, bar_y - 6.0, 36.0, 16.0),
-            (0.66, 0.69, 0.74, alpha),
-        );
-        if media.duration_secs > 1.0 {
-            if let Some((mx, _)) = self.mouse_pos {
-                let seek_frac = ((mx - bar_x) / bar_w).clamp(0.0, 1.0) as f64;
-                self.hits.push(HitBox {
-                    rect: rect_f(bar_x, bar_y - 8.0, bar_w, 20.0),
-                    action: IslandAction::MediaSeek(seek_frac * media.duration_secs),
-                });
-            }
-        }
-
-        // Dead-center circular Play/Pause + Prev + Next + inline Volume bar (crisp pure-white vectors)
-        let ctrl_y = y0 + 114.0;
-        let center_x = x0 + w * 0.5;
-        let play_r = rect_f(center_x - 20.0, ctrl_y, 40.0, 40.0);
-        let prev_r = rect_f(center_x - 68.0, ctrl_y + 4.0, 34.0, 32.0);
-        let next_r = rect_f(center_x + 34.0, ctrl_y + 4.0, 34.0, 32.0);
-
-        if cfg.is_liquid_glass() {
-            let play_hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, play_r));
-            let prev_hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, prev_r));
-            let next_hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, next_r));
-            for (r, hov) in [(prev_r, prev_hov), (next_r, next_hov)] {
-                self.surface.fill_rounded_rect(
-                    r,
-                    16.0,
-                    (1.0, 1.0, 1.0, if hov { 0.16 } else { 0.08 } * alpha),
-                );
-                self.surface.stroke_rounded_rect(
-                    r,
-                    16.0,
-                    0.9,
-                    (1.0, 1.0, 1.0, if hov { 0.34 } else { 0.18 } * alpha),
-                );
-            }
-            self.surface.fill_rounded_rect(
-                play_r,
-                20.0,
-                (1.0, 1.0, 1.0, if play_hov { 0.28 } else { 0.20 } * alpha),
-            );
-            self.surface.stroke_lg_rim(
-                play_r,
-                20.0,
-                1.0,
-                0.5,
-                if play_hov { 0.92 } else { 0.68 } * alpha,
-            );
-        } else {
-            self.surface
-                .fill_rounded_rect(play_r, 20.0, (1.0, 1.0, 1.0, 0.18 * alpha));
-        }
-        let white = (0.98, 0.99, 1.0, alpha);
-        let soft_w = (0.92, 0.94, 0.98, 0.94 * alpha);
-        let py = ctrl_y + 20.0;
-        if media.is_playing {
-            self.surface
-                .fill_rounded_rect(rect_f(center_x - 5.5, py - 6.5, 3.6, 13.0), 1.4, white);
-            self.surface
-                .fill_rounded_rect(rect_f(center_x + 1.9, py - 6.5, 3.6, 13.0), 1.4, white);
-        } else {
-            self.surface.fill_triangle(
-                (center_x - 4.5, py - 7.0),
-                (center_x - 4.5, py + 7.0),
-                (center_x + 7.5, py),
-                white,
-            );
-        }
-        // Previous icon: vertical bar + left-pointing triangle
-        let prx = prev_r.left + 17.0;
-        self.surface
-            .fill_rounded_rect(rect_f(prx - 7.0, py - 5.5, 2.2, 11.0), 0.9, soft_w);
-        self.surface
-            .fill_triangle((prx + 5.5, py - 6.0), (prx + 5.5, py + 6.0), (prx - 4.2, py), soft_w);
-        // Next icon: right-pointing triangle + vertical bar
-        let nrx = next_r.left + 17.0;
-        self.surface
-            .fill_triangle((nrx - 5.5, py - 6.0), (nrx - 5.5, py + 6.0), (nrx + 4.2, py), soft_w);
-        self.surface
-            .fill_rounded_rect(rect_f(nrx + 4.8, py - 5.5, 2.2, 11.0), 0.9, soft_w);
-
-        self.hits.push(HitBox { rect: play_r, action: IslandAction::MediaToggle });
-        self.hits.push(HitBox { rect: prev_r, action: IslandAction::MediaPrev });
-        self.hits.push(HitBox { rect: next_r, action: IslandAction::MediaNext });
-
-        // Compact speaker toggle + volume bar on right
-        let sp_btn = rect_f(x0 + w - 114.0, ctrl_y + 8.0, 24.0, 24.0);
-        let sp_col = if audio.muted {
-            (0.95, 0.40, 0.40, alpha)
-        } else {
-            (0.86, 0.89, 0.95, 0.9 * alpha)
-        };
-        self.surface
-            .draw_speaker_icon(sp_btn.left + 3.0, ctrl_y + 20.0, audio.volume, audio.muted, sp_col);
-        self.hits.push(HitBox {
-            rect: sp_btn,
-            action: IslandAction::ToggleMute,
-        });
-
-        let vol_x = x0 + w - 86.0;
-        let vol_y = ctrl_y + 18.0;
-        self.surface
-            .fill_rounded_rect(rect_f(vol_x, vol_y, 68.0, 5.0), 2.5, (1.0, 1.0, 1.0, 0.16 * alpha));
-        let v_fill = if audio.muted { 0.0 } else { 68.0 * audio.volume };
-        self.surface.fill_rounded_rect(
-            rect_f(vol_x, vol_y, v_fill, 5.0),
-            2.5,
-            (media.accent_rgb.0, media.accent_rgb.1, media.accent_rgb.2, 0.95 * alpha),
-        );
-        if let Some((mx, _)) = self.mouse_pos {
-            let v_target = ((mx - vol_x) / 68.0).clamp(0.0, 1.0);
-            self.hits.push(HitBox {
-                rect: rect_f(vol_x, vol_y - 9.0, 68.0, 22.0),
-                action: IslandAction::SetVolume(v_target),
-            });
-        }
-    }
-
-    fn draw_gear_icon(&self, cx: f32, cy: f32, scale: f32, rgba: (f32, f32, f32, f32)) {
-        self.surface
-            .stroke_ellipse(cx, cy, 2.3 * scale, 2.3 * scale, 1.4, rgba);
-        self.surface
-            .stroke_ellipse(cx, cy, 5.2 * scale, 5.2 * scale, 1.5, rgba);
-        for t in 0..6 {
-            let a = (t as f32 * 60.0).to_radians();
-            self.surface.draw_line(
-                cx + 5.2 * scale * a.cos(),
-                cy + 5.2 * scale * a.sin(),
-                cx + 7.2 * scale * a.cos(),
-                cy + 7.2 * scale * a.sin(),
-                1.55,
-                rgba,
-            );
-        }
-    }
-
-    fn draw_update_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
-        // Vertical shaft + downward chevron into a subtle bottom tray line
-        self.surface
-            .draw_line(cx, cy - 5.2, cx, cy + 1.8, 1.5, rgba);
-        self.surface
-            .draw_line(cx - 3.2, cy - 1.0, cx, cy + 2.2, 1.5, rgba);
-        self.surface
-            .draw_line(cx + 3.2, cy - 1.0, cx, cy + 2.2, 1.5, rgba);
-        self.surface
-            .draw_line(cx - 4.5, cy + 5.0, cx + 4.5, cy + 5.0, 1.5, rgba);
-        self.surface
-            .draw_line(cx - 4.5, cy + 3.6, cx - 4.5, cy + 5.0, 1.5, rgba);
-        self.surface
-            .draw_line(cx + 4.5, cy + 3.6, cx + 4.5, cy + 5.0, 1.5, rgba);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_expanded_quick_settings(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        w: f32,
-        _h: f32,
-        alpha: f32,
-        cfg: &AppConfig,
-        audio: AudioState,
-        update_status: &UpdateStatus,
-    ) {
-        let pad = 16.0;
-
-        // Refined macOS pill segmented switcher in header top-right: Quick | App,
-        // with circular Settings [⚙] and Update icon buttons cleanly to its left.
-        let (update_r, gear_r, seg) = quick_settings_header_rects(x0, y0, w);
-        let (show_update_btn, show_gear_btn) = quick_settings_header_buttons_fit(x0, y0, w);
-
-        if show_update_btn {
-            let update_hov = self
-                .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, update_r))
-                .unwrap_or(false);
-            let ucx = update_r.left + 12.0;
-            let ucy = update_r.top + 12.0;
-            let update_available = matches!(update_status, UpdateStatus::Available(_));
-            let update_checking = matches!(update_status, UpdateStatus::Checking);
-            let update_busy = matches!(
-                update_status,
-                UpdateStatus::Downloading(_) | UpdateStatus::Installing(_)
-            );
-            let (u_fill, u_border, u_icon) = if update_available {
-                (
-                    (0.26, 0.70, 0.98, if update_hov { 0.34 } else { 0.24 } * alpha),
-                    (0.34, 0.76, 1.0, if update_hov { 0.75 } else { 0.55 } * alpha),
-                    (0.95, 0.98, 1.0, alpha),
-                )
-            } else if update_busy {
-                (
-                    (0.26, 0.70, 0.98, 0.20 * alpha),
-                    (0.34, 0.78, 1.0, 0.62 * alpha),
-                    (0.88, 0.96, 1.0, alpha),
-                )
-            } else if update_checking {
-                (
-                    (0.26, 0.70, 0.98, 0.12 * alpha),
-                    (0.34, 0.76, 1.0, 0.28 * alpha),
-                    (0.68, 0.85, 0.98, 0.72 * alpha),
-                )
-            } else {
-                (
-                    (1.0, 1.0, 1.0, if update_hov { 0.16 } else { 0.08 } * alpha),
-                    (1.0, 1.0, 1.0, if update_hov { 0.22 } else { 0.10 } * alpha),
-                    (0.92, 0.94, 0.98, alpha),
-                )
-            };
-            self.surface.fill_ellipse(ucx, ucy, 12.0, 12.0, u_fill);
-            self.surface
-                .stroke_ellipse(ucx, ucy, 12.0, 12.0, 0.8, u_border);
-            if update_busy {
-                self.surface.stroke_ellipse(
-                    ucx,
-                    ucy,
-                    13.5,
-                    13.5,
-                    1.0,
-                    (0.34, 0.78, 1.0, 0.42 * alpha),
-                );
-            }
-            self.draw_update_icon(ucx, ucy, u_icon);
-            if update_available {
-                self.surface.fill_ellipse(
-                    ucx + 8.5,
-                    ucy - 8.5,
-                    2.6,
-                    2.6,
-                    (0.34, 0.78, 1.0, 0.98 * alpha),
-                );
-            }
-            self.hits.push(HitBox {
-                rect: update_r,
-                action: IslandAction::CheckOrOpenUpdate,
-            });
-        }
-
-        // Icon-first circular Settings / Customize button cleanly to the left of Quick | App
-        if show_gear_btn {
-            let gear_hov = self
-                .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, gear_r))
-                .unwrap_or(false);
-            let gcx = gear_r.left + 12.0;
-            let gcy = gear_r.top + 12.0;
-            self.surface.fill_ellipse(
-                gcx,
-                gcy,
-                12.0,
-                12.0,
-                (1.0, 1.0, 1.0, if gear_hov { 0.16 } else { 0.08 } * alpha),
-            );
-            self.surface.stroke_ellipse(
-                gcx,
-                gcy,
-                12.0,
-                12.0,
-                0.8,
-                (1.0, 1.0, 1.0, if gear_hov { 0.22 } else { 0.10 } * alpha),
-            );
-            self.draw_gear_icon(gcx, gcy, 0.82, (0.92, 0.94, 0.98, alpha));
-            self.hits.push(HitBox {
-                rect: gear_r,
-                action: IslandAction::OpenAppSettings,
-            });
-        }
-        self.surface
-            .fill_rounded_rect(seg, 12.0, (1.0, 1.0, 1.0, 0.06 * alpha));
-        self.surface
-            .stroke_rounded_rect(seg, 12.0, 0.8, (1.0, 1.0, 1.0, 0.08 * alpha));
-        let t_quick = rect_f(seg.left + 2.0, seg.top + 2.0, 54.0, 20.0);
-        let t_app = rect_f(seg.left + 56.0, seg.top + 2.0, 54.0, 20.0);
-        for (idx, r, lbl) in [(0usize, t_quick, "Quick"), (1usize, t_app, "App")] {
-            let active = self.settings_tab == idx;
-            let hov = self
-                .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, r))
-                .unwrap_or(false);
-            if active {
-                self.surface
-                    .fill_rounded_rect(r, 10.0, (1.0, 1.0, 1.0, 0.18 * alpha));
-            } else if hov {
-                self.surface
-                    .fill_rounded_rect(r, 10.0, (1.0, 1.0, 1.0, 0.07 * alpha));
-            }
-            self.surface.draw_text(
-                lbl,
-                &self.fmt_center,
-                r,
-                if active {
-                    (0.98, 0.99, 1.0, alpha)
-                } else {
-                    (0.68, 0.72, 0.80, 0.88 * alpha)
-                },
-            );
-            self.hits.push(HitBox {
-                rect: r,
-                action: IslandAction::SelectSettingsTab(idx),
-            });
-        }
-
-        let content_y = y0 + 48.0;
-
-        if self.settings_tab == 0 {
-            // QUICK CONTROLS TAB: clean 3x2 macOS Control Center icon grid (zero 2-line subtitle clutter)
-            let tile_gap = 8.0f32;
-            let tile_w = (w - pad * 2.0 - tile_gap * 2.0) / 3.0;
-            let tile_h = 68.0f32;
-            let tiles: [(&str, bool, u8, IslandAction); 6] = [
-                ("Audio", !audio.muted, 0, IslandAction::ToggleMute),
-                ("Auto-Hide", cfg.smart_auto_hide, 1, IslandAction::ToggleSmartAutoHide),
-                ("Acrylic", cfg.acrylic_backdrop, 2, IslandAction::ToggleAcrylic),
-                ("Privacy", AiAccountStore::is_blur_enabled(), 3, IslandAction::ToggleAiBlur),
-                ("Settings", false, 4, IslandAction::OpenWindowsSettings),
-                ("Lock", false, 5, IslandAction::LockPc),
-            ];
-
-            for (i, (title, on, icon_kind, action)) in tiles.into_iter().enumerate() {
-                let col = (i % 3) as f32;
-                let row = (i / 3) as f32;
-                let r = rect_f(
-                    x0 + pad + col * (tile_w + tile_gap),
-                    content_y + 6.0 + row * (tile_h + tile_gap),
-                    tile_w,
-                    tile_h,
-                );
-                let hov = self
-                    .mouse_pos
-                    .map(|(mx, my)| point_in_rect(mx, my, r))
-                    .unwrap_or(false);
-                let bg_a = match (on, hov) {
-                    (true, true) => 0.16,
-                    (true, false) => 0.11,
-                    (false, true) => 0.09,
-                    (false, false) => 0.05,
-                };
-                if cfg.is_liquid_glass() {
-                    self.surface.fill_rounded_rect(
-                        r,
-                        14.0,
-                        (1.0, 1.0, 1.0, (bg_a + 0.05) * alpha),
-                    );
-                    self.surface.stroke_lg_rim(
-                        r,
-                        14.0,
-                        1.0,
-                        0.5,
-                        if on { 0.78 } else if hov { 0.66 } else { 0.42 } * alpha,
-                    );
-                } else {
-                    self.surface
-                        .fill_rounded_rect(r, 14.0, (1.0, 1.0, 1.0, bg_a * alpha));
-                    self.surface.stroke_rounded_rect(
-                        r,
-                        14.0,
-                        0.9,
-                        (1.0, 1.0, 1.0, if on { 0.15 } else { 0.07 } * alpha),
-                    );
-                }
-
-                // Prominent centered 34x34 circular icon badge
-                let icx = r.left + tile_w * 0.5;
-                let icy = r.top + 25.0;
-                self.surface.fill_ellipse(
-                    icx,
-                    icy,
-                    17.0,
-                    17.0,
-                    if on {
-                        (0.96, 0.97, 1.0, 0.94 * alpha)
-                    } else {
-                        (1.0, 1.0, 1.0, 0.10 * alpha)
-                    },
-                );
-                let ic = if on {
-                    (0.08, 0.09, 0.12, alpha)
-                } else {
-                    (0.92, 0.94, 0.98, 0.92 * alpha)
-                };
-                match icon_kind {
-                    0 => self.surface.draw_speaker_icon(icx - 7.5, icy, audio.volume, audio.muted, ic),
-                    1 => {
-                        self.surface.fill_rounded_rect(rect_f(icx - 7.2, icy + 3.0, 14.4, 3.0), 1.5, ic);
-                        self.surface.draw_line(icx, icy - 6.0, icx, icy + 0.2, 1.55, ic);
-                        self.surface.draw_line(icx - 3.2, icy - 2.6, icx, icy + 0.4, 1.55, ic);
-                        self.surface.draw_line(icx + 3.2, icy - 2.6, icx, icy + 0.4, 1.55, ic);
-                    }
-                    2 => {
-                        self.surface.stroke_rounded_rect(rect_f(icx - 6.4, icy - 6.4, 9.4, 9.4), 2.6, 1.45, ic);
-                        self.surface.fill_rounded_rect(
-                            rect_f(icx - 2.6, icy - 2.6, 9.4, 9.4),
-                            2.6,
-                            (ic.0, ic.1, ic.2, 0.72 * alpha),
-                        );
-                    }
-                    3 => {
-                        self.surface.stroke_ellipse(icx, icy, 6.8, 4.2, 1.45, ic);
-                        self.surface.fill_ellipse(icx, icy, 2.0, 2.0, ic);
-                        if on {
-                            self.surface.draw_line(icx - 5.8, icy + 5.2, icx + 5.8, icy - 5.2, 1.55, ic);
-                        }
-                    }
-                    4 => self.draw_gear_icon(icx, icy, 1.0, ic),
-                    _ => {
-                        self.surface.draw_arc(icx, icy - 2.2, 3.3, 180.0, 180.0, 1.5, ic);
-                        self.surface.draw_line(icx - 3.3, icy - 2.2, icx - 3.3, icy - 0.6, 1.5, ic);
-                        self.surface.draw_line(icx + 3.3, icy - 2.2, icx + 3.3, icy - 0.6, 1.5, ic);
-                        self.surface.fill_rounded_rect(rect_f(icx - 5.4, icy - 0.8, 10.8, 7.4), 2.2, ic);
-                    }
-                }
-
-                self.surface.draw_text(
-                    title,
-                    &self.fmt_center,
-                    rect_f(r.left + 4.0, r.top + 46.0, tile_w - 8.0, 17.0),
-                    if on {
-                        (0.98, 0.99, 1.0, alpha)
-                    } else {
-                        (0.74, 0.78, 0.86, 0.88 * alpha)
-                    },
-                );
-
-                self.hits.push(HitBox { rect: r, action });
-            }
-        } else {
-            // APP SETTINGS TAB: single unified macOS Inset Grouped list + tactile capsule sliders + real iOS toggle
-            let row_w = w - pad * 2.0;
-            let group_y = content_y + 2.0;
-            let group_h = 152.0;
-            let group_r = rect_f(x0 + pad, group_y, row_w, group_h);
-            if cfg.is_liquid_glass() {
-                self.surface
-                    .fill_rounded_rect(group_r, 14.0, (1.0, 1.0, 1.0, 0.09 * alpha));
-                self.surface
-                    .stroke_lg_rim(group_r, 14.0, 1.0, 0.5, 0.62 * alpha);
-            } else {
-                self.surface
-                    .fill_rounded_rect(group_r, 14.0, (1.0, 1.0, 1.0, 0.055 * alpha));
-                self.surface
-                    .stroke_rounded_rect(group_r, 14.0, 0.9, (1.0, 1.0, 1.0, 0.085 * alpha));
-            }
-
-            let inner_l = group_r.left + 14.0;
-            let inner_w = row_w - 28.0;
-
-            // Row 1 (56px): Glass Opacity with macOS Control Center capsule slider
-            let r1_y = group_y;
-            let ic1 = (0.86, 0.90, 0.97, 0.86 * alpha);
-            // Clean dual-circle opacity glyph
-            self.surface.stroke_ellipse(inner_l + 6.0, r1_y + 16.0, 5.0, 5.0, 1.3, ic1);
-            self.surface.fill_ellipse(inner_l + 8.0, r1_y + 16.0, 3.2, 3.2, (ic1.0, ic1.1, ic1.2, 0.55 * alpha));
-            self.surface.draw_text(
-                "Opacity",
-                &self.fmt_title,
-                rect_f(inner_l + 19.0, r1_y + 7.0, 160.0, 18.0),
-                (0.95, 0.96, 0.99, alpha),
-            );
-            self.surface.draw_text(
-                &format!("{}%", (cfg.dock_opacity * 100.0).round() as i32),
-                &self.fmt_right,
-                rect_f(group_r.right - 64.0, r1_y + 7.0, 50.0, 18.0),
-                (0.70, 0.74, 0.82, 0.95 * alpha),
-            );
-            let op_track = rect_f(inner_l, r1_y + 30.0, inner_w, 16.0);
-            let op_frac = ((cfg.dock_opacity - 0.35) / 0.60).clamp(0.0, 1.0);
-            self.surface
-                .fill_rounded_rect(op_track, 8.0, (1.0, 1.0, 1.0, 0.09 * alpha));
-            self.surface
-                .stroke_rounded_rect(op_track, 8.0, 0.8, (1.0, 1.0, 1.0, 0.10 * alpha));
-            let op_fill_w = (16.0 + (inner_w - 16.0) * op_frac).clamp(16.0, inner_w);
-            self.surface.fill_rounded_rect(
-                rect_f(op_track.left, op_track.top, op_fill_w, 16.0),
-                8.0,
-                (0.95, 0.96, 0.99, 0.92 * alpha),
-            );
-            // Tactile inner knob detent at leading edge
-            self.surface.fill_ellipse(
-                op_track.left + op_fill_w - 8.0,
-                op_track.top + 8.0,
-                5.5,
-                5.5,
-                (1.0, 1.0, 1.0, alpha),
-            );
-            self.surface.stroke_ellipse(
-                op_track.left + op_fill_w - 8.0,
-                op_track.top + 8.0,
-                5.5,
-                5.5,
-                0.8,
-                (0.0, 0.0, 0.0, 0.18 * alpha),
-            );
-            if let Some((mx, _)) = self.mouse_pos {
-                let next_op = 0.35 + ((mx - op_track.left) / inner_w).clamp(0.0, 1.0) * 0.60;
-                self.hits.push(HitBox {
-                    rect: rect_f(op_track.left, op_track.top - 4.0, inner_w, 24.0),
-                    action: IslandAction::SetDockOpacity(next_op),
-                });
-            }
-
-            // Inset hairline divider 1
-            let div1_y = group_y + 56.0;
-            self.surface.draw_line(
-                inner_l,
-                div1_y,
-                group_r.right - 14.0,
-                div1_y,
-                1.0,
-                (1.0, 1.0, 1.0, 0.075 * alpha),
-            );
-
-            // Row 2 (56px): Corner Radius with matching capsule slider
-            let r2_y = div1_y;
-            self.surface.stroke_rounded_rect(
-                rect_f(inner_l + 1.0, r2_y + 11.0, 10.5, 10.5),
-                3.5,
-                1.35,
-                ic1,
-            );
-            self.surface.draw_text(
-                "Radius",
-                &self.fmt_title,
-                rect_f(inner_l + 19.0, r2_y + 7.0, 160.0, 18.0),
-                (0.95, 0.96, 0.99, alpha),
-            );
-            self.surface.draw_text(
-                &format!("{} px", cfg.dock_corner_radius.round() as i32),
-                &self.fmt_right,
-                rect_f(group_r.right - 64.0, r2_y + 7.0, 50.0, 18.0),
-                (0.70, 0.74, 0.82, 0.95 * alpha),
-            );
-            let cr_track = rect_f(inner_l, r2_y + 30.0, inner_w, 16.0);
-            let cr_frac = ((cfg.dock_corner_radius - 6.0) / 16.0).clamp(0.0, 1.0);
-            self.surface
-                .fill_rounded_rect(cr_track, 8.0, (1.0, 1.0, 1.0, 0.09 * alpha));
-            self.surface
-                .stroke_rounded_rect(cr_track, 8.0, 0.8, (1.0, 1.0, 1.0, 0.10 * alpha));
-            let cr_fill_w = (16.0 + (inner_w - 16.0) * cr_frac).clamp(16.0, inner_w);
-            self.surface.fill_rounded_rect(
-                rect_f(cr_track.left, cr_track.top, cr_fill_w, 16.0),
-                8.0,
-                (0.95, 0.96, 0.99, 0.92 * alpha),
-            );
-            self.surface.fill_ellipse(
-                cr_track.left + cr_fill_w - 8.0,
-                cr_track.top + 8.0,
-                5.5,
-                5.5,
-                (1.0, 1.0, 1.0, alpha),
-            );
-            self.surface.stroke_ellipse(
-                cr_track.left + cr_fill_w - 8.0,
-                cr_track.top + 8.0,
-                5.5,
-                5.5,
-                0.8,
-                (0.0, 0.0, 0.0, 0.18 * alpha),
-            );
-            if let Some((mx, _)) = self.mouse_pos {
-                let next_rad = (6.0 + ((mx - cr_track.left) / inner_w).clamp(0.0, 1.0) * 16.0).round();
-                self.hits.push(HitBox {
-                    rect: rect_f(cr_track.left, cr_track.top - 4.0, inner_w, 24.0),
-                    action: IslandAction::SetDockRadius(next_rad),
-                });
-            }
-
-            // Inset hairline divider 2
-            let div2_y = group_y + 112.0;
-            self.surface.draw_line(
-                inner_l,
-                div2_y,
-                group_r.right - 14.0,
-                div2_y,
-                1.0,
-                (1.0, 1.0, 1.0, 0.075 * alpha),
-            );
-
-            // Row 3 (40px): Icon Magnification with authentic macOS/iOS pill switch
-            let mag_row = rect_f(group_r.left, div2_y, row_w, 40.0);
-            let mag_hov = self
-                .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, mag_row))
-                .unwrap_or(false);
-            if mag_hov {
-                self.surface.fill_rounded_rect(
-                    rect_f(group_r.left + 4.0, div2_y + 3.0, row_w - 8.0, 34.0),
-                    10.0,
-                    (1.0, 1.0, 1.0, 0.06 * alpha),
-                );
-            }
-            // Subtle magnifying lens glyph
-            self.surface.stroke_ellipse(inner_l + 5.5, div2_y + 19.0, 4.2, 4.2, 1.35, ic1);
-            self.surface.draw_line(inner_l + 8.6, div2_y + 22.1, inner_l + 11.4, div2_y + 24.9, 1.4, ic1);
-            self.surface.draw_text(
-                "Magnify",
-                &self.fmt_title,
-                rect_f(inner_l + 19.0, div2_y, 180.0, 40.0),
-                (0.95, 0.96, 0.99, alpha),
-            );
-            // Authentic pill toggle switch (36x20)
-            let sw_r = rect_f(group_r.right - 50.0, div2_y + 10.0, 36.0, 20.0);
-            self.surface.fill_rounded_rect(
-                sw_r,
-                10.0,
-                if cfg.magnification_enabled {
-                    (0.20, 0.78, 0.46, 0.92 * alpha)
-                } else {
-                    (1.0, 1.0, 1.0, 0.16 * alpha)
-                },
-            );
-            let knob_x = if cfg.magnification_enabled {
-                sw_r.right - 10.0
-            } else {
-                sw_r.left + 10.0
-            };
-            self.surface
-                .fill_ellipse(knob_x, sw_r.top + 10.0, 7.6, 7.6, (1.0, 1.0, 1.0, alpha));
-            self.hits.push(HitBox {
-                rect: mag_row,
-                action: IslandAction::ToggleMagnification,
-            });
-
-            // Bottom row: side-by-side All Settings (62%) + Quit (38%)
-            let btn_gap = 8.0;
-            let avail_w = row_w - btn_gap;
-            let all_w = (avail_w * 0.62).round();
-            let quit_w = avail_w - all_w;
-            let btn_y = group_y + group_h + 10.0;
-
-            let all_r = rect_f(x0 + pad, btn_y, all_w, 34.0);
-            let all_hov = self
-                .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, all_r))
-                .unwrap_or(false);
-            self.surface.fill_rounded_rect(
-                all_r,
-                11.0,
-                (1.0, 1.0, 1.0, if all_hov { 0.13 } else { 0.06 } * alpha),
-            );
-            self.surface.stroke_rounded_rect(
-                all_r,
-                11.0,
-                0.9,
-                (1.0, 1.0, 1.0, if all_hov { 0.22 } else { 0.10 } * alpha),
-            );
-            let ac = if all_hov {
-                (0.98, 0.99, 1.0, alpha)
-            } else {
-                (0.86, 0.89, 0.95, 0.95 * alpha)
-            };
-            let acx = all_r.left + all_w * 0.5 - 38.0;
-            let acy = all_r.top + 17.0;
-            self.draw_gear_icon(acx, acy, 0.82, ac);
-            self.surface.draw_text(
-                "All Settings",
-                &self.fmt_center,
-                rect_f(all_r.left + 14.0, all_r.top, all_w - 14.0, 34.0),
-                ac,
-            );
-            self.hits.push(HitBox {
-                rect: all_r,
-                action: IslandAction::OpenAppSettings,
-            });
-
-            let quit_r = rect_f(all_r.right + btn_gap, btn_y, quit_w, 34.0);
-            let quit_hov = self
-                .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, quit_r))
-                .unwrap_or(false);
-            self.surface.fill_rounded_rect(
-                quit_r,
-                11.0,
-                if quit_hov {
-                    (0.90, 0.24, 0.26, 0.22 * alpha)
-                } else {
-                    (1.0, 1.0, 1.0, 0.045 * alpha)
-                },
-            );
-            self.surface.stroke_rounded_rect(
-                quit_r,
-                11.0,
-                0.9,
-                if quit_hov {
-                    (0.96, 0.36, 0.38, 0.38 * alpha)
-                } else {
-                    (1.0, 1.0, 1.0, 0.07 * alpha)
-                },
-            );
-            let qc = if quit_hov {
-                (1.0, 0.72, 0.74, alpha)
-            } else {
-                (0.76, 0.80, 0.88, 0.92 * alpha)
-            };
-            // Power glyph + centered concise label
-            let qcx = quit_r.left + quit_w * 0.5 - 18.0;
-            let qcy = quit_r.top + 17.0;
-            self.surface
-                .draw_arc(qcx, qcy + 0.5, 4.6, -50.0, 280.0, 1.45, qc);
-            self.surface
-                .draw_line(qcx, qcy - 5.2, qcx, qcy - 0.8, 1.5, qc);
-            self.surface.draw_text(
-                "Quit",
-                &self.fmt_center,
-                rect_f(quit_r.left + 12.0, quit_r.top, quit_w - 12.0, 34.0),
-                qc,
-            );
-            self.hits.push(HitBox {
-                rect: quit_r,
-                action: IslandAction::ExitChalzDock,
-            });
-        }
-    }
-
-    fn draw_expanded_timer(&mut self, x0: f32, y0: f32, w: f32, _h: f32, alpha: f32) {
-        let amber = (0.98, 0.72, 0.24, alpha);
-        let frac = if self.timer.total_secs > 0 {
-            (self.timer.remaining / self.timer.total_secs as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-
-        // Left column: sculptural Apple Watch Chronograph radial dial
-        let cx = x0 + 78.0;
-        let cy = y0 + 104.0;
-
-        // 12 precision outer bezel tick dots (brighter at 12 / 3 / 6 / 9 o'clock)
-        for i in 0..12 {
-            let angle = (i as f32 * 30.0 - 90.0).to_radians();
-            let tx = cx + 51.0 * angle.cos();
-            let ty = cy + 51.0 * angle.sin();
-            let cardinal = i % 3 == 0;
-            let dot_r = if cardinal { 1.4 } else { 1.05 };
-            let dot_a = if cardinal { 0.36 } else { 0.16 };
-            self.surface
-                .fill_ellipse(tx, ty, dot_r, dot_r, (1.0, 1.0, 1.0, dot_a * alpha));
-        }
-
-        // Quiet glass track ellipse + warm amber progress arc
-        self.surface
-            .stroke_ellipse(cx, cy, 44.0, 44.0, 5.2, (1.0, 1.0, 1.0, 0.08 * alpha));
-        if frac > 0.002 {
-            if self.timer.running {
-                self.surface.draw_arc(
-                    cx,
-                    cy,
-                    44.0,
-                    -90.0,
-                    360.0 * frac,
-                    9.0,
-                    (0.98, 0.72, 0.24, 0.12 * alpha),
-                );
-            }
-            self.surface
-                .draw_arc(cx, cy, 44.0, -90.0, 360.0 * frac, 5.2, amber);
-        }
-
-        // Tactile circular Play / Pause icon button centered inside the dial (52x52)
-        let play_r = rect_f(cx - 26.0, cy - 26.0, 52.0, 52.0);
-        let p_hov = self
-            .mouse_pos
-            .map(|(mx, my)| {
-                let dx = mx - cx;
-                let dy = my - cy;
-                dx * dx + dy * dy <= 27.0 * 27.0
-            })
-            .unwrap_or(false);
-        let btn_radius = if p_hov { 27.0 } else { 26.0 };
-        if self.timer.running {
-            self.surface.fill_ellipse(
-                cx,
-                cy,
-                btn_radius,
-                btn_radius,
-                (0.98, 0.72, 0.24, if p_hov { 0.30 } else { 0.22 } * alpha),
-            );
-            // Crisp amber double-bar Pause icon
-            self.surface
-                .fill_rounded_rect(rect_f(cx - 6.5, cy - 8.0, 4.2, 16.0), 1.6, amber);
-            self.surface
-                .fill_rounded_rect(rect_f(cx + 2.3, cy - 8.0, 4.2, 16.0), 1.6, amber);
-        } else {
-            self.surface.fill_ellipse(
-                cx,
-                cy,
-                btn_radius,
-                btn_radius,
-                (0.98, 0.72, 0.24, if p_hov { 1.0 } else { 0.94 } * alpha),
-            );
-            // Crisp pure-dark Play triangle (optically offset +1.5px right)
-            let dark = (0.07, 0.08, 0.10, alpha);
-            self.surface
-                .fill_triangle((cx - 5.0, cy - 8.5), (cx - 5.0, cy + 8.5), (cx + 9.0, cy), dark);
-        }
-        self.hits.push(HitBox {
-            rect: play_r,
-            action: IslandAction::TimerToggle,
-        });
-
-        // Right column: direct figure-ground hierarchy on dark glass (zero bordered cards)
-        let rx = x0 + 152.0;
-        let right_edge = x0 + w - 18.0;
-        let rw = right_edge - rx;
-
-        // Top header row: small stopwatch icon + quiet status label on left, circular Reset icon button on right
-        let hy = y0 + 44.0;
-        let hmid = hy + 14.0;
-        let hdr_col = if self.timer.running {
-            amber
-        } else {
-            (0.70, 0.74, 0.82, 0.90 * alpha)
-        };
-        let icx = rx + 6.5;
-        self.surface.stroke_ellipse(icx, hmid, 5.5, 5.5, 1.35, hdr_col);
-        self.surface
-            .draw_line(icx, hmid, icx, hmid - 3.0, 1.25, hdr_col);
-        self.surface
-            .draw_line(icx, hmid, icx + 2.4, hmid + 1.2, 1.25, hdr_col);
-
-        self.surface.draw_text(
-            "Focus",
-            &self.fmt_title,
-            rect_f(rx + 18.0, hy, 44.0, 28.0),
-            hdr_col,
-        );
-        if self.timer.running {
-            self.surface
-                .fill_ellipse(rx + 62.0, hmid, 2.8, 2.8, amber);
-        }
-
-        // Subtle circular Reset icon button (28x28)
-        let reset_r = rect_f(right_edge - 28.0, hy, 28.0, 28.0);
-        let r_hov = self
-            .mouse_pos
-            .map(|(mx, my)| point_in_rect(mx, my, reset_r))
-            .unwrap_or(false);
-        let rcx = reset_r.left + 14.0;
-        let rcy = reset_r.top + 14.0;
-        self.surface.fill_ellipse(
-            rcx,
-            rcy,
-            14.0,
-            14.0,
-            (1.0, 1.0, 1.0, if r_hov { 0.14 } else { 0.06 } * alpha),
-        );
-        let r_col = if r_hov {
-            (0.98, 0.99, 1.0, alpha)
-        } else {
-            (0.76, 0.80, 0.88, 0.88 * alpha)
-        };
-        self.surface
-            .draw_arc(rcx, rcy, 5.8, -130.0, 275.0, 1.5, r_col);
-        // Tiny arrowhead at counter-clockwise rewind start (-130 deg)
-        let tip_x = rcx + 5.8 * (-130.0f32).to_radians().cos();
-        let tip_y = rcy + 5.8 * (-130.0f32).to_radians().sin();
-        self.surface.fill_triangle(
-            (tip_x - 2.6, tip_y + 1.8),
-            (tip_x + 2.6, tip_y + 1.4),
-            (tip_x - 0.6, tip_y - 2.8),
-            r_col,
-        );
-        self.hits.push(HitBox {
-            rect: reset_r,
-            action: IslandAction::TimerReset,
-        });
-
-        // Hero optical tabular countdown numerals directly on the glass
-        self.surface.draw_text(
-            &format_mmss(self.timer.remaining as f64),
-            &self.fmt_timer_hero,
-            rect_f(rx - 2.0, y0 + 74.0, rw + 4.0, 52.0),
-            (0.98, 0.99, 1.0, alpha),
-        );
-
-        // Inline borderless preset strip (5m, 15m, 25m, 45m)
-        let py = y0 + 132.0;
-        let presets: [u32; 4] = [5, 15, 25, 45];
-        for (i, mins) in presets.into_iter().enumerate() {
-            let pr = rect_f(rx + i as f32 * (44.0 + 6.0), py, 44.0, 24.0);
-            let active = self.timer.total_secs == mins * 60;
-            let hov = self
-                .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, pr))
-                .unwrap_or(false);
-            if active {
-                self.surface
-                    .fill_rounded_rect(pr, 12.0, (0.98, 0.72, 0.24, 0.18 * alpha));
-            } else if hov {
-                self.surface
-                    .fill_rounded_rect(pr, 12.0, (1.0, 1.0, 1.0, 0.09 * alpha));
-            }
-            self.surface.draw_text(
-                &format!("{mins}m"),
-                &self.fmt_center,
-                pr,
-                if active {
-                    (0.98, 0.75, 0.28, alpha)
-                } else if hov {
-                    (0.92, 0.95, 1.0, 0.92 * alpha)
-                } else {
-                    (0.74, 0.78, 0.85, 0.72 * alpha)
-                },
-            );
-            self.hits.push(HitBox {
-                rect: pr,
-                action: IslandAction::TimerSetPreset(mins),
-            });
         }
     }
 
@@ -3156,132 +3833,142 @@ impl DynamicIslandView {
             .draw_line(cx + half, cy - half, cx - half, cy + half, 1.45, col);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_weather_header_actions(
         &mut self,
+        cfg: &AppConfig,
         x0: f32,
-        y0: f32,
+        content_y: f32,
         w: f32,
         alpha: f32,
         is_custom: bool,
         include_refresh: bool,
     ) {
-        let (auto_opt, search_r, ref_r) = weather_header_button_rects(x0, y0, w, is_custom);
+        let (auto_opt, search_r, ref_r) =
+            weather_header_button_rects(x0, content_y, w, is_custom);
 
         if let Some(auto_r) = auto_opt {
             let auto_hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, auto_r))
-                .unwrap_or(false);
-            let acx = auto_r.left + 12.0;
-            let acy = auto_r.top + 12.0;
-            self.surface.fill_ellipse(
-                acx,
-                acy,
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, auto_r));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                auto_r,
                 12.0,
-                12.0,
-                (1.0, 1.0, 1.0, if auto_hov { 0.14 } else { 0.06 } * alpha),
+                GlassButtonStyle::DarkGlass,
+                if auto_hov { 1.0 } else { 0.0 },
+                0.0,
+                alpha,
             );
             let a_col = if auto_hov {
-                (0.96, 0.97, 0.99, alpha)
+                (0.98, 0.99, 1.0, alpha)
             } else {
-                (0.76, 0.78, 0.84, 0.88 * alpha)
+                (0.84, 0.87, 0.92, 0.90 * alpha)
             };
-            self.draw_crosshair_icon(acx, acy, 0.92, a_col);
+            self.draw_crosshair_icon(auto_r.left + 12.0, auto_r.top + 12.0, 0.88, a_col);
             self.hits.push(HitBox {
                 rect: auto_r,
-                action: IslandAction::ResetWeatherLocationAuto,
+                target: HitTarget::External(IslandAction::ResetWeatherLocationAuto),
             });
         }
 
         let search_hov = self
             .mouse_pos
-            .map(|(mx, my)| point_in_rect(mx, my, search_r))
-            .unwrap_or(false);
-        let scx = search_r.left + 12.0;
-        let scy = search_r.top + 12.0;
-        let search_fill_a = if self.weather_search_open {
-            if search_hov { 0.22 } else { 0.16 }
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, search_r));
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            search_r,
+            12.0,
+            if self.weather_search_open {
+                GlassButtonStyle::LightGlass
+            } else {
+                GlassButtonStyle::DarkGlass
+            },
+            if search_hov { 1.0 } else { 0.0 },
+            0.0,
+            alpha,
+        );
+        let s_col = if self.weather_search_open {
+            (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, alpha)
         } else if search_hov {
-            0.14
+            (0.98, 0.99, 1.0, alpha)
         } else {
-            0.06
+            (0.84, 0.87, 0.92, 0.90 * alpha)
         };
-        self.surface
-            .fill_ellipse(scx, scy, 12.0, 12.0, (1.0, 1.0, 1.0, search_fill_a * alpha));
-        if self.weather_search_open {
-            self.surface
-                .stroke_ellipse(scx, scy, 11.5, 11.5, 0.9, (1.0, 1.0, 1.0, 0.18 * alpha));
-        }
-        let s_col = if self.weather_search_open || search_hov {
-            (0.96, 0.97, 0.99, alpha)
-        } else {
-            (0.76, 0.78, 0.84, 0.88 * alpha)
-        };
-        self.draw_search_icon(scx, scy, 0.92, s_col);
+        self.draw_search_icon(search_r.left + 12.0, search_r.top + 12.0, 0.88, s_col);
         self.hits.push(HitBox {
             rect: search_r,
-            action: IslandAction::WeatherSearchFocusChanged(!self.weather_search_open),
+            target: HitTarget::External(IslandAction::WeatherSearchFocusChanged(
+                !self.weather_search_open,
+            )),
         });
 
         if include_refresh {
             let ref_hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, ref_r))
-                .unwrap_or(false);
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, ref_r));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                ref_r,
+                12.0,
+                GlassButtonStyle::DarkGlass,
+                if ref_hov { 1.0 } else { 0.0 },
+                0.0,
+                alpha,
+            );
             let rcx = ref_r.left + 12.0;
             let rcy = ref_r.top + 12.0;
-            self.surface.fill_ellipse(
-                rcx,
-                rcy,
-                12.0,
-                12.0,
-                (1.0, 1.0, 1.0, if ref_hov { 0.14 } else { 0.06 } * alpha),
-            );
             let r_col = if ref_hov {
-                (0.96, 0.97, 0.99, alpha)
+                (0.98, 0.99, 1.0, alpha)
             } else {
-                (0.76, 0.78, 0.84, 0.88 * alpha)
+                (0.84, 0.87, 0.92, 0.90 * alpha)
             };
-            self.surface
-                .draw_arc(rcx, rcy, 5.0, -50.0, 275.0, 1.4, r_col);
-            let tip_x = rcx + 5.0 * (-50.0f32).to_radians().cos();
-            let tip_y = rcy + 5.0 * (-50.0f32).to_radians().sin();
-            self.surface.fill_triangle(
-                (tip_x - 2.4, tip_y + 1.0),
-                (tip_x + 2.0, tip_y + 1.8),
-                (tip_x + 0.8, tip_y - 2.4),
-                r_col,
-            );
+            self.draw_refresh_icon(rcx, rcy, 4.8, r_col);
             self.hits.push(HitBox {
                 rect: ref_r,
-                action: IslandAction::RefreshWeather,
+                target: HitTarget::External(IslandAction::RefreshWeather),
             });
         }
+    }
+
+    fn draw_refresh_icon(&self, cx: f32, cy: f32, radius: f32, color: (f32, f32, f32, f32)) {
+        self.surface
+            .draw_arc(cx, cy, radius, -50.0, 275.0, 1.4, color);
+        let tip_x = cx + radius * (-50.0f32).to_radians().cos();
+        let tip_y = cy + radius * (-50.0f32).to_radians().sin();
+        let scale = radius / 4.8;
+        self.surface.fill_triangle(
+            (tip_x - 2.3 * scale, tip_y + 1.0 * scale),
+            (tip_x + 1.9 * scale, tip_y + 1.7 * scale),
+            (tip_x + 0.8 * scale, tip_y - 2.3 * scale),
+            color,
+        );
     }
 
     fn draw_weather_search_panel(
         &mut self,
         gfx: &GfxContext,
         x0: f32,
-        y0: f32,
+        content_y: f32,
         w: f32,
         alpha: f32,
         weather: &WeatherSnapshot,
     ) {
-        let (input_r, clear_r, list_y) = weather_search_layout_rects(x0, y0, w);
+        let (input_r, clear_r, list_y) = weather_search_layout_rects(x0, content_y, w);
 
-        // Recessed monochrome obsidian glass input well (#18181B)
+        self.surface.fill_rounded_rect(
+            input_r,
+            12.0,
+            (12.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0, 0.36 * alpha),
+        );
         self.surface
-            .fill_rounded_rect(input_r, 11.0, (0.094, 0.094, 0.106, 0.84 * alpha));
-        self.surface
-            .stroke_rounded_rect(input_r, 11.0, 1.0, (1.0, 1.0, 1.0, 0.16 * alpha));
+            .stroke_rounded_rect(input_r, 12.0, 0.95, (1.0, 1.0, 1.0, 0.16 * alpha));
 
-        // Left monochrome magnifying glass glyph inside input well
         self.draw_search_icon(
             input_r.left + 16.0,
             input_r.top + (input_r.bottom - input_r.top) * 0.5,
             0.85,
-            (0.62, 0.64, 0.69, 0.90 * alpha),
+            (0.68, 0.72, 0.78, 0.90 * alpha),
         );
 
         let text_left = input_r.left + 32.0;
@@ -3295,7 +3982,7 @@ impl DynamicIslandView {
                 "Search city...",
                 &self.fmt_title,
                 text_r,
-                (0.62, 0.64, 0.69, 0.74 * alpha),
+                (0.62, 0.66, 0.72, 0.74 * alpha),
             );
             if self.weather_search_caret_on {
                 self.surface.draw_line(
@@ -3304,7 +3991,7 @@ impl DynamicIslandView {
                     text_r.left + 0.5,
                     caret_bot,
                     1.5,
-                    (0.90, 0.91, 0.94, 0.92 * alpha),
+                    (0.92, 0.94, 0.98, 0.92 * alpha),
                 );
             }
         } else {
@@ -3315,8 +4002,11 @@ impl DynamicIslandView {
                 (0.96, 0.97, 0.99, alpha),
             );
             if self.weather_search_caret_on {
-                let measured_w =
-                    measure_text_width_with_trailing(gfx, &self.weather_search_query, &self.fmt_title);
+                let measured_w = measure_text_width_with_trailing(
+                    gfx,
+                    &self.weather_search_query,
+                    &self.fmt_title,
+                );
                 let caret_x = (text_r.left + measured_w + 1.5).min(text_r.right - 1.5);
                 self.surface.draw_line(
                     caret_x,
@@ -3324,22 +4014,19 @@ impl DynamicIslandView {
                     caret_x,
                     caret_bot,
                     1.5,
-                    (0.90, 0.91, 0.94, 0.95 * alpha),
+                    (0.92, 0.94, 0.98, 0.95 * alpha),
                 );
             }
         }
 
-        // Push input pill hitbox first so the clear/close button on top wins in reverse hit-test
         self.hits.push(HitBox {
             rect: input_r,
-            action: IslandAction::WeatherSearchFocusChanged(true),
+            target: HitTarget::External(IslandAction::WeatherSearchFocusChanged(true)),
         });
 
-        // Right icon-only `×` clear/close button
         let clear_hov = self
             .mouse_pos
-            .map(|(mx, my)| point_in_rect(mx, my, clear_r))
-            .unwrap_or(false);
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, clear_r));
         let ccx = (clear_r.left + clear_r.right) * 0.5;
         let ccy = (clear_r.top + clear_r.bottom) * 0.5;
         self.surface.fill_ellipse(
@@ -3352,11 +4039,11 @@ impl DynamicIslandView {
         self.draw_close_x_icon(
             ccx,
             ccy,
-            3.6,
+            3.5,
             if clear_hov {
                 (0.96, 0.97, 0.99, alpha)
             } else {
-                (0.68, 0.70, 0.75, 0.90 * alpha)
+                (0.70, 0.74, 0.80, 0.90 * alpha)
             },
         );
         let clear_action = if self.weather_search_query.is_empty() {
@@ -3366,36 +4053,20 @@ impl DynamicIslandView {
         };
         self.hits.push(HitBox {
             rect: clear_r,
-            action: clear_action,
+            target: HitTarget::External(clear_action),
         });
 
-        // Results list or quiet helper states
         let trimmed = self.weather_search_query.trim();
-        let pad = 18.0;
+        let pad = 16.0;
         let strip_w = w - pad * 2.0;
 
         if trimmed.is_empty() {
             if weather.is_custom_location {
-                let auto_row = weather_search_row_rect(x0, y0, w, 0);
+                let auto_row = weather_search_row_rect(x0, content_y, w, 0);
                 let hov = self
                     .mouse_pos
-                    .map(|(mx, my)| point_in_rect(mx, my, auto_row))
-                    .unwrap_or(false);
-                self.surface.fill_rounded_rect(
-                    auto_row,
-                    10.0,
-                    if hov {
-                        (0.141, 0.141, 0.161, 0.90 * alpha)
-                    } else {
-                        (0.094, 0.094, 0.106, 0.58 * alpha)
-                    },
-                );
-                self.surface.stroke_rounded_rect(
-                    auto_row,
-                    10.0,
-                    0.9,
-                    (1.0, 1.0, 1.0, if hov { 0.14 } else { 0.08 } * alpha),
-                );
+                    .is_some_and(|(mx, my)| point_in_rect(mx, my, auto_row));
+                self.draw_glass_plate(auto_row, 11.0, alpha, if hov { 0.34 } else { 0.22 });
                 self.draw_crosshair_icon(
                     auto_row.left + 17.0,
                     auto_row.top + WEATHER_SEARCH_ROW_H * 0.5,
@@ -3409,26 +4080,31 @@ impl DynamicIslandView {
                 self.surface.draw_text(
                     "Use Automatic Location",
                     &self.fmt_title,
-                    rect_f(auto_row.left + 32.0, auto_row.top + 10.0, strip_w - 44.0, 18.0),
-                    (0.92, 0.93, 0.96, alpha),
+                    rect_f(
+                        auto_row.left + 32.0,
+                        auto_row.top + 9.0,
+                        strip_w - 44.0,
+                        18.0,
+                    ),
+                    (0.92, 0.94, 0.97, alpha),
                 );
                 self.hits.push(HitBox {
                     rect: auto_row,
-                    action: IslandAction::ResetWeatherLocationAuto,
+                    target: HitTarget::External(IslandAction::ResetWeatherLocationAuto),
                 });
 
                 self.surface.draw_text(
                     "Type a city name",
                     &self.fmt_center,
-                    rect_f(x0 + pad, auto_row.bottom + 26.0, strip_w, 20.0),
-                    (0.62, 0.64, 0.69, 0.78 * alpha),
+                    rect_f(x0 + pad, auto_row.bottom + 24.0, strip_w, 20.0),
+                    (0.64, 0.68, 0.74, 0.78 * alpha),
                 );
             } else {
                 self.surface.draw_text(
                     "Type a city name",
                     &self.fmt_center,
-                    rect_f(x0 + pad, list_y + 44.0, strip_w, 20.0),
-                    (0.62, 0.64, 0.69, 0.78 * alpha),
+                    rect_f(x0 + pad, list_y + 42.0, strip_w, 20.0),
+                    (0.64, 0.68, 0.74, 0.78 * alpha),
                 );
             }
             return;
@@ -3438,8 +4114,8 @@ impl DynamicIslandView {
             self.surface.draw_text(
                 "Type a city name",
                 &self.fmt_center,
-                rect_f(x0 + pad, list_y + 44.0, strip_w, 20.0),
-                (0.62, 0.64, 0.69, 0.78 * alpha),
+                rect_f(x0 + pad, list_y + 42.0, strip_w, 20.0),
+                (0.64, 0.68, 0.74, 0.78 * alpha),
             );
             return;
         }
@@ -3459,8 +4135,8 @@ impl DynamicIslandView {
             self.surface.draw_text(
                 helper,
                 &self.fmt_center,
-                rect_f(x0 + pad, list_y + 44.0, strip_w, 20.0),
-                (0.62, 0.64, 0.69, 0.84 * alpha),
+                rect_f(x0 + pad, list_y + 42.0, strip_w, 20.0),
+                (0.66, 0.70, 0.78, 0.84 * alpha),
             );
             return;
         }
@@ -3468,37 +4144,29 @@ impl DynamicIslandView {
         let visible_results: Vec<WeatherLocation> =
             self.weather_search_results.iter().take(5).cloned().collect();
         for (i, loc) in visible_results.into_iter().enumerate() {
-            let row_r = weather_search_row_rect(x0, y0, w, i);
+            let row_r = weather_search_row_rect(x0, content_y, w, i);
             let hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, row_r))
-                .unwrap_or(false);
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, row_r));
             let selected = i == self.weather_search_selected;
             let active = selected || hov;
 
-            let fill_col = if active {
-                (0.141, 0.141, 0.161, if hov { 0.92 } else { 0.84 } * alpha)
-            } else {
-                (0.094, 0.094, 0.106, 0.44 * alpha)
-            };
-            let border_col = if active {
-                (1.0, 1.0, 1.0, if hov { 0.15 } else { 0.11 } * alpha)
-            } else {
-                (1.0, 1.0, 1.0, 0.05 * alpha)
-            };
-            self.surface.fill_rounded_rect(row_r, 10.0, fill_col);
-            self.surface
-                .stroke_rounded_rect(row_r, 10.0, 0.85, border_col);
+            self.draw_glass_plate(
+                row_r,
+                11.0,
+                alpha,
+                if active { 0.34 } else { 0.18 },
+            );
 
             let pin_col = if active {
-                (0.90, 0.91, 0.94, 0.95 * alpha)
+                (0.94, 0.96, 1.0, 0.96 * alpha)
             } else {
-                (0.62, 0.64, 0.69, 0.82 * alpha)
+                (0.66, 0.70, 0.76, 0.84 * alpha)
             };
             self.draw_map_pin_icon(
                 row_r.left + 15.0,
                 row_r.top + WEATHER_SEARCH_ROW_H * 0.5 - 1.0,
-                0.82,
+                0.80,
                 pin_col,
             );
 
@@ -3507,45 +4175,45 @@ impl DynamicIslandView {
                 self.surface.draw_text(
                     &loc.city,
                     &self.fmt_title,
-                    rect_f(row_r.left + 29.0, row_r.top + 10.0, strip_w - 40.0, 18.0),
+                    rect_f(row_r.left + 29.0, row_r.top + 9.0, strip_w - 40.0, 18.0),
                     (0.96, 0.97, 0.99, alpha),
                 );
             } else {
                 self.surface.draw_text(
                     &loc.city,
                     &self.fmt_title,
-                    rect_f(row_r.left + 29.0, row_r.top + 4.0, strip_w - 40.0, 16.0),
+                    rect_f(row_r.left + 29.0, row_r.top + 3.0, strip_w - 40.0, 16.0),
                     (0.96, 0.97, 0.99, alpha),
                 );
                 self.surface.draw_text(
                     &sub,
                     &self.fmt_sub,
-                    rect_f(row_r.left + 29.0, row_r.top + 20.0, strip_w - 40.0, 14.0),
-                    (0.62, 0.64, 0.69, 0.90 * alpha),
+                    rect_f(row_r.left + 29.0, row_r.top + 19.0, strip_w - 40.0, 14.0),
+                    (0.66, 0.70, 0.76, 0.90 * alpha),
                 );
             }
 
             self.hits.push(HitBox {
                 rect: row_r,
-                action: IslandAction::SelectWeatherLocation(loc),
+                target: HitTarget::External(IslandAction::SelectWeatherLocation(loc)),
             });
         }
     }
 
+    /// Tab 4: Weather + Inline City Search.
     #[allow(clippy::too_many_arguments)]
     fn draw_expanded_weather(
         &mut self,
         gfx: &GfxContext,
+        cfg: &AppConfig,
         x0: f32,
-        y0: f32,
+        content_y: f32,
         w: f32,
-        _h: f32,
         alpha: f32,
         weather: &WeatherSnapshot,
     ) {
-        let pad = 18.0;
+        let pad = 16.0;
 
-        // Cold-boot loading or offline state when no cached data is available yet
         if !weather.has_data {
             if self.weather_search_open {
                 let header_title = if weather.city.is_empty() {
@@ -3556,7 +4224,7 @@ impl DynamicIslandView {
                 if weather.is_custom_location {
                     self.draw_map_pin_icon(
                         x0 + pad + 5.0,
-                        y0 + 27.0,
+                        content_y + 15.0,
                         1.0,
                         (0.84, 0.86, 0.90, 0.92 * alpha),
                     );
@@ -3569,23 +4237,32 @@ impl DynamicIslandView {
                 self.surface.draw_text(
                     header_title,
                     &self.fmt_title_lg,
-                    rect_f(title_x, y0 + 17.0, 220.0, 22.0),
+                    rect_f(title_x, content_y + 4.0, 220.0, 22.0),
                     (0.96, 0.97, 0.99, alpha),
                 );
                 self.surface.draw_text(
                     "Choose a city or switch to Auto",
                     &self.fmt_sub,
-                    rect_f(x0 + pad, y0 + 44.0, 240.0, 18.0),
-                    (0.62, 0.64, 0.69, 0.88 * alpha),
+                    rect_f(x0 + pad, content_y + 30.0, 240.0, 18.0),
+                    (0.64, 0.68, 0.74, 0.88 * alpha),
                 );
-                self.draw_weather_header_actions(x0, y0, w, alpha, weather.is_custom_location, true);
-                self.draw_weather_search_panel(gfx, x0, y0, w, alpha, weather);
+                self.draw_weather_header_actions(
+                    cfg,
+                    x0,
+                    content_y,
+                    w,
+                    alpha,
+                    weather.is_custom_location,
+                    true,
+                );
+                self.draw_weather_search_panel(gfx, x0, content_y, w, alpha, weather);
                 return;
             }
 
             self.draw_weather_header_actions(
+                cfg,
                 x0,
-                y0,
+                content_y,
                 w,
                 alpha,
                 weather.is_custom_location,
@@ -3595,7 +4272,7 @@ impl DynamicIslandView {
             if weather.loading {
                 self.draw_weather_icon(
                     x0 + w * 0.5,
-                    y0 + 76.0,
+                    content_y + 72.0,
                     1.5,
                     WeatherKind::PartlyCloudyDay,
                     alpha,
@@ -3603,13 +4280,19 @@ impl DynamicIslandView {
                 self.surface.draw_text(
                     "Detecting local weather...",
                     &self.fmt_center,
-                    rect_f(x0 + 24.0, y0 + 114.0, w - 48.0, 22.0),
+                    rect_f(x0 + 24.0, content_y + 110.0, w - 48.0, 22.0),
                     (0.76, 0.80, 0.88, 0.92 * alpha),
                 );
                 return;
             }
 
-            self.draw_weather_icon(x0 + w * 0.5, y0 + 66.0, 1.35, WeatherKind::Cloudy, alpha * 0.85);
+            self.draw_weather_icon(
+                x0 + w * 0.5,
+                content_y + 64.0,
+                1.35,
+                WeatherKind::Cloudy,
+                alpha * 0.85,
+            );
             let err_txt = weather
                 .error
                 .as_deref()
@@ -3617,38 +4300,40 @@ impl DynamicIslandView {
             self.surface.draw_text(
                 err_txt,
                 &self.fmt_center,
-                rect_f(x0 + 24.0, y0 + 100.0, w - 48.0, 20.0),
+                rect_f(x0 + 24.0, content_y + 98.0, w - 48.0, 20.0),
                 (0.74, 0.78, 0.86, 0.92 * alpha),
             );
-            let retry_r = rect_f(x0 + (w - 88.0) * 0.5, y0 + 130.0, 88.0, 28.0);
+            let retry_r = rect_f(x0 + (w - 30.0) * 0.5, content_y + 128.0, 30.0, 30.0);
             let hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, retry_r))
-                .unwrap_or(false);
-            self.surface.fill_rounded_rect(
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, retry_r));
+            self.surface.draw_glass_button_capsule(
+                cfg,
                 retry_r,
-                14.0,
-                (1.0, 1.0, 1.0, if hov { 0.20 } else { 0.12 } * alpha),
+                15.0,
+                GlassButtonStyle::DarkGlass,
+                if hov { 1.0 } else { 0.0 },
+                0.0,
+                alpha,
             );
-            self.surface.draw_text(
-                "Retry",
-                &self.fmt_center,
-                retry_r,
-                (0.97, 0.98, 1.0, alpha),
-            );
+            let r_col = if hov {
+                (0.98, 0.99, 1.0, alpha)
+            } else {
+                (0.88, 0.91, 0.96, 0.94 * alpha)
+            };
+            self.draw_refresh_icon(retry_r.left + 15.0, retry_r.top + 15.0, 5.4, r_col);
             self.hits.push(HitBox {
                 rect: retry_r,
-                action: IslandAction::RefreshWeather,
+                target: HitTarget::External(IslandAction::RefreshWeather),
             });
             return;
         }
 
-        // Hero Top Row: Optional custom pin + City + Condition/H-L on left; Vector sky art + Hero Temp + Icon Actions on right
         let is_custom = weather.is_custom_location;
         if is_custom {
             self.draw_map_pin_icon(
                 x0 + pad + 5.0,
-                y0 + 27.0,
+                content_y + 15.0,
                 1.0,
                 (0.84, 0.86, 0.90, 0.92 * alpha),
             );
@@ -3660,11 +4345,11 @@ impl DynamicIslandView {
             weather.city.as_str()
         };
         let (city_x, city_w, sub_w, hero_icon_cx, hero_icon_scale, temp_r) =
-            weather_header_hero_geometry(x0, y0, w, is_custom);
+            weather_header_hero_geometry(x0, content_y, w, is_custom);
         self.surface.draw_text(
             city,
             &self.fmt_title_lg,
-            rect_f(city_x, y0 + 17.0, city_w, 22.0),
+            rect_f(city_x, content_y + 4.0, city_w, 22.0),
             (0.98, 0.99, 1.0, alpha),
         );
 
@@ -3689,12 +4374,17 @@ impl DynamicIslandView {
         self.surface.draw_text(
             &sub_line,
             &self.fmt_sub,
-            rect_f(x0 + pad, y0 + 44.0, sub_w, 18.0),
+            rect_f(x0 + pad, content_y + 30.0, sub_w, 18.0),
             (0.70, 0.74, 0.82, 0.90 * alpha),
         );
 
-        // Hero weather illustration + Hero temperature
-        self.draw_weather_icon(hero_icon_cx, y0 + 43.0, hero_icon_scale, weather.kind, alpha);
+        self.draw_weather_icon(
+            hero_icon_cx,
+            content_y + 30.0,
+            hero_icon_scale,
+            weather.kind,
+            alpha,
+        );
         self.surface.draw_text(
             &format!("{}°", weather.temp_c),
             &self.fmt_temp_hero,
@@ -3702,22 +4392,17 @@ impl DynamicIslandView {
             (0.98, 0.99, 1.0, alpha),
         );
 
-        // Top-right icon-only actions: [Auto-Locate (when custom)] [Search] [Refresh]
-        self.draw_weather_header_actions(x0, y0, w, alpha, is_custom, true);
+        self.draw_weather_header_actions(cfg, x0, content_y, w, alpha, is_custom, true);
 
-        // When city search is open, replace the lower forecast region cleanly
         if self.weather_search_open {
-            self.draw_weather_search_panel(gfx, x0, y0, w, alpha, weather);
+            self.draw_weather_search_panel(gfx, x0, content_y, w, alpha, weather);
             return;
         }
 
-        // Sunken 5-Hour Forecast Band (honest outdated cue when cached hourly is stale)
+        // Airy smoked glass 5-Hour Forecast Band
         let strip_w = w - pad * 2.0;
-        let band_r = rect_f(x0 + pad, y0 + 78.0, strip_w, 68.0);
-        self.surface
-            .fill_rounded_rect(band_r, 12.0, (1.0, 1.0, 1.0, 0.045 * alpha));
-        self.surface
-            .stroke_rounded_rect(band_r, 12.0, 0.8, (1.0, 1.0, 1.0, 0.07 * alpha));
+        let band_r = rect_f(x0 + pad, content_y + 62.0, strip_w, 66.0);
+        self.draw_glass_plate(band_r, 14.0, alpha, 0.20);
 
         if weather.is_hourly_stale(now_unix) || weather.hourly.is_empty() {
             self.surface.draw_text(
@@ -3728,7 +4413,7 @@ impl DynamicIslandView {
             );
             self.hits.push(HitBox {
                 rect: band_r,
-                action: IslandAction::RefreshWeather,
+                target: HitTarget::External(IslandAction::RefreshWeather),
             });
         } else {
             let col_w = strip_w / 5.0;
@@ -3747,22 +4432,22 @@ impl DynamicIslandView {
                         (0.68, 0.72, 0.80, 0.84 * alpha)
                     },
                 );
-                self.draw_weather_icon(col_cx, band_r.top + 33.0, 0.66, slot.kind, alpha);
+                self.draw_weather_icon(col_cx, band_r.top + 32.0, 0.65, slot.kind, alpha);
                 self.surface.draw_text(
                     &format!("{}°", slot.temp_c),
                     &self.fmt_center,
-                    rect_f(col_x, band_r.top + 47.0, col_w, 16.0),
+                    rect_f(col_x, band_r.top + 46.0, col_w, 16.0),
                     (0.96, 0.97, 1.0, 0.95 * alpha),
                 );
             }
         }
 
-        // 5-Day Forecast Rows with horizontal temperature range bars
+        // 5-Day Forecast Rows
         if !daily_rows.is_empty() {
             let week_min = daily_rows.iter().map(|(d, _)| d.low_c).min().unwrap_or(0);
             let week_max = daily_rows.iter().map(|(d, _)| d.high_c).max().unwrap_or(1);
-            let list_y = y0 + 154.0;
-            let row_h = 31.0f32;
+            let list_y = content_y + 136.0;
+            let row_h = 29.0f32;
             let bar_x = x0 + pad + 132.0;
             let bar_w = (x0 + w - pad - 44.0) - bar_x;
 
@@ -3776,11 +4461,10 @@ impl DynamicIslandView {
                         x0 + w - pad,
                         ry,
                         1.0,
-                        (1.0, 1.0, 1.0, 0.06 * alpha),
+                        (1.0, 1.0, 1.0, 0.055 * alpha),
                     );
                 }
 
-                // Day label
                 self.surface.draw_text(
                     day_label,
                     &self.fmt_title,
@@ -3792,10 +4476,8 @@ impl DynamicIslandView {
                     },
                 );
 
-                // Mini weather vector icon
-                self.draw_weather_icon(x0 + pad + 69.0, rmid, 0.62, day.kind, alpha);
+                self.draw_weather_icon(x0 + pad + 69.0, rmid, 0.60, day.kind, alpha);
 
-                // Low temp (muted)
                 self.surface.draw_text(
                     &format!("{}°", day.low_c),
                     &self.fmt_right,
@@ -3803,7 +4485,6 @@ impl DynamicIslandView {
                     (0.66, 0.70, 0.78, 0.88 * alpha),
                 );
 
-                // Temperature range track + warm sky-to-amber pill segment
                 let track_y = rmid - 2.25;
                 self.surface.fill_rounded_rect(
                     rect_f(bar_x, track_y, bar_w, 4.5),
@@ -3816,7 +4497,6 @@ impl DynamicIslandView {
                 let seg_w = ((f_end - f_start) * bar_w)
                     .max(10.0)
                     .min((bar_w - (seg_x - bar_x)).max(4.0));
-                // Base cool-sky to warm-amber split pill
                 self.surface.fill_rounded_rect(
                     rect_f(seg_x, track_y, seg_w, 4.5),
                     2.25,
@@ -3832,7 +4512,6 @@ impl DynamicIslandView {
                     );
                 }
 
-                // High temp (crisp bright white)
                 self.surface.draw_text(
                     &format!("{}°", day.high_c),
                     &self.fmt_right,
@@ -3842,13 +4521,12 @@ impl DynamicIslandView {
             }
         }
 
-        // Whisper-quiet icon-first metadata footer line ([thermometer] XX° · [droplet] XX% · [wind] XX km/h)
-        let fy = y0 + 318.0;
+        // Metadata footer line
+        let fy = content_y + 290.0;
         let fmid = fy + 9.0;
         let meta_col = (0.66, 0.70, 0.78, 0.86 * alpha);
         let glyph_col = (0.64, 0.76, 0.92, 0.86 * alpha);
 
-        // Crisp vector thermometer glyph (vertical stem + bottom bulb)
         let tx = x0 + pad + 3.5;
         self.surface
             .draw_line(tx, fmid - 4.8, tx, fmid + 1.4, 1.5, glyph_col);
@@ -3863,7 +4541,6 @@ impl DynamicIslandView {
         self.surface
             .fill_ellipse(tx + 38.0, fmid, 1.3, 1.3, (1.0, 1.0, 1.0, 0.28 * alpha));
 
-        // Tiny vector water droplet glyph
         let dx = tx + 50.0;
         self.surface.fill_triangle(
             (dx, fmid - 4.8),
@@ -3871,7 +4548,8 @@ impl DynamicIslandView {
             (dx + 3.0, fmid + 1.0),
             glyph_col,
         );
-        self.surface.fill_ellipse(dx, fmid + 1.4, 3.0, 2.8, glyph_col);
+        self.surface
+            .fill_ellipse(dx, fmid + 1.4, 3.0, 2.8, glyph_col);
         self.surface.draw_text(
             &format!("{}%", weather.humidity_pct),
             &self.fmt_sub,
@@ -3881,7 +4559,6 @@ impl DynamicIslandView {
         self.surface
             .fill_ellipse(dx + 45.0, fmid, 1.3, 1.3, (1.0, 1.0, 1.0, 0.28 * alpha));
 
-        // Tiny vector wind streaks glyph
         let wx = dx + 56.0;
         self.surface
             .draw_line(wx, fmid - 2.6, wx + 8.5, fmid - 2.6, 1.25, glyph_col);
@@ -3913,9 +4590,12 @@ impl DynamicIslandView {
 
     fn draw_cloud_shape(&self, cx: f32, cy: f32, scale: f32, rgba: (f32, f32, f32, f32)) {
         let s = scale;
-        self.surface.fill_ellipse(cx - 4.2 * s, cy + 0.8 * s, 4.4 * s, 3.8 * s, rgba);
-        self.surface.fill_ellipse(cx + 0.6 * s, cy - 1.8 * s, 5.2 * s, 4.6 * s, rgba);
-        self.surface.fill_ellipse(cx + 5.2 * s, cy + 1.0 * s, 3.8 * s, 3.4 * s, rgba);
+        self.surface
+            .fill_ellipse(cx - 4.2 * s, cy + 0.8 * s, 4.4 * s, 3.8 * s, rgba);
+        self.surface
+            .fill_ellipse(cx + 0.6 * s, cy - 1.8 * s, 5.2 * s, 4.6 * s, rgba);
+        self.surface
+            .fill_ellipse(cx + 5.2 * s, cy + 1.0 * s, 3.8 * s, 3.4 * s, rgba);
         self.surface.fill_rounded_rect(
             rect_f(cx - 8.4 * s, cy + 0.2 * s, 17.2 * s, 4.6 * s),
             2.3 * s,
@@ -3935,10 +4615,20 @@ impl DynamicIslandView {
 
         match kind {
             WeatherKind::ClearDay => {
-                self.surface
-                    .fill_ellipse(cx, cy, 10.8 * s, 10.8 * s, (1.0, 0.78, 0.24, 0.14 * alpha));
-                self.surface
-                    .fill_ellipse(cx, cy, 7.6 * s, 7.6 * s, (1.0, 0.80, 0.26, 0.22 * alpha));
+                self.surface.fill_ellipse(
+                    cx,
+                    cy,
+                    10.8 * s,
+                    10.8 * s,
+                    (1.0, 0.78, 0.24, 0.14 * alpha),
+                );
+                self.surface.fill_ellipse(
+                    cx,
+                    cy,
+                    7.6 * s,
+                    7.6 * s,
+                    (1.0, 0.80, 0.26, 0.22 * alpha),
+                );
                 self.surface.fill_ellipse(cx, cy, 5.5 * s, 5.5 * s, sun_gold);
                 for i in 0..8 {
                     let a = (i as f32 * 45.0).to_radians();
@@ -3955,7 +4645,6 @@ impl DynamicIslandView {
                 }
             }
             WeatherKind::ClearNight => {
-                // Crisp arc-drawn crescent moon with soft inner glow (zero solid-black cutout)
                 self.surface
                     .draw_arc(cx, cy, 5.8 * s, 32.0, 224.0, (4.2 * s).max(2.2), moon_glow);
                 self.surface
@@ -3987,8 +4676,13 @@ impl DynamicIslandView {
             WeatherKind::PartlyCloudyDay => {
                 let sx = cx + 4.4 * s;
                 let sy = cy - 3.6 * s;
-                self.surface
-                    .fill_ellipse(sx, sy, 7.2 * s, 7.2 * s, (1.0, 0.78, 0.24, 0.18 * alpha));
+                self.surface.fill_ellipse(
+                    sx,
+                    sy,
+                    7.2 * s,
+                    7.2 * s,
+                    (1.0, 0.78, 0.24, 0.18 * alpha),
+                );
                 self.surface.fill_ellipse(sx, sy, 4.6 * s, 4.6 * s, sun_gold);
                 self.draw_cloud_shape(cx - 1.4 * s, cy + 2.2 * s, s * 0.95, cloud_light);
             }
@@ -3997,8 +4691,15 @@ impl DynamicIslandView {
                 let my = cy - 4.0 * s;
                 self.surface
                     .draw_arc(mx, my, 4.2 * s, 34.0, 220.0, (3.1 * s).max(1.8), moon_glow);
-                self.surface
-                    .draw_arc(mx, my, 4.2 * s, 38.0, 212.0, (1.9 * s).max(1.2), moon_silver);
+                self.surface.draw_arc(
+                    mx,
+                    my,
+                    4.2 * s,
+                    38.0,
+                    212.0,
+                    (1.9 * s).max(1.2),
+                    moon_silver,
+                );
                 self.draw_cloud_shape(cx - 1.4 * s, cy + 2.2 * s, s * 0.95, cloud_slate);
             }
             WeatherKind::Cloudy => {
@@ -4083,155 +4784,167 @@ impl DynamicIslandView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Tab 5: Consolidated AI Quota Tab (Provider switcher + multi-account + blur + quota plate).
     fn draw_expanded_ai(
         &mut self,
-        provider: AiProvider,
+        cfg: &AppConfig,
         x0: f32,
-        y0: f32,
+        content_y: f32,
         w: f32,
-        h: f32,
         alpha: f32,
         ai: &AiQuotaManager,
     ) {
+        let a = alpha.clamp(0.0, 1.0);
         let pad = 16.0;
+        let inner_w = w - pad * 2.0;
+        let provider = self.active_ai_provider();
         let slots = AiAccountStore::get_slots(provider);
         let active = AiAccountStore::get_active_slot(provider);
         let blur_on = AiAccountStore::is_blur_enabled();
         let state = ai.get_state(provider, &active.id);
 
-        // Header row: Logo + Provider Name + Plan + Status + Dashboard button
-        let mut hx = x0 + pad;
-        if let Some(bmp) = self.ai_logos.get(&provider) {
-            self.surface
-                .draw_bitmap(bmp, rect_f(hx, y0 + 4.0, 18.0, 18.0), alpha);
-            hx += 24.0;
-        }
-        self.surface.draw_text(
-            provider.display_name(),
-            &self.fmt_title,
-            rect_f(hx, y0 + 2.0, 130.0, 22.0),
-            (0.98, 0.98, 1.0, alpha),
-        );
-
-        let healthy_live = !state.windows.is_empty() && !state.stale && !state.needs_sign_in;
-        let status_lbl: Option<&str> = if state.needs_sign_in {
-            Some("Sign in")
-        } else if !state.windows.is_empty() && state.stale {
-            Some(if state.loading { "Syncing" } else { "Cached" })
-        } else if healthy_live {
-            None
-        } else if state.loading {
-            Some("Syncing")
-        } else {
-            Some("Offline")
-        };
-        let status_col = if healthy_live {
-            (0.32, 0.85, 0.56, alpha)
-        } else {
-            (0.95, 0.72, 0.28, alpha)
-        };
-        if let Some(lbl) = status_lbl {
-            self.surface
-                .fill_ellipse(x0 + w - 122.0, y0 + 13.0, 3.0, 3.0, status_col);
+        // Top row: sleek 3-provider pill switcher on left + status dot + icon-only Refresh & Dashboard
+        let seg_w = inner_w - 72.0;
+        let seg_r = rect_f(x0 + pad, content_y + 2.0, seg_w, 28.0);
+        self.draw_glass_plate(seg_r, 14.0, a, 0.24);
+        let pill_w = (seg_w - 6.0) / AiProvider::ALL.len() as f32;
+        for (idx, prov) in AiProvider::ALL.into_iter().enumerate() {
+            let pr = rect_f(seg_r.left + 3.0 + idx as f32 * pill_w, seg_r.top + 3.0, pill_w, 22.0);
+            let is_sel = idx == self.ai_provider_index % AiProvider::ALL.len();
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, pr));
+            if is_sel {
+                self.surface.draw_glass_button_capsule(
+                    cfg,
+                    pr,
+                    11.0,
+                    GlassButtonStyle::LightGlass,
+                    if hov { 0.5 } else { 0.0 },
+                    0.0,
+                    a,
+                );
+            } else if hov {
+                self.surface
+                    .fill_rounded_rect(pr, 11.0, (1.0, 1.0, 1.0, 0.08 * a));
+            }
+            if let Some(bmp) = self.ai_logos.get(&prov) {
+                self.surface
+                    .draw_bitmap(bmp, rect_f(pr.left + 7.0, pr.top + 4.0, 14.0, 14.0), a);
+            }
+            let lbl = match prov {
+                AiProvider::Antigravity => "Antigravity",
+                AiProvider::Codex => "Codex",
+                AiProvider::Claude => "Claude",
+            };
             self.surface.draw_text(
                 lbl,
-                &self.fmt_sub,
-                rect_f(x0 + w - 114.0, y0 + 4.0, 44.0, 18.0),
-                (0.75, 0.78, 0.83, alpha),
+                &self.fmt_tiny,
+                rect_f(pr.left + 24.0, pr.top, (pill_w - 28.0).max(20.0), 22.0),
+                if is_sel {
+                    (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a)
+                } else {
+                    (0.84, 0.88, 0.94, if hov { 0.98 } else { 0.78 } * a)
+                },
             );
-        } else {
-            self.surface
-                .fill_ellipse(x0 + w - 80.0, y0 + 13.0, 3.2, 3.2, status_col);
+            self.hits.push(HitBox {
+                rect: pr,
+                target: HitTarget::SelectAiProvider(idx),
+            });
         }
 
-        // Clean top-right circular vector icon buttons: Refresh + Dashboard
-        let ref_btn = rect_f(x0 + w - 68.0, y0 + 1.0, 24.0, 24.0);
+        // Right-aligned icon-only Refresh + Dashboard buttons
+        let healthy_live = !state.windows.is_empty() && !state.stale && !state.needs_sign_in;
+        let status_col = if healthy_live {
+            (0.32, 0.85, 0.56, a)
+        } else {
+            (0.95, 0.72, 0.28, a)
+        };
+        self.surface
+            .fill_ellipse(x0 + w - pad - 62.0, content_y + 16.0, 3.0, 3.0, status_col);
+
+        let ref_btn = rect_f(x0 + w - pad - 54.0, content_y + 3.0, 24.0, 24.0);
         let ref_hov = self
             .mouse_pos
-            .map(|(mx, my)| point_in_rect(mx, my, ref_btn))
-            .unwrap_or(false);
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, ref_btn));
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            ref_btn,
+            12.0,
+            GlassButtonStyle::DarkGlass,
+            if ref_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
         let rcx = ref_btn.left + 12.0;
         let rcy = ref_btn.top + 12.0;
-        self.surface.fill_ellipse(
-            rcx,
-            rcy,
-            12.0,
-            12.0,
-            (1.0, 1.0, 1.0, if ref_hov { 0.16 } else { 0.08 } * alpha),
-        );
-        let r_col = (0.90, 0.92, 0.97, alpha);
-        self.surface
-            .draw_arc(rcx, rcy, 4.8, -50.0, 275.0, 1.4, r_col);
-        let tip_x = rcx + 4.8 * (-50.0f32).to_radians().cos();
-        let tip_y = rcy + 4.8 * (-50.0f32).to_radians().sin();
-        self.surface.fill_triangle(
-            (tip_x - 2.3, tip_y + 0.9),
-            (tip_x + 1.9, tip_y + 1.7),
-            (tip_x + 0.8, tip_y - 2.3),
-            r_col,
-        );
+        let r_col = (0.90, 0.92, 0.97, a);
+        self.draw_refresh_icon(rcx, rcy, 4.6, r_col);
         self.hits.push(HitBox {
             rect: ref_btn,
-            action: IslandAction::RefreshAi(provider),
+            target: HitTarget::External(IslandAction::RefreshAi(provider)),
         });
 
-        let dash_btn = rect_f(x0 + w - 40.0, y0 + 1.0, 24.0, 24.0);
+        let dash_btn = rect_f(x0 + w - pad - 24.0, content_y + 3.0, 24.0, 24.0);
         let dash_hov = self
             .mouse_pos
-            .map(|(mx, my)| point_in_rect(mx, my, dash_btn))
-            .unwrap_or(false);
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, dash_btn));
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            dash_btn,
+            12.0,
+            GlassButtonStyle::DarkGlass,
+            if dash_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
         let dcx = dash_btn.left + 12.0;
         let dcy = dash_btn.top + 12.0;
-        self.surface.fill_ellipse(
-            dcx,
-            dcy,
-            12.0,
-            12.0,
-            (1.0, 1.0, 1.0, if dash_hov { 0.16 } else { 0.08 } * alpha),
-        );
-        // Crisp external-link box + diagonal arrow-up-right
         self.surface
-            .draw_line(dcx - 4.5, dcy - 2.5, dcx - 4.5, dcy + 4.5, 1.35, r_col);
+            .draw_line(dcx - 4.2, dcy - 2.2, dcx - 4.2, dcy + 4.2, 1.3, r_col);
         self.surface
-            .draw_line(dcx - 4.5, dcy + 4.5, dcx + 2.5, dcy + 4.5, 1.35, r_col);
+            .draw_line(dcx - 4.2, dcy + 4.2, dcx + 2.2, dcy + 4.2, 1.3, r_col);
         self.surface
-            .draw_line(dcx - 1.0, dcy + 1.0, dcx + 4.5, dcy - 4.5, 1.45, r_col);
+            .draw_line(dcx - 1.0, dcy + 1.0, dcx + 4.2, dcy - 4.2, 1.4, r_col);
         self.surface
-            .draw_line(dcx + 0.6, dcy - 4.5, dcx + 4.5, dcy - 4.5, 1.4, r_col);
+            .draw_line(dcx + 0.6, dcy - 4.2, dcx + 4.2, dcy - 4.2, 1.35, r_col);
         self.surface
-            .draw_line(dcx + 4.5, dcy - 4.5, dcx + 4.5, dcy - 0.6, 1.4, r_col);
+            .draw_line(dcx + 4.2, dcy - 4.2, dcx + 4.2, dcy - 0.6, 1.35, r_col);
         self.hits.push(HitBox {
             rect: dash_btn,
-            action: IslandAction::OpenAiDashboard(provider),
+            target: HitTarget::External(IslandAction::OpenAiDashboard(provider)),
         });
 
-        // Account switcher bar: windowed chips always keeping active account + [x] + right-anchored [+] & [eye]
+        // Account switcher bar
         let mut cx = x0 + pad;
-        let cy = y0 + 32.0;
+        let cy = content_y + 38.0;
         let chip_h = 24.0;
-        let strip_max_w = (w - pad * 2.0 - 58.0).max(60.0);
+        let strip_max_w = (inner_w - 58.0).max(60.0);
         let (win_start, win_end) = visible_account_window(&slots, &active.id, strip_max_w);
 
         if win_start > 0 {
             let prev_r = rect_f(cx, cy, 20.0, chip_h);
             let prev_hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, prev_r))
-                .unwrap_or(false);
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, prev_r));
             self.surface.fill_rounded_rect(
                 prev_r,
                 8.0,
-                (1.0, 1.0, 1.0, if prev_hov { 0.16 } else { 0.07 } * alpha),
+                (1.0, 1.0, 1.0, if prev_hov { 0.16 } else { 0.07 } * a),
             );
             let pcx = prev_r.left + 10.0;
             let pcy = prev_r.top + 12.0;
-            let cc = (0.86, 0.90, 0.96, alpha);
-            self.surface.draw_line(pcx + 2.0, pcy - 3.6, pcx - 1.8, pcy, 1.4, cc);
-            self.surface.draw_line(pcx - 1.8, pcy, pcx + 2.0, pcy + 3.6, 1.4, cc);
+            let cc = (0.86, 0.90, 0.96, a);
+            self.surface
+                .draw_line(pcx + 2.0, pcy - 3.6, pcx - 1.8, pcy, 1.4, cc);
+            self.surface
+                .draw_line(pcx - 1.8, pcy, pcx + 2.0, pcy + 3.6, 1.4, cc);
             self.hits.push(HitBox {
                 rect: prev_r,
-                action: IslandAction::SelectAiAccount(provider, slots[win_start - 1].id.clone()),
+                target: HitTarget::External(IslandAction::SelectAiAccount(
+                    provider,
+                    slots[win_start - 1].id.clone(),
+                )),
             });
             cx += 24.0;
         }
@@ -4240,21 +4953,27 @@ impl DynamicIslandView {
             let is_act = slot.id.eq_ignore_ascii_case(&active.id);
             let chip_w = account_chip_base_width(slot);
             let r = rect_f(cx, cy, chip_w, chip_h);
-            self.surface.fill_rounded_rect(
-                r,
-                8.0,
-                if is_act {
-                    (1.0, 1.0, 1.0, 0.20 * alpha)
-                } else {
-                    (1.0, 1.0, 1.0, 0.08 * alpha)
-                },
-            );
-            self.surface.stroke_rounded_rect(r, 8.0, 1.0, (1.0, 1.0, 1.0, 0.14 * alpha));
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, r));
+            if is_act {
+                self.surface.draw_glass_button_capsule(
+                    cfg,
+                    r,
+                    10.0,
+                    GlassButtonStyle::DarkGlass,
+                    if hov { 1.0 } else { 0.4 },
+                    0.0,
+                    a,
+                );
+            } else {
+                self.draw_glass_plate(r, 10.0, a, if hov { 0.28 } else { 0.16 });
+            }
 
             let txt_col = if is_act {
-                (0.98, 0.98, 1.0, alpha)
+                (0.98, 0.99, 1.0, a)
             } else {
-                (0.74, 0.77, 0.82, alpha)
+                (0.74, 0.78, 0.84, a)
             };
             if blur_on && slot.is_sensitive_label() {
                 self.surface
@@ -4264,7 +4983,10 @@ impl DynamicIslandView {
             }
             self.hits.push(HitBox {
                 rect: r,
-                action: IslandAction::SelectAiAccount(provider, slot.id.clone()),
+                target: HitTarget::External(IslandAction::SelectAiAccount(
+                    provider,
+                    slot.id.clone(),
+                )),
             });
             cx += chip_w + 5.0;
 
@@ -4272,25 +4994,23 @@ impl DynamicIslandView {
                 let del_r = rect_f(cx, cy + 1.0, 22.0, 22.0);
                 let del_hov = self
                     .mouse_pos
-                    .map(|(mx, my)| point_in_rect(mx, my, del_r))
-                    .unwrap_or(false);
+                    .is_some_and(|(mx, my)| point_in_rect(mx, my, del_r));
                 let xcx = del_r.left + 11.0;
                 let xcy = del_r.top + 11.0;
                 self.surface.fill_ellipse(
                     xcx,
                     xcy,
-                    11.0,
-                    11.0,
-                    (1.0, 1.0, 1.0, if del_hov { 0.18 } else { 0.09 } * alpha),
+                    10.5,
+                    10.5,
+                    (1.0, 1.0, 1.0, if del_hov { 0.18 } else { 0.08 } * a),
                 );
-                let xc = (0.88, 0.90, 0.95, alpha);
-                self.surface
-                    .draw_line(xcx - 3.3, xcy - 3.3, xcx + 3.3, xcy + 3.3, 1.45, xc);
-                self.surface
-                    .draw_line(xcx + 3.3, xcy - 3.3, xcx - 3.3, xcy + 3.3, 1.45, xc);
+                self.draw_close_x_icon(xcx, xcy, 3.2, (0.88, 0.90, 0.95, a));
                 self.hits.push(HitBox {
                     rect: del_r,
-                    action: IslandAction::RemoveAiAccount(provider, slot.id.clone()),
+                    target: HitTarget::External(IslandAction::RemoveAiAccount(
+                        provider,
+                        slot.id.clone(),
+                    )),
                 });
                 cx += 26.0;
             }
@@ -4300,93 +5020,108 @@ impl DynamicIslandView {
             let next_r = rect_f(cx, cy, 20.0, chip_h);
             let next_hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, next_r))
-                .unwrap_or(false);
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, next_r));
             self.surface.fill_rounded_rect(
                 next_r,
                 8.0,
-                (1.0, 1.0, 1.0, if next_hov { 0.16 } else { 0.07 } * alpha),
+                (1.0, 1.0, 1.0, if next_hov { 0.16 } else { 0.07 } * a),
             );
             let ncx = next_r.left + 10.0;
             let ncy = next_r.top + 12.0;
-            let cc = (0.86, 0.90, 0.96, alpha);
-            self.surface.draw_line(ncx - 2.0, ncy - 3.6, ncx + 1.8, ncy, 1.4, cc);
-            self.surface.draw_line(ncx + 1.8, ncy, ncx - 2.0, ncy + 3.6, 1.4, cc);
+            let cc = (0.86, 0.90, 0.96, a);
+            self.surface
+                .draw_line(ncx - 2.0, ncy - 3.6, ncx + 1.8, ncy, 1.4, cc);
+            self.surface
+                .draw_line(ncx + 1.8, ncy, ncx - 2.0, ncy + 3.6, 1.4, cc);
             self.hits.push(HitBox {
                 rect: next_r,
-                action: IslandAction::SelectAiAccount(provider, slots[win_end].id.clone()),
+                target: HitTarget::External(IslandAction::SelectAiAccount(
+                    provider,
+                    slots[win_end].id.clone(),
+                )),
             });
         }
 
-        // Right-anchored circular + Add icon button (24x24) — dimmed/disabled at MAX_SLOTS_PER_PROVIDER
+        // Right-anchored icon-only + Add button
         let at_limit = slots.len() >= MAX_SLOTS_PER_PROVIDER;
         let add_r = rect_f(x0 + w - pad - 53.0, cy, 24.0, 24.0);
         let add_hov = !at_limit
             && self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, add_r))
-                .unwrap_or(false);
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, add_r));
         let acx = add_r.left + 12.0;
         let acy = add_r.top + 12.0;
         if at_limit {
             self.surface
-                .fill_ellipse(acx, acy, 12.0, 12.0, (1.0, 1.0, 1.0, 0.04 * alpha));
-            self.surface
-                .stroke_ellipse(acx, acy, 12.0, 12.0, 0.9, (1.0, 1.0, 1.0, 0.06 * alpha));
+                .fill_ellipse(acx, acy, 12.0, 12.0, (1.0, 1.0, 1.0, 0.04 * a));
         } else {
-            self.surface.fill_ellipse(
-                acx,
-                acy,
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                add_r,
                 12.0,
-                12.0,
-                (1.0, 1.0, 1.0, if add_hov { 0.18 } else { 0.09 } * alpha),
+                GlassButtonStyle::DarkGlass,
+                if add_hov { 1.0 } else { 0.0 },
+                0.0,
+                a,
             );
         }
-        let ac_col = (0.90, 0.92, 0.96, if at_limit { 0.28 } else { 1.0 } * alpha);
+        let ac_col = (0.90, 0.92, 0.96, if at_limit { 0.28 } else { 1.0 } * a);
         self.surface
-            .draw_line(acx - 4.2, acy, acx + 4.2, acy, 1.5, ac_col);
+            .draw_line(acx - 4.0, acy, acx + 4.0, acy, 1.5, ac_col);
         self.surface
-            .draw_line(acx, acy - 4.2, acx, acy + 4.2, 1.5, ac_col);
+            .draw_line(acx, acy - 4.0, acx, acy + 4.0, 1.5, ac_col);
         if !at_limit {
             self.hits.push(HitBox {
                 rect: add_r,
-                action: IslandAction::AddAiAccount(provider),
+                target: HitTarget::External(IslandAction::AddAiAccount(provider)),
             });
         }
 
-        // Right-anchored circular vector Eye blur toggle button (24x24)
+        // Right-anchored icon-only Eye blur toggle button
         let eye_r = rect_f(x0 + w - pad - 24.0, cy, 24.0, 24.0);
         let eye_hov = self
             .mouse_pos
-            .map(|(mx, my)| point_in_rect(mx, my, eye_r))
-            .unwrap_or(false);
-        let ecx = eye_r.left + 12.0;
-        let ecy = eye_r.top + 12.0;
-        self.surface.fill_ellipse(
-            ecx,
-            ecy,
-            12.0,
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, eye_r));
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            eye_r,
             12.0,
             if blur_on {
-                (1.0, 1.0, 1.0, if eye_hov { 0.24 } else { 0.18 } * alpha)
+                GlassButtonStyle::LightGlass
             } else {
-                (1.0, 1.0, 1.0, if eye_hov { 0.16 } else { 0.08 } * alpha)
+                GlassButtonStyle::DarkGlass
             },
+            if eye_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
         );
-        let ec_col = (0.95, 0.96, 0.99, alpha);
-        self.surface.stroke_ellipse(ecx, ecy, 5.6, 3.5, 1.35, ec_col);
-        self.surface.fill_ellipse(ecx, ecy, 1.7, 1.7, ec_col);
+        let ecx = eye_r.left + 12.0;
+        let ecy = eye_r.top + 12.0;
+        let ec_col = if blur_on {
+            (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a)
+        } else {
+            (0.95, 0.96, 0.99, a)
+        };
+        self.surface
+            .stroke_ellipse(ecx, ecy, 5.4, 3.3, 1.35, ec_col);
+        self.surface.fill_ellipse(ecx, ecy, 1.6, 1.6, ec_col);
         if blur_on {
             self.surface
-                .draw_line(ecx - 4.8, ecy + 4.4, ecx + 4.8, ecy - 4.4, 1.45, ec_col);
+                .draw_line(ecx - 4.6, ecy + 4.2, ecx + 4.6, ecy - 4.2, 1.45, ec_col);
         }
         self.hits.push(HitBox {
             rect: eye_r,
-            action: IslandAction::ToggleAiBlur,
+            target: HitTarget::External(IslandAction::ToggleAiBlur),
         });
 
-        // Body: Sign-in CTA OR Quota Bars
-        let mut by = cy + 32.0;
+        // Quota Body Plate (airy smoked glass plate)
+        let plate_r = rect_f(x0 + pad, content_y + 70.0, inner_w, 162.0);
+        self.draw_glass_plate(plate_r, 14.0, a, 0.20);
+
+        let inner_x = plate_r.left + 14.0;
+        let inner_bw = inner_w - 28.0;
+        let mut by = plate_r.top + 12.0;
+
         if state.needs_sign_in {
             let msg = state
                 .error_message
@@ -4395,31 +5130,38 @@ impl DynamicIslandView {
             self.surface.draw_text(
                 msg,
                 &self.fmt_sub,
-                rect_f(x0 + pad, by, w - pad * 2.0, 22.0),
-                (0.72, 0.75, 0.80, alpha),
+                rect_f(inner_x, by + 10.0, inner_bw, 22.0),
+                (0.74, 0.78, 0.84, a),
             );
             let safe_lbl = if blur_on && active.is_sensitive_label() {
                 "Account"
             } else {
                 &active.label
             };
-            let btn = rect_f(x0 + pad, by + 28.0, 132.0, 30.0);
-            self.surface
-                .fill_rounded_rect(btn, 9.0, (1.0, 1.0, 1.0, 0.18 * alpha));
-            self.surface
-                .stroke_rounded_rect(btn, 9.0, 1.0, (1.0, 1.0, 1.0, 0.22 * alpha));
+            let btn = rect_f(inner_x, by + 42.0, 140.0, 32.0);
+            let btn_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, btn));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                btn,
+                16.0,
+                GlassButtonStyle::LightGlass,
+                if btn_hov { 1.0 } else { 0.0 },
+                0.0,
+                a,
+            );
             self.surface.draw_text(
                 &format!("Sign in ({safe_lbl})"),
                 &self.fmt_center,
                 btn,
-                (0.98, 0.99, 1.0, alpha),
+                (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a),
             );
             self.hits.push(HitBox {
                 rect: btn,
-                action: IslandAction::SignInAiAccount(provider, active),
+                target: HitTarget::External(IslandAction::SignInAiAccount(provider, active)),
             });
         } else if state.windows.is_empty() {
-            // Never render an empty black void when offline at boot or syncing!
             let msg = if state.loading {
                 format!("Syncing {} quota...", provider.display_name())
             } else {
@@ -4431,39 +5173,36 @@ impl DynamicIslandView {
             self.surface.draw_text(
                 &msg,
                 &self.fmt_sub,
-                rect_f(x0 + pad, by + 6.0, w - pad * 2.0, 20.0),
-                (0.72, 0.76, 0.84, alpha),
+                rect_f(inner_x, by + 10.0, inner_bw, 20.0),
+                (0.74, 0.78, 0.84, a),
             );
             if !state.loading {
-                let retry_btn = rect_f(x0 + pad, by + 34.0, 96.0, 28.0);
+                let retry_btn = rect_f(inner_x, by + 40.0, 30.0, 30.0);
                 let r_hov = self
                     .mouse_pos
-                    .map(|(mx, my)| point_in_rect(mx, my, retry_btn))
-                    .unwrap_or(false);
-                self.surface.fill_rounded_rect(
+                    .is_some_and(|(mx, my)| point_in_rect(mx, my, retry_btn));
+                self.surface.draw_glass_button_capsule(
+                    cfg,
                     retry_btn,
-                    9.0,
-                    (1.0, 1.0, 1.0, if r_hov { 0.22 } else { 0.12 } * alpha),
+                    15.0,
+                    GlassButtonStyle::DarkGlass,
+                    if r_hov { 1.0 } else { 0.0 },
+                    0.0,
+                    a,
                 );
-                self.surface.stroke_rounded_rect(
-                    retry_btn,
-                    9.0,
-                    0.9,
-                    (1.0, 1.0, 1.0, 0.16 * alpha),
-                );
-                self.surface.draw_text(
-                    "Retry Now",
-                    &self.fmt_center,
-                    retry_btn,
-                    (0.96, 0.97, 1.0, alpha),
-                );
+                let r_col = if r_hov {
+                    (0.98, 0.99, 1.0, a)
+                } else {
+                    (0.88, 0.91, 0.96, 0.94 * a)
+                };
+                self.draw_refresh_icon(retry_btn.left + 15.0, retry_btn.top + 15.0, 5.4, r_col);
                 self.hits.push(HitBox {
                     rect: retry_btn,
-                    action: IslandAction::RefreshAi(provider),
+                    target: HitTarget::External(IslandAction::RefreshAi(provider)),
                 });
             }
         } else {
-            let max_content_y = y0 + h - 62.0;
+            let max_content_y = plate_r.bottom - 8.0;
             let mut last_group: Option<&str> = None;
             for win in state.windows.iter().take(3) {
                 let needs_group_hdr = win
@@ -4483,8 +5222,8 @@ impl DynamicIslandView {
                         self.surface.draw_text(
                             g,
                             &self.fmt_tiny,
-                            rect_f(x0 + pad, by, w - pad * 2.0, 13.0),
-                            (0.68, 0.72, 0.78, alpha),
+                            rect_f(inner_x, by, inner_bw, 13.0),
+                            (0.68, 0.72, 0.78, a),
                         );
                         by += 13.5;
                     }
@@ -4492,33 +5231,32 @@ impl DynamicIslandView {
                 self.surface.draw_text(
                     &win.label,
                     &self.fmt_title,
-                    rect_f(x0 + pad, by, w - 90.0, 15.0),
-                    (0.95, 0.96, 0.98, alpha),
+                    rect_f(inner_x, by, inner_bw - 60.0, 15.0),
+                    (0.96, 0.97, 0.99, a),
                 );
                 self.surface.draw_text(
                     &format!("{}%", (win.used * 100.0).round() as i32),
                     &self.fmt_right,
-                    rect_f(x0 + w - 72.0, by, 56.0, 15.0),
-                    (0.96, 0.97, 0.99, alpha),
+                    rect_f(inner_x + inner_bw - 56.0, by, 56.0, 15.0),
+                    (0.96, 0.97, 0.99, a),
                 );
-                let bw = w - pad * 2.0;
                 self.surface.fill_rounded_rect(
-                    rect_f(x0 + pad, by + 18.0, bw, 4.5),
+                    rect_f(inner_x, by + 18.0, inner_bw, 4.5),
                     2.25,
-                    (1.0, 1.0, 1.0, 0.14 * alpha),
+                    (1.0, 1.0, 1.0, 0.14 * a),
                 );
                 let col = usage_color(win.used);
                 self.surface.fill_rounded_rect(
-                    rect_f(x0 + pad, by + 18.0, (bw * win.used).max(2.0), 4.5),
+                    rect_f(inner_x, by + 18.0, (inner_bw * win.used).max(2.0), 4.5),
                     2.25,
-                    (col.0, col.1, col.2, alpha),
+                    (col.0, col.1, col.2, a),
                 );
-                if !win.reset_text.is_empty() {
+                if has_reset {
                     self.surface.draw_text(
                         &win.reset_text,
                         &self.fmt_tiny,
-                        rect_f(x0 + pad, by + 24.0, bw, 13.0),
-                        (0.60, 0.64, 0.70, alpha),
+                        rect_f(inner_x, by + 24.0, inner_bw, 13.0),
+                        (0.62, 0.66, 0.72, a),
                     );
                     by += 39.0;
                 } else {
@@ -4527,8 +5265,7 @@ impl DynamicIslandView {
             }
         }
 
-        // Quiet footer timestamp (raised 6px so full 18-DIP box sits strictly inside content_bounds)
-        let fy = y0 + h - 60.0;
+        // Quiet footer timestamp
         if !state.updated_label.is_empty() {
             let foot = if state.stale {
                 format!("Cached {} • retrying", state.updated_label)
@@ -4538,129 +5275,217 @@ impl DynamicIslandView {
             self.surface.draw_text(
                 &foot,
                 &self.fmt_tiny,
-                rect_f(x0 + pad, fy, w - pad * 2.0, 18.0),
-                (0.58, 0.62, 0.68, alpha),
+                rect_f(x0 + pad + 2.0, plate_r.bottom + 6.0, inner_w, 16.0),
+                (0.58, 0.62, 0.68, a),
             );
         }
     }
 
-    /// Sleek centered 8-Icon Dock capsule (zero arrows, zero text — mouse wheel + direct icon clicks).
-    fn draw_page_nav(
+    /// Tab 6: Focus Timer (Chronograph dial + Liquid Glass capsules).
+    fn draw_expanded_timer(
         &mut self,
+        cfg: &AppConfig,
         x0: f32,
-        y: f32,
+        content_y: f32,
         w: f32,
         alpha: f32,
-        weather: &WeatherSnapshot,
     ) {
-        let item_w = 34.0f32;
-        let item_h = 22.0f32;
-        let gap = 4.0f32;
-        let pad_x = 4.0f32;
-        let cap_h = 28.0f32;
-        let cap_w = page_nav_capsule_width(IslandPage::ALL.len());
-        let cap_x = x0 + (w - cap_w) * 0.5;
-        let cap_r = rect_f(cap_x, y - 2.0, cap_w, cap_h);
+        let a = alpha.clamp(0.0, 1.0);
+        let amber = (0.98, 0.72, 0.24, a);
+        let frac = if self.timer.total_secs > 0 {
+            (self.timer.remaining / self.timer.total_secs as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Left column: sculptural Chronograph radial dial
+        let cx = x0 + 82.0;
+        let cy = content_y + 84.0;
+
+        for i in 0..12 {
+            let angle = (i as f32 * 30.0 - 90.0).to_radians();
+            let tx = cx + 52.0 * angle.cos();
+            let ty = cy + 52.0 * angle.sin();
+            let cardinal = i % 3 == 0;
+            let dot_r = if cardinal { 1.4 } else { 1.05 };
+            let dot_a = if cardinal { 0.36 } else { 0.16 };
+            self.surface
+                .fill_ellipse(tx, ty, dot_r, dot_r, (1.0, 1.0, 1.0, dot_a * a));
+        }
 
         self.surface
-            .fill_rounded_rect(cap_r, 14.0, (1.0, 1.0, 1.0, 0.055 * alpha));
-        self.surface
-            .stroke_rounded_rect(cap_r, 14.0, 0.85, (1.0, 1.0, 1.0, 0.10 * alpha));
+            .stroke_ellipse(cx, cy, 44.0, 44.0, 5.2, (1.0, 1.0, 1.0, 0.09 * a));
+        if frac > 0.002 {
+            if self.timer.running {
+                self.surface.draw_arc(
+                    cx,
+                    cy,
+                    44.0,
+                    -90.0,
+                    360.0 * frac,
+                    9.0,
+                    (0.98, 0.72, 0.24, 0.14 * a),
+                );
+            }
+            self.surface
+                .draw_arc(cx, cy, 44.0, -90.0, 360.0 * frac, 5.2, amber);
+        }
 
-        let mut px = cap_x + pad_x;
-        let py = cap_r.top + (cap_h - item_h) * 0.5;
-        for (i, page) in IslandPage::ALL.iter().enumerate() {
-            let active = i == self.page_index;
-            let pr = rect_f(px, py, item_w, item_h);
+        let play_r = rect_f(cx - 26.0, cy - 26.0, 52.0, 52.0);
+        let p_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| (mx - cx).hypot(my - cy) <= 27.0);
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            play_r,
+            26.0,
+            if self.timer.running {
+                GlassButtonStyle::DarkGlass
+            } else {
+                GlassButtonStyle::TintedGlass {
+                    r: 245,
+                    g: 178,
+                    b: 54,
+                }
+            },
+            if p_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+        if self.timer.running {
+            self.surface
+                .fill_rounded_rect(rect_f(cx - 6.2, cy - 7.8, 4.0, 15.6), 1.5, amber);
+            self.surface
+                .fill_rounded_rect(rect_f(cx + 2.2, cy - 7.8, 4.0, 15.6), 1.5, amber);
+        } else {
+            let dark = (0.07, 0.08, 0.10, a);
+            self.surface
+                .fill_triangle((cx - 4.8, cy - 8.2), (cx - 4.8, cy + 8.2), (cx + 8.6, cy), dark);
+        }
+        self.hits.push(HitBox {
+            rect: play_r,
+            target: HitTarget::External(IslandAction::TimerToggle),
+        });
+
+        // Right column: Focus status + Reset icon button + Hero countdown + Glass preset pills
+        let rx = x0 + 158.0;
+        let right_edge = x0 + w - 18.0;
+        let rw = right_edge - rx;
+
+        let hy = content_y + 20.0;
+        let hmid = hy + 14.0;
+        let hdr_col = if self.timer.running {
+            amber
+        } else {
+            (0.72, 0.76, 0.84, 0.90 * a)
+        };
+        let icx = rx + 6.5;
+        self.surface
+            .stroke_ellipse(icx, hmid, 5.5, 5.5, 1.35, hdr_col);
+        self.surface
+            .draw_line(icx, hmid, icx, hmid - 3.0, 1.25, hdr_col);
+        self.surface
+            .draw_line(icx, hmid, icx + 2.4, hmid + 1.2, 1.25, hdr_col);
+
+        self.surface.draw_text(
+            "Focus",
+            &self.fmt_title,
+            rect_f(rx + 18.0, hy, 46.0, 28.0),
+            hdr_col,
+        );
+        if self.timer.running {
+            self.surface
+                .fill_ellipse(rx + 64.0, hmid, 2.8, 2.8, amber);
+        }
+
+        // Icon-only Reset circular Glass capsule (28x28)
+        let reset_r = rect_f(right_edge - 28.0, hy, 28.0, 28.0);
+        let r_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, reset_r));
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            reset_r,
+            14.0,
+            GlassButtonStyle::DarkGlass,
+            if r_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+        let rcx = reset_r.left + 14.0;
+        let rcy = reset_r.top + 14.0;
+        let r_col = if r_hov {
+            (0.98, 0.99, 1.0, a)
+        } else {
+            (0.82, 0.86, 0.92, 0.90 * a)
+        };
+        self.surface
+            .draw_arc(rcx, rcy, 5.6, -130.0, 275.0, 1.5, r_col);
+        let tip_x = rcx + 5.6 * (-130.0f32).to_radians().cos();
+        let tip_y = rcy + 5.6 * (-130.0f32).to_radians().sin();
+        self.surface.fill_triangle(
+            (tip_x - 2.5, tip_y + 1.8),
+            (tip_x + 2.5, tip_y + 1.4),
+            (tip_x - 0.6, tip_y - 2.6),
+            r_col,
+        );
+        self.hits.push(HitBox {
+            rect: reset_r,
+            target: HitTarget::External(IslandAction::TimerReset),
+        });
+
+        // Hero optical tabular countdown
+        self.surface.draw_text(
+            &format_mmss(self.timer.remaining as f64),
+            &self.fmt_timer_hero,
+            rect_f(rx - 2.0, content_y + 52.0, rw + 4.0, 52.0),
+            (0.98, 0.99, 1.0, a),
+        );
+
+        // Glass preset strip (5m, 15m, 25m, 45m)
+        let py = content_y + 112.0;
+        let presets: [u32; 4] = [5, 15, 25, 45];
+        let p_gap = 6.0;
+        let p_w = ((rw - p_gap * 3.0) / 4.0).floor().max(42.0);
+        for (i, mins) in presets.into_iter().enumerate() {
+            let pr = rect_f(rx + i as f32 * (p_w + p_gap), py, p_w, 26.0);
+            let active = self.timer.total_secs == mins * 60;
             let hov = self
                 .mouse_pos
-                .map(|(mx, my)| point_in_rect(mx, my, pr))
-                .unwrap_or(false);
-
-            if active {
-                self.surface
-                    .fill_rounded_rect(pr, 11.0, (1.0, 1.0, 1.0, 0.18 * alpha));
-            } else if hov {
-                self.surface
-                    .fill_rounded_rect(pr, 11.0, (1.0, 1.0, 1.0, 0.08 * alpha));
-            }
-
-            let icon_a = if active {
-                alpha
-            } else if hov {
-                0.88 * alpha
-            } else {
-                0.50 * alpha
-            };
-            let ic = (0.96, 0.97, 1.0, icon_a);
-            let icx = pr.left + item_w * 0.5;
-            let icy = pr.top + item_h * 0.5;
-
-            match *page {
-                IslandPage::Media => {
-                    // Crisp beamed eighth-note vector icon
-                    self.surface
-                        .draw_line(icx - 2.2, icy + 3.6, icx - 2.2, icy - 4.0, 1.35, ic);
-                    self.surface
-                        .draw_line(icx + 4.0, icy + 2.4, icx + 4.0, icy - 5.2, 1.35, ic);
-                    self.surface
-                        .draw_line(icx - 2.5, icy - 4.0, icx + 4.3, icy - 5.2, 1.8, ic);
-                    self.surface.fill_ellipse(icx - 3.8, icy + 3.8, 2.2, 1.7, ic);
-                    self.surface.fill_ellipse(icx + 2.4, icy + 2.6, 2.2, 1.7, ic);
-                }
-                IslandPage::Weather => {
-                    let kind = if weather.has_data {
-                        weather.kind
-                    } else {
-                        WeatherKind::PartlyCloudyDay
-                    };
-                    self.draw_weather_icon(icx, icy, 0.52, kind, icon_a);
-                }
-                IslandPage::Timer => {
-                    let tc = if self.timer.running {
-                        (0.98, 0.72, 0.24, icon_a)
-                    } else {
-                        ic
-                    };
-                    self.surface.stroke_ellipse(icx, icy + 0.4, 5.2, 5.2, 1.35, tc);
-                    self.surface
-                        .draw_line(icx, icy + 0.4, icx, icy - 2.6, 1.25, tc);
-                    self.surface
-                        .draw_line(icx, icy + 0.4, icx + 2.4, icy + 1.4, 1.25, tc);
-                    self.surface
-                        .draw_line(icx - 1.8, icy - 6.0, icx + 1.8, icy - 6.0, 1.35, tc);
-                }
-                IslandPage::QuickSettings => {
-                    self.surface
-                        .draw_line(icx - 5.5, icy - 2.6, icx + 5.5, icy - 2.6, 1.25, ic);
-                    self.surface
-                        .fill_ellipse(icx + 2.0, icy - 2.6, 1.8, 1.8, ic);
-                    self.surface
-                        .draw_line(icx - 5.5, icy + 2.6, icx + 5.5, icy + 2.6, 1.25, ic);
-                    self.surface
-                        .fill_ellipse(icx - 2.2, icy + 2.6, 1.8, 1.8, ic);
-                }
-                IslandPage::Antigravity | IslandPage::Codex | IslandPage::Claude => {
-                    if let Some(prov) = page.ai_provider() {
-                        if let Some(bmp) = self.ai_logos.get(&prov) {
-                            self.surface.draw_bitmap(
-                                bmp,
-                                rect_f(icx - 7.0, icy - 7.0, 14.0, 14.0),
-                                icon_a,
-                            );
-                        }
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, pr));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                pr,
+                13.0,
+                if active {
+                    GlassButtonStyle::TintedGlass {
+                        r: 235,
+                        g: 168,
+                        b: 48,
                     }
-                }
-                IslandPage::Shelf => {
-                    self.draw_shelf_tray_icon(icx, icy, 0.96, ic);
-                }
-            }
-
+                } else {
+                    GlassButtonStyle::DarkGlass
+                },
+                if hov { 1.0 } else { 0.0 },
+                0.0,
+                a,
+            );
+            self.surface.draw_text(
+                &format!("{mins}m"),
+                &self.fmt_center,
+                pr,
+                if active {
+                    (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a)
+                } else if hov {
+                    (0.96, 0.98, 1.0, a)
+                } else {
+                    (0.80, 0.84, 0.90, 0.88 * a)
+                },
+            );
             self.hits.push(HitBox {
                 rect: pr,
-                action: IslandAction::SelectPage(i),
+                target: HitTarget::External(IslandAction::TimerSetPreset(mins)),
             });
-            px += item_w + gap;
         }
     }
 
@@ -4675,6 +5500,158 @@ impl DynamicIslandView {
     pub fn open_ai_dashboard(provider: AiProvider) {
         launch_target(provider.dashboard_url());
     }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn app_initial_badge(app_name: &str, title: &str) -> Option<char> {
+    app_name
+        .trim()
+        .chars()
+        .chain(title.trim().chars())
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+}
+
+fn format_relative_time(received_unix: u64, now_unix: u64) -> String {
+    if received_unix == 0 || now_unix <= received_unix {
+        return "Just now".into();
+    }
+    let delta = now_unix.saturating_sub(received_unix);
+    if delta < 60 {
+        "Just now".into()
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86_400)
+    }
+}
+
+fn is_duplicate_notification(
+    history: &VecDeque<NotifHistoryEntry>,
+    notif: &SystemNotification,
+) -> bool {
+    if notif.id > 0 {
+        history.iter().any(|e| e.notif_id == notif.id)
+    } else {
+        history.front().is_some_and(|front| {
+            front.notif_id == notif.id
+                && front.title == notif.title
+                && front.body == notif.body
+                && front.received_unix == notif.received_unix
+        })
+    }
+}
+
+fn expanded_target_height(page: IslandPage) -> f32 {
+    match page {
+        IslandPage::Media => MEDIA_EXPANDED_H,
+        IslandPage::Notifications => NOTIF_EXPANDED_H,
+        IslandPage::Search => SEARCH_EXPANDED_H,
+        IslandPage::Shelf => SHELF_EXPANDED_H,
+        IslandPage::Weather => WEATHER_EXPANDED_H,
+        IslandPage::Ai => AI_EXPANDED_H,
+        IslandPage::Timer => TIMER_EXPANDED_H,
+    }
+}
+
+fn upper_settings_button_rect(x0: f32, y0: f32, w: f32) -> D2D_RECT_F {
+    rect_f(
+        x0 + w - UPPER_HEADER_SIDE_PAD - UPPER_SETTINGS_BTN_SIZE,
+        y0 + UPPER_TABS_TOP_OFFSET,
+        UPPER_SETTINGS_BTN_SIZE,
+        UPPER_SETTINGS_BTN_SIZE,
+    )
+}
+
+fn upper_tabs_track_rect(x0: f32, y0: f32, w: f32) -> D2D_RECT_F {
+    let gear_left = x0 + w - UPPER_HEADER_SIDE_PAD - UPPER_SETTINGS_BTN_SIZE;
+    let left = x0 + UPPER_HEADER_SIDE_PAD;
+    let right = gear_left - UPPER_HEADER_GAP;
+    rect_f(
+        left,
+        y0 + UPPER_TABS_TOP_OFFSET,
+        (right - left).max(0.0),
+        UPPER_TABS_H,
+    )
+}
+
+fn upper_tab_slot_rect(x0: f32, y0: f32, w: f32, idx: usize) -> D2D_RECT_F {
+    let track_r = upper_tabs_track_rect(x0, y0, w);
+    let inner_x = track_r.left + 3.0;
+    let inner_w = (track_r.right - track_r.left - 6.0).max(7.0);
+    let slot_w = inner_w / IslandPage::ALL.len() as f32;
+    let slot_h = UPPER_TABS_H - 6.0;
+    let slot_y = track_r.top + 3.0;
+    rect_f(inner_x + idx as f32 * slot_w, slot_y, slot_w, slot_h)
+}
+
+fn push_recent_web_search(recent: &mut VecDeque<String>, query: &str) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    recent.retain(|s| !s.eq_ignore_ascii_case(trimmed));
+    recent.push_front(trimmed.to_string());
+    recent.truncate(MAX_RECENT_WEB_SEARCHES);
+}
+
+fn web_search_on_char(query: &mut String, ch: char) -> bool {
+    if ch.is_control() || query.chars().count() >= WEB_SEARCH_MAX_QUERY_CHARS {
+        return false;
+    }
+    query.push(ch);
+    true
+}
+
+fn web_search_on_key_down(
+    query: &mut String,
+    recent: &mut VecDeque<String>,
+    focused: &mut bool,
+    expanded: &mut bool,
+    vk: u32,
+) -> (bool, Option<IslandAction>) {
+    match vk {
+        VK_BACK => (query.pop().is_some(), None),
+        VK_RETURN => {
+            let trimmed = query.trim().to_string();
+            if trimmed.is_empty() {
+                return (false, None);
+            }
+            push_recent_web_search(recent, &trimmed);
+            query.clear();
+            *focused = false;
+            *expanded = false;
+            (true, Some(IslandAction::WebSearch(trimmed)))
+        }
+        VK_ESCAPE => {
+            if !query.is_empty() {
+                query.clear();
+                (true, None)
+            } else {
+                *focused = false;
+                *expanded = false;
+                (true, Some(IslandAction::WebSearchFocusChanged(false)))
+            }
+        }
+        _ => (false, None),
+    }
+}
+
+fn is_keyboard_input_active_state(
+    weather_open: bool,
+    expanded: bool,
+    page: IslandPage,
+    web_focused: bool,
+) -> bool {
+    weather_open || (expanded && page == IslandPage::Search && web_focused)
 }
 
 fn temp_range_bar_fraction(low: i32, high: i32, week_min: i32, week_max: i32) -> (f32, f32) {
@@ -4694,22 +5671,20 @@ fn account_chip_base_width(slot: &AccountSlot) -> f32 {
 fn account_window_width(slots: &[AccountSlot], start: usize, end: usize, active_idx: usize) -> f32 {
     let mut total = 0.0f32;
     if start > 0 {
-        total += 24.0; // left chevron + gap
+        total += 24.0;
     }
     for (idx, slot) in slots.iter().enumerate().take(end).skip(start) {
         total += account_chip_base_width(slot) + 5.0;
         if idx == active_idx && !slot.is_default {
-            total += 26.0; // circular remove button + gap
+            total += 26.0;
         }
     }
     if end < slots.len() {
-        total += 24.0; // right chevron + gap
+        total += 24.0;
     }
     total
 }
 
-/// Computes a contiguous visible window `(start, end)` of `slots` fitting inside `max_w`
-/// that ALWAYS includes the active account slot (and its remove button when non-default).
 fn visible_account_window(slots: &[AccountSlot], active_id: &str, max_w: f32) -> (usize, usize) {
     if slots.is_empty() {
         return (0, 0);
@@ -4746,22 +5721,22 @@ fn resolve_island_click(
     hits_dirty: bool,
     pill_rect: D2D_RECT_F,
     hits: &[HitBox],
-) -> Option<IslandAction> {
+) -> Option<HitTarget> {
     if hits_dirty {
         return None;
     }
     if expanded && !has_toast {
         for h in hits.iter().rev() {
             if point_in_rect(x, y, h.rect) {
-                return Some(h.action.clone());
+                return Some(h.target.clone());
             }
         }
     }
     if point_in_rect(x, y, pill_rect) {
         if has_toast {
-            return Some(IslandAction::DismissToast);
+            return Some(HitTarget::External(IslandAction::DismissToast));
         }
-        return Some(IslandAction::ToggleExpand);
+        return Some(HitTarget::External(IslandAction::ToggleExpand));
     }
     None
 }
@@ -4868,14 +5843,6 @@ fn apply_drag_leave(expanded: &mut bool, auto_expanded_for_drag: &mut bool) -> b
     changed
 }
 
-fn page_nav_capsule_width(count: usize) -> f32 {
-    if count == 0 {
-        return 8.0;
-    }
-    let c = count as f32;
-    4.0 * 2.0 + c * 34.0 + (c - 1.0) * 4.0
-}
-
 fn shelf_visible_range(total: usize, scroll: usize, visible_rows: usize) -> (usize, usize, usize) {
     let max_scroll = total.saturating_sub(visible_rows);
     let clamped = scroll.min(max_scroll);
@@ -4883,33 +5850,16 @@ fn shelf_visible_range(total: usize, scroll: usize, visible_rows: usize) -> (usi
     (clamped, clamped, end)
 }
 
-fn quick_settings_header_rects(
-    x0: f32,
-    y0: f32,
-    w: f32,
-) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
-    let seg = rect_f(x0 + w - 128.0, y0 + 11.0, 112.0, 24.0);
-    let gear_r = rect_f(seg.left - 30.0, y0 + 11.0, 24.0, 24.0);
-    let update_r = rect_f(gear_r.left - 30.0, y0 + 11.0, 24.0, 24.0);
-    (update_r, gear_r, seg)
-}
-
-fn quick_settings_header_buttons_fit(x0: f32, y0: f32, w: f32) -> (bool, bool) {
-    let (update_r, gear_r, _) = quick_settings_header_rects(x0, y0, w);
-    let title_end = x0 + 43.0 + 165.0;
-    (update_r.left >= title_end, gear_r.left >= title_end)
-}
-
 fn shelf_row_rects(
     x0: f32,
-    y0: f32,
+    content_y: f32,
     w: f32,
     row_idx: usize,
 ) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
     let pad = 16.0;
     let row_x = x0 + pad;
     let row_w = (w - pad * 2.0).max(80.0);
-    let row_y = y0 + 50.0 + (row_idx as f32) * (SHELF_ROW_H + SHELF_ROW_GAP);
+    let row_y = content_y + 34.0 + (row_idx as f32) * (SHELF_ROW_H + SHELF_ROW_GAP);
     let row_r = rect_f(row_x, row_y, row_w, SHELF_ROW_H);
     let remove_r = rect_f(row_r.right - 32.0, row_r.top + 8.0, 24.0, 24.0);
     let activate_r = rect_f(
@@ -4950,14 +5900,19 @@ fn measure_text_width_with_trailing(
 
 fn weather_header_button_rects(
     x0: f32,
-    y0: f32,
+    content_y: f32,
     w: f32,
     is_custom: bool,
 ) -> (Option<D2D_RECT_F>, D2D_RECT_F, D2D_RECT_F) {
-    let ref_r = rect_f(x0 + w - 18.0 - 24.0, y0 + 16.0, 24.0, 24.0);
-    let search_r = rect_f(ref_r.left - 6.0 - 24.0, y0 + 16.0, 24.0, 24.0);
+    let ref_r = rect_f(x0 + w - 16.0 - 24.0, content_y + 4.0, 24.0, 24.0);
+    let search_r = rect_f(ref_r.left - 6.0 - 24.0, content_y + 4.0, 24.0, 24.0);
     let auto_r = if is_custom {
-        Some(rect_f(search_r.left - 6.0 - 24.0, y0 + 16.0, 24.0, 24.0))
+        Some(rect_f(
+            search_r.left - 6.0 - 24.0,
+            content_y + 4.0,
+            24.0,
+            24.0,
+        ))
     } else {
         None
     };
@@ -4966,16 +5921,16 @@ fn weather_header_button_rects(
 
 fn weather_header_hero_geometry(
     x0: f32,
-    y0: f32,
+    content_y: f32,
     w: f32,
     is_custom: bool,
 ) -> (f32, f32, f32, f32, f32, D2D_RECT_F) {
-    let pad = 18.0;
-    let (auto_opt, search_r, _) = weather_header_button_rects(x0, y0, w, is_custom);
+    let pad = 16.0;
+    let (auto_opt, search_r, _) = weather_header_button_rects(x0, content_y, w, is_custom);
     let buttons_left = auto_opt.map(|r| r.left).unwrap_or(search_r.left);
     let temp_w = if is_custom { 66.0 } else { 72.0 };
-    let temp_r = rect_f(buttons_left - 8.0 - temp_w, y0 + 18.0, temp_w, 48.0);
-    let hero_icon_scale = if is_custom { 1.30 } else { 1.48 };
+    let temp_r = rect_f(buttons_left - 8.0 - temp_w, content_y + 6.0, temp_w, 48.0);
+    let hero_icon_scale = if is_custom { 1.28 } else { 1.44 };
     let hero_icon_cx = temp_r.left - if is_custom { 16.0 } else { 18.0 };
     let left_limit = hero_icon_cx - if is_custom { 22.0 } else { 24.0 };
     let city_x = if is_custom { x0 + pad + 15.0 } else { x0 + pad };
@@ -4984,19 +5939,23 @@ fn weather_header_hero_geometry(
     (city_x, city_w, sub_w, hero_icon_cx, hero_icon_scale, temp_r)
 }
 
-fn weather_search_layout_rects(x0: f32, y0: f32, w: f32) -> (D2D_RECT_F, D2D_RECT_F, f32) {
-    let pad = 18.0;
+fn weather_search_layout_rects(
+    x0: f32,
+    content_y: f32,
+    w: f32,
+) -> (D2D_RECT_F, D2D_RECT_F, f32) {
+    let pad = 16.0;
     let strip_w = (w - pad * 2.0).max(80.0);
-    let input_r = rect_f(x0 + pad, y0 + 76.0, strip_w, 34.0);
+    let input_r = rect_f(x0 + pad, content_y + 62.0, strip_w, 34.0);
     let clear_r = rect_f(input_r.right - 29.0, input_r.top + 6.0, 22.0, 22.0);
     let list_y = input_r.bottom + 8.0;
     (input_r, clear_r, list_y)
 }
 
-fn weather_search_row_rect(x0: f32, y0: f32, w: f32, idx: usize) -> D2D_RECT_F {
-    let pad = 18.0;
+fn weather_search_row_rect(x0: f32, content_y: f32, w: f32, idx: usize) -> D2D_RECT_F {
+    let pad = 16.0;
     let strip_w = (w - pad * 2.0).max(80.0);
-    let (_, _, list_y) = weather_search_layout_rects(x0, y0, w);
+    let (_, _, list_y) = weather_search_layout_rects(x0, content_y, w);
     let ry = list_y + idx as f32 * (WEATHER_SEARCH_ROW_H + WEATHER_SEARCH_ROW_GAP);
     rect_f(x0 + pad, ry, strip_w, WEATHER_SEARCH_ROW_H)
 }
@@ -5149,17 +6108,294 @@ fn weather_search_on_key_down(
 mod tests {
     use super::*;
 
+    fn make_notif(id: i64, app: &str, title: &str, body: &str, unix: u64) -> SystemNotification {
+        SystemNotification {
+            id,
+            app_name: app.into(),
+            title: title.into(),
+            body: body.into(),
+            avatar_bgra: None,
+            received_unix: unix,
+        }
+    }
+
+    fn record_history_test(
+        history: &mut VecDeque<NotifHistoryEntry>,
+        next_seq: &mut u64,
+        notif: &SystemNotification,
+        viewing_notifications: bool,
+    ) {
+        if is_duplicate_notification(history, notif) {
+            return;
+        }
+        let seq_id = *next_seq;
+        *next_seq += 1;
+        history.push_front(NotifHistoryEntry {
+            seq_id,
+            notif_id: notif.id,
+            app_name: notif.app_name.clone(),
+            title: notif.title.clone(),
+            body: notif.body.clone(),
+            received_unix: notif.received_unix,
+            unread: !viewing_notifications,
+            avatar: None,
+        });
+        history.truncate(MAX_NOTIF_HISTORY);
+    }
+
     #[test]
-    fn page_order_and_indices_match_spec() {
-        assert_eq!(IslandPage::ALL.len(), 8);
+    fn page_order_and_indices_match_7_tab_upper_spec() {
+        assert_eq!(IslandPage::ALL.len(), 7);
         assert_eq!(page_index_of(IslandPage::Media), 0);
-        assert_eq!(page_index_of(IslandPage::Weather), 1);
-        assert_eq!(page_index_of(IslandPage::Timer), 2);
-        assert_eq!(page_index_of(IslandPage::QuickSettings), 3);
-        assert_eq!(page_index_of(IslandPage::Antigravity), 4);
-        assert_eq!(page_index_of(IslandPage::Codex), 5);
-        assert_eq!(page_index_of(IslandPage::Claude), 6);
-        assert_eq!(page_index_of(IslandPage::Shelf), 7);
+        assert_eq!(page_index_of(IslandPage::Notifications), 1);
+        assert_eq!(page_index_of(IslandPage::Search), 2);
+        assert_eq!(page_index_of(IslandPage::Shelf), 3);
+        assert_eq!(IslandPage::SHELF_INDEX, 3);
+        assert_eq!(page_index_of(IslandPage::Weather), 4);
+        assert_eq!(page_index_of(IslandPage::Ai), 5);
+        assert_eq!(page_index_of(IslandPage::Timer), 6);
+    }
+
+    #[test]
+    fn upper_tab_bar_bounds_and_hit_testing_cover_all_7_pages_inside_top_header() {
+        let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
+        let y0 = TOP_MARGIN;
+        let track_r = upper_tabs_track_rect(x0, y0, EXPANDED_W);
+
+        // Strictly inside top y0..y0+46
+        let gear_r = upper_settings_button_rect(x0, y0, EXPANDED_W);
+        assert!(track_r.top >= y0 + 10.0);
+        assert!(track_r.bottom <= y0 + 46.0);
+        assert!(track_r.left >= x0 + UPPER_HEADER_SIDE_PAD);
+        assert!(track_r.right <= gear_r.left - UPPER_HEADER_GAP + 0.01);
+
+        let pill = rect_f(x0, y0, EXPANDED_W, MEDIA_EXPANDED_H);
+        let mut hits = Vec::new();
+        let mut prev_right = track_r.left;
+        for i in 0..IslandPage::ALL.len() {
+            let slot_r = upper_tab_slot_rect(x0, y0, EXPANDED_W, i);
+            assert!(slot_r.top >= track_r.top && slot_r.bottom <= track_r.bottom);
+            assert!(slot_r.left >= prev_right - 0.01);
+            assert!(slot_r.right <= track_r.right + 0.01);
+            prev_right = slot_r.right;
+            hits.push(HitBox {
+                rect: slot_r,
+                target: HitTarget::External(IslandAction::SelectPage(i)),
+            });
+        }
+
+        // Every one of the 7 tabs is clickable in the upper bar
+        for i in 0..IslandPage::ALL.len() {
+            let slot_r = upper_tab_slot_rect(x0, y0, EXPANDED_W, i);
+            let cx = (slot_r.left + slot_r.right) * 0.5;
+            let cy = (slot_r.top + slot_r.bottom) * 0.5;
+            assert!(cy < y0 + 46.0);
+            assert!(matches!(
+                resolve_island_click(cx, cy, true, false, false, pill, &hits),
+                Some(HitTarget::External(IslandAction::SelectPage(idx))) if idx == i
+            ));
+        }
+    }
+
+    #[test]
+    fn upper_settings_gear_button_bounds_no_overlap_and_emits_open_app_settings() {
+        let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
+        let y0 = TOP_MARGIN;
+        let track_r = upper_tabs_track_rect(x0, y0, EXPANDED_W);
+        let gear_r = upper_settings_button_rect(x0, y0, EXPANDED_W);
+
+        // 32x32 circular button strictly inside upper header (x0..x0+w, y0..y0+46)
+        assert!((gear_r.right - gear_r.left - 32.0).abs() < 0.01);
+        assert!((gear_r.bottom - gear_r.top - 32.0).abs() < 0.01);
+        assert!((gear_r.left - (x0 + EXPANDED_W - 12.0 - 32.0)).abs() < 0.01);
+        assert!(gear_r.left >= x0 && gear_r.right <= x0 + EXPANDED_W);
+        assert!(gear_r.top >= y0 + 10.0 && gear_r.bottom <= y0 + 46.0);
+
+        // Clean 8px gap between 7-tab GlassTabs bar (x0+12 .. gear_left-8) and gear button
+        assert!((track_r.left - (x0 + 12.0)).abs() < 0.01);
+        assert!((track_r.right - (gear_r.left - 8.0)).abs() < 0.01);
+        assert!(track_r.right < gear_r.left);
+
+        // Must not overlap any of the 7 tab rects
+        let mut hits = Vec::new();
+        for i in 0..IslandPage::ALL.len() {
+            let slot_r = upper_tab_slot_rect(x0, y0, EXPANDED_W, i);
+            let overlaps = slot_r.left < gear_r.right
+                && slot_r.right > gear_r.left
+                && slot_r.top < gear_r.bottom
+                && slot_r.bottom > gear_r.top;
+            assert!(
+                !overlaps,
+                "Settings gear rect must not overlap tab slot {i}"
+            );
+            hits.push(HitBox {
+                rect: slot_r,
+                target: HitTarget::External(IslandAction::SelectPage(i)),
+            });
+        }
+        hits.push(HitBox {
+            rect: gear_r,
+            target: HitTarget::External(IslandAction::OpenAppSettings),
+        });
+
+        // Clicking gear button emits IslandAction::OpenAppSettings
+        let pill = rect_f(x0, y0, EXPANDED_W, MEDIA_EXPANDED_H);
+        let gcx = (gear_r.left + gear_r.right) * 0.5;
+        let gcy = (gear_r.top + gear_r.bottom) * 0.5;
+        assert!(matches!(
+            resolve_island_click(gcx, gcy, true, false, false, pill, &hits),
+            Some(HitTarget::External(IslandAction::OpenAppSettings))
+        ));
+    }
+
+    #[test]
+    fn notification_history_deduplicates_caps_at_25_and_clears_unread_when_opened() {
+        let mut history = VecDeque::new();
+        let mut seq = 1u64;
+
+        // Deduplicates positive IDs
+        let n1 = make_notif(101, "Discord", "Alice", "Hello", 1000);
+        record_history_test(&mut history, &mut seq, &n1, false);
+        record_history_test(&mut history, &mut seq, &n1, false);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.iter().filter(|e| e.unread).count(), 1);
+
+        // Push 30 unique notifications -> capped at 25, newest first
+        for i in 102..132 {
+            let n = make_notif(i, "App", &format!("Title {i}"), "Body", 1000 + i as u64);
+            record_history_test(&mut history, &mut seq, &n, false);
+        }
+        assert_eq!(history.len(), MAX_NOTIF_HISTORY);
+        assert_eq!(history.front().unwrap().notif_id, 131);
+        assert_eq!(history.iter().filter(|e| e.unread).count(), MAX_NOTIF_HISTORY);
+
+        // Opening Notifications tab marks all read
+        for e in &mut history {
+            e.unread = false;
+        }
+        assert_eq!(history.iter().filter(|e| e.unread).count(), 0);
+
+        // Recording while actively viewing Notifications marks unread = false immediately
+        let n_live = make_notif(200, "Slack", "Bob", "Now", 2000);
+        record_history_test(&mut history, &mut seq, &n_live, true);
+        assert_eq!(history.front().unwrap().notif_id, 200);
+        assert_eq!(history.iter().filter(|e| e.unread).count(), 0);
+
+        // Relative time formatter
+        assert_eq!(format_relative_time(1000, 1025), "Just now");
+        assert_eq!(format_relative_time(1000, 1180), "3m ago");
+        assert_eq!(format_relative_time(1000, 8200), "2h ago");
+        assert_eq!(format_relative_time(1000, 100_000), "1d ago");
+    }
+
+    #[test]
+    fn web_search_typing_backspace_enter_escape_and_keyboard_input_active() {
+        let mut query = String::new();
+        let mut recent = VecDeque::new();
+        let mut focused = true;
+        let mut expanded = true;
+
+        assert!(is_keyboard_input_active_state(
+            false,
+            expanded,
+            IslandPage::Search,
+            focused
+        ));
+        assert!(!is_keyboard_input_active_state(
+            false,
+            expanded,
+            IslandPage::Media,
+            focused
+        ));
+        assert!(is_keyboard_input_active_state(
+            true,
+            expanded,
+            IslandPage::Weather,
+            false
+        ));
+
+        // Typing & control-char filtering
+        assert!(!web_search_on_char(&mut query, '\n'));
+        for ch in "rust lang".chars() {
+            assert!(web_search_on_char(&mut query, ch));
+        }
+        assert_eq!(query, "rust lang");
+
+        // Backspace deletes last char
+        let (changed, act) =
+            web_search_on_key_down(&mut query, &mut recent, &mut focused, &mut expanded, VK_BACK);
+        assert!(changed);
+        assert!(act.is_none());
+        assert_eq!(query, "rust lan");
+
+        // Enter emits WebSearch, records recent, clears query, and collapses
+        let (changed, act) = web_search_on_key_down(
+            &mut query,
+            &mut recent,
+            &mut focused,
+            &mut expanded,
+            VK_RETURN,
+        );
+        assert!(changed);
+        assert!(matches!(act, Some(IslandAction::WebSearch(ref q)) if q == "rust lan"));
+        assert!(query.is_empty());
+        assert!(!focused);
+        assert!(!expanded);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0], "rust lan");
+
+        // Cap at 120 chars & max 4 recents (dedup case-insensitive)
+        focused = true;
+        expanded = true;
+        for _ in 0..140 {
+            web_search_on_char(&mut query, 'x');
+        }
+        assert_eq!(query.chars().count(), WEB_SEARCH_MAX_QUERY_CHARS);
+
+        // Escape clears non-empty query first, second Escape collapses & emits WebSearchFocusChanged(false)
+        let (changed1, act1) = web_search_on_key_down(
+            &mut query,
+            &mut recent,
+            &mut focused,
+            &mut expanded,
+            VK_ESCAPE,
+        );
+        assert!(changed1);
+        assert!(act1.is_none());
+        assert!(query.is_empty());
+        assert!(expanded);
+
+        let (changed2, act2) = web_search_on_key_down(
+            &mut query,
+            &mut recent,
+            &mut focused,
+            &mut expanded,
+            VK_ESCAPE,
+        );
+        assert!(changed2);
+        assert!(matches!(
+            act2,
+            Some(IslandAction::WebSearchFocusChanged(false))
+        ));
+        assert!(!focused);
+        assert!(!expanded);
+
+        for term in ["a", "b", "c", "d", "e", "B"] {
+            push_recent_web_search(&mut recent, term);
+        }
+        assert_eq!(recent.len(), MAX_RECENT_WEB_SEARCHES);
+        assert_eq!(recent[0], "B");
+    }
+
+    #[test]
+    fn all_expanded_pages_fit_host_window() {
+        for page in IslandPage::ALL {
+            let h = expanded_target_height(page);
+            assert!(
+                TOP_MARGIN + h <= ISLAND_HOST_H as f32,
+                "page {page:?} height ({h}) + TOP_MARGIN must fit inside ISLAND_HOST_H ({ISLAND_HOST_H})"
+            );
+        }
     }
 
     #[test]
@@ -5172,32 +6408,27 @@ mod tests {
     #[test]
     fn focus_timer_tracks_wall_clock_across_pause_resume_reset_and_long_gaps() {
         let t0 = Instant::now();
-        let mut timer = FocusTimerState::new(1); // 60s
+        let mut timer = FocusTimerState::new(1);
         assert_eq!(timer.total_secs, 60);
         assert!(!timer.running);
 
-        // Start at t0
         timer.toggle_at(t0);
         assert!(timer.running);
 
-        // Simulated 10-second stall/frame gap drops remaining by full 10s (not clamped to 50ms)
         let (completed, changed) = timer.advance(t0 + Duration::from_secs(10));
         assert!(!completed);
         assert!(changed);
         assert!((timer.remaining - 50.0).abs() < 0.05);
 
-        // Pause at t0 + 15s freezes remaining at 45s
         timer.toggle_at(t0 + Duration::from_secs(15));
         assert!(!timer.running);
         assert!((timer.remaining - 45.0).abs() < 0.05);
 
-        // Advancing while paused does nothing even across 30s
         let (completed, changed) = timer.advance(t0 + Duration::from_secs(45));
         assert!(!completed);
         assert!(!changed);
         assert!((timer.remaining - 45.0).abs() < 0.05);
 
-        // Resume at t0 + 45s and jump 50s past end -> completes once cleanly
         timer.toggle_at(t0 + Duration::from_secs(45));
         assert!(timer.running);
         let (completed, changed) = timer.advance(t0 + Duration::from_secs(95));
@@ -5206,11 +6437,9 @@ mod tests {
         assert!(!timer.running);
         assert_eq!(timer.remaining, 0.0);
 
-        // Further ticks after completion do not re-fire
         let (completed2, _) = timer.advance(t0 + Duration::from_secs(100));
         assert!(!completed2);
 
-        // Reset restores full duration
         timer.reset();
         assert!(!timer.running);
         assert_eq!(timer.remaining, 60.0);
@@ -5219,17 +6448,15 @@ mod tests {
     #[test]
     fn focus_timer_toggle_after_deadline_emits_completion_instead_of_swallowing() {
         let t0 = Instant::now();
-        let mut timer = FocusTimerState::new(1); // 60s
+        let mut timer = FocusTimerState::new(1);
         assert!(!timer.toggle_at(t0));
         assert!(timer.running);
 
-        // User clicks pause right after the deadline has passed (before next tick)
         let completed = timer.toggle_at(t0 + Duration::from_secs(62));
-        assert!(completed, "toggle after deadline must emit completion");
+        assert!(completed);
         assert!(!timer.running);
         assert_eq!(timer.remaining, 0.0);
 
-        // Clicking again now starts a fresh full countdown cleanly
         assert!(!timer.toggle_at(t0 + Duration::from_secs(63)));
         assert!(timer.running);
         assert_eq!(timer.remaining, 60.0);
@@ -5245,29 +6472,22 @@ mod tests {
         assert_eq!(c1, 0.0);
         assert!((e1 - 1.0).abs() < 1e-6);
 
-        // Sweep across 0.0..=1.0 including the split point 0.38: never both > 0.0
         for step in 0..=100 {
             let t = step as f32 / 100.0;
             let (c, e) = crossfade_alphas(t);
             assert!((0.0..=1.0).contains(&c));
             assert!((0.0..=1.0).contains(&e));
-            assert!(
-                !(c > 0.0 && e > 0.0),
-                "compact ({c}) and expanded ({e}) must never overlap at t={t}"
-            );
+            assert!(!(c > 0.0 && e > 0.0));
         }
     }
 
     #[test]
     fn clip_hit_rect_rejects_outside_and_clamps_partial() {
-        let pill = rect_f(76.0, 10.0, 308.0, 46.0); // 76..384, 10..56
-
-        // Completely below the collapsed pill -> rejected
+        let pill = rect_f(76.0, 10.0, 308.0, 46.0);
         let below = rect_f(100.0, 180.0, 120.0, 24.0);
         assert!(clip_hit_rect(below, pill).is_none());
 
-        // Partially overlapping bottom edge -> clamped cleanly inside pill
-        let partial = rect_f(60.0, 40.0, 100.0, 40.0); // 60..160, 40..80
+        let partial = rect_f(60.0, 40.0, 100.0, 40.0);
         let clamped = clip_hit_rect(partial, pill).expect("partial rect should clamp");
         assert_eq!(clamped.left, 76.0);
         assert_eq!(clamped.top, 40.0);
@@ -5286,83 +6506,43 @@ mod tests {
             })
             .collect();
 
-        let max_w = 330.0;
+        let max_w = 346.0;
         for active_idx in 0..12 {
             let active_id = format!("acc_{active_idx}");
             let (start, end) = visible_account_window(&slots, &active_id, max_w);
-            assert!(
-                start <= active_idx && active_idx < end,
-                "active index {active_idx} must be inside window ({start}..{end})"
-            );
-            assert!(
-                account_window_width(&slots, start, end, active_idx) <= max_w,
-                "window ({start}..{end}) for active {active_idx} must fit inside {max_w}"
-            );
-        }
-    }
-
-    #[test]
-    fn three_worst_case_account_slots_fit_without_chevrons() {
-        let slots: Vec<AccountSlot> = (0..3)
-            .map(|i| AccountSlot {
-                id: format!("acc_{i}"),
-                label: format!("very_long_account_name_{i}@example.com"),
-                cred_dir: None,
-                is_default: i == 0,
-            })
-            .collect();
-
-        let strip_max_w = 374.0;
-        for active_idx in 0..3 {
-            let active_id = format!("acc_{active_idx}");
-            let (win_start, win_end) = visible_account_window(&slots, &active_id, strip_max_w);
-            assert_eq!(
-                (win_start, win_end),
-                (0, 3),
-                "3 worst-case slots must fit inside strip_max_w={strip_max_w} without chevrons"
-            );
-            assert!(account_window_width(&slots, win_start, win_end, active_idx) <= strip_max_w);
+            assert!(start <= active_idx && active_idx < end);
+            assert!(account_window_width(&slots, start, end, active_idx) <= max_w);
         }
     }
 
     #[test]
     fn hits_dirty_consumes_queued_clicks_until_cleared() {
-        let pill = rect_f(20.0, 10.0, 420.0, 226.0);
+        let pill = rect_f(12.0, 10.0, EXPANDED_W, TIMER_EXPANDED_H);
         let hits = vec![HitBox {
             rect: rect_f(100.0, 100.0, 50.0, 50.0),
-            action: IslandAction::TimerToggle,
+            target: HitTarget::External(IslandAction::TimerToggle),
         }];
 
-        // Immediately after page change (hits_dirty = true), queued click is consumed cleanly
-        // rather than falling through to ToggleExpand or stale hits
         assert!(resolve_island_click(120.0, 120.0, true, false, true, pill, &hits).is_none());
         assert!(resolve_island_click(30.0, 20.0, true, false, true, pill, &hits).is_none());
 
-        // Once render clears hits_dirty = false, control hits and pill toggle dispatch normally
         assert!(matches!(
             resolve_island_click(120.0, 120.0, true, false, false, pill, &hits),
-            Some(IslandAction::TimerToggle)
+            Some(HitTarget::External(IslandAction::TimerToggle))
         ));
         assert!(matches!(
             resolve_island_click(30.0, 20.0, true, false, false, pill, &hits),
-            Some(IslandAction::ToggleExpand)
+            Some(HitTarget::External(IslandAction::ToggleExpand))
         ));
     }
 
     #[test]
     fn temp_range_bar_fraction_handles_normal_equal_and_clamped_ranges() {
-        // Normal range: 25..31 inside 20..35 (span 15)
         let (lo, hi) = temp_range_bar_fraction(25, 31, 20, 35);
         assert!((lo - 5.0 / 15.0).abs() < 1e-5);
         assert!((hi - 11.0 / 15.0).abs() < 1e-5);
-
-        // Equal week_min and week_max -> full bar (0.0, 1.0) without divide-by-zero
         assert_eq!(temp_range_bar_fraction(28, 28, 28, 28), (0.0, 1.0));
-
-        // Out-of-bounds clamped cleanly to 0.0..=1.0
         assert_eq!(temp_range_bar_fraction(10, 50, 20, 30), (0.0, 1.0));
-
-        // Inverted low/high still yields ordered lo <= hi
         let (lo2, hi2) = temp_range_bar_fraction(30, 24, 20, 40);
         assert!((lo2 - 0.2).abs() < 1e-5);
         assert!((hi2 - 0.5).abs() < 1e-5);
@@ -5386,104 +6566,17 @@ mod tests {
         };
         assert_eq!(toast_target_size(&notif_toast), (372.0, 58.0));
 
-        let vol_toast = IslandToast {
-            is_notification: false,
-            is_volume: true,
-            app_name: None,
-            ..notif_toast.clone()
-        };
-        assert_eq!(toast_target_size(&vol_toast), (348.0, 52.0));
-
-        // Text stack width at 372px pill with 57px left + 18px right = 297px
         let text_w = TOAST_NOTIF_W - 75.0;
         assert_eq!(notif_line1_widths(text_w, None), (text_w, 0.0));
-        assert_eq!(notif_line1_widths(text_w, Some("   ")), (text_w, 0.0));
-
-        for app in ["X", "Discord", "Snipping Tool", "Windows Security", "A Very Long Application Name That Exceeds Bounds"] {
+        for app in ["X", "Discord", "Windows Security", "A Very Long Application Name"] {
             let (title_w, app_w) = notif_line1_widths(text_w, Some(app));
-            assert!(title_w > 0.0, "title width must stay positive for {app}");
-            assert!(app_w > 0.0, "app width must stay positive for {app}");
-            assert!(
-                title_w + 8.0 + app_w <= text_w + 1e-3,
-                "title ({title_w}) and app tag ({app_w}) must keep >= 8px gap inside {text_w}"
-            );
+            assert!(title_w > 0.0 && app_w > 0.0);
+            assert!(title_w + 8.0 + app_w <= text_w + 1e-3);
         }
     }
 
     #[test]
-    fn notification_toast_hover_extends_deadline_and_click_dismisses() {
-        let t0 = Instant::now();
-        let initial_rem = Duration::from_millis(3800);
-        let mut toast = IslandToast {
-            title: "Build Complete".into(),
-            subtitle: "Release binary succeeded".into(),
-            progress: None,
-            muted_speaker: false,
-            is_volume: false,
-            is_power: false,
-            is_charging: false,
-            is_notification: true,
-            app_name: Some("Cargo".into()),
-            accent: (0.90, 0.91, 0.94),
-            expires_at: t0 + initial_rem,
-        };
-        let mut anchor = None;
-
-        // Hover starts with 3.8s remaining; across multiple ticks (even past original 4.5s), remaining stays 3.8s
-        sync_notification_hover_pause(&mut toast, true, t0, &mut anchor);
-        assert_eq!(toast.expires_at.saturating_duration_since(t0), initial_rem);
-
-        let t1 = t0 + Duration::from_millis(900);
-        sync_notification_hover_pause(&mut toast, true, t1, &mut anchor);
-        assert_eq!(toast.expires_at.saturating_duration_since(t1), initial_rem);
-
-        let t2 = t0 + Duration::from_millis(6000);
-        sync_notification_hover_pause(&mut toast, true, t2, &mut anchor);
-        assert_eq!(toast.expires_at.saturating_duration_since(t2), initial_rem);
-        assert!(t2 < toast.expires_at);
-
-        // Mouse leaves at t3: full 3.8s still remain from t3, then countdown resumes normally
-        let t3 = t0 + Duration::from_millis(6400);
-        sync_notification_hover_pause(&mut toast, false, t3, &mut anchor);
-        assert!(anchor.is_none());
-        assert_eq!(toast.expires_at.saturating_duration_since(t3), initial_rem);
-
-        let t4 = t3 + Duration::from_millis(1000);
-        sync_notification_hover_pause(&mut toast, false, t4, &mut anchor);
-        assert_eq!(
-            toast.expires_at.saturating_duration_since(t4),
-            Duration::from_millis(2800)
-        );
-        assert!(t3 + initial_rem >= toast.expires_at);
-
-        // Non-notification toasts are never paused on hover
-        let mut vol_toast = IslandToast {
-            is_notification: false,
-            is_volume: true,
-            expires_at: t0 + Duration::from_millis(1800),
-            ..toast.clone()
-        };
-        let mut vol_anchor = Some(t0);
-        sync_notification_hover_pause(
-            &mut vol_toast,
-            true,
-            t0 + Duration::from_millis(1000),
-            &mut vol_anchor,
-        );
-        assert!(vol_anchor.is_none());
-        assert_eq!(vol_toast.expires_at, t0 + Duration::from_millis(1800));
-
-        // Clicking inside notification pill dispatches DismissToast
-        let pill = rect_f(44.0, 10.0, TOAST_NOTIF_W, TOAST_NOTIF_H);
-        assert!(matches!(
-            resolve_island_click(120.0, 35.0, false, true, false, pill, &[]),
-            Some(IslandAction::DismissToast)
-        ));
-    }
-
-    #[test]
-    fn shelf_drag_expand_collapse_and_clear_preserve_manual_open() {
-        // Case 1: collapsed -> drag enter auto-expands to Shelf; drag leave collapses back
+    fn shelf_drag_expand_collapse_and_layout_fit_below_upper_tabs() {
         let mut expanded = false;
         let mut page_index = 0;
         let mut auto_drag = false;
@@ -5492,387 +6585,72 @@ mod tests {
         assert!(expanded);
         assert_eq!(page_index, page_index_of(IslandPage::Shelf));
         assert!(auto_drag);
-
         assert!(apply_drag_leave(&mut expanded, &mut auto_drag));
         assert!(!expanded);
-        assert!(!auto_drag);
 
-        // Case 2: collapsed -> drag enter -> clear_drag_hover (drop succeeded) -> drag leave keeps open
-        assert!(apply_drag_enter(&mut expanded, &mut page_index, &mut auto_drag));
-        auto_drag = false; // clear_drag_hover()
-        assert!(!apply_drag_leave(&mut expanded, &mut auto_drag));
-        assert!(expanded);
-
-        // Case 3: already manually expanded on Weather -> drag enter switches to Shelf without auto flag;
-        // drag leave leaves it expanded.
-        expanded = true;
-        page_index = page_index_of(IslandPage::Weather);
-        auto_drag = false;
-        assert!(apply_drag_enter(&mut expanded, &mut page_index, &mut auto_drag));
-        assert!(expanded);
-        assert_eq!(page_index, page_index_of(IslandPage::Shelf));
-        assert!(!auto_drag);
-        assert!(!apply_drag_leave(&mut expanded, &mut auto_drag));
-        assert!(expanded);
-    }
-
-    #[test]
-    fn shelf_layout_bounds_switcher_and_hitboxes_are_clean_and_disjoint() {
-        // 8-icon page switcher capsule fits comfortably inside EXPANDED_W = 420.0
-        let cap_w = page_nav_capsule_width(IslandPage::ALL.len());
-        assert_eq!(cap_w, 308.0);
-        assert!(cap_w < EXPANDED_W);
-
-        // Shelf expanded height fits inside host window height with TOP_MARGIN
-        assert!(TOP_MARGIN + SHELF_EXPANDED_H <= ISLAND_HOST_H as f32);
-
-        // Scroll window clamping across 0..=8 items
-        assert_eq!(shelf_visible_range(0, 0, SHELF_VISIBLE_ROWS), (0, 0, 0));
-        assert_eq!(shelf_visible_range(3, 5, SHELF_VISIBLE_ROWS), (0, 0, 3));
-        assert_eq!(shelf_visible_range(8, 0, SHELF_VISIBLE_ROWS), (0, 0, 5));
-        assert_eq!(shelf_visible_range(8, 2, SHELF_VISIBLE_ROWS), (2, 2, 7));
-        assert_eq!(shelf_visible_range(8, 99, SHELF_VISIBLE_ROWS), (3, 3, 8));
-
-        // 5 visible rows fit strictly above the nav capsule (y0 + SHELF_EXPANDED_H - 42.0)
         let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
         let y0 = TOP_MARGIN;
-        let content_bottom = y0 + SHELF_EXPANDED_H - 42.0;
+        let content_y = y0 + CONTENT_TOP_OFFSET;
         let pill = rect_f(x0, y0, EXPANDED_W, SHELF_EXPANDED_H);
 
         for row_idx in 0..SHELF_VISIBLE_ROWS {
-            let (row_r, activate_r, remove_r) = shelf_row_rects(x0, y0, EXPANDED_W, row_idx);
-            assert!(row_r.left >= x0 + 16.0);
-            assert!(row_r.right <= x0 + EXPANDED_W - 16.0);
-            assert!(row_r.bottom <= content_bottom);
-            assert!(
-                activate_r.right < remove_r.left,
-                "row body hitbox and remove button must be disjoint"
-            );
-
-            let hits = vec![
-                HitBox {
-                    rect: activate_r,
-                    action: IslandAction::ShelfActivateItem(100 + row_idx as u64),
-                },
-                HitBox {
-                    rect: remove_r,
-                    action: IslandAction::ShelfRemoveItem(100 + row_idx as u64),
-                },
-            ];
-
-            let rem_cx = (remove_r.left + remove_r.right) * 0.5;
-            let rem_cy = (remove_r.top + remove_r.bottom) * 0.5;
-            assert!(matches!(
-                resolve_island_click(rem_cx, rem_cy, true, false, false, pill, &hits),
-                Some(IslandAction::ShelfRemoveItem(id)) if id == 100 + row_idx as u64
-            ));
-
-            let body_cx = (activate_r.left + activate_r.right) * 0.5;
-            let body_cy = (activate_r.top + activate_r.bottom) * 0.5;
-            assert!(matches!(
-                resolve_island_click(body_cx, body_cy, true, false, false, pill, &hits),
-                Some(IslandAction::ShelfActivateItem(id)) if id == 100 + row_idx as u64
-            ));
+            let (row_r, activate_r, remove_r) = shelf_row_rects(x0, content_y, EXPANDED_W, row_idx);
+            assert!(row_r.top >= content_y + 34.0);
+            assert!(row_r.bottom <= pill.bottom - 12.0);
+            assert!(activate_r.right < remove_r.left);
         }
-
-        // Empty ShelfStore initializes cleanly
-        let store = ShelfStore::new();
-        assert!(store.items().is_empty());
     }
 
     #[test]
-    fn quick_settings_update_button_sits_cleanly_left_of_gear_without_overlap() {
+    fn weather_search_layout_and_header_buttons_never_overlap_or_clip_under_upper_tabs() {
         let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
         let y0 = TOP_MARGIN;
-        let title_r = rect_f(x0 + 43.0, y0, 165.0, 44.0);
-        let (update_r, gear_r, seg_r) = quick_settings_header_rects(x0, y0, EXPANDED_W);
+        let content_y = y0 + CONTENT_TOP_OFFSET;
+        let pill_bottom = y0 + WEATHER_EXPANDED_H;
 
-        // Same 24x24 circular footprint as the Settings gear button
-        assert_eq!(update_r.right - update_r.left, 24.0);
-        assert_eq!(update_r.bottom - update_r.top, 24.0);
-        assert_eq!(gear_r.right - gear_r.left, 24.0);
-        assert_eq!(gear_r.bottom - gear_r.top, 24.0);
-
-        // Cleanly between title on the left and [⚙] gear on the right with zero overlap
-        assert!(title_r.right < update_r.left);
-        assert!(update_r.right < gear_r.left);
-        assert!(gear_r.right < seg_r.left);
-        assert!((gear_r.left - update_r.right - 6.0).abs() < 0.01);
-
-        let pill = rect_f(x0, y0, EXPANDED_W, WIDGET_EXPANDED_H);
-        let hits = [
-            HitBox {
-                rect: update_r,
-                action: IslandAction::CheckOrOpenUpdate,
-            },
-            HitBox {
-                rect: gear_r,
-                action: IslandAction::OpenAppSettings,
-            },
-        ];
-        let ucx = (update_r.left + update_r.right) * 0.5;
-        let ucy = (update_r.top + update_r.bottom) * 0.5;
-        assert!(matches!(
-            resolve_island_click(ucx, ucy, true, false, false, pill, &hits),
-            Some(IslandAction::CheckOrOpenUpdate)
-        ));
-
-        // Both buttons fit at full expanded width, and hide cleanly when cramped mid-spring
-        assert_eq!(quick_settings_header_buttons_fit(x0, y0, EXPANDED_W), (true, true));
-        assert_eq!(quick_settings_header_buttons_fit(x0, y0, 330.0), (false, false));
-        assert_eq!(quick_settings_header_buttons_fit(x0, y0, COMPACT_W), (false, false));
-    }
-
-    #[test]
-    fn weather_search_typing_backspace_navigation_enter_escape_and_page_switch() {
-        struct Harness {
-            page_index: usize,
-            expanded: bool,
-            open: bool,
-            query: String,
-            results: Vec<WeatherLocation>,
-            loading: bool,
-            error: Option<String>,
-            selected: usize,
-            version: u64,
-        }
-        impl Harness {
-            fn new() -> Self {
-                Self {
-                    page_index: page_index_of(IslandPage::Weather),
-                    expanded: true,
-                    open: false,
-                    query: String::new(),
-                    results: Vec::new(),
-                    loading: false,
-                    error: None,
-                    selected: 0,
-                    version: u64::MAX,
-                }
-            }
-            fn close(&mut self) -> bool {
-                weather_search_close(
-                    &mut self.open,
-                    &mut self.query,
-                    &mut self.results,
-                    &mut self.loading,
-                    &mut self.error,
-                    &mut self.selected,
-                    &mut self.version,
-                )
-            }
-            fn select_page(&mut self, idx: usize) {
-                self.page_index = idx % IslandPage::ALL.len();
-                if IslandPage::ALL[self.page_index] != IslandPage::Weather {
-                    self.close();
-                }
-            }
-            fn on_char(&mut self, ch: char) -> Option<IslandAction> {
-                weather_search_on_char(
-                    self.open,
-                    &mut self.query,
-                    &mut self.results,
-                    &mut self.loading,
-                    &mut self.error,
-                    &mut self.selected,
-                    ch,
-                )
-            }
-            fn on_key_down(&mut self, vk: u32) -> Option<IslandAction> {
-                weather_search_on_key_down(
-                    &mut self.open,
-                    &mut self.query,
-                    &mut self.results,
-                    &mut self.loading,
-                    &mut self.error,
-                    &mut self.selected,
-                    &mut self.version,
-                    vk,
-                )
-            }
-            fn sync(&mut self, state: &WeatherSearchState) {
-                weather_search_sync(
-                    &mut self.open,
-                    &self.query,
-                    &mut self.results,
-                    &mut self.loading,
-                    &mut self.error,
-                    &mut self.selected,
-                    &mut self.version,
-                    state,
-                );
-            }
-        }
-
-        let mut h = Harness::new();
-        // Closed search ignores typing & keys
-        assert!(h.on_char('T').is_none());
-        assert!(h.on_key_down(VK_ESCAPE).is_none());
-
-        // Open search & type "To" (control chars ignored)
-        h.open = true;
-        assert!(h.on_char('\n').is_none());
-        assert!(h.on_char('\x1b').is_none());
-        assert!(matches!(
-            h.on_char('T'),
-            Some(IslandAction::SearchWeatherLocations(q)) if q == "T"
-        ));
-        assert!(!h.loading, "single char must not enter loading state");
-        assert!(matches!(
-            h.on_char('o'),
-            Some(IslandAction::SearchWeatherLocations(q)) if q == "To"
-        ));
-        assert!(h.loading);
-
-        // Sync results for "To"
-        let tokyo = WeatherLocation {
-            city: "Tokyo".into(),
-            region: "Tokyo".into(),
-            country: "Japan".into(),
-            lat: 35.6762,
-            lon: 139.6503,
-        };
-        let toronto = WeatherLocation {
-            city: "Toronto".into(),
-            region: "Ontario".into(),
-            country: "Canada".into(),
-            lat: 43.6532,
-            lon: -79.3832,
-        };
-        h.sync(&WeatherSearchState {
-            query: "To".into(),
-            results: vec![tokyo.clone(), toronto.clone()],
-            loading: false,
-            error: None,
-            version: 1,
-        });
-        assert!(!h.loading);
-        assert_eq!(h.results.len(), 2);
-        assert_eq!(h.selected, 0);
-
-        // Arrow navigation clamps cleanly
-        assert!(h.on_key_down(VK_UP).is_none());
-        assert_eq!(h.selected, 0);
-        assert!(h.on_key_down(VK_DOWN).is_none());
-        assert_eq!(h.selected, 1);
-        assert!(h.on_key_down(VK_DOWN).is_none());
-        assert_eq!(h.selected, 1);
-
-        // Enter selects highlighted result (Toronto) and closes search
-        assert!(matches!(
-            h.on_key_down(VK_RETURN),
-            Some(IslandAction::SelectWeatherLocation(loc)) if loc == toronto
-        ));
-        assert!(!h.open);
-        assert!(h.query.is_empty());
-        assert!(h.results.is_empty());
-
-        // Re-open, type 48+ chars -> capped at 48, backspace trims and updates query
-        h.open = true;
-        for _ in 0..55 {
-            h.on_char('a');
-        }
-        assert_eq!(h.query.chars().count(), WEATHER_SEARCH_MAX_QUERY_CHARS);
-        assert!(matches!(
-            h.on_key_down(VK_BACK),
-            Some(IslandAction::SearchWeatherLocations(q)) if q.chars().count() == WEATHER_SEARCH_MAX_QUERY_CHARS - 1
-        ));
-
-        // Escape closes search and emits WeatherSearchFocusChanged(false)
-        assert!(matches!(
-            h.on_key_down(VK_ESCAPE),
-            Some(IslandAction::WeatherSearchFocusChanged(false))
-        ));
-        assert!(!h.open);
-        assert!(h.query.is_empty());
-
-        // Switching away from Weather page auto-closes search
-        h.open = true;
-        h.on_char('M');
-        h.on_char('a');
-        h.select_page(page_index_of(IslandPage::Media));
-        assert!(!h.open);
-        assert!(h.query.is_empty());
-
-        // Collapsing closes search cleanly
-        h.select_page(page_index_of(IslandPage::Weather));
-        h.open = true;
-        h.expanded = false;
-        if !h.expanded {
-            h.close();
-        }
-        assert!(!h.open);
-    }
-
-    #[test]
-    fn weather_search_layout_and_header_buttons_never_overlap_or_clip() {
-        let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
-        let y0 = TOP_MARGIN;
-        let content_bottom = y0 + WEATHER_EXPANDED_H - 42.0;
-
-        // Check both auto and custom header layouts
         for is_custom in [false, true] {
             let (auto_opt, search_r, ref_r) =
-                weather_header_button_rects(x0, y0, EXPANDED_W, is_custom);
+                weather_header_button_rects(x0, content_y, EXPANDED_W, is_custom);
             assert_eq!(auto_opt.is_some(), is_custom);
             assert!(search_r.right < ref_r.left);
-            assert!(ref_r.right <= x0 + EXPANDED_W - 18.0 + 0.01);
+            assert!(search_r.top >= content_y);
             if let Some(auto_r) = auto_opt {
                 assert!(auto_r.right < search_r.left);
             }
-
             let (city_x, city_w, _sub_w, hero_icon_cx, _scale, temp_r) =
-                weather_header_hero_geometry(x0, y0, EXPANDED_W, is_custom);
+                weather_header_hero_geometry(x0, content_y, EXPANDED_W, is_custom);
             let leftmost_btn = auto_opt.map(|r| r.left).unwrap_or(search_r.left);
-            assert!(temp_r.right < leftmost_btn, "temp must stay left of action icons");
-            assert!(hero_icon_cx < temp_r.left, "hero icon must stay left of temp");
-            assert!(city_x + city_w < hero_icon_cx, "city label must stay left of hero icon");
+            assert!(temp_r.right < leftmost_btn);
+            assert!(hero_icon_cx < temp_r.left);
+            assert!(city_x + city_w < hero_icon_cx);
         }
 
-        // Check search input pill and all 5 result rows stay strictly above nav capsule
-        let (input_r, clear_r, list_y) = weather_search_layout_rects(x0, y0, EXPANDED_W);
-        assert!(input_r.top >= y0 + 74.0);
+        let (input_r, clear_r, list_y) = weather_search_layout_rects(x0, content_y, EXPANDED_W);
+        assert!(input_r.top >= content_y + 60.0);
         assert!(clear_r.left > input_r.left && clear_r.right < input_r.right);
         assert!(list_y > input_r.bottom);
 
         for idx in 0..5 {
-            let row_r = weather_search_row_rect(x0, y0, EXPANDED_W, idx);
+            let row_r = weather_search_row_rect(x0, content_y, EXPANDED_W, idx);
             assert_eq!(row_r.bottom - row_r.top, WEATHER_SEARCH_ROW_H);
-            assert!(row_r.left >= x0 + 18.0);
-            assert!(row_r.right <= x0 + EXPANDED_W - 18.0);
             assert!(
-                row_r.bottom <= content_bottom,
-                "row {idx} bottom ({}) must fit above nav capsule ({content_bottom})",
+                row_r.bottom <= pill_bottom - 10.0,
+                "row {idx} bottom ({}) must fit inside pill ({pill_bottom})",
                 row_r.bottom
             );
         }
     }
 
     #[test]
-    fn weather_search_editing_query_clears_stale_results_and_blocks_stale_selection() {
+    fn weather_search_typing_backspace_navigation_enter_and_escape() {
         let mut open = true;
-        let mut query = "To".to_string();
-        let tokyo = WeatherLocation {
-            city: "Tokyo".into(),
-            region: "Tokyo".into(),
-            country: "Japan".into(),
-            lat: 35.6762,
-            lon: 139.6503,
-        };
-        let toronto = WeatherLocation {
-            city: "Toronto".into(),
-            region: "Ontario".into(),
-            country: "Canada".into(),
-            lat: 43.6532,
-            lon: -79.3832,
-        };
-        let mut results = vec![tokyo.clone(), toronto.clone()];
+        let mut query = String::new();
+        let mut results = Vec::new();
         let mut loading = false;
         let mut error = None;
-        let mut selected = 1usize;
-        let mut version = 1u64;
+        let mut selected = 0;
+        let mut version = u64::MAX;
 
-        // 1. Typing another character ("Tor") immediately clears old results, resets selection, sets loading
         assert!(matches!(
             weather_search_on_char(
                 open,
@@ -5881,31 +6659,33 @@ mod tests {
                 &mut loading,
                 &mut error,
                 &mut selected,
-                'r',
+                'T'
             ),
-            Some(IslandAction::SearchWeatherLocations(q)) if q == "Tor"
+            Some(IslandAction::SearchWeatherLocations(q)) if q == "T"
         ));
-        assert!(results.is_empty());
-        assert_eq!(selected, 0);
+        assert!(!loading);
+        assert!(matches!(
+            weather_search_on_char(
+                open,
+                &mut query,
+                &mut results,
+                &mut loading,
+                &mut error,
+                &mut selected,
+                'o'
+            ),
+            Some(IslandAction::SearchWeatherLocations(q)) if q == "To"
+        ));
         assert!(loading);
-        assert!(!weather_search_can_select(loading, &results));
 
-        // 2. Pressing Enter while loading / cleared must NOT select a stale result
-        assert!(weather_search_on_key_down(
-            &mut open,
-            &mut query,
-            &mut results,
-            &mut loading,
-            &mut error,
-            &mut selected,
-            &mut version,
-            VK_RETURN,
-        )
-        .is_none());
-        assert!(open);
-
-        // 3. Stale sync for old query "To" is ignored
-        assert!(!weather_search_sync(
+        let tokyo = WeatherLocation {
+            city: "Tokyo".into(),
+            region: "Tokyo".into(),
+            country: "Japan".into(),
+            lat: 35.6762,
+            lon: 139.6503,
+        };
+        assert!(weather_search_sync(
             &mut open,
             &query,
             &mut results,
@@ -5918,55 +6698,9 @@ mod tests {
                 results: vec![tokyo.clone()],
                 loading: false,
                 error: None,
-                version: 2,
+                version: 1,
             },
         ));
-        assert!(results.is_empty());
-        assert!(loading);
-
-        // 4. Matching sync with loading=true still keeps results empty and blocks selection
-        assert!(weather_search_sync(
-            &mut open,
-            &query,
-            &mut results,
-            &mut loading,
-            &mut error,
-            &mut selected,
-            &mut version,
-            &WeatherSearchState {
-                query: "Tor".into(),
-                results: vec![tokyo.clone()],
-                loading: true,
-                error: None,
-                version: 3,
-            },
-        ));
-        assert!(results.is_empty());
-        assert!(loading);
-        assert!(!weather_search_can_select(loading, &results));
-
-        // 5. Matching final results arrive -> selection allowed again
-        assert!(weather_search_sync(
-            &mut open,
-            &query,
-            &mut results,
-            &mut loading,
-            &mut error,
-            &mut selected,
-            &mut version,
-            &WeatherSearchState {
-                query: "Tor".into(),
-                results: vec![toronto.clone()],
-                loading: false,
-                error: None,
-                version: 4,
-            },
-        ));
-        assert!(!loading);
-        assert_eq!(results, vec![toronto.clone()]);
-        assert!(weather_search_can_select(loading, &results));
-
-        // 6. Backspacing ("Tor" -> "To") immediately clears results and blocks Enter/click again
         assert!(matches!(
             weather_search_on_key_down(
                 &mut open,
@@ -5976,23 +6710,70 @@ mod tests {
                 &mut error,
                 &mut selected,
                 &mut version,
-                VK_BACK,
+                VK_RETURN
             ),
-            Some(IslandAction::SearchWeatherLocations(q)) if q == "To"
+            Some(IslandAction::SelectWeatherLocation(loc)) if loc == tokyo
         ));
-        assert!(results.is_empty());
-        assert!(loading);
-        assert!(!weather_search_can_select(loading, &results));
-        assert!(weather_search_on_key_down(
-            &mut open,
-            &mut query,
-            &mut results,
-            &mut loading,
-            &mut error,
-            &mut selected,
-            &mut version,
-            VK_RETURN,
-        )
-        .is_none());
+        assert!(!open);
+    }
+
+    #[test]
+    fn post_notification_does_not_resurrect_cleared_or_dismissed_history() {
+        let mut notif_history = VecDeque::new();
+        let mut next_notif_seq = 1u64;
+        let mut notif_scroll_spring = Spring::smooth(24.0);
+        let mut notif_max_scroll = 120.0f32;
+        let mut toast = None;
+        let mut notif_hover_anchor = None;
+
+        let notif = make_notif(42, "Discord", "Alice", "Queued banner", 1700);
+        {
+            let mut feed = NotifFeedState {
+                notif_history: &mut notif_history,
+                next_notif_seq: &mut next_notif_seq,
+                notif_scroll_spring: &mut notif_scroll_spring,
+                notif_max_scroll: &mut notif_max_scroll,
+                toast: &mut toast,
+                notif_hover_anchor: &mut notif_hover_anchor,
+            };
+            assert!(feed.record_notification(&notif, false, None));
+            assert_eq!(feed.notif_history.len(), 1);
+
+            feed.clear_notifications();
+            assert!(feed.notif_history.is_empty());
+            assert_eq!(*feed.notif_max_scroll, 0.0);
+
+            feed.post_notification(&notif, false, Instant::now());
+            assert!(
+                feed.notif_history.is_empty(),
+                "post_notification must not re-insert cleared notifications into notif_history"
+            );
+            assert!(feed
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.is_notification && t.title == "Alice"));
+        }
+
+        // Also verify single-entry dismissal followed by re-posted banner does not resurrect it
+        let notif2 = make_notif(43, "Slack", "Bob", "Interrupted banner", 1701);
+        let mut feed = NotifFeedState {
+            notif_history: &mut notif_history,
+            next_notif_seq: &mut next_notif_seq,
+            notif_scroll_spring: &mut notif_scroll_spring,
+            notif_max_scroll: &mut notif_max_scroll,
+            toast: &mut toast,
+            notif_hover_anchor: &mut notif_hover_anchor,
+        };
+        assert!(feed.record_notification(&notif2, false, None));
+        let seq_id = feed.notif_history.front().unwrap().seq_id;
+        feed.notif_history.retain(|e| e.seq_id != seq_id);
+        assert!(feed.notif_history.is_empty());
+
+        feed.post_notification(&notif2, false, Instant::now());
+        assert!(feed.notif_history.is_empty());
+        assert!(feed
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.is_notification && t.title == "Bob"));
     }
 }

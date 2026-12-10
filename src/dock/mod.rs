@@ -1,4 +1,6 @@
-use crate::config::{AppConfig, DockPosition, DockStackConfig, MAX_DOCK_STACKS};
+use crate::config::{
+    AppConfig, DockPosition, DockStackConfig, StackIcon, MAX_DOCK_STACKS,
+};
 use crate::gfx::dcomp::{
     point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, LiquidDropletParams,
     SurfaceRole, TextAlign, ThemeTokens,
@@ -9,12 +11,29 @@ use crate::shell::taskbar::any_maximized_app_on_primary;
 use crate::shell::windows::DockAppItem;
 use crate::sys::audio::AudioState;
 use crate::sys::stats::SystemSnapshot;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::Path;
 use std::time::Instant;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+    D2D1_COLOR_SPACE_SRGB, D2D1_EXTEND_MODE_CLAMP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT,
+};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 
 const DEFAULT_PLATINUM_ACCENT: (f32, f32, f32) = (0.86, 0.91, 1.0);
 
@@ -299,6 +318,8 @@ fn build_stack_hit_zones(
         } else {
             stack.name.clone()
         };
+        let resolved_icon = stack.icon.resolve_for_folder(&stack.name, &stack.path);
+        let accent = stack.color.accent_rgb(resolved_icon);
         if vertical {
             let w = util_max_cross.min(34.0);
             let visual_h = (step - 2.0).max(12.0);
@@ -313,7 +334,7 @@ fn build_stack_hit_zones(
                 rect: hit,
                 visual_rect,
                 action: DockAction::ToggleStack(idx),
-                accent: DEFAULT_PLATINUM_ACCENT,
+                accent,
                 tooltip: Some(tip),
             });
             cursor += step;
@@ -331,7 +352,7 @@ fn build_stack_hit_zones(
                 rect: hit,
                 visual_rect,
                 action: DockAction::ToggleStack(idx),
-                accent: DEFAULT_PLATINUM_ACCENT,
+                accent,
                 tooltip: Some(tip),
             });
             cursor += step;
@@ -722,6 +743,7 @@ pub struct DockView {
     droplet_initialized: bool,
     gpu_icons: HashMap<String, ID2D1Bitmap1>,
     icon_accents: HashMap<String, (f32, f32, f32)>,
+    stack_custom_icons: CustomIconCache<ID2D1Bitmap1>,
     recycle_bmp: Option<ID2D1Bitmap1>,
     recycle_accent: (f32, f32, f32),
     hits: Vec<HitZone>,
@@ -813,6 +835,7 @@ impl DockView {
             droplet_initialized: false,
             gpu_icons: HashMap::new(),
             icon_accents: HashMap::new(),
+            stack_custom_icons: CustomIconCache::default(),
             recycle_bmp,
             recycle_accent,
             hits: Vec::new(),
@@ -1030,6 +1053,56 @@ impl DockView {
         }
     }
 
+    /// Uploads pre-decoded custom stack icon pixels onto the GPU without performing any disk or Shell I/O.
+    /// Passing `None` (or invalid pixels) removes any cached bitmap for `path` instead of caching a sticky `None`.
+    pub fn set_stack_custom_icon_pixels(
+        &mut self,
+        gfx: &GfxContext,
+        path: &str,
+        icon: Option<RawIcon>,
+    ) {
+        let key = path.trim();
+        if key.is_empty() {
+            return;
+        }
+        let bmp = icon.and_then(|raw| {
+            if !is_valid_raw_icon(&raw, MAX_CUSTOM_ICO_DIM) {
+                return None;
+            }
+            gfx.load_bitmap_from_bgra(&self.surface.dc, raw.width, raw.height, &raw.bgra)
+                .ok()
+        });
+        self.stack_custom_icons.set(key, bmp);
+    }
+
+    /// Explicitly removes any cached GPU bitmap for `path` so reselected or replaced files refresh immediately.
+    pub fn invalidate_stack_custom_icon(&mut self, path: &str) {
+        self.stack_custom_icons.invalidate(path);
+    }
+
+    /// Clears all cached custom stack icon bitmaps (e.g. on ResetDefaults).
+    pub fn clear_stack_custom_icons(&mut self) {
+        self.stack_custom_icons.clear();
+    }
+
+    /// Returns whether a GPU bitmap is already cached for `path`.
+    pub fn has_stack_custom_icon(&self, path: &str) -> bool {
+        self.stack_custom_icons.contains(path)
+    }
+
+    fn prune_stack_custom_icons(&mut self, stacks: &[DockStackConfig]) {
+        if self.stack_custom_icons.len() > 16 {
+            let active_paths: HashSet<&str> = stacks
+                .iter()
+                .take(MAX_DOCK_STACKS)
+                .filter_map(|s| s.custom_icon_path.as_deref())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            self.stack_custom_icons.retain_active(&active_paths);
+        }
+    }
+
     /// Advances springs & auto-hide state; returns true if another frame should render.
     pub fn tick(
         &mut self,
@@ -1197,6 +1270,7 @@ impl DockView {
         for item in items {
             self.ensure_gpu_icon(gfx, &item.id, item.icon.as_ref());
         }
+        self.prune_stack_custom_icons(&cfg.dock_stacks);
 
         if cfg.dock_position.is_vertical() {
             self.render_vertical(cfg, items, audio, stats, popup_open);
@@ -1657,7 +1731,7 @@ impl DockView {
                     HORIZ_STACK_SLOT,
                 );
                 let stack_sz = (dock_h - 14.0).clamp(22.0, 29.0);
-                for zone in stack_zones {
+                for (stack_idx, zone) in stack_zones.into_iter().enumerate() {
                     let hovered = self.is_hovered(zone.rect);
                     let scx = (zone.visual_rect.left + zone.visual_rect.right) * 0.5;
                     let scy = (zone.visual_rect.top + zone.visual_rect.bottom) * 0.5;
@@ -1669,7 +1743,17 @@ impl DockView {
                             self.hovered_tooltip = Some((tip.clone(), scx, mid_y, 0.0));
                         }
                     }
-                    self.draw_stack_folder_icon(scx, scy, stack_sz, is_liquid, hovered);
+                    if let Some(stack) = cfg.dock_stacks.get(stack_idx) {
+                        let custom_bmp = stack
+                            .custom_icon_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .and_then(|p| self.stack_custom_icons.get(p));
+                        self.draw_stack_folder_icon(
+                            scx, scy, stack_sz, is_liquid, hovered, stack, custom_bmp,
+                        );
+                    }
                     self.hits.push(zone);
                     cx += HORIZ_STACK_SLOT;
                 }
@@ -2176,7 +2260,7 @@ impl DockView {
                     budget.stack_slot,
                 );
                 let stack_sz = (dock_w - 14.0).clamp(22.0, 28.0).min(budget.stack_icon_base);
-                for zone in stack_zones {
+                for (stack_idx, zone) in stack_zones.into_iter().enumerate() {
                     let hovered = self.is_hovered(zone.rect);
                     let scx = (zone.visual_rect.left + zone.visual_rect.right) * 0.5;
                     let scy = (zone.visual_rect.top + zone.visual_rect.bottom) * 0.5;
@@ -2188,7 +2272,17 @@ impl DockView {
                             self.hovered_tooltip = Some((tip.clone(), mid_x, scy, 0.0));
                         }
                     }
-                    self.draw_stack_folder_icon(scx, scy, stack_sz, is_liquid, hovered);
+                    if let Some(stack) = cfg.dock_stacks.get(stack_idx) {
+                        let custom_bmp = stack
+                            .custom_icon_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .and_then(|p| self.stack_custom_icons.get(p));
+                        self.draw_stack_folder_icon(
+                            scx, scy, stack_sz, is_liquid, hovered, stack, custom_bmp,
+                        );
+                    }
                     self.hits.push(zone);
                     cy += budget.stack_slot;
                 }
@@ -2513,6 +2607,7 @@ impl DockView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_stack_folder_icon(
         &self,
         cx: f32,
@@ -2520,23 +2615,33 @@ impl DockView {
         size: f32,
         is_liquid: bool,
         hovered: bool,
+        stack: &DockStackConfig,
+        custom_bmp: Option<&ID2D1Bitmap1>,
     ) {
         let s = size.clamp(14.0, 64.0);
-        let front_w = s * 0.88;
-        let front_h = s * 0.76;
-        let front_x = cx - front_w * 0.5;
-        let front_y = cy - front_h * 0.5 + s * 0.10;
-        let front_r = (s * 0.22).clamp(4.0, 13.0);
+        let resolved_icon = stack.icon.resolve_for_folder(&stack.name, &stack.path);
+        let (top_rgb, bot_rgb) = stack.color.gradient_rgb(resolved_icon);
 
-        // Card 2 (furthest back peeking frosted glass sheet)
+        let front_w = s * 0.88;
+        let front_h = s * 0.78;
+        let front_x = cx - front_w * 0.5;
+        let front_y = cy - front_h * 0.5 + s * 0.09;
+        let front_r = (s * 0.24).clamp(4.0, 14.0);
+
+        // Card 2 (furthest back peeking stack sheet, softly color-tinted)
         let c2_w = s * 0.66;
         let c2_h = s * 0.50;
         let c2_r = (front_r - 1.2).max(2.6);
-        let c2 = rect_f(cx - c2_w * 0.5, front_y - s * 0.18, c2_w, c2_h);
+        let c2 = rect_f(cx - c2_w * 0.5, front_y - s * 0.175, c2_w, c2_h);
         self.surface.fill_rounded_rect(
             c2,
             c2_r,
-            (0.86, 0.90, 0.96, if is_liquid { 0.20 } else { 0.13 }),
+            (
+                top_rgb.0,
+                top_rgb.1,
+                top_rgb.2,
+                if hovered { 0.28 } else { 0.22 },
+            ),
         );
         self.surface.stroke_rounded_rect(
             c2,
@@ -2545,69 +2650,77 @@ impl DockView {
             (1.0, 1.0, 1.0, if hovered { 0.34 } else { 0.22 }),
         );
 
-        // Card 1 (mid peeking frosted glass sheet)
+        // Card 1 (mid peeking stack sheet, softly color-tinted)
         let c1_w = s * 0.78;
         let c1_h = s * 0.58;
         let c1_r = (front_r - 0.6).max(3.0);
-        let c1 = rect_f(cx - c1_w * 0.5, front_y - s * 0.095, c1_w, c1_h);
+        let c1 = rect_f(cx - c1_w * 0.5, front_y - s * 0.09, c1_w, c1_h);
         self.surface.fill_rounded_rect(
             c1,
             c1_r,
-            (0.82, 0.86, 0.94, if is_liquid { 0.26 } else { 0.19 }),
+            (
+                top_rgb.0,
+                top_rgb.1,
+                top_rgb.2,
+                if hovered { 0.42 } else { 0.34 },
+            ),
         );
         self.surface.stroke_rounded_rect(
             c1,
             c1_r,
             0.9,
-            (1.0, 1.0, 1.0, if hovered { 0.42 } else { 0.28 }),
+            (1.0, 1.0, 1.0, if hovered { 0.44 } else { 0.30 }),
         );
 
-        // Front obsidian / smoked platinum rounded squircle
-        let front = rect_f(front_x, front_y, front_w, front_h);
-        let body_fill = if is_liquid {
-            (0.11, 0.135, 0.19, if hovered { 0.86 } else { 0.76 })
-        } else {
-            (0.085, 0.092, 0.115, if hovered { 0.96 } else { 0.92 })
-        };
-        self.surface.fill_rounded_rect(front, front_r, body_fill);
-        self.surface.stroke_rounded_rect(
-            rect_f(front_x + 0.5, front_y + 0.5, front_w - 1.0, front_h - 1.0),
-            (front_r - 0.5).max(2.0),
-            1.0,
-            (0.93, 0.96, 1.0, if hovered { 0.48 } else { 0.26 }),
-        );
-
-        // Crisp brushed-platinum vector folder emblem inside front squircle
-        let fw = front_w * 0.56;
-        let fh = front_h * 0.44;
-        let fx = cx - fw * 0.5;
-        let fy = front_y + (front_h - fh) * 0.5 + s * 0.03;
-        let tab_w = fw * 0.44;
-        let tab_h = (fh * 0.28).max(2.2);
-        let emblem_col = if hovered {
-            (0.96, 0.97, 0.99, 0.98)
-        } else {
-            (0.86, 0.89, 0.94, 0.92)
-        };
-        // Folder upper-left tab
-        self.surface.fill_rounded_rect(
-            rect_f(fx, fy - tab_h * 0.65, tab_w, tab_h + 1.2),
-            1.6,
-            (emblem_col.0 * 0.84, emblem_col.1 * 0.86, emblem_col.2 * 0.90, 0.90),
-        );
-        // Folder main pocket
-        let pocket_r = (s * 0.08).clamp(1.6, 4.5);
+        // Soft separation drop shadow directly under the front squircle
+        let shadow = rect_f(front_x, front_y + 0.8, front_w, front_h);
         self.surface
-            .fill_rounded_rect(rect_f(fx, fy, fw, fh), pocket_r, emblem_col);
-        // Subtle top crease line on folder pocket for crisp depth
-        self.surface.draw_line(
-            fx + 1.5,
-            fy + 1.1,
-            fx + fw - 1.5,
-            fy + 1.1,
-            0.85,
-            (1.0, 1.0, 1.0, 0.45),
+            .fill_rounded_rect(shadow, front_r, (0.0, 0.0, 0.0, 0.22));
+
+        // Front vibrant glossy color-coded squircle
+        let front = rect_f(front_x, front_y, front_w, front_h);
+        let body_alpha = if is_liquid {
+            if hovered { 0.98 } else { 0.94 }
+        } else {
+            0.98
+        };
+        draw_glossy_stack_squircle(
+            &self.surface,
+            front,
+            front_r,
+            top_rgb,
+            bot_rgb,
+            body_alpha,
+            hovered,
         );
+
+        let front_cy = front_y + front_h * 0.5;
+        if let Some(bmp) = custom_bmp {
+            let bmp_sz = (s * 0.64).min(front_h * 0.84).min(front_w * 0.84);
+            let dst = rect_f(cx - bmp_sz * 0.5, front_cy - bmp_sz * 0.5, bmp_sz, bmp_sz);
+            let bmp_r = (bmp_sz * 0.18).clamp(2.0, 5.0);
+            self.surface
+                .draw_bitmap_rounded(bmp, dst, bmp_r, if hovered { 1.0 } else { 0.96 });
+        } else {
+            let glyph_sz = (front_h * 0.64).clamp(9.0, 28.0);
+            // Soft dark micro-shadow (+0.8px Y) so crisp white glyph pops on bright amber/gold/teal
+            draw_stack_glyph_preview(
+                &self.surface,
+                resolved_icon,
+                cx,
+                front_cy + 0.8,
+                glyph_sz,
+                (0.0, 0.0, 0.0, 0.28),
+            );
+            draw_stack_glyph_preview(
+                &self.surface,
+                resolved_icon,
+                cx,
+                front_cy,
+                glyph_sz,
+                (1.0, 1.0, 1.0, 0.98),
+            );
+        }
     }
 
     fn draw_dragged_icon(&self, drag_id: &str, ix: f32, iy: f32, draw_size: f32) {
@@ -2703,6 +2816,644 @@ fn stat_value_color(pct: u32, is_liquid: bool) -> (f32, f32, f32, f32) {
         (1.0, 1.0, 1.0, 1.0)
     } else {
         (0.95, 0.96, 0.98, 0.96)
+    }
+}
+
+const MAX_CUSTOM_ICON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CUSTOM_ICON_SRC_DIM: u32 = 4096;
+const MAX_CUSTOM_ICON_OUT_DIM: u32 = 64;
+const MAX_CUSTOM_ICO_DIM: u32 = 256;
+
+struct CustomIconCache<T> {
+    entries: HashMap<String, T>,
+}
+
+impl<T> Default for CustomIconCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<T> CustomIconCache<T> {
+    fn set(&mut self, path: &str, value: Option<T>) {
+        let key = path.trim();
+        if key.is_empty() {
+            return;
+        }
+        match value {
+            Some(v) => {
+                self.entries.insert(key.to_string(), v);
+            }
+            None => {
+                self.entries.remove(key);
+            }
+        }
+    }
+
+    fn invalidate(&mut self, path: &str) {
+        let key = path.trim();
+        if !key.is_empty() {
+            self.entries.remove(key);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(&self, path: &str) -> Option<&T> {
+        let key = path.trim();
+        if key.is_empty() {
+            None
+        } else {
+            self.entries.get(key)
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        let key = path.trim();
+        !key.is_empty() && self.entries.contains_key(key)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn retain_active(&mut self, active: &HashSet<&str>) {
+        self.entries.retain(|k, _| active.contains(k.as_str()));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustomIconKind {
+    Ico,
+    Raster,
+}
+
+fn classify_custom_icon_ext(path: &Path) -> Option<CustomIconKind> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("ico") {
+        Some(CustomIconKind::Ico)
+    } else if ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("bmp")
+    {
+        Some(CustomIconKind::Raster)
+    } else {
+        None
+    }
+}
+
+fn is_valid_ico_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 6
+        && bytes[0] == 0
+        && bytes[1] == 0
+        && bytes[2] == 1
+        && bytes[3] == 0
+        && u16::from_le_bytes([bytes[4], bytes[5]]) > 0
+}
+
+fn is_valid_raw_icon(raw: &RawIcon, max_dim: u32) -> bool {
+    if raw.width == 0 || raw.height == 0 || raw.width > max_dim || raw.height > max_dim {
+        return false;
+    }
+    let expected = (raw.width as usize)
+        .checked_mul(raw.height as usize)
+        .and_then(|px| px.checked_mul(4));
+    expected == Some(raw.bgra.len())
+}
+
+fn fit_icon_dimensions(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
+    let max_dim = max_dim.max(1);
+    if src_w <= max_dim && src_h <= max_dim {
+        return (src_w.max(1), src_h.max(1));
+    }
+    if src_w >= src_h {
+        let dst_w = max_dim;
+        let dst_h = ((u64::from(src_h) * u64::from(max_dim) + u64::from(src_w) / 2)
+            / u64::from(src_w))
+        .clamp(1, u64::from(max_dim)) as u32;
+        (dst_w, dst_h)
+    } else {
+        let dst_h = max_dim;
+        let dst_w = ((u64::from(src_w) * u64::from(max_dim) + u64::from(src_h) / 2)
+            / u64::from(src_h))
+        .clamp(1, u64::from(max_dim)) as u32;
+        (dst_w, dst_h)
+    }
+}
+
+struct ComStaGuard(bool);
+
+impl ComStaGuard {
+    fn init() -> Option<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Some(Self(true))
+        } else if hr == RPC_E_CHANGED_MODE {
+            Some(Self(false))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn read_bounded_icon_bytes(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CUSTOM_ICON_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_CUSTOM_ICON_BYTES) as usize);
+    file.take(MAX_CUSTOM_ICON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CUSTOM_ICON_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn decode_wic_bytes(bytes: &[u8]) -> Option<RawIcon> {
+    let _com = ComStaGuard::init()?;
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        frame.GetSize(&mut src_w, &mut src_h).ok()?;
+        if src_w == 0
+            || src_h == 0
+            || src_w > MAX_CUSTOM_ICON_SRC_DIM
+            || src_h > MAX_CUSTOM_ICON_SRC_DIM
+        {
+            return None;
+        }
+
+        let (dst_w, dst_h) = fit_icon_dimensions(src_w, src_h, MAX_CUSTOM_ICON_OUT_DIM);
+        let converter = wic.CreateFormatConverter().ok()?;
+        if dst_w != src_w || dst_h != src_h {
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            converter
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+        } else {
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+        }
+
+        let stride = dst_w.checked_mul(4)?;
+        let buf_len = (stride as usize).checked_mul(dst_h as usize)?;
+        let mut bgra = vec![0u8; buf_len];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut bgra)
+            .ok()?;
+
+        Some(RawIcon {
+            width: dst_w,
+            height: dst_h,
+            bgra,
+        })
+    }
+}
+
+/// Validates and decodes a custom stack icon on a background thread into premultiplied BGRA pixels.
+/// Only `.ico`, `.png`, `.jpg`, `.jpeg`, and `.bmp` regular files up to 4 MiB are accepted.
+pub fn decode_custom_stack_icon(path: &Path) -> Option<RawIcon> {
+    let kind = classify_custom_icon_ext(path)?;
+    let bytes = read_bounded_icon_bytes(path)?;
+    match kind {
+        CustomIconKind::Ico => {
+            if !is_valid_ico_header(&bytes) {
+                return None;
+            }
+            let _com = ComStaGuard::init()?;
+            if let Some(path_str) = path.to_str() {
+                if let Some(raw) = extract_icon(path_str, MAX_CUSTOM_ICON_OUT_DIM as i32) {
+                    if is_valid_raw_icon(&raw, MAX_CUSTOM_ICO_DIM) {
+                        return Some(raw);
+                    }
+                }
+            }
+            decode_wic_bytes(&bytes)
+        }
+        CustomIconKind::Raster => decode_wic_bytes(&bytes),
+    }
+}
+
+fn fill_rounded_rect_v_gradient(
+    surface: &CompositionSurface,
+    rect: D2D_RECT_F,
+    radius: f32,
+    top_rgba: (f32, f32, f32, f32),
+    bot_rgba: (f32, f32, f32, f32),
+) {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: D2D1_COLOR_F {
+                r: top_rgba.0,
+                g: top_rgba.1,
+                b: top_rgba.2,
+                a: top_rgba.3,
+            },
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: D2D1_COLOR_F {
+                r: bot_rgba.0,
+                g: bot_rgba.1,
+                b: bot_rgba.2,
+                a: bot_rgba.3,
+            },
+        },
+    ];
+    let cx = (rect.left + rect.right) * 0.5;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F { x: cx, y: rect.top },
+        endPoint: D2D_POINT_2F {
+            x: cx,
+            y: rect.bottom,
+        },
+    };
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    unsafe {
+        if let Ok(collection) = surface.dc.CreateGradientStopCollection(
+            &stops,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+        ) {
+            if let Ok(brush) = surface
+                .dc
+                .CreateLinearGradientBrush(&props, None, &collection)
+            {
+                surface.dc.FillRoundedRectangle(&rr, &brush);
+                return;
+            }
+        }
+    }
+    surface.fill_rounded_rect(
+        rect,
+        radius,
+        (
+            (top_rgba.0 + bot_rgba.0) * 0.5,
+            (top_rgba.1 + bot_rgba.1) * 0.5,
+            (top_rgba.2 + bot_rgba.2) * 0.5,
+            (top_rgba.3 + bot_rgba.3) * 0.5,
+        ),
+    );
+}
+
+fn stroke_rounded_rect_top_left_specular(
+    surface: &CompositionSurface,
+    rect: D2D_RECT_F,
+    radius: f32,
+    width: f32,
+    top_left_a: f32,
+    bot_right_a: f32,
+) {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: top_left_a,
+            },
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.55,
+            color: D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: (top_left_a + bot_right_a) * 0.45,
+            },
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: bot_right_a,
+            },
+        },
+    ];
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F {
+            x: rect.left,
+            y: rect.top,
+        },
+        endPoint: D2D_POINT_2F {
+            x: rect.right,
+            y: rect.bottom,
+        },
+    };
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    unsafe {
+        if let Ok(collection) = surface.dc.CreateGradientStopCollection(
+            &stops,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_COLOR_SPACE_SRGB,
+            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+            D2D1_EXTEND_MODE_CLAMP,
+            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+        ) {
+            if let Ok(brush) = surface
+                .dc
+                .CreateLinearGradientBrush(&props, None, &collection)
+            {
+                surface.dc.DrawRoundedRectangle(&rr, &brush, width, None);
+                return;
+            }
+        }
+    }
+    surface.stroke_rounded_rect(rect, radius, width, (1.0, 1.0, 1.0, top_left_a));
+}
+
+/// Renders a vibrant glossy color-coded squircle with vertical linear gradient,
+/// upper-half specular sheen, and crisp 1px top-left specular rim.
+/// Shared by Dock Stacks, `StackPopup` header badge, and Settings stack pills.
+pub fn draw_glossy_stack_squircle(
+    surface: &CompositionSurface,
+    rect: D2D_RECT_F,
+    radius: f32,
+    top_rgb: (f32, f32, f32),
+    bot_rgb: (f32, f32, f32),
+    alpha: f32,
+    hovered: bool,
+) {
+    let lift = if hovered { 0.06 } else { 0.0 };
+    let t_rgb = (
+        (top_rgb.0 + (1.0 - top_rgb.0) * lift).min(1.0),
+        (top_rgb.1 + (1.0 - top_rgb.1) * lift).min(1.0),
+        (top_rgb.2 + (1.0 - top_rgb.2) * lift).min(1.0),
+    );
+    let b_rgb = (
+        (bot_rgb.0 + (1.0 - bot_rgb.0) * (lift * 0.65)).min(1.0),
+        (bot_rgb.1 + (1.0 - bot_rgb.1) * (lift * 0.65)).min(1.0),
+        (bot_rgb.2 + (1.0 - bot_rgb.2) * (lift * 0.65)).min(1.0),
+    );
+
+    // 1. Vibrant vertical linear gradient body
+    fill_rounded_rect_v_gradient(
+        surface,
+        rect,
+        radius,
+        (t_rgb.0, t_rgb.1, t_rgb.2, alpha),
+        (b_rgb.0, b_rgb.1, b_rgb.2, alpha),
+    );
+
+    // 2. Upper-half glossy specular highlight (rgba(255,255,255,0.28 -> 0.0))
+    let w = (rect.right - rect.left).max(0.0);
+    let h = (rect.bottom - rect.top).max(0.0);
+    if w >= 6.0 && h >= 6.0 {
+        let sheen_a = (if hovered { 0.34 } else { 0.28 }) * alpha;
+        let sheen_r = rect_f(rect.left, rect.top, w, h * 0.52);
+        if surface.push_rounded_clip(rect, radius) {
+            fill_rounded_rect_v_gradient(
+                surface,
+                sheen_r,
+                0.0,
+                (1.0, 1.0, 1.0, sheen_a),
+                (1.0, 1.0, 1.0, 0.0),
+            );
+            surface.pop_rounded_clip();
+        }
+    }
+
+    // 3. Crisp 1px bright top-left specular rim
+    let inset = rect_f(
+        rect.left + 0.5,
+        rect.top + 0.5,
+        (w - 1.0).max(1.0),
+        (h - 1.0).max(1.0),
+    );
+    let rim_r = (radius - 0.5).max(1.2);
+    let rim_w = if w < 18.0 { 0.85 } else { 1.0 };
+    stroke_rounded_rect_top_left_specular(
+        surface,
+        inset,
+        rim_r,
+        rim_w,
+        (if hovered { 0.52 } else { 0.38 }) * alpha,
+        (if hovered { 0.22 } else { 0.14 }) * alpha,
+    );
+}
+
+/// Renders a crisp monochrome vector glyph for any `StackIcon` centered at `(cx, cy)`.
+/// Shared by Dock Stacks, `StackPopup` header icon badge, and Settings stack rows.
+pub fn draw_stack_glyph_preview(
+    surface: &CompositionSurface,
+    icon: StackIcon,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    col: (f32, f32, f32, f32),
+) {
+    let s = size.clamp(8.0, 64.0);
+    let u = s * 0.5;
+    let sw = (s * 0.105).clamp(1.15, 2.2);
+    let soft = (col.0, col.1, col.2, col.3 * 0.18);
+    let mid = (col.0, col.1, col.2, col.3 * 0.74);
+
+    match icon {
+        StackIcon::Folder | StackIcon::Auto => {
+            let tab_r = (s * 0.09).clamp(1.2, 2.8);
+            surface.fill_rounded_rect(
+                rect_f(cx - u * 0.90, cy - u * 0.68, u * 0.80, u * 0.38),
+                tab_r,
+                (col.0 * 0.84, col.1 * 0.86, col.2 * 0.90, col.3 * 0.92),
+            );
+            let pocket_r = (s * 0.13).clamp(1.6, 4.0);
+            surface.fill_rounded_rect(
+                rect_f(cx - u * 0.90, cy - u * 0.36, u * 1.80, u * 1.08),
+                pocket_r,
+                col,
+            );
+            surface.draw_line(
+                cx - u * 0.72,
+                cy - u * 0.24,
+                cx + u * 0.72,
+                cy - u * 0.24,
+                (sw * 0.62).max(0.8),
+                (1.0, 1.0, 1.0, col.3 * 0.44),
+            );
+        }
+        StackIcon::Downloads => {
+            let arrow_sw = sw * 1.12;
+            // Downward arrow shaft + chevron head
+            surface.draw_line(cx, cy - u * 0.82, cx, cy + u * 0.28, arrow_sw, col);
+            surface.draw_line(cx - u * 0.46, cy - u * 0.12, cx, cy + u * 0.32, arrow_sw, col);
+            surface.draw_line(cx + u * 0.46, cy - u * 0.12, cx, cy + u * 0.32, arrow_sw, col);
+            // Crisp U-shaped tray bracket
+            let tray_sw = sw * 1.08;
+            surface.draw_line(cx - u * 0.82, cy + u * 0.34, cx - u * 0.82, cy + u * 0.78, tray_sw, col);
+            surface.draw_line(cx - u * 0.82, cy + u * 0.78, cx + u * 0.82, cy + u * 0.78, tray_sw, col);
+            surface.draw_line(cx + u * 0.82, cy + u * 0.34, cx + u * 0.82, cy + u * 0.78, tray_sw, col);
+        }
+        StackIcon::Documents => {
+            let page_r = (s * 0.08).clamp(1.0, 2.4);
+            surface.fill_rounded_rect(
+                rect_f(cx - u * 0.66, cy - u * 0.82, u * 1.32, u * 1.64),
+                page_r,
+                soft,
+            );
+            // Folded-corner page outline
+            surface.draw_line(cx - u * 0.66, cy - u * 0.82, cx - u * 0.66, cy + u * 0.82, sw, col);
+            surface.draw_line(cx - u * 0.66, cy + u * 0.82, cx + u * 0.66, cy + u * 0.82, sw, col);
+            surface.draw_line(cx + u * 0.66, cy + u * 0.82, cx + u * 0.66, cy - u * 0.32, sw, col);
+            surface.draw_line(cx - u * 0.66, cy - u * 0.82, cx + u * 0.16, cy - u * 0.82, sw, col);
+            surface.draw_line(cx + u * 0.16, cy - u * 0.82, cx + u * 0.66, cy - u * 0.32, sw, col);
+            // Inner dog-ear fold crease
+            surface.draw_line(cx + u * 0.16, cy - u * 0.82, cx + u * 0.16, cy - u * 0.32, sw * 0.85, mid);
+            surface.draw_line(cx + u * 0.16, cy - u * 0.32, cx + u * 0.66, cy - u * 0.32, sw * 0.85, mid);
+            // Two interior text lines
+            surface.draw_line(cx - u * 0.36, cy + u * 0.08, cx + u * 0.36, cy + u * 0.08, sw * 0.90, col);
+            surface.draw_line(cx - u * 0.36, cy + u * 0.44, cx + u * 0.18, cy + u * 0.44, sw * 0.90, col);
+        }
+        StackIcon::Code => {
+            let b_sw = sw * 1.10;
+            // Left angle bracket `<`
+            surface.draw_line(cx - u * 0.44, cy - u * 0.46, cx - u * 0.90, cy, b_sw, col);
+            surface.draw_line(cx - u * 0.90, cy, cx - u * 0.44, cy + u * 0.46, b_sw, col);
+            // Center slash `/`
+            surface.draw_line(cx + u * 0.16, cy - u * 0.66, cx - u * 0.16, cy + u * 0.66, sw * 1.05, col);
+            // Right angle bracket `>`
+            surface.draw_line(cx + u * 0.44, cy - u * 0.46, cx + u * 0.90, cy, b_sw, col);
+            surface.draw_line(cx + u * 0.90, cy, cx + u * 0.44, cy + u * 0.46, b_sw, col);
+        }
+        StackIcon::Pictures => {
+            let frame = rect_f(cx - u * 0.86, cy - u * 0.70, u * 1.72, u * 1.40);
+            let frame_r = (s * 0.15).clamp(1.8, 3.6);
+            surface.fill_rounded_rect(frame, frame_r, soft);
+            surface.stroke_rounded_rect(frame, frame_r, sw, col);
+            let sun_r = (u * 0.17).max(1.2);
+            surface.fill_ellipse(cx - u * 0.38, cy - u * 0.26, sun_r, sun_r, col);
+            surface.fill_triangle(
+                (cx - u * 0.70, cy + u * 0.56),
+                (cx - u * 0.32, cy + u * 0.06),
+                (cx - u * 0.04, cy + u * 0.56),
+                mid,
+            );
+            surface.fill_triangle(
+                (cx - u * 0.06, cy + u * 0.56),
+                (cx + u * 0.28, cy - u * 0.16),
+                (cx + u * 0.70, cy + u * 0.56),
+                col,
+            );
+        }
+        StackIcon::Music => {
+            let rx = (u * 0.26).max(1.6);
+            let ry = (u * 0.20).max(1.3);
+            surface.fill_ellipse(cx - u * 0.46, cy + u * 0.54, rx, ry, col);
+            surface.fill_ellipse(cx + u * 0.42, cy + u * 0.38, rx, ry, col);
+            surface.draw_line(cx - u * 0.22, cy + u * 0.50, cx - u * 0.22, cy - u * 0.54, sw * 1.05, col);
+            surface.draw_line(cx + u * 0.66, cy + u * 0.34, cx + u * 0.66, cy - u * 0.72, sw * 1.05, col);
+            surface.draw_line(cx - u * 0.22, cy - u * 0.54, cx + u * 0.66, cy - u * 0.72, sw * 1.55, col);
+        }
+        StackIcon::Videos => {
+            let frame = rect_f(cx - u * 0.86, cy - u * 0.68, u * 1.72, u * 1.36);
+            let frame_r = (s * 0.18).clamp(2.0, 4.0);
+            surface.fill_rounded_rect(frame, frame_r, soft);
+            surface.stroke_rounded_rect(frame, frame_r, sw, col);
+            surface.fill_triangle(
+                (cx - u * 0.24, cy - u * 0.36),
+                (cx - u * 0.24, cy + u * 0.36),
+                (cx + u * 0.44, cy),
+                col,
+            );
+        }
+        StackIcon::Desktop => {
+            let screen = rect_f(cx - u * 0.88, cy - u * 0.74, u * 1.76, u * 1.12);
+            let screen_r = (s * 0.13).clamp(1.6, 3.2);
+            surface.fill_rounded_rect(screen, screen_r, soft);
+            surface.stroke_rounded_rect(screen, screen_r, sw, col);
+            surface.draw_line(cx, cy + u * 0.38, cx, cy + u * 0.76, sw * 1.12, col);
+            surface.draw_line(cx - u * 0.44, cy + u * 0.78, cx + u * 0.44, cy + u * 0.78, sw * 1.12, col);
+        }
+        StackIcon::Games => {
+            let body = rect_f(cx - u * 0.90, cy - u * 0.46, u * 1.80, u * 0.96);
+            let body_r = u * 0.44;
+            surface.fill_rounded_rect(body, body_r, soft);
+            surface.stroke_rounded_rect(body, body_r, sw, col);
+            // Subtle shoulder bumpers
+            surface.draw_line(cx - u * 0.54, cy - u * 0.62, cx - u * 0.26, cy - u * 0.62, sw * 0.85, mid);
+            surface.draw_line(cx + u * 0.26, cy - u * 0.62, cx + u * 0.54, cy - u * 0.62, sw * 0.85, mid);
+            // D-pad cross on left
+            let dy = cy + u * 0.02;
+            surface.draw_line(cx - u * 0.62, dy, cx - u * 0.22, dy, sw * 0.95, col);
+            surface.draw_line(cx - u * 0.42, dy - u * 0.20, cx - u * 0.42, dy + u * 0.20, sw * 0.95, col);
+            // Action button dots on right
+            let dot_r = (u * 0.13).max(1.1);
+            surface.fill_ellipse(cx + u * 0.48, cy - u * 0.10, dot_r, dot_r, col);
+            surface.fill_ellipse(cx + u * 0.24, cy + u * 0.16, dot_r, dot_r, col);
+        }
+        StackIcon::Star => {
+            let outer_r = u * 0.88;
+            let inner_r = u * 0.38;
+            surface.fill_ellipse(cx, cy, inner_r * 0.85, inner_r * 0.85, soft);
+            let mut pts = [(0.0f32, 0.0f32); 10];
+            for (i, pt) in pts.iter_mut().enumerate() {
+                let angle = -std::f32::consts::FRAC_PI_2
+                    + (i as f32) * (std::f32::consts::PI / 5.0);
+                let r = if i % 2 == 0 { outer_r } else { inner_r };
+                *pt = (cx + r * angle.cos(), cy + r * angle.sin());
+            }
+            for i in 0..10 {
+                let (x0, y0) = pts[i];
+                let (x1, y1) = pts[(i + 1) % 10];
+                surface.draw_line(x0, y0, x1, y1, sw * 1.02, col);
+            }
+        }
     }
 }
 
@@ -2899,6 +3650,7 @@ fn extract_dominant_accent(raw: &RawIcon) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::StackColor;
 
     #[test]
     fn drag_from_magnified_slot_does_not_jump_at_threshold_and_reorders_past_midpoint() {
@@ -3262,11 +4014,17 @@ mod tests {
                 id: "stack:dl".into(),
                 name: "Downloads".into(),
                 path: r"C:\Users\demo\Downloads".into(),
+                icon: StackIcon::Auto,
+                color: StackColor::Auto,
+                custom_icon_path: None,
             },
             DockStackConfig {
                 id: "stack:docs".into(),
                 name: "Documents".into(),
                 path: r"C:\Users\demo\Documents".into(),
+                icon: StackIcon::Auto,
+                color: StackColor::Auto,
+                custom_icon_path: None,
             },
         ];
 
@@ -3559,5 +4317,199 @@ mod tests {
         let (_, _, bw, bh, _) = droplet_target_for_zone(&bin_zone, 48.0, false);
         assert!((30.0..=36.0).contains(&sw) && (30.0..=36.0).contains(&sh));
         assert!((30.0..=36.0).contains(&bw) && (30.0..=36.0).contains(&bh));
+    }
+
+    #[test]
+    fn dock_stacks_resolve_distinct_explicit_and_auto_icons_in_hit_zones() {
+        let stacks = vec![
+            DockStackConfig {
+                id: "stack:dl".into(),
+                name: "Downloads".into(),
+                path: r"C:\Users\demo\Downloads".into(),
+                icon: StackIcon::Auto,
+                color: StackColor::Auto,
+                custom_icon_path: None,
+            },
+            DockStackConfig {
+                id: "stack:dev".into(),
+                name: "Projects".into(),
+                path: r"D:\Work\Projects".into(),
+                icon: StackIcon::Auto,
+                color: StackColor::Auto,
+                custom_icon_path: None,
+            },
+            DockStackConfig {
+                id: "stack:fav".into(),
+                name: "Favorites".into(),
+                path: r"D:\Stuff".into(),
+                icon: StackIcon::Star,
+                color: StackColor::Pink,
+                custom_icon_path: Some(r"C:\Icons\star.png".into()),
+            },
+            DockStackConfig {
+                id: "stack:misc".into(),
+                name: "Archive".into(),
+                path: r"D:\Archive".into(),
+                icon: StackIcon::Auto,
+                color: StackColor::Auto,
+                custom_icon_path: None,
+            },
+        ];
+
+        assert_eq!(
+            stacks[0].icon.resolve_for_folder(&stacks[0].name, &stacks[0].path),
+            StackIcon::Downloads
+        );
+        assert_eq!(
+            stacks[1].icon.resolve_for_folder(&stacks[1].name, &stacks[1].path),
+            StackIcon::Code
+        );
+        assert_eq!(
+            stacks[2].icon.resolve_for_folder(&stacks[2].name, &stacks[2].path),
+            StackIcon::Star
+        );
+        assert_eq!(
+            stacks[3].icon.resolve_for_folder(&stacks[3].name, &stacks[3].path),
+            StackIcon::Folder
+        );
+
+        let zones = build_stack_hit_zones(
+            &stacks,
+            false,
+            500.0,
+            100.0,
+            36.0,
+            76.0,
+            56.0,
+            HORIZ_STACK_SLOT,
+        );
+        assert_eq!(zones.len(), 4);
+        for (idx, zone) in zones.iter().enumerate() {
+            assert_eq!(zone.action, DockAction::ToggleStack(idx));
+            assert_eq!(zone.tooltip.as_deref(), Some(stacks[idx].name.as_str()));
+            let resolved = stacks[idx]
+                .icon
+                .resolve_for_folder(&stacks[idx].name, &stacks[idx].path);
+            assert_eq!(zone.accent, stacks[idx].color.accent_rgb(resolved));
+        }
+    }
+
+    #[test]
+    fn custom_icon_cache_overwrites_and_invalidates_without_stale_entries() {
+        let mut cache: CustomIconCache<u32> = CustomIconCache::default();
+        let path = r"C:\Icons\folder.png";
+
+        // Initial upload
+        cache.set(path, Some(101));
+        assert_eq!(cache.get(path), Some(&101));
+        assert!(cache.contains(path));
+
+        // Overwrite at exact same path immediately replaces stale pixels
+        cache.set(path, Some(202));
+        assert_eq!(cache.get(path), Some(&202));
+
+        // Setting None removes entry (never leaves a sticky None)
+        cache.set(path, None);
+        assert_eq!(cache.get(path), None);
+        assert!(!cache.contains(path));
+
+        // Reselecting after None uploads fresh pixels cleanly
+        cache.set(path, Some(303));
+        assert_eq!(cache.get(path), Some(&303));
+
+        // Explicit invalidate removes entry
+        cache.invalidate(path);
+        assert_eq!(cache.get(path), None);
+        assert!(!cache.contains(path));
+    }
+
+    fn make_solid_24bpp_bmp(width: u32, height: u32, bgr: [u8; 3]) -> Vec<u8> {
+        let row_bytes = width * 3;
+        let row_stride = (row_bytes + 3) & !3;
+        let pixel_size = row_stride * height;
+        let file_size = 54 + pixel_size;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(width as i32).to_le_bytes());
+        out.extend_from_slice(&(height as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&pixel_size.to_le_bytes());
+        out.extend_from_slice(&2835u32.to_le_bytes());
+        out.extend_from_slice(&2835u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let pad = (row_stride - row_bytes) as usize;
+        for _ in 0..height {
+            for _ in 0..width {
+                out.extend_from_slice(&bgr);
+            }
+            out.resize(out.len() + pad, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn decode_custom_stack_icon_validates_ext_size_and_downscales_via_wic() {
+        assert_eq!(fit_icon_dimensions(128, 96, 64), (64, 48));
+        assert_eq!(fit_icon_dimensions(96, 128, 64), (48, 64));
+        assert_eq!(fit_icon_dimensions(32, 32, 64), (32, 32));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "chalzdock_stack_icon_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        // Disallowed extensions rejected (exe/dll/lnk/txt)
+        for name in ["app.exe", "lib.dll", "shortcut.lnk", "note.txt", "noext"] {
+            let p = temp_dir.join(name);
+            std::fs::write(&p, b"MZfake").unwrap();
+            assert!(
+                decode_custom_stack_icon(&p).is_none(),
+                "expected {name} to be rejected"
+            );
+        }
+
+        // Empty file rejected
+        let empty_png = temp_dir.join("empty.png");
+        std::fs::write(&empty_png, b"").unwrap();
+        assert!(decode_custom_stack_icon(&empty_png).is_none());
+
+        // Oversized (> 4 MiB) file rejected before decoding
+        let big_png = temp_dir.join("oversized.png");
+        std::fs::write(&big_png, vec![0u8; (MAX_CUSTOM_ICON_BYTES + 1) as usize]).unwrap();
+        assert!(decode_custom_stack_icon(&big_png).is_none());
+
+        // Corrupt .ico and corrupt .png rejected
+        let bad_ico = temp_dir.join("corrupt.ico");
+        std::fs::write(&bad_ico, b"not an icon").unwrap();
+        assert!(decode_custom_stack_icon(&bad_ico).is_none());
+
+        let bad_png = temp_dir.join("corrupt.png");
+        std::fs::write(&bad_png, b"not a png").unwrap();
+        assert!(decode_custom_stack_icon(&bad_png).is_none());
+
+        // Directory with .png suffix rejected
+        let dir_png = temp_dir.join("folder.png");
+        let _ = std::fs::create_dir_all(&dir_png);
+        assert!(decode_custom_stack_icon(&dir_png).is_none());
+
+        // Valid 128x96 BMP decodes via WIC and downscales to 64x48 BGRA
+        let bmp_path = temp_dir.join("valid_UPPER.BMP");
+        std::fs::write(&bmp_path, make_solid_24bpp_bmp(128, 96, [0x10, 0x80, 0xF0])).unwrap();
+        let decoded = decode_custom_stack_icon(&bmp_path).expect("valid BMP should decode");
+        assert_eq!(decoded.width, 64);
+        assert_eq!(decoded.height, 48);
+        assert_eq!(decoded.bgra.len(), 64 * 48 * 4);
+        // Premultiplied BGRA opaque pixel check
+        assert_eq!(decoded.bgra[3], 255);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -1,7 +1,8 @@
-use crate::config::{AppConfig, DockPosition};
+use crate::config::{AppConfig, DockPosition, StackColor, StackIcon};
+use crate::dock::{draw_glossy_stack_squircle, draw_stack_glyph_preview};
 use crate::gfx::dcomp::{
-    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, SurfaceRole, TextAlign,
-    ThemeTokens,
+    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, GlassButtonStyle,
+    SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
 use crate::shell::icons::{extract_icon, RawIcon};
@@ -23,11 +24,12 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 pub const MAX_STACK_ENTRIES: usize = 24;
 pub const STACK_WIDTH: i32 = 364;
 pub const MAX_STACK_HEIGHT: i32 = 392;
+const CUSTOMIZE_HEIGHT: i32 = 294;
 
 const GRID_COLS: usize = 4;
 const MAX_VISIBLE_ROWS: usize = 4;
 const SIDE_PAD: f32 = 10.0;
-const HEADER_H: f32 = 44.0;
+const HEADER_H: f32 = 46.0;
 const GRID_TOP_PAD: f32 = 6.0;
 const GRID_TOP: f32 = HEADER_H + GRID_TOP_PAD;
 const BOTTOM_PAD: f32 = 12.0;
@@ -38,6 +40,9 @@ const ROW_GAP: f32 = 8.0;
 const ICON_SIZE: f32 = 36.0;
 const HEADER_BTN_SIZE: f32 = 26.0;
 const HEADER_BTN_GAP: f32 = 6.0;
+const CUSTOMIZE_ICON_SLOTS: usize = 12;
+const CUSTOM_ICON_SLOT_INDEX: usize = 11;
+const CUSTOMIZE_COLOR_SLOTS: usize = 12;
 const STACK_RISE_OFFSET_PX: f32 = 16.0;
 const TILE_ROW_STAGGER_SECS: f32 = 0.045;
 const TILE_REVEAL_DURATION_SECS: f32 = 0.24;
@@ -58,6 +63,9 @@ pub enum StackAction {
     OpenPath(PathBuf),
     OpenFolder(PathBuf),
     UnpinStack(String),
+    SetStackIcon(String, StackIcon),
+    SetStackColor(String, StackColor),
+    PickStackCustomIcon(String),
 }
 
 #[derive(Clone)]
@@ -86,18 +94,26 @@ impl fmt::Debug for StackEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StackHit {
+    IconButton,
+    CustomizeButton,
     SortButton,
     OpenFolderButton,
     UnpinButton,
     EntryTile(usize),
+    CustomizeIconSlot(usize),
+    CustomizeColorSlot(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PressTarget {
+    IconButton,
+    CustomizeButton,
     SortButton,
     OpenFolderButton,
     UnpinButton,
     Tile(PathBuf),
+    CustomizeIconSlot(usize),
+    CustomizeColorSlot(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +135,8 @@ struct StackTextFormats {
     badge: IDWriteTextFormat,
     tile_label: IDWriteTextFormat,
     muted: IDWriteTextFormat,
+    section_label: IDWriteTextFormat,
+    section_value: IDWriteTextFormat,
 }
 
 impl StackTextFormats {
@@ -128,6 +146,8 @@ impl StackTextFormats {
             badge: gfx.create_text_format(10.5, FontWeight::SemiBold, TextAlign::Center, false)?,
             tile_label: gfx.create_text_format(10.5, FontWeight::Normal, TextAlign::Center, true)?,
             muted: gfx.create_text_format(11.0, FontWeight::Normal, TextAlign::Center, false)?,
+            section_label: gfx.create_text_format(10.0, FontWeight::SemiBold, TextAlign::Left, false)?,
+            section_value: gfx.create_text_format(10.5, FontWeight::SemiBold, TextAlign::Right, false)?,
         })
     }
 }
@@ -155,6 +175,9 @@ impl Drop for ComStaGuard {
 
 pub struct StackPopup {
     stack_id: Option<String>,
+    stack_icon: StackIcon,
+    stack_color: StackColor,
+    customize_open: bool,
     title: String,
     folder: Option<PathBuf>,
     sort_mode: StackSortMode,
@@ -163,7 +186,10 @@ pub struct StackPopup {
     scan_rx: Option<Receiver<ScanReply>>,
     entries: Vec<StackEntry>,
     tile_hover_t: Vec<f32>,
-    btn_hover_t: [f32; 3],
+    icon_btn_hover_t: f32,
+    btn_hover_t: [f32; 4],
+    customize_icon_hover_t: [f32; CUSTOMIZE_ICON_SLOTS],
+    customize_color_hover_t: [f32; CUSTOMIZE_COLOR_SLOTS],
     gpu_icons: HashMap<PathBuf, ID2D1Bitmap1>,
     dc_ptr: usize,
     scroll_y: f32,
@@ -188,6 +214,9 @@ impl StackPopup {
     pub fn new() -> Self {
         Self {
             stack_id: None,
+            stack_icon: StackIcon::Auto,
+            stack_color: StackColor::Auto,
+            customize_open: false,
             title: String::new(),
             folder: None,
             sort_mode: StackSortMode::Recent,
@@ -196,7 +225,10 @@ impl StackPopup {
             scan_rx: None,
             entries: Vec::new(),
             tile_hover_t: Vec::new(),
-            btn_hover_t: [0.0; 3],
+            icon_btn_hover_t: 0.0,
+            btn_hover_t: [0.0; 4],
+            customize_icon_hover_t: [0.0; CUSTOMIZE_ICON_SLOTS],
+            customize_color_hover_t: [0.0; CUSTOMIZE_COLOR_SLOTS],
             gpu_icons: HashMap::new(),
             dc_ptr: 0,
             scroll_y: 0.0,
@@ -216,12 +248,38 @@ impl StackPopup {
         self.stack_id.as_deref()
     }
 
+    #[allow(dead_code)]
+    pub fn set_stack_icon(&mut self, icon: StackIcon) {
+        self.stack_icon = icon;
+    }
+
+    pub fn set_stack_appearance(&mut self, icon: StackIcon, color: StackColor) {
+        self.stack_icon = icon;
+        self.stack_color = color;
+    }
+
+    pub fn open_customize(&mut self, open: bool) {
+        if self.customize_open != open {
+            self.customize_open = open;
+            self.hovered = None;
+            self.pressed = None;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_customize_open(&self) -> bool {
+        self.customize_open
+    }
+
     pub fn open_folder(&mut self, stack_id: String, title: String, folder: PathBuf) {
         self.stack_id = Some(stack_id);
+        self.customize_open = false;
         self.title = title;
         self.folder = Some(folder.clone());
         self.entries.clear();
         self.tile_hover_t.clear();
+        self.customize_icon_hover_t = [0.0; CUSTOMIZE_ICON_SLOTS];
+        self.customize_color_hover_t = [0.0; CUSTOMIZE_COLOR_SLOTS];
         self.gpu_icons.clear();
         self.scroll_y = 0.0;
         self.target_scroll_y = 0.0;
@@ -310,11 +368,15 @@ impl StackPopup {
     }
 
     pub fn desired_size(&self) -> (i32, i32) {
-        desired_size_for_count(self.entries.len())
+        if self.customize_open {
+            (STACK_WIDTH, CUSTOMIZE_HEIGHT)
+        } else {
+            desired_size_for_count(self.entries.len())
+        }
     }
 
     pub fn on_scroll(&mut self, delta: f32) -> bool {
-        if !delta.is_finite() || delta.abs() < 0.001 {
+        if self.customize_open || !delta.is_finite() || delta.abs() < 0.001 {
             return false;
         }
         let max_scroll = self.max_scroll_px();
@@ -387,8 +449,22 @@ impl StackPopup {
             }
         }
 
+        let icon_target = if self.hovered == Some(StackHit::IconButton) {
+            1.0
+        } else {
+            0.0
+        };
+        if step_lerp(&mut self.icon_btn_hover_t, icon_target, hover_alpha) {
+            active = true;
+        }
+
         let btn_targets = [
-            if self.hovered == Some(StackHit::SortButton) {
+            if self.hovered == Some(StackHit::CustomizeButton) {
+                1.0
+            } else {
+                0.0
+            },
+            if !self.customize_open && self.hovered == Some(StackHit::SortButton) {
                 1.0
             } else {
                 0.0
@@ -405,6 +481,32 @@ impl StackPopup {
             },
         ];
         for (val, target) in self.btn_hover_t.iter_mut().zip(btn_targets) {
+            if step_lerp(val, target, hover_alpha) {
+                active = true;
+            }
+        }
+
+        for (idx, val) in self.customize_icon_hover_t.iter_mut().enumerate() {
+            let target = if self.customize_open
+                && self.hovered == Some(StackHit::CustomizeIconSlot(idx))
+            {
+                1.0
+            } else {
+                0.0
+            };
+            if step_lerp(val, target, hover_alpha) {
+                active = true;
+            }
+        }
+
+        for (idx, val) in self.customize_color_hover_t.iter_mut().enumerate() {
+            let target = if self.customize_open
+                && self.hovered == Some(StackHit::CustomizeColorSlot(idx))
+            {
+                1.0
+            } else {
+                0.0
+            };
             if step_lerp(val, target, hover_alpha) {
                 active = true;
             }
@@ -467,6 +569,59 @@ impl StackPopup {
 
         let header = header_layout(width);
 
+        // Left header glossy color-coded icon badge (click toggles inline Customize Picker; right-click picks custom image)
+        let icon_press_t = if self.pressed == Some(PressTarget::IconButton) {
+            1.0
+        } else {
+            0.0
+        };
+        let folder_str = self
+            .folder
+            .as_ref()
+            .map(|p| p.to_string_lossy())
+            .unwrap_or_default();
+        let resolved_icon = self
+            .stack_icon
+            .resolve_for_folder(&self.title, &folder_str);
+        let (top_rgb, bot_rgb) = self.stack_color.gradient_rgb(resolved_icon);
+
+        let badge_alpha = (if icon_press_t > 0.5 { 0.88 } else { 0.98 }) * open_t;
+        draw_glossy_stack_squircle(
+            surface,
+            header.icon_btn,
+            7.5,
+            top_rgb,
+            bot_rgb,
+            badge_alpha,
+            self.icon_btn_hover_t > 0.3 || self.customize_open,
+        );
+        if self.customize_open {
+            surface.stroke_rounded_rect(
+                inset_rect(header.icon_btn, -1.2),
+                8.8,
+                1.4,
+                (1.0, 1.0, 1.0, 0.72 * open_t),
+            );
+        }
+        let icon_cx = (header.icon_btn.left + header.icon_btn.right) * 0.5;
+        let icon_cy = (header.icon_btn.top + header.icon_btn.bottom) * 0.5;
+        draw_stack_glyph_preview(
+            surface,
+            resolved_icon,
+            icon_cx,
+            icon_cy + 0.7,
+            13.5,
+            (0.0, 0.0, 0.0, 0.28 * open_t),
+        );
+        draw_stack_glyph_preview(
+            surface,
+            resolved_icon,
+            icon_cx,
+            icon_cy,
+            13.5,
+            (1.0, 1.0, 1.0, 0.98 * open_t),
+        );
+
         // Header title
         if let Some(ref fmts) = self.formats {
             let title_text = if self.title.trim().is_empty() {
@@ -496,44 +651,94 @@ impl StackPopup {
             }
         }
 
-        // 3 icon-only header action buttons (per DESIGN.md rule #2 — NEVER text labels)
-        self.draw_header_button(
-            surface,
+        // 4 crisp icon-only DarkGlass header action buttons (per DESIGN.md rule #2 — NEVER text labels)
+        // 1. Customize / Palette button (lights up LightGlass when customize_open == true)
+        let cust_press_t = if self.pressed == Some(PressTarget::CustomizeButton) {
+            1.0
+        } else {
+            0.0
+        };
+        surface.draw_glass_button_capsule(
             cfg,
-            &tokens,
-            header.sort_btn,
+            header.customize_btn,
+            7.5,
+            if self.customize_open {
+                GlassButtonStyle::LightGlass
+            } else {
+                GlassButtonStyle::DarkGlass
+            },
             self.btn_hover_t[0],
-            false,
+            cust_press_t,
             open_t,
+        );
+        let cust_ink = if self.customize_open {
+            (0.07, 0.08, 0.11, 0.96 * open_t)
+        } else if self.btn_hover_t[0] > 0.3 {
+            scale_alpha(tokens.text_primary, open_t)
+        } else {
+            scale_alpha(tokens.text_secondary, open_t)
+        };
+        draw_customize_palette_icon(surface, header.customize_btn, cust_ink);
+
+        // 2. Sort toggle icon (active on files view, gently dimmed in customize mode)
+        let sort_alpha = if self.customize_open {
+            0.34 * open_t
+        } else {
+            open_t
+        };
+        let sort_press_t = if !self.customize_open && self.pressed == Some(PressTarget::SortButton)
+        {
+            1.0
+        } else {
+            0.0
+        };
+        surface.draw_glass_button_capsule(
+            cfg,
+            header.sort_btn,
+            7.5,
+            GlassButtonStyle::DarkGlass,
+            if self.customize_open {
+                0.0
+            } else {
+                self.btn_hover_t[1]
+            },
+            sort_press_t,
+            sort_alpha,
         );
         draw_sort_icon(
             surface,
             header.sort_btn,
             self.sort_mode,
             scale_alpha(
-                if self.btn_hover_t[0] > 0.3 {
+                if !self.customize_open && self.btn_hover_t[1] > 0.3 {
                     tokens.text_primary
                 } else {
                     tokens.text_secondary
                 },
-                open_t,
+                sort_alpha,
             ),
         );
 
-        self.draw_header_button(
-            surface,
+        // 3. Open in Explorer folder-arrow icon
+        let open_press_t = if self.pressed == Some(PressTarget::OpenFolderButton) {
+            1.0
+        } else {
+            0.0
+        };
+        surface.draw_glass_button_capsule(
             cfg,
-            &tokens,
             header.open_folder_btn,
-            self.btn_hover_t[1],
-            false,
+            7.5,
+            GlassButtonStyle::DarkGlass,
+            self.btn_hover_t[2],
+            open_press_t,
             open_t,
         );
         draw_open_folder_icon(
             surface,
             header.open_folder_btn,
             scale_alpha(
-                if self.btn_hover_t[1] > 0.3 {
+                if self.btn_hover_t[2] > 0.3 {
                     tokens.text_primary
                 } else {
                     tokens.text_secondary
@@ -542,17 +747,31 @@ impl StackPopup {
             ),
         );
 
-        self.draw_header_button(
-            surface,
+        // 4. Unpin icon
+        let unpin_press_t = if self.pressed == Some(PressTarget::UnpinButton) {
+            1.0
+        } else {
+            0.0
+        };
+        surface.draw_glass_button_capsule(
             cfg,
-            &tokens,
             header.unpin_btn,
-            self.btn_hover_t[2],
-            true,
+            7.5,
+            if self.btn_hover_t[3] > 0.08 {
+                GlassButtonStyle::TintedGlass {
+                    r: 224,
+                    g: 62,
+                    b: 72,
+                }
+            } else {
+                GlassButtonStyle::DarkGlass
+            },
+            self.btn_hover_t[3],
+            unpin_press_t,
             open_t,
         );
-        let unpin_ink = if self.btn_hover_t[2] > 0.3 {
-            (1.0, 0.78, 0.80, 0.98 * open_t)
+        let unpin_ink = if self.btn_hover_t[3] > 0.3 {
+            (1.0, 0.86, 0.88, 0.98 * open_t)
         } else {
             scale_alpha(tokens.text_secondary, open_t)
         };
@@ -568,6 +787,9 @@ impl StackPopup {
             scale_alpha(tokens.divider, open_t),
         );
 
+        if self.customize_open {
+            self.render_customize_panel(surface, cfg, &tokens, width, open_t, resolved_icon);
+        } else {
         let viewport_r = grid_viewport_rect(width, height);
         match &self.scan_state {
             ScanState::Loading => {
@@ -748,6 +970,7 @@ impl StackPopup {
                 }
             }
         }
+        }
 
         if open_transform.is_some() {
             unsafe {
@@ -756,6 +979,259 @@ impl StackPopup {
         }
 
         surface.end_draw();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_customize_panel(
+        &self,
+        surface: &CompositionSurface,
+        cfg: &AppConfig,
+        tokens: &ThemeTokens,
+        width: f32,
+        open_t: f32,
+        resolved_icon: StackIcon,
+    ) {
+        let layout = customize_layout(width);
+
+        // 1) ICON section header
+        if let Some(ref fmts) = self.formats {
+            surface.draw_text_themed(
+                cfg,
+                "ICON",
+                &fmts.section_label,
+                layout.icon_label_rect,
+                scale_alpha(tokens.text_muted, open_t),
+            );
+            surface.draw_text_themed(
+                cfg,
+                self.stack_icon.label(),
+                &fmts.section_value,
+                layout.icon_value_rect,
+                scale_alpha(tokens.text_secondary, open_t),
+            );
+        }
+
+        // Inset minimal glass well for ICON 6x2 grid
+        draw_customize_well(surface, cfg, tokens, layout.icon_card, open_t);
+
+        let live_accent = self.stack_color.accent_rgb(resolved_icon);
+        for (idx, &slot_r) in layout.icon_slots.iter().enumerate() {
+            let hover_t = self.customize_icon_hover_t[idx];
+            let press_t = if self.pressed == Some(PressTarget::CustomizeIconSlot(idx)) {
+                1.0
+            } else {
+                0.0
+            };
+            let squircle_r = inset_rect(slot_r, 3.0);
+            let cx = (squircle_r.left + squircle_r.right) * 0.5;
+            let cy = (squircle_r.top + squircle_r.bottom) * 0.5;
+
+            let selected = idx < StackIcon::ALL.len() && StackIcon::ALL[idx] == self.stack_icon;
+
+            if selected {
+                // Soft luminous outer glow + crisp 2px white outer selection ring
+                surface.fill_rounded_rect(
+                    inset_rect(slot_r, -0.5),
+                    11.5,
+                    (1.0, 1.0, 1.0, 0.14 * open_t),
+                );
+                surface.stroke_rounded_rect(
+                    inset_rect(slot_r, 0.8),
+                    10.8,
+                    2.0,
+                    (1.0, 1.0, 1.0, 0.96 * open_t),
+                );
+            } else if hover_t > 0.02 {
+                surface.stroke_rounded_rect(
+                    inset_rect(slot_r, 1.2),
+                    10.2,
+                    1.15,
+                    (1.0, 1.0, 1.0, 0.44 * hover_t * open_t),
+                );
+            }
+
+            let tile_alpha = (if press_t > 0.5 { 0.86 } else { 0.98 }) * open_t;
+
+            if idx == 0 {
+                // Slot 0: Auto icon (tinted glass squircle + crisp 4-point sparkle glyph)
+                surface.draw_glass_button_capsule(
+                    cfg,
+                    squircle_r,
+                    9.0,
+                    GlassButtonStyle::TintedGlass {
+                        r: (live_accent.0 * 255.0).round() as u8,
+                        g: (live_accent.1 * 255.0).round() as u8,
+                        b: (live_accent.2 * 255.0).round() as u8,
+                    },
+                    hover_t,
+                    press_t,
+                    open_t,
+                );
+                draw_auto_sparkle_icon(surface, cx, cy, (1.0, 1.0, 1.0, 0.96 * open_t));
+            } else if idx < CUSTOM_ICON_SLOT_INDEX {
+                // Slots 1..=10: All 10 crisp icons rendered as mini glossy squircles in live color
+                let icon = StackIcon::ALL[idx];
+                let (top_rgb, bot_rgb) = self.stack_color.gradient_rgb(icon);
+                draw_glossy_stack_squircle(
+                    surface,
+                    squircle_r,
+                    9.0,
+                    top_rgb,
+                    bot_rgb,
+                    tile_alpha,
+                    hover_t > 0.3 || selected,
+                );
+                draw_stack_glyph_preview(
+                    surface,
+                    icon,
+                    cx,
+                    cy + 0.8,
+                    16.5,
+                    (0.0, 0.0, 0.0, 0.28 * open_t),
+                );
+                draw_stack_glyph_preview(
+                    surface,
+                    icon,
+                    cx,
+                    cy,
+                    16.5,
+                    (1.0, 1.0, 1.0, 0.98 * open_t),
+                );
+            } else {
+                // Slot 11: Custom Image Upload button (DarkGlass squircle + image-plus glyph)
+                surface.draw_glass_button_capsule(
+                    cfg,
+                    squircle_r,
+                    9.0,
+                    GlassButtonStyle::DarkGlass,
+                    hover_t,
+                    press_t,
+                    open_t,
+                );
+                let ink = if hover_t > 0.3 {
+                    scale_alpha(tokens.text_primary, open_t)
+                } else {
+                    scale_alpha(tokens.text_secondary, open_t)
+                };
+                draw_custom_image_upload_icon(surface, cx, cy, ink);
+            }
+        }
+
+        // 2) COLOR section header
+        if let Some(ref fmts) = self.formats {
+            surface.draw_text_themed(
+                cfg,
+                "COLOR",
+                &fmts.section_label,
+                layout.color_label_rect,
+                scale_alpha(tokens.text_muted, open_t),
+            );
+            surface.draw_text_themed(
+                cfg,
+                stack_color_label(self.stack_color),
+                &fmts.section_value,
+                layout.color_value_rect,
+                scale_alpha(tokens.text_secondary, open_t),
+            );
+        }
+
+        // Inset minimal glass well for COLOR 6x2 swatch grid
+        draw_customize_well(surface, cfg, tokens, layout.color_card, open_t);
+
+        for (idx, &slot_r) in layout.color_slots.iter().enumerate() {
+            let color = StackColor::ALL[idx];
+            let hover_t = self.customize_color_hover_t[idx];
+            let press_t = if self.pressed == Some(PressTarget::CustomizeColorSlot(idx)) {
+                1.0
+            } else {
+                0.0
+            };
+            let selected = color == self.stack_color;
+            let cx = (slot_r.left + slot_r.right) * 0.5;
+            let cy = (slot_r.top + slot_r.bottom) * 0.5;
+            let swatch_r = if press_t > 0.5 { 10.6 } else { 11.2 };
+
+            // Outer selection ring or subtle hover halo
+            if selected {
+                surface.stroke_ellipse(cx, cy, 14.2, 14.2, 1.8, (1.0, 1.0, 1.0, 0.22 * open_t));
+                surface.stroke_ellipse(cx, cy, 13.4, 13.4, 2.0, (1.0, 1.0, 1.0, 0.96 * open_t));
+            } else if hover_t > 0.02 {
+                surface.stroke_ellipse(
+                    cx,
+                    cy,
+                    13.2,
+                    13.2,
+                    1.2,
+                    (1.0, 1.0, 1.0, 0.46 * hover_t * open_t),
+                );
+            }
+
+            if color == StackColor::Auto {
+                // Auto swatch: auto-matched inner fill + multi-tone spectrum ring + mini white sparkle
+                let (top_rgb, bot_rgb) = StackColor::Auto.gradient_rgb(resolved_icon);
+                surface.fill_ellipse(
+                    cx,
+                    cy,
+                    swatch_r,
+                    swatch_r,
+                    (bot_rgb.0, bot_rgb.1, bot_rgb.2, 0.96 * open_t),
+                );
+                surface.fill_ellipse(
+                    cx,
+                    cy - 1.2,
+                    swatch_r * 0.86,
+                    swatch_r * 0.72,
+                    (top_rgb.0, top_rgb.1, top_rgb.2, 0.88 * open_t),
+                );
+                // 4-quadrant spectrum outer accent ring signifying dynamic auto color
+                let ring_r = swatch_r - 0.6;
+                surface.draw_arc(cx, cy, ring_r, -135.0, 90.0, 2.2, (0.22, 0.58, 1.0, 0.96 * open_t));
+                surface.draw_arc(cx, cy, ring_r, -45.0, 90.0, 2.2, (0.14, 0.84, 0.86, 0.96 * open_t));
+                surface.draw_arc(cx, cy, ring_r, 45.0, 90.0, 2.2, (0.72, 0.38, 1.0, 0.96 * open_t));
+                surface.draw_arc(cx, cy, ring_r, 135.0, 90.0, 2.2, (1.0, 0.76, 0.18, 0.96 * open_t));
+                // Tiny crisp 4-point white auto sparkle
+                draw_mini_sparkle(surface, cx, cy, 4.2, (1.0, 1.0, 1.0, 0.96 * open_t));
+            } else {
+                let (top_rgb, bot_rgb) = color.gradient_rgb(resolved_icon);
+                // Subtle colored ambient glow under hovered/selected swatch
+                if selected || hover_t > 0.05 {
+                    let ga = (if selected { 0.24 } else { 0.18 * hover_t }) * open_t;
+                    surface.fill_ellipse(cx, cy + 1.0, swatch_r + 1.8, swatch_r + 1.4, (top_rgb.0, top_rgb.1, top_rgb.2, ga));
+                }
+                // Glossy layered circular swatch pill (24x24 visual with specular top sheen)
+                surface.fill_ellipse(
+                    cx,
+                    cy,
+                    swatch_r,
+                    swatch_r,
+                    (bot_rgb.0, bot_rgb.1, bot_rgb.2, 0.98 * open_t),
+                );
+                surface.fill_ellipse(
+                    cx,
+                    cy - 1.5,
+                    swatch_r * 0.88,
+                    swatch_r * 0.76,
+                    (top_rgb.0, top_rgb.1, top_rgb.2, 0.92 * open_t),
+                );
+                // Specular top sheen highlight
+                surface.fill_ellipse(
+                    cx - 2.6,
+                    cy - 4.0,
+                    3.8,
+                    2.0,
+                    (1.0, 1.0, 1.0, 0.44 * open_t),
+                );
+                // Crisp subtle specular rim
+                surface.stroke_ellipse(
+                    cx,
+                    cy,
+                    swatch_r - 0.3,
+                    swatch_r - 0.3,
+                    0.9,
+                    (1.0, 1.0, 1.0, (0.28 + 0.18 * hover_t) * open_t),
+                );
+            }
+        }
     }
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
@@ -771,6 +1247,8 @@ impl StackPopup {
 
     fn press_target_for_hit(&self, hit: StackHit) -> Option<PressTarget> {
         match hit {
+            StackHit::IconButton => Some(PressTarget::IconButton),
+            StackHit::CustomizeButton => Some(PressTarget::CustomizeButton),
             StackHit::SortButton => Some(PressTarget::SortButton),
             StackHit::OpenFolderButton => Some(PressTarget::OpenFolderButton),
             StackHit::UnpinButton => Some(PressTarget::UnpinButton),
@@ -778,6 +1256,8 @@ impl StackPopup {
                 .entries
                 .get(idx)
                 .map(|entry| PressTarget::Tile(entry.path.clone())),
+            StackHit::CustomizeIconSlot(slot) => Some(PressTarget::CustomizeIconSlot(slot)),
+            StackHit::CustomizeColorSlot(slot) => Some(PressTarget::CustomizeColorSlot(slot)),
         }
     }
 
@@ -799,14 +1279,52 @@ impl StackPopup {
             return None;
         }
         match pressed {
+            PressTarget::IconButton | PressTarget::CustomizeButton => {
+                self.open_customize(!self.customize_open);
+                None
+            }
             PressTarget::SortButton => {
-                self.toggle_sort_mode();
+                if !self.customize_open {
+                    self.toggle_sort_mode();
+                }
                 None
             }
             PressTarget::OpenFolderButton => self.folder.clone().map(StackAction::OpenFolder),
             PressTarget::UnpinButton => self.stack_id.clone().map(StackAction::UnpinStack),
             PressTarget::Tile(path) => Some(StackAction::OpenPath(path)),
+            PressTarget::CustomizeIconSlot(slot) => {
+                if slot == CUSTOM_ICON_SLOT_INDEX {
+                    self.stack_id.clone().map(StackAction::PickStackCustomIcon)
+                } else if let Some(&icon) = StackIcon::ALL.get(slot) {
+                    self.stack_icon = icon;
+                    self.stack_id
+                        .clone()
+                        .map(|id| StackAction::SetStackIcon(id, icon))
+                } else {
+                    None
+                }
+            }
+            PressTarget::CustomizeColorSlot(slot) => {
+                if let Some(&color) = StackColor::ALL.get(slot) {
+                    self.stack_color = color;
+                    self.stack_id
+                        .clone()
+                        .map(|id| StackAction::SetStackColor(id, color))
+                } else {
+                    None
+                }
+            }
         }
+    }
+
+    pub fn on_right_mouse_up(&mut self, x: f32, y: f32) -> Option<StackAction> {
+        self.mouse_pos = Some((x, y));
+        let hit = self.hit_test(x, y);
+        self.hovered = hit;
+        if hit == Some(StackHit::IconButton) {
+            return self.stack_id.clone().map(StackAction::PickStackCustomIcon);
+        }
+        None
     }
 
     pub fn on_mouse_leave(&mut self) -> bool {
@@ -864,7 +1382,13 @@ impl StackPopup {
         let h = dh as f32;
         let header = header_layout(w);
 
-        if point_in_rect(x, y, header.sort_btn) {
+        if point_in_rect(x, y, header.icon_btn) {
+            return Some(StackHit::IconButton);
+        }
+        if point_in_rect(x, y, header.customize_btn) {
+            return Some(StackHit::CustomizeButton);
+        }
+        if !self.customize_open && point_in_rect(x, y, header.sort_btn) {
             return Some(StackHit::SortButton);
         }
         if point_in_rect(x, y, header.open_folder_btn) {
@@ -872,6 +1396,21 @@ impl StackPopup {
         }
         if point_in_rect(x, y, header.unpin_btn) {
             return Some(StackHit::UnpinButton);
+        }
+
+        if self.customize_open {
+            let layout = customize_layout(w);
+            for (idx, &slot_r) in layout.icon_slots.iter().enumerate() {
+                if point_in_rect(x, y, slot_r) {
+                    return Some(StackHit::CustomizeIconSlot(idx));
+                }
+            }
+            for (idx, &slot_r) in layout.color_slots.iter().enumerate() {
+                if point_in_rect(x, y, slot_r) {
+                    return Some(StackHit::CustomizeColorSlot(idx));
+                }
+            }
+            return None;
         }
 
         let viewport_r = grid_viewport_rect(w, h);
@@ -924,38 +1463,6 @@ impl StackPopup {
                     self.gpu_icons.insert(entry.path.clone(), bmp);
                 }
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_header_button(
-        &self,
-        surface: &CompositionSurface,
-        cfg: &AppConfig,
-        tokens: &ThemeTokens,
-        rect: D2D_RECT_F,
-        hover_t: f32,
-        danger: bool,
-        open_t: f32,
-    ) {
-        if danger && hover_t > 0.02 {
-            surface.fill_rounded_rect(rect, 7.0, (0.88, 0.24, 0.26, (0.28 * hover_t) * open_t));
-            surface.stroke_rounded_rect(
-                inset_rect(rect, 0.5),
-                6.5,
-                0.85,
-                (0.96, 0.42, 0.44, (0.45 * hover_t) * open_t),
-            );
-            return;
-        }
-
-        if tokens.is_liquid {
-            surface.draw_themed_card(cfg, rect, 7.0, hover_t > 0.35);
-        } else {
-            let fill_a = (0.055 + 0.095 * hover_t) * open_t;
-            let rim_a = (0.085 + 0.14 * hover_t) * open_t;
-            surface.fill_rounded_rect(rect, 7.0, (1.0, 1.0, 1.0, fill_a));
-            surface.stroke_rounded_rect(inset_rect(rect, 0.5), 6.5, 0.85, (1.0, 1.0, 1.0, rim_a));
         }
     }
 }
@@ -1040,8 +1547,10 @@ fn sort_entries(entries: &mut [StackEntry], sort: StackSortMode) {
 }
 
 struct HeaderLayout {
+    icon_btn: D2D_RECT_F,
     title_rect: D2D_RECT_F,
     count_pill: D2D_RECT_F,
+    customize_btn: D2D_RECT_F,
     sort_btn: D2D_RECT_F,
     open_folder_btn: D2D_RECT_F,
     unpin_btn: D2D_RECT_F,
@@ -1052,22 +1561,215 @@ fn header_layout(width: f32) -> HeaderLayout {
     let unpin_x = width - SIDE_PAD - HEADER_BTN_SIZE;
     let open_x = unpin_x - HEADER_BTN_GAP - HEADER_BTN_SIZE;
     let sort_x = open_x - HEADER_BTN_GAP - HEADER_BTN_SIZE;
+    let customize_x = sort_x - HEADER_BTN_GAP - HEADER_BTN_SIZE;
 
-    let count_w = 26.0;
+    let count_w = 24.0;
     let count_h = 18.0;
-    let count_x = sort_x - 8.0 - count_w;
+    let count_x = customize_x - 6.0 - count_w;
     let count_y = (HEADER_H - count_h) * 0.5;
 
-    let title_x = 14.0;
-    let title_w = (count_x - title_x - 8.0).max(40.0);
+    let icon_x = SIDE_PAD;
+    let title_x = icon_x + HEADER_BTN_SIZE + 8.0;
+    let title_w = (count_x - title_x - 6.0).max(40.0);
 
     HeaderLayout {
-        title_rect: rect_f(title_x, 11.0, title_w, 22.0),
+        icon_btn: rect_f(icon_x, btn_y, HEADER_BTN_SIZE, HEADER_BTN_SIZE),
+        title_rect: rect_f(title_x, (HEADER_H - 22.0) * 0.5, title_w, 22.0),
         count_pill: rect_f(count_x, count_y, count_w, count_h),
+        customize_btn: rect_f(customize_x, btn_y, HEADER_BTN_SIZE, HEADER_BTN_SIZE),
         sort_btn: rect_f(sort_x, btn_y, HEADER_BTN_SIZE, HEADER_BTN_SIZE),
         open_folder_btn: rect_f(open_x, btn_y, HEADER_BTN_SIZE, HEADER_BTN_SIZE),
         unpin_btn: rect_f(unpin_x, btn_y, HEADER_BTN_SIZE, HEADER_BTN_SIZE),
     }
+}
+
+struct CustomizeLayout {
+    icon_label_rect: D2D_RECT_F,
+    icon_value_rect: D2D_RECT_F,
+    icon_card: D2D_RECT_F,
+    icon_slots: [D2D_RECT_F; CUSTOMIZE_ICON_SLOTS],
+    color_label_rect: D2D_RECT_F,
+    color_value_rect: D2D_RECT_F,
+    color_card: D2D_RECT_F,
+    color_slots: [D2D_RECT_F; CUSTOMIZE_COLOR_SLOTS],
+}
+
+fn customize_layout(width: f32) -> CustomizeLayout {
+    let pad_x = 14.0;
+    let card_w = (width - pad_x * 2.0).max(200.0);
+    let label_h = 14.0;
+
+    // 1) ICON section (y: 56..180)
+    let icon_label_y = HEADER_H + 10.0; // 56.0
+    let icon_label_rect = rect_f(pad_x + 2.0, icon_label_y, card_w * 0.5, label_h);
+    let icon_value_rect = rect_f(pad_x + card_w * 0.5, icon_label_y, card_w * 0.5 - 2.0, label_h);
+
+    let icon_card_y = icon_label_y + label_h + 4.0; // 74.0
+    let icon_card_h = 106.0; // 74..180
+    let icon_card = rect_f(pad_x, icon_card_y, card_w, icon_card_h);
+
+    let cols = 6usize;
+    let slot_w = 40.0;
+    let gap_x = ((card_w - 26.0 - cols as f32 * slot_w) / (cols - 1) as f32).max(4.0);
+    let grid_x0 = pad_x + (card_w - (cols as f32 * slot_w + (cols - 1) as f32 * gap_x)) * 0.5;
+
+    let icon_slot_h = 40.0;
+    let icon_row_gap = 8.0;
+    let icon_y0 = icon_card_y + (icon_card_h - (2.0 * icon_slot_h + icon_row_gap)) * 0.5;
+    let mut icon_slots = [rect_f(0.0, 0.0, 0.0, 0.0); CUSTOMIZE_ICON_SLOTS];
+    for (idx, slot) in icon_slots.iter_mut().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let x = grid_x0 + col as f32 * (slot_w + gap_x);
+        let y = icon_y0 + row as f32 * (icon_slot_h + icon_row_gap);
+        *slot = rect_f(x, y, slot_w, icon_slot_h);
+    }
+
+    // 2) COLOR section (y: 190..282, leaving 12px bottom margin inside 294px height)
+    let color_label_y = icon_card_y + icon_card_h + 10.0; // 190.0
+    let color_label_rect = rect_f(pad_x + 2.0, color_label_y, card_w * 0.5, label_h);
+    let color_value_rect =
+        rect_f(pad_x + card_w * 0.5, color_label_y, card_w * 0.5 - 2.0, label_h);
+
+    let color_card_y = color_label_y + label_h + 4.0; // 208.0
+    let color_card_h = 74.0; // 208..282
+    let color_card = rect_f(pad_x, color_card_y, card_w, color_card_h);
+
+    let color_slot_h = 28.0;
+    let color_row_gap = 6.0;
+    let color_y0 = color_card_y + (color_card_h - (2.0 * color_slot_h + color_row_gap)) * 0.5;
+    let mut color_slots = [rect_f(0.0, 0.0, 0.0, 0.0); CUSTOMIZE_COLOR_SLOTS];
+    for (idx, slot) in color_slots.iter_mut().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let x = grid_x0 + col as f32 * (slot_w + gap_x);
+        let y = color_y0 + row as f32 * (color_slot_h + color_row_gap);
+        *slot = rect_f(x, y, slot_w, color_slot_h);
+    }
+
+    CustomizeLayout {
+        icon_label_rect,
+        icon_value_rect,
+        icon_card,
+        icon_slots,
+        color_label_rect,
+        color_value_rect,
+        color_card,
+        color_slots,
+    }
+}
+
+fn stack_color_label(color: StackColor) -> &'static str {
+    match color {
+        StackColor::Auto => "Auto",
+        StackColor::Blue => "Blue",
+        StackColor::Amber => "Amber",
+        StackColor::Teal => "Teal",
+        StackColor::Violet => "Violet",
+        StackColor::Cobalt => "Cobalt",
+        StackColor::Pink => "Pink",
+        StackColor::Orange => "Orange",
+        StackColor::Emerald => "Emerald",
+        StackColor::Purple => "Purple",
+        StackColor::Gold => "Gold",
+        StackColor::Graphite => "Graphite",
+    }
+}
+
+fn draw_customize_well(
+    surface: &CompositionSurface,
+    cfg: &AppConfig,
+    tokens: &ThemeTokens,
+    rect: D2D_RECT_F,
+    open_t: f32,
+) {
+    if tokens.is_liquid {
+        surface.draw_themed_card(cfg, rect, 12.0, false);
+    } else {
+        surface.fill_rounded_rect(rect, 12.0, (0.094, 0.094, 0.106, 0.54 * open_t));
+        surface.stroke_rounded_rect(
+            inset_rect(rect, 0.5),
+            11.5,
+            1.0,
+            (1.0, 1.0, 1.0, 0.085 * open_t),
+        );
+    }
+}
+
+fn draw_customize_palette_icon(
+    surface: &CompositionSurface,
+    btn: D2D_RECT_F,
+    col: (f32, f32, f32, f32),
+) {
+    let cx = (btn.left + btn.right) * 0.5;
+    let cy = (btn.top + btn.bottom) * 0.5;
+    // Crisp monochrome artist palette outline + 4 color wells
+    surface.stroke_ellipse(cx, cy, 5.7, 5.3, 1.3, col);
+    surface.fill_ellipse(cx - 2.6, cy + 0.3, 1.05, 1.05, col);
+    surface.fill_ellipse(cx - 1.5, cy - 2.3, 1.05, 1.05, col);
+    surface.fill_ellipse(cx + 1.5, cy - 2.3, 1.05, 1.05, col);
+    surface.fill_ellipse(cx + 2.7, cy + 0.1, 1.05, 1.05, col);
+    // Thumb cutout ring on bottom-right
+    surface.stroke_ellipse(cx + 1.1, cy + 2.4, 1.25, 1.05, 1.1, col);
+}
+
+fn draw_mini_sparkle(
+    surface: &CompositionSurface,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    col: (f32, f32, f32, f32),
+) {
+    let arm = r * 0.30;
+    surface.fill_triangle((cx, cy - r), (cx + arm, cy), (cx - arm, cy), col);
+    surface.fill_triangle((cx, cy + r), (cx + arm, cy), (cx - arm, cy), col);
+    surface.fill_triangle((cx - r, cy), (cx, cy - arm), (cx, cy + arm), col);
+    surface.fill_triangle((cx + r, cy), (cx, cy - arm), (cx, cy + arm), col);
+}
+
+fn draw_auto_sparkle_icon(
+    surface: &CompositionSurface,
+    cx: f32,
+    cy: f32,
+    col: (f32, f32, f32, f32),
+) {
+    // Primary 4-point sparkle + small accent star (clear universal Auto glyph)
+    draw_mini_sparkle(surface, cx - 1.4, cy + 0.8, 6.8, col);
+    let soft = (col.0, col.1, col.2, col.3 * 0.86);
+    draw_mini_sparkle(surface, cx + 5.6, cy - 5.2, 3.3, soft);
+}
+
+fn draw_custom_image_upload_icon(
+    surface: &CompositionSurface,
+    cx: f32,
+    cy: f32,
+    col: (f32, f32, f32, f32),
+) {
+    let soft = (col.0, col.1, col.2, col.3 * 0.16);
+    let mid = (col.0, col.1, col.2, col.3 * 0.72);
+    // Image frame shifted slightly bottom-left to make room for the crisp + badge
+    let frame = rect_f(cx - 8.2, cy - 4.8, 13.6, 11.2);
+    surface.fill_rounded_rect(frame, 2.4, soft);
+    surface.stroke_rounded_rect(frame, 2.4, 1.3, col);
+    // Tiny sun + mountain peaks inside frame
+    surface.fill_ellipse(cx - 4.8, cy - 1.6, 1.1, 1.1, col);
+    surface.fill_triangle(
+        (cx - 6.8, cy + 5.2),
+        (cx - 3.6, cy + 0.8),
+        (cx - 0.8, cy + 5.2),
+        mid,
+    );
+    surface.fill_triangle(
+        (cx - 1.6, cy + 5.2),
+        (cx + 1.4, cy - 0.4),
+        (cx + 4.2, cy + 5.2),
+        col,
+    );
+    // Crisp top-right upload/add plus badge
+    let px = cx + 6.4;
+    let py = cy - 6.0;
+    surface.draw_line(px - 2.6, py, px + 2.6, py, 1.45, col);
+    surface.draw_line(px, py - 2.6, px, py + 2.6, 1.45, col);
 }
 
 fn grid_viewport_rect(width: f32, height: f32) -> D2D_RECT_F {
@@ -1328,16 +2030,24 @@ mod tests {
 
     #[test]
     fn desired_size_scales_by_rows_and_caps_at_392_height() {
-        assert_eq!(desired_size_for_count(0), (364, 146));
-        assert_eq!(desired_size_for_count(1), (364, 146));
-        assert_eq!(desired_size_for_count(4), (364, 146));
-        assert_eq!(desired_size_for_count(5), (364, 238));
-        assert_eq!(desired_size_for_count(8), (364, 238));
-        assert_eq!(desired_size_for_count(9), (364, 330));
-        assert_eq!(desired_size_for_count(12), (364, 330));
+        assert_eq!(desired_size_for_count(0), (364, 148));
+        assert_eq!(desired_size_for_count(1), (364, 148));
+        assert_eq!(desired_size_for_count(4), (364, 148));
+        assert_eq!(desired_size_for_count(5), (364, 240));
+        assert_eq!(desired_size_for_count(8), (364, 240));
+        assert_eq!(desired_size_for_count(9), (364, 332));
+        assert_eq!(desired_size_for_count(12), (364, 332));
         assert_eq!(desired_size_for_count(13), (364, 392));
         assert_eq!(desired_size_for_count(16), (364, 392));
         assert_eq!(desired_size_for_count(24), (364, 392));
+
+        // Customize mode always expands to (364, 294), even for empty folders, and restores on close
+        let mut popup = StackPopup::new();
+        assert_eq!(popup.desired_size(), (STACK_WIDTH, 148));
+        popup.open_customize(true);
+        assert_eq!(popup.desired_size(), (STACK_WIDTH, 294));
+        popup.open_customize(false);
+        assert_eq!(popup.desired_size(), (STACK_WIDTH, 148));
     }
 
     #[test]
@@ -1503,5 +2213,181 @@ mod tests {
         assert!(!active, "stack popup open animation should settle cleanly");
         assert!(popup.open_anim.is_settled());
         assert!((tile_reveal_progress(2, popup.cards_reveal_elapsed) - 1.0).abs() < 1e-5);
+    }
+
+    fn rects_overlap(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
+    #[test]
+    fn visual_customize_picker_toggles_and_emits_explicit_icon_color_and_custom_actions() {
+        let mut popup = StackPopup::new();
+        popup.stack_id = Some("stack:projects".to_string());
+        popup.title = "Projects".to_string();
+        popup.folder = Some(PathBuf::from(r"D:\Projects"));
+        popup.scan_state = ScanState::Ready;
+        popup.entries = vec![dummy_entry("README.md", 100)];
+        assert!(!popup.is_customize_open());
+        assert_eq!(popup.desired_size(), (STACK_WIDTH, 148));
+
+        let header = header_layout(STACK_WIDTH as f32);
+        // Header horizontal clearances (zero overlap across all 4 right buttons + count + title + left icon)
+        assert!(header.title_rect.left >= header.icon_btn.right + 6.0);
+        assert!(header.title_rect.right <= header.count_pill.left - 5.0);
+        assert!(header.count_pill.right <= header.customize_btn.left - 5.0);
+        assert!(header.customize_btn.right < header.sort_btn.left);
+        assert!(header.sort_btn.right < header.open_folder_btn.left);
+        assert!(header.open_folder_btn.right < header.unpin_btn.left);
+        assert!(header.unpin_btn.right <= STACK_WIDTH as f32);
+
+        // 1. Clicking Customize header button opens inline picker and resizes to 364x294
+        let cx = (header.customize_btn.left + header.customize_btn.right) * 0.5;
+        let cy = (header.customize_btn.top + header.customize_btn.bottom) * 0.5;
+        assert!(popup.on_mouse_down(cx, cy));
+        assert_eq!(popup.on_mouse_up(cx, cy), None);
+        assert!(popup.is_customize_open());
+        assert_eq!(popup.desired_size(), (STACK_WIDTH, 294));
+
+        let layout = customize_layout(STACK_WIDTH as f32);
+
+        // 2. Clicking StackIcon::Code tile (index 4 in StackIcon::ALL) updates live state & emits SetStackIcon
+        let code_idx = StackIcon::ALL
+            .iter()
+            .position(|&i| i == StackIcon::Code)
+            .expect("Code icon in ALL");
+        let code_r = layout.icon_slots[code_idx];
+        let icx = (code_r.left + code_r.right) * 0.5;
+        let icy = (code_r.top + code_r.bottom) * 0.5;
+        assert!(popup.on_mouse_down(icx, icy));
+        assert_eq!(
+            popup.on_mouse_up(icx, icy),
+            Some(StackAction::SetStackIcon(
+                "stack:projects".to_string(),
+                StackIcon::Code
+            ))
+        );
+        assert_eq!(popup.stack_icon, StackIcon::Code);
+
+        // 3. Clicking Auto icon slot (index 0) updates live state & emits SetStackIcon(Auto)
+        let auto_r = layout.icon_slots[0];
+        let ax = (auto_r.left + auto_r.right) * 0.5;
+        let ay = (auto_r.top + auto_r.bottom) * 0.5;
+        assert!(popup.on_mouse_down(ax, ay));
+        assert_eq!(
+            popup.on_mouse_up(ax, ay),
+            Some(StackAction::SetStackIcon(
+                "stack:projects".to_string(),
+                StackIcon::Auto
+            ))
+        );
+        assert_eq!(popup.stack_icon, StackIcon::Auto);
+
+        // 4. Clicking Custom Image upload slot (index 11) emits PickStackCustomIcon
+        let upload_r = layout.icon_slots[CUSTOM_ICON_SLOT_INDEX];
+        let ux = (upload_r.left + upload_r.right) * 0.5;
+        let uy = (upload_r.top + upload_r.bottom) * 0.5;
+        assert!(popup.on_mouse_down(ux, uy));
+        assert_eq!(
+            popup.on_mouse_up(ux, uy),
+            Some(StackAction::PickStackCustomIcon(
+                "stack:projects".to_string()
+            ))
+        );
+
+        // 5. Clicking StackColor::Teal swatch updates live state & emits SetStackColor
+        let teal_idx = StackColor::ALL
+            .iter()
+            .position(|&c| c == StackColor::Teal)
+            .expect("Teal color in ALL");
+        let teal_r = layout.color_slots[teal_idx];
+        let tcx = (teal_r.left + teal_r.right) * 0.5;
+        let tcy = (teal_r.top + teal_r.bottom) * 0.5;
+        assert!(popup.on_mouse_down(tcx, tcy));
+        assert_eq!(
+            popup.on_mouse_up(tcx, tcy),
+            Some(StackAction::SetStackColor(
+                "stack:projects".to_string(),
+                StackColor::Teal
+            ))
+        );
+        assert_eq!(popup.stack_color, StackColor::Teal);
+
+        // 6. Dragging from icon tile to color swatch cancels cleanly (None)
+        assert!(popup.on_mouse_down(icx, icy));
+        assert_eq!(popup.on_mouse_up(tcx, tcy), None);
+
+        // 7. Clicking left header icon badge toggles customize mode OFF and restores file-grid height
+        let ix = (header.icon_btn.left + header.icon_btn.right) * 0.5;
+        let iy = (header.icon_btn.top + header.icon_btn.bottom) * 0.5;
+        assert!(popup.on_mouse_down(ix, iy));
+        assert_eq!(popup.on_mouse_up(ix, iy), None);
+        assert!(!popup.is_customize_open());
+        assert_eq!(popup.desired_size(), (STACK_WIDTH, 148));
+
+        // 8. Right-click on left header icon badge still opens custom icon picker
+        assert_eq!(
+            popup.on_right_mouse_up(ix, iy),
+            Some(StackAction::PickStackCustomIcon(
+                "stack:projects".to_string()
+            ))
+        );
+        assert_eq!(popup.on_right_mouse_up(cx, cy), None);
+
+        // 9. open_folder resets customize_open = false, and open_customize(true) opens directly on picker
+        popup.open_customize(true);
+        assert!(popup.is_customize_open());
+        popup.open_folder(
+            "stack:projects".to_string(),
+            "Projects".to_string(),
+            PathBuf::from(r"D:\Projects"),
+        );
+        assert!(!popup.is_customize_open());
+        popup.open_customize(true);
+        assert!(popup.is_customize_open());
+        assert_eq!(popup.desired_size(), (STACK_WIDTH, 294));
+    }
+
+    #[test]
+    fn customize_picker_geometry_fits_strictly_inside_364x294_with_zero_overlap() {
+        let w = STACK_WIDTH as f32;
+        let h = CUSTOMIZE_HEIGHT as f32;
+        let layout = customize_layout(w);
+
+        assert_eq!(layout.icon_slots.len(), 12);
+        assert_eq!(layout.color_slots.len(), 12);
+
+        // Section cards strictly below header and inside 364x294
+        assert!(layout.icon_label_rect.top >= HEADER_H + 4.0);
+        assert!(layout.icon_label_rect.bottom <= layout.icon_card.top);
+        assert!(layout.icon_card.bottom < layout.color_label_rect.top);
+        assert!(layout.color_label_rect.bottom <= layout.color_card.top);
+        assert!(layout.color_card.left >= 0.0 && layout.color_card.right <= w);
+        assert!(layout.color_card.bottom <= h - 8.0);
+
+        // Every icon slot strictly inside icon_card and 364x294, with zero pairwise overlap
+        for (i, &r) in layout.icon_slots.iter().enumerate() {
+            assert!(r.left >= layout.icon_card.left && r.right <= layout.icon_card.right);
+            assert!(r.top >= layout.icon_card.top && r.bottom <= layout.icon_card.bottom);
+            assert!(r.left >= 0.0 && r.right <= w && r.top >= HEADER_H && r.bottom <= h);
+            for (j, &other) in layout.icon_slots.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !rects_overlap(r, other),
+                    "icon slots {i} and {j} must not overlap"
+                );
+            }
+        }
+
+        // Every color swatch slot strictly inside color_card and 364x294, with zero pairwise overlap
+        for (i, &r) in layout.color_slots.iter().enumerate() {
+            assert!(r.left >= layout.color_card.left && r.right <= layout.color_card.right);
+            assert!(r.top >= layout.color_card.top && r.bottom <= layout.color_card.bottom);
+            assert!(r.left >= 0.0 && r.right <= w && r.top >= HEADER_H && r.bottom <= h);
+            for (j, &other) in layout.color_slots.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !rects_overlap(r, other),
+                    "color slots {i} and {j} must not overlap"
+                );
+            }
+        }
     }
 }

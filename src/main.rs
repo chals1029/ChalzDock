@@ -13,10 +13,10 @@ use crate::ai::oauth::AuthToastEvent;
 use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AiAccountStore, MAX_SLOTS_PER_PROVIDER};
 use crate::config::{
-    AppConfig, DockPosition, DockStackConfig, SavedWeatherLocation, SpotlightHotkey,
-    MAX_DOCK_STACKS,
+    AppConfig, DockPosition, DockStackConfig, SavedWeatherLocation, SpotlightHotkey, StackColor,
+    StackIcon, MAX_DOCK_STACKS,
 };
-use crate::dock::{DockAction, DockView};
+use crate::dock::{decode_custom_stack_icon, DockAction, DockView};
 use crate::gfx::dcomp::{
     apply_dwm_backdrop, backdrop_mode_for, set_window_capture_excluded, wide_null,
     CompositionSurface, GfxContext,
@@ -45,7 +45,9 @@ use crate::shell::taskbar::{
     is_any_true_fullscreen_on_primary, primary_monitor, NativeTaskbarGuard,
 };
 use crate::shell::tray::{force_stop_tray_app, open_tray_app};
-use crate::shell::win_key::{WinKeyHook, WM_CHALZDOCK_RUN_DIALOG, WM_CHALZDOCK_WIN_KEY};
+use crate::shell::win_key::{
+    WinKeyHook, WM_CHALZDOCK_CONTROL_CENTER, WM_CHALZDOCK_RUN_DIALOG, WM_CHALZDOCK_WIN_KEY,
+};
 use crate::shell::windows::{
     activate_or_launch, close_app_windows, enumerate_running_windows, focus_window, launch_target,
     load_pinned_apps, merge_dock_items, pin_app_to_dock, reorder_pinned_in_memory, save_pinned_apps,
@@ -68,7 +70,7 @@ use crate::sys::stats::StatsMonitor;
 use crate::sys::storage::{
     format_bytes, scan_drives, CacheCategory, StorageEvent, StorageService, StorageSnapshot,
 };
-use crate::sys::weather::{WeatherLocation, WeatherService};
+use crate::sys::weather::{now_unix_secs, WeatherLocation, WeatherService};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -112,13 +114,15 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetCapture, GetFocus, GetKeyState, RegisterHotKey, ReleaseCapture, SendInput,
     SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
-    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_B,
-    VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-    VK_TAB, VK_UP, VK_V,
+    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_A, VK_B,
+    VK_C, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_I, VK_LWIN, VK_M, VK_OEM_COMMA, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_T, VK_TAB, VK_UP, VK_V,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
-    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -142,6 +146,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const HOTKEY_SPOTLIGHT_ALT: i32 = 101;
 const HOTKEY_REVEAL_DOCK: i32 = 102;
 const HOTKEY_SPOTLIGHT_CTRL: i32 = 103;
+const HOTKEY_CONTROL_CENTER: i32 = 104;
+const HOTKEY_SYSTEM_MONITOR: i32 = 105;
+const HOTKEY_CLOCK_POPUP: i32 = 106;
+const HOTKEY_TOGGLE_ISLAND: i32 = 107;
+const HOTKEY_SETTINGS: i32 = 108;
 const DOCK_HOST_H: u32 = 136;
 const DOCK_HOST_SIDE_W: u32 = 240;
 const SETTINGS_TOP_CLEARANCE: i32 = 56;
@@ -241,6 +250,7 @@ enum UiEvent {
     StackMouseLeave,
     StackMouseDown(f32, f32),
     StackMouseUp(f32, f32),
+    StackRightClick(f32, f32),
     StackWheel(i32),
     StackKey(u16),
     StackPaint,
@@ -250,6 +260,7 @@ enum UiEvent {
     SettingsMouseLeave { captured: bool },
     SettingsMouseDown(f32, f32),
     SettingsMouseUp,
+    SettingsRightClick(f32, f32),
     SettingsKey(u16),
     SettingsPaint,
     SettingsClose,
@@ -259,6 +270,11 @@ enum UiEvent {
     WallpaperChanged,
     HotkeySpotlight,
     HotkeyRevealDock,
+    HotkeyControlCenter,
+    HotkeySystemMonitor,
+    HotkeyClockPopup,
+    HotkeyToggleIsland,
+    HotkeySettings,
     WinKeyPressed,
     WinRunPressed,
     Quit,
@@ -275,7 +291,7 @@ struct HitState {
     dock_host_h: f32,
     island_hit_rect: (f32, f32, f32, f32),
     island_hidden: bool,
-    island_weather_search_open: bool,
+    island_keyboard_input_active: bool,
     dpi_scale: f32,
     island_scale: f32,
     settings_scale: f32,
@@ -301,7 +317,7 @@ impl Default for HitState {
             dock_host_h: DOCK_HOST_H as f32,
             island_hit_rect: (0.0, 0.0, 0.0, 0.0),
             island_hidden: false,
-            island_weather_search_open: false,
+            island_keyboard_input_active: false,
             dpi_scale: 1.0,
             island_scale: 1.0,
             settings_scale: 1.0,
@@ -633,6 +649,10 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         push_event(UiEvent::WinRunPressed);
         return LRESULT(0);
     }
+    if msg == WM_CHALZDOCK_CONTROL_CENTER {
+        push_event(UiEvent::HotkeyControlCenter);
+        return LRESULT(0);
+    }
 
     match msg {
         WM_NCHITTEST => {
@@ -708,10 +728,29 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_HOTKEY => {
             let id = wp.0 as i32;
-            if id == HOTKEY_SPOTLIGHT_ALT || id == HOTKEY_SPOTLIGHT_CTRL {
-                push_event(UiEvent::HotkeySpotlight);
-            } else if id == HOTKEY_REVEAL_DOCK {
-                push_event(UiEvent::HotkeyRevealDock);
+            match id {
+                HOTKEY_SPOTLIGHT_ALT | HOTKEY_SPOTLIGHT_CTRL => {
+                    push_event(UiEvent::HotkeySpotlight);
+                }
+                HOTKEY_REVEAL_DOCK => {
+                    push_event(UiEvent::HotkeyRevealDock);
+                }
+                HOTKEY_CONTROL_CENTER => {
+                    push_event(UiEvent::HotkeyControlCenter);
+                }
+                HOTKEY_SYSTEM_MONITOR => {
+                    push_event(UiEvent::HotkeySystemMonitor);
+                }
+                HOTKEY_CLOCK_POPUP => {
+                    push_event(UiEvent::HotkeyClockPopup);
+                }
+                HOTKEY_TOGGLE_ISLAND => {
+                    push_event(UiEvent::HotkeyToggleIsland);
+                }
+                HOTKEY_SETTINGS => {
+                    push_event(UiEvent::HotkeySettings);
+                }
+                _ => {}
             }
             return LRESULT(0);
         }
@@ -769,8 +808,8 @@ unsafe extern "system" fn island_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => {
-            let search_open = HIT_STATE.with(|h| h.borrow().island_weather_search_open);
-            return LRESULT(if search_open {
+            let kb_active = HIT_STATE.with(|h| h.borrow().island_keyboard_input_active);
+            return LRESULT(if kb_active {
                 MA_ACTIVATE as isize
             } else {
                 MA_NOACTIVATE as isize
@@ -845,6 +884,10 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONUP => {
             release_settings_capture(hwnd);
             UiEvent::SettingsMouseUp
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = unpack_xy_with_scale(lp, HIT_STATE.with(|h| h.borrow().settings_scale));
+            UiEvent::SettingsRightClick(x, y)
         }
         WM_CAPTURECHANGED => {
             if RELEASING_CAPTURE.with(|r| r.get()) {
@@ -1459,6 +1502,12 @@ unsafe extern "system" fn stack_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             push_event(UiEvent::StackMouseUp(x, y));
             return LRESULT(0);
         }
+        WM_RBUTTONUP => {
+            let scale = HIT_STATE.with(|h| h.borrow().stack_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::StackRightClick(x, y));
+            return LRESULT(0);
+        }
         WM_MOUSEWHEEL => {
             push_event(UiEvent::StackWheel(unpack_wheel(wp)));
             return LRESULT(0);
@@ -1731,25 +1780,251 @@ fn set_island_keyboard_focus(
             }
             let _ = AllowSetForegroundWindow(std::process::id());
             let _ = SetForegroundWindow(island_hwnd);
-            let _ = SetFocus(island_hwnd);
+            if GetForegroundWindow() == island_hwnd {
+                let _ = SetFocus(island_hwnd);
+            }
         } else {
             if (ex & noact) == 0 {
                 SetWindowLongPtrW(island_hwnd, GWL_EXSTYLE, ex | noact);
             }
             let prev = weather_prev_fg.take();
             if GetForegroundWindow() == island_hwnd || GetFocus() == island_hwnd {
-                if let Some(prev_hwnd) = prev {
-                    if !prev_hwnd.0.is_null()
+                let restored = prev.is_some_and(|prev_hwnd| {
+                    !prev_hwnd.0.is_null()
                         && prev_hwnd != island_hwnd
                         && IsWindow(prev_hwnd).as_bool()
                         && IsWindowVisible(prev_hwnd).as_bool()
-                    {
-                        let _ = SetForegroundWindow(prev_hwnd);
-                    }
+                        && SetForegroundWindow(prev_hwnd).as_bool()
+                });
+                if !restored || GetFocus() == island_hwnd {
+                    let _ = SetFocus(HWND::default());
                 }
             }
         }
     }
+}
+
+fn split_authority_and_tail(rest: &str) -> (&str, &str) {
+    match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    }
+}
+
+fn is_safe_url_tail(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let allowed = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+                    | b'?'
+                    | b'#'
+            );
+        if !allowed {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_valid_http_authority(authority: &str, require_dot_tld: bool) -> bool {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('"')
+        || authority.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+
+    let (host, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
+        if require_dot_tld {
+            return false;
+        }
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        let Some(port) = after.strip_prefix(':') else {
+            return false;
+        };
+        return !port.is_empty()
+            && port.len() <= 5
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok();
+    } else if let Some((h, port)) = authority.split_once(':') {
+        (h, Some(port))
+    } else {
+        (authority, None)
+    };
+
+    if let Some(port) = port_opt {
+        if port.is_empty()
+            || port.len() > 5
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
+    }
+
+    if !require_dot_tld && host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+
+    if !require_dot_tld {
+        let mut octets = host.split('.');
+        let is_ipv4 = octets.clone().count() == 4
+            && octets.all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && part.parse::<u8>().is_ok()
+            });
+        if is_ipv4 {
+            return true;
+        }
+    }
+
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || (require_dot_tld && !host.contains('.'))
+    {
+        return false;
+    }
+
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+
+    if require_dot_tld {
+        last_label.len() >= 2 && last_label.bytes().all(|b| b.is_ascii_alphabetic())
+    } else {
+        true
+    }
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.contains('"')
+        || url.contains('\\')
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let rest = if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &url[8..]
+    } else if url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &url[7..]
+    } else {
+        return false;
+    };
+    let (authority, tail) = split_authority_and_tail(rest);
+    is_valid_http_authority(authority, false) && is_safe_url_tail(tail)
+}
+
+fn open_http_url_in_default_browser(url: &str) {
+    if !is_safe_http_url(url) {
+        return;
+    }
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn build_default_browser_search_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+
+    let has_whitespace = trimmed.chars().any(char::is_whitespace);
+    if !has_whitespace {
+        if is_safe_http_url(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.contains("://") && looks_like_bare_url_or_hostname(trimmed) {
+            let candidate = format!("https://{trimmed}");
+            if is_safe_http_url(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    Some(format!(
+        "https://www.google.com/search?q={}",
+        crate::sys::weather::percent_encode_query(trimmed)
+    ))
+}
+
+fn looks_like_bare_url_or_hostname(candidate: &str) -> bool {
+    let (authority, tail) = split_authority_and_tail(candidate);
+    is_valid_http_authority(authority, true) && is_safe_url_tail(tail)
 }
 
 fn saved_to_weather_loc(saved: Option<&SavedWeatherLocation>) -> Option<WeatherLocation> {
@@ -1826,6 +2101,65 @@ fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
     }
 }
 
+fn pick_icon_file_dialog(owner: HWND) -> Option<PathBuf> {
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .ok()?;
+    let _com = ComGuard;
+
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: w!("Icon & Image Files (*.ico;*.png;*.jpg;*.jpeg;*.bmp)"),
+            pszSpec: w!("*.ico;*.png;*.jpg;*.jpeg;*.bmp"),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetTitle(w!("Choose Custom Stack Icon"));
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
+        let path_str = path_str?;
+        let trimmed = path_str.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+}
+
+fn set_stack_icon_by_id(
+    cfg: &mut AppConfig,
+    stack_id: &str,
+    icon: StackIcon,
+) -> Option<(StackIcon, StackColor)> {
+    let stack = cfg.dock_stacks.iter_mut().find(|s| s.id == stack_id)?;
+    stack.custom_icon_path = None;
+    stack.icon = icon;
+    Some((stack.icon, stack.color))
+}
+
+fn set_stack_color_by_id(
+    cfg: &mut AppConfig,
+    stack_id: &str,
+    color: StackColor,
+) -> Option<(StackIcon, StackColor)> {
+    let stack = cfg.dock_stacks.iter_mut().find(|s| s.id == stack_id)?;
+    stack.color = color;
+    Some((stack.icon, stack.color))
+}
+
 fn make_unique_stack_config(
     existing: &[DockStackConfig],
     folder: &Path,
@@ -1874,6 +2208,9 @@ fn make_unique_stack_config(
         id,
         name,
         path: path_str,
+        icon: StackIcon::Auto,
+        color: StackColor::Auto,
+        custom_icon_path: None,
     })
 }
 
@@ -2132,6 +2469,110 @@ fn poll_folder_picker_rx(
         }
         Err(mpsc::TryRecvError::Empty) => None,
     }
+}
+
+enum IconPickerOutcome {
+    Cancelled,
+    Decoded { path: PathBuf, icon: RawIcon },
+    Invalid,
+}
+
+struct PendingIconPicker {
+    stack_id: String,
+    disabled_settings: bool,
+    rx: mpsc::Receiver<IconPickerOutcome>,
+}
+
+fn poll_icon_picker_rx(
+    slot: &mut Option<PendingIconPicker>,
+) -> Option<(String, bool, IconPickerOutcome)> {
+    let state = slot.as_ref()?.rx.try_recv();
+    match state {
+        Ok(outcome) => {
+            let pending = slot.take()?;
+            Some((pending.stack_id, pending.disabled_settings, outcome))
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            let pending = slot.take()?;
+            Some((
+                pending.stack_id,
+                pending.disabled_settings,
+                IconPickerOutcome::Cancelled,
+            ))
+        }
+        Err(mpsc::TryRecvError::Empty) => None,
+    }
+}
+
+fn spawn_stack_icon_picker(
+    stack_id: String,
+    owner: HWND,
+    disable_settings_hwnd: Option<HWND>,
+    slot: &mut Option<PendingIconPicker>,
+) {
+    if let Some(shwnd) = disable_settings_hwnd {
+        release_settings_capture(shwnd);
+        unsafe {
+            let _ = EnableWindow(shwnd, false);
+        }
+    }
+    let owner_raw = owner.0 as isize;
+    let (tx, rx) = mpsc::channel::<IconPickerOutcome>();
+    if std::thread::Builder::new()
+        .name("stack-icon-picker".into())
+        .spawn(move || {
+            let owner_hwnd = HWND(owner_raw as *mut std::ffi::c_void);
+            let outcome = match pick_icon_file_dialog(owner_hwnd) {
+                Some(path) => match decode_custom_stack_icon(&path) {
+                    Some(icon) => IconPickerOutcome::Decoded { path, icon },
+                    None => IconPickerOutcome::Invalid,
+                },
+                None => IconPickerOutcome::Cancelled,
+            };
+            let _ = tx.send(outcome);
+        })
+        .is_ok()
+    {
+        *slot = Some(PendingIconPicker {
+            stack_id,
+            disabled_settings: disable_settings_hwnd.is_some(),
+            rx,
+        });
+    } else if let Some(shwnd) = disable_settings_hwnd {
+        unsafe {
+            let _ = EnableWindow(shwnd, true);
+        }
+    }
+}
+
+fn spawn_stack_custom_icons_loader(
+    stacks: &[DockStackConfig],
+) -> Option<mpsc::Receiver<(String, Option<RawIcon>)>> {
+    let mut seen = HashSet::new();
+    let paths: Vec<String> = stacks
+        .iter()
+        .take(MAX_DOCK_STACKS)
+        .filter_map(|s| s.custom_icon_path.as_deref())
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && seen.insert((*p).to_string()))
+        .map(str::to_string)
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("stack-custom-icons".into())
+        .spawn(move || {
+            for path_str in paths {
+                let decoded = decode_custom_stack_icon(Path::new(&path_str));
+                if tx.send((path_str, decoded)).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()
+        .map(|_| rx)
 }
 
 #[derive(Default)]
@@ -2823,13 +3264,12 @@ fn island_notifications_visible(cfg: &AppConfig, suppressed_fullscreen: bool) ->
 fn should_suppress_native_toasts(
     cfg: &AppConfig,
     suppressed_fullscreen: bool,
-    island_expanded: bool,
+    _island_expanded: bool,
     pending_notif_count: usize,
 ) -> bool {
     island_notifications_visible(cfg, false)
         && cfg.island_suppress_native_toasts
         && !suppressed_fullscreen
-        && !island_expanded
         && pending_notif_count < MAX_PENDING_NOTIFICATIONS
 }
 
@@ -3320,13 +3760,18 @@ fn main() {
     gfx.set_live_capture_allowed(live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction);
 
     let mut suppressed_fullscreen = is_any_true_fullscreen_on_primary();
-    let mut win_key_hook = if cfg.intercept_win_key || cfg.intercept_win_r {
-        let hook = WinKeyHook::install(dock_hwnd);
-        WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
+    let mut win_key_hook = if cfg.intercept_win_key || cfg.intercept_win_r || cfg.intercept_win_a {
+        let hook = WinKeyHook::start_with_options(
+            dock_hwnd,
+            cfg.intercept_win_key,
+            cfg.intercept_win_r,
+            cfg.intercept_win_a,
+        );
         WinKeyHook::set_suppressed(suppressed_fullscreen);
         hook
     } else {
         WinKeyHook::set_options(false, false);
+        WinKeyHook::set_win_a_enabled(false);
         None
     };
     let mut registered_spotlight_hotkey = if register_spotlight_hotkey(dock_hwnd, cfg.spotlight_hotkey) {
@@ -3342,10 +3787,16 @@ fn main() {
         let _ = RegisterHotKey(
             dock_hwnd,
             HOTKEY_REVEAL_DOCK,
-            MOD_CONTROL | MOD_ALT,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
             VK_D.0 as u32,
         );
     }
+    let mut global_shortcuts_state = GlobalShortcutState::default();
+    let _ = sync_global_shortcuts(
+        dock_hwnd,
+        cfg.global_shortcuts_enabled,
+        &mut global_shortcuts_state,
+    );
 
     let mut dock_view = match DockView::new(&gfx, dock_hwnd, dock_w_px, dock_h_px, dpi_scale) {
         Ok(v) => v,
@@ -3376,6 +3827,8 @@ fn main() {
     let mut preview_state = PreviewHoverState::default();
     let mut stack_pop: LazyPopup<StackPopupHost> = LazyPopup::default();
     let mut folder_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>> = None;
+    let mut icon_picker_rx: Option<PendingIconPicker> = None;
+    let mut stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
     let mut weather_prev_fg: Option<HWND> = None;
 
     HIT_STATE.with(|h| {
@@ -3428,16 +3881,19 @@ fn main() {
         && !cfg.dock_position.is_top()
         && cfg.island_notifications_enabled
     {
-            Some(SystemNotification {
-                id: -1001,
-                app_name: "ChalzDock".into(),
-                title: "ChalzDock updated".into(),
-                body: format!("Now running v{}", sys::updater::current_version()),
-                avatar_bgra: None,
-            })
-        } else {
-            None
+        let notif = SystemNotification {
+            id: -1001,
+            app_name: "ChalzDock".into(),
+            title: "ChalzDock updated".into(),
+            body: format!("Now running v{}", sys::updater::current_version()),
+            avatar_bgra: None,
+            received_unix: now_unix_secs(),
         };
+        island_view.record_notification(&gfx, &notif);
+        Some(notif)
+    } else {
+        None
+    };
     let (update_tx, update_rx) =
         std::sync::mpsc::channel::<Result<Option<UpdateInfo>, String>>();
     let (install_tx, install_rx) =
@@ -3478,7 +3934,7 @@ fn main() {
     );
     let mut last_weather_version: u64 = u64::MAX;
     let mut last_weather_search_version: u64 = u64::MAX;
-    let mut was_weather_search_open = false;
+    let mut was_island_kb_open = false;
     let mut pending_notifs: VecDeque<SystemNotification> =
         VecDeque::with_capacity(MAX_PENDING_NOTIFICATIONS);
     let want_notif_suppress = should_suppress_native_toasts(
@@ -3501,6 +3957,8 @@ fn main() {
         };
         surface_settings_feedback(
             island_notifications_visible(&cfg, suppressed_fullscreen),
+            &mut island_view,
+            &gfx,
             &mut pending_notifs,
             resume_pending_notif,
             "Shortcut unavailable",
@@ -4014,6 +4472,7 @@ fn main() {
                                             stack.name,
                                             PathBuf::from(&stack.path),
                                         );
+                                        sh.view.set_stack_appearance(stack.icon, stack.color);
                                         sh.visible = true;
                                         dock_view.trigger_droplet_pulse(&cfg);
                                         force_dock_render = true;
@@ -4123,16 +4582,9 @@ fn main() {
                     force_island_render = true;
                 }
                 UiEvent::IslandWheel(delta) => {
-                    let direction = if delta > 0 { -1 } else { 1 };
-                    if island_view.expanded
-                        && island_view.current_page() == IslandPage::Shelf
-                        && shelf_store.items().len() > 5
-                    {
-                        island_view.scroll_shelf(direction);
-                    } else {
-                        island_view.move_page(direction);
+                    if island_view.on_wheel(delta) {
+                        force_island_render = true;
                     }
-                    force_island_render = true;
                 }
                 UiEvent::ClipboardUpdated => {
                     if shelf_store.capture_from_clipboard() {
@@ -4144,6 +4596,12 @@ fn main() {
                         match act {
                             IslandAction::ToggleExpand => {
                                 island_view.expanded = !island_view.expanded;
+                            }
+                            IslandAction::OpenAppSettings => {
+                                set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
+                                weather_svc.clear_search();
+                                last_weather_search_version = u64::MAX;
+                                push_event(UiEvent::OpenSettingsWindow);
                             }
                             IslandAction::SelectPage(i) => island_view.select_page(i),
                             IslandAction::MediaToggle => {
@@ -4164,78 +4622,6 @@ fn main() {
                                 audio_state = audio.poll().0;
                                 force_dock_render = true;
                             }
-                            IslandAction::ToggleSmartAutoHide => {
-                                cfg.smart_auto_hide = !cfg.smart_auto_hide;
-                                cfg.save();
-                                taskbar_guard.hide_native(cfg.smart_auto_hide);
-                                settings_dirty = true;
-                                force_dock_render = true;
-                            }
-                            IslandAction::ToggleAcrylic => {
-                                cfg.acrylic_backdrop = !cfg.acrylic_backdrop;
-                                cfg.save();
-                                sync_all_popup_backdrops(&cfg, &popup_hwnds);
-                                settings_dirty = true;
-                            }
-                            IslandAction::ToggleMagnification => {
-                                cfg.magnification_enabled = !cfg.magnification_enabled;
-                                settings_dirty = true;
-                                cfg.save();
-                                force_dock_render = true;
-                            }
-                            IslandAction::SetDockOpacity(op) => {
-                                cfg.dock_opacity = op.clamp(0.35, 0.95);
-                                settings_dirty = true;
-                                cfg.save();
-                                force_dock_render = true;
-                            }
-                            IslandAction::SetDockRadius(rad) => {
-                                cfg.dock_corner_radius = rad.clamp(6.0, 22.0);
-                                settings_dirty = true;
-                                cfg.save();
-                                force_dock_render = true;
-                            }
-                            IslandAction::SelectSettingsTab(tab) => {
-                                island_view.settings_tab = tab;
-                            }
-                            IslandAction::ExitChalzDock => {
-                                running = false;
-                            }
-                            IslandAction::OpenAppSettings => {
-                                island_view.expanded = false;
-                                push_event(UiEvent::OpenSettingsWindow);
-                            }
-                            IslandAction::CheckOrOpenUpdate => {
-                                if matches!(
-                                    update_status,
-                                    UpdateStatus::Checking
-                                        | UpdateStatus::Downloading(_)
-                                        | UpdateStatus::Installing(_)
-                                ) {
-                                    // Ignore clicks while an update check, download, or install is active
-                                } else if let UpdateStatus::Available(info) = update_status.clone() {
-                                    let tag = info.tag.clone();
-                                    if spawn_update_install(info, &install_tx, &mut update_status) {
-                                        pending_manual_update_toast = Some(SystemNotification {
-                                            id: -1001,
-                                            app_name: "ChalzDock".into(),
-                                            title: format!("Downloading {tag}..."),
-                                            body: "Verifying SHA-256 and restarting...".into(),
-                                            avatar_bgra: None,
-                                        });
-                                        settings_dirty = true;
-                                    } else if matches!(update_status, UpdateStatus::Error(_)) {
-                                        settings_dirty = true;
-                                    }
-                                } else if spawn_update_check(&update_tx, &mut update_status) {
-                                    manual_update_toast = true;
-                                    settings_dirty = true;
-                                } else if matches!(update_status, UpdateStatus::Error(_)) {
-                                    settings_dirty = true;
-                                }
-                            }
-                            IslandAction::OpenWindowsSettings => launch_target("ms-settings:"),
-                            IslandAction::LockPc => lock_pc(),
                             IslandAction::SelectAiAccount(prov, id) => {
                                 AiAccountStore::set_active_slot(prov, &id);
                                 ai_mgr.request_refresh(prov);
@@ -4305,7 +4691,9 @@ fn main() {
                                 weather_svc.clear_search();
                                 last_weather_search_version = u64::MAX;
                                 set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
-                                HIT_STATE.with(|h| h.borrow_mut().island_weather_search_open = false);
+                                HIT_STATE.with(|h| {
+                                    h.borrow_mut().island_keyboard_input_active = false;
+                                });
                             }
                             IslandAction::ResetWeatherLocationAuto => {
                                 cfg.weather_location = None;
@@ -4314,16 +4702,35 @@ fn main() {
                                 weather_svc.clear_search();
                                 last_weather_search_version = u64::MAX;
                                 set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
-                                HIT_STATE.with(|h| h.borrow_mut().island_weather_search_open = false);
+                                HIT_STATE.with(|h| {
+                                    h.borrow_mut().island_keyboard_input_active = false;
+                                });
                             }
                             IslandAction::WeatherSearchFocusChanged(focused) => {
                                 set_island_keyboard_focus(island_hwnd, focused, &mut weather_prev_fg);
                                 HIT_STATE.with(|h| {
-                                    h.borrow_mut().island_weather_search_open = focused;
+                                    h.borrow_mut().island_keyboard_input_active =
+                                        island_view.is_keyboard_input_active();
                                 });
                                 last_weather_search_version = u64::MAX;
                                 if !focused {
                                     weather_svc.clear_search();
+                                }
+                            }
+                            IslandAction::WebSearchFocusChanged(focused) => {
+                                set_island_keyboard_focus(island_hwnd, focused, &mut weather_prev_fg);
+                                HIT_STATE.with(|h| {
+                                    h.borrow_mut().island_keyboard_input_active =
+                                        island_view.is_keyboard_input_active();
+                                });
+                            }
+                            IslandAction::WebSearch(query) => {
+                                set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
+                                HIT_STATE.with(|h| {
+                                    h.borrow_mut().island_keyboard_input_active = false;
+                                });
+                                if let Some(url) = build_default_browser_search_url(&query) {
+                                    open_http_url_in_default_browser(&url);
                                 }
                             }
                             IslandAction::ShelfActivateItem(id) => {
@@ -4360,7 +4767,7 @@ fn main() {
                     }
                 }
                 UiEvent::IslandChar(ch) => {
-                    if island_view.is_weather_search_open() {
+                    if island_view.is_keyboard_input_active() {
                         if let Some(act) = island_view.on_char(ch) {
                             match act {
                                 IslandAction::SearchWeatherLocations(q) => {
@@ -4378,7 +4785,7 @@ fn main() {
                                         &mut weather_prev_fg,
                                     );
                                     HIT_STATE.with(|h| {
-                                        h.borrow_mut().island_weather_search_open = false;
+                                        h.borrow_mut().island_keyboard_input_active = false;
                                     });
                                 }
                                 IslandAction::ResetWeatherLocationAuto => {
@@ -4393,7 +4800,7 @@ fn main() {
                                         &mut weather_prev_fg,
                                     );
                                     HIT_STATE.with(|h| {
-                                        h.borrow_mut().island_weather_search_open = false;
+                                        h.borrow_mut().island_keyboard_input_active = false;
                                     });
                                 }
                                 IslandAction::WeatherSearchFocusChanged(focused) => {
@@ -4403,11 +4810,36 @@ fn main() {
                                         &mut weather_prev_fg,
                                     );
                                     HIT_STATE.with(|h| {
-                                        h.borrow_mut().island_weather_search_open = focused;
+                                        h.borrow_mut().island_keyboard_input_active =
+                                            island_view.is_keyboard_input_active();
                                     });
                                     last_weather_search_version = u64::MAX;
                                     if !focused {
                                         weather_svc.clear_search();
+                                    }
+                                }
+                                IslandAction::WebSearchFocusChanged(focused) => {
+                                    set_island_keyboard_focus(
+                                        island_hwnd,
+                                        focused,
+                                        &mut weather_prev_fg,
+                                    );
+                                    HIT_STATE.with(|h| {
+                                        h.borrow_mut().island_keyboard_input_active =
+                                            island_view.is_keyboard_input_active();
+                                    });
+                                }
+                                IslandAction::WebSearch(query) => {
+                                    set_island_keyboard_focus(
+                                        island_hwnd,
+                                        false,
+                                        &mut weather_prev_fg,
+                                    );
+                                    HIT_STATE.with(|h| {
+                                        h.borrow_mut().island_keyboard_input_active = false;
+                                    });
+                                    if let Some(url) = build_default_browser_search_url(&query) {
+                                        open_http_url_in_default_browser(&url);
                                     }
                                 }
                                 _ => {}
@@ -4417,7 +4849,7 @@ fn main() {
                     }
                 }
                 UiEvent::IslandKey(vk) => {
-                    if island_view.is_weather_search_open() {
+                    if island_view.is_keyboard_input_active() {
                         if let Some(act) = island_view.on_key_down(vk) {
                             match act {
                                 IslandAction::SearchWeatherLocations(q) => {
@@ -4435,7 +4867,7 @@ fn main() {
                                         &mut weather_prev_fg,
                                     );
                                     HIT_STATE.with(|h| {
-                                        h.borrow_mut().island_weather_search_open = false;
+                                        h.borrow_mut().island_keyboard_input_active = false;
                                     });
                                 }
                                 IslandAction::ResetWeatherLocationAuto => {
@@ -4450,7 +4882,7 @@ fn main() {
                                         &mut weather_prev_fg,
                                     );
                                     HIT_STATE.with(|h| {
-                                        h.borrow_mut().island_weather_search_open = false;
+                                        h.borrow_mut().island_keyboard_input_active = false;
                                     });
                                 }
                                 IslandAction::WeatherSearchFocusChanged(focused) => {
@@ -4460,11 +4892,36 @@ fn main() {
                                         &mut weather_prev_fg,
                                     );
                                     HIT_STATE.with(|h| {
-                                        h.borrow_mut().island_weather_search_open = focused;
+                                        h.borrow_mut().island_keyboard_input_active =
+                                            island_view.is_keyboard_input_active();
                                     });
                                     last_weather_search_version = u64::MAX;
                                     if !focused {
                                         weather_svc.clear_search();
+                                    }
+                                }
+                                IslandAction::WebSearchFocusChanged(focused) => {
+                                    set_island_keyboard_focus(
+                                        island_hwnd,
+                                        focused,
+                                        &mut weather_prev_fg,
+                                    );
+                                    HIT_STATE.with(|h| {
+                                        h.borrow_mut().island_keyboard_input_active =
+                                            island_view.is_keyboard_input_active();
+                                    });
+                                }
+                                IslandAction::WebSearch(query) => {
+                                    set_island_keyboard_focus(
+                                        island_hwnd,
+                                        false,
+                                        &mut weather_prev_fg,
+                                    );
+                                    HIT_STATE.with(|h| {
+                                        h.borrow_mut().island_keyboard_input_active = false;
+                                    });
+                                    if let Some(url) = build_default_browser_search_url(&query) {
+                                        open_http_url_in_default_browser(&url);
                                     }
                                 }
                                 _ => {}
@@ -4474,12 +4931,13 @@ fn main() {
                     }
                 }
                 UiEvent::IslandKillFocus => {
-                    if island_view.is_weather_search_open()
+                    if island_view.is_keyboard_input_active()
                         && unsafe { GetFocus() != island_hwnd }
                     {
                         island_view.close_weather_search();
+                        island_view.close_web_search();
                         set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
-                        HIT_STATE.with(|h| h.borrow_mut().island_weather_search_open = false);
+                        HIT_STATE.with(|h| h.borrow_mut().island_keyboard_input_active = false);
                         weather_svc.clear_search();
                         last_weather_search_version = u64::MAX;
                         force_island_render = true;
@@ -4488,8 +4946,9 @@ fn main() {
                 UiEvent::OpenSettingsWindow => {
                     island_view.expanded = false;
                     island_view.close_weather_search();
+                    island_view.close_web_search();
                     set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
-                    HIT_STATE.with(|h| h.borrow_mut().island_weather_search_open = false);
+                    HIT_STATE.with(|h| h.borrow_mut().island_keyboard_input_active = false);
                     weather_svc.clear_search();
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
@@ -4592,13 +5051,16 @@ fn main() {
                 | UiEvent::SettingsMouseLeave { .. }
                 | UiEvent::SettingsMouseDown(..)
                 | UiEvent::SettingsMouseUp
+                | UiEvent::SettingsRightClick(..)
                 | UiEvent::SettingsKey(_)
                 | UiEvent::SettingsPaint
                 | UiEvent::SettingsClose) => {
                     if !settings_visible {
                         continue;
                     }
-                    if folder_picker_rx.is_some() && !matches!(event, UiEvent::SettingsPaint) {
+                    if (folder_picker_rx.is_some() || icon_picker_rx.is_some())
+                        && !matches!(event, UiEvent::SettingsPaint)
+                    {
                         continue;
                     }
                     let Some(sv) = settings_pop.as_mut() else {
@@ -4633,6 +5095,7 @@ fn main() {
                             sv.on_mouse_up();
                             None
                         }
+                        UiEvent::SettingsRightClick(x, y) => sv.on_right_mouse_up(x, y),
                         UiEvent::SettingsKey(vk) if vk == VK_ESCAPE.0 => {
                             Some(SettingsAction::Close)
                         }
@@ -4692,7 +5155,9 @@ fn main() {
                             }
                         }
                         SettingsAction::AddDockStack => {
-                            if cfg.dock_stacks.len() < MAX_DOCK_STACKS && folder_picker_rx.is_none()
+                            if cfg.dock_stacks.len() < MAX_DOCK_STACKS
+                                && folder_picker_rx.is_none()
+                                && icon_picker_rx.is_none()
                             {
                                 release_settings_capture(settings_hwnd);
                                 unsafe {
@@ -4724,6 +5189,72 @@ fn main() {
                             }) {
                                 close_stack_popup(&mut stack_pop, stack_hwnd);
                             }
+                        }
+                        SettingsAction::OpenStackCustomizer(ref id) => {
+                            if let Some((idx, stack)) = cfg
+                                .dock_stacks
+                                .iter()
+                                .enumerate()
+                                .find(|(_, s)| s.id == *id)
+                                .map(|(idx, s)| (idx, s.clone()))
+                            {
+                                release_settings_capture(settings_hwnd);
+                                settings_pop.close(settings_hwnd, |v| {
+                                    v.on_mouse_leave();
+                                    v.surface.release_refract_snap();
+                                });
+                                settings_visible = false;
+                                close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                                start_pop.close(start_hwnd, |v| v.visible = false);
+                                spot_pop.close(spot_hwnd, |v| v.visible = false);
+                                close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                                tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                close_audio_popup(&mut audio_pop, audio_hwnd);
+                                clock_pop.close(clock_hwnd, |v| v.visible = false);
+                                close_stats_popup(&mut stats_pop, stats_hwnd);
+                                app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                                let was_none = stack_pop.view.is_none();
+                                if let Some(sh) = stack_pop.get_or_init(|| {
+                                    StackPopupHost::new(&gfx, stack_hwnd, dpi_scale)
+                                }) {
+                                    if was_none {
+                                        sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                                    }
+                                    sh.anchor_stack_idx = idx;
+                                    if let Some(anchor) = dock_view.stack_anchor_rect(idx) {
+                                        sh.last_anchor_center = (
+                                            dock_origin_x
+                                                + (((anchor.left + anchor.right) * 0.5) * dpi_scale)
+                                                    .round() as i32,
+                                            dock_origin_y
+                                                + (((anchor.top + anchor.bottom) * 0.5) * dpi_scale)
+                                                    .round() as i32,
+                                        );
+                                    }
+                                    sh.view.open_folder(
+                                        stack.id,
+                                        stack.name,
+                                        PathBuf::from(&stack.path),
+                                    );
+                                    sh.view.set_stack_appearance(stack.icon, stack.color);
+                                    sh.view.open_customize(true);
+                                    sh.visible = true;
+                                    overlay_opened_at = Instant::now();
+                                    position_stack_popup(
+                                        stack_hwnd,
+                                        sh,
+                                        mon.work,
+                                        mon.bounds,
+                                        (dock_origin_x, dock_origin_y),
+                                        &dock_view,
+                                        dpi_scale,
+                                        &cfg,
+                                        true,
+                                    );
+                                    sh.render_now(&gfx, &cfg, 0.0);
+                                }
+                            }
+                            continue;
                         }
                         SettingsAction::ToggleAcrylic => {
                             cfg.acrylic_backdrop = !cfg.acrylic_backdrop;
@@ -4814,9 +5345,14 @@ fn main() {
                         }
                         SettingsAction::ToggleInterceptWinKey => {
                             let target = !cfg.intercept_win_key;
-                            if target || cfg.intercept_win_r {
+                            if target || cfg.intercept_win_r || cfg.intercept_win_a {
                                 if win_key_hook.is_none() {
-                                    if let Some(hook) = WinKeyHook::install(dock_hwnd) {
+                                    if let Some(hook) = WinKeyHook::start_with_options(
+                                        dock_hwnd,
+                                        target,
+                                        cfg.intercept_win_r,
+                                        cfg.intercept_win_a,
+                                    ) {
                                         WinKeyHook::set_suppressed(suppressed_fullscreen);
                                         win_key_hook = Some(hook);
                                         cfg.intercept_win_key = target;
@@ -4824,6 +5360,8 @@ fn main() {
                                         cfg.intercept_win_key = false;
                                         surface_settings_feedback(
                                             island_notifications_visible(&cfg, suppressed_fullscreen),
+                                            &mut island_view,
+                                            &gfx,
                                             &mut pending_notifs,
                                             resume_pending_notif,
                                             "Windows Key Hook Failed",
@@ -4835,15 +5373,19 @@ fn main() {
                                 }
                             } else {
                                 cfg.intercept_win_key = false;
-                                win_key_hook = None;
                             }
-                            WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
+                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
                         }
                         SettingsAction::ToggleInterceptWinR => {
                             let target = !cfg.intercept_win_r;
-                            if target || cfg.intercept_win_key {
+                            if target || cfg.intercept_win_key || cfg.intercept_win_a {
                                 if win_key_hook.is_none() {
-                                    if let Some(hook) = WinKeyHook::install(dock_hwnd) {
+                                    if let Some(hook) = WinKeyHook::start_with_options(
+                                        dock_hwnd,
+                                        cfg.intercept_win_key,
+                                        target,
+                                        cfg.intercept_win_a,
+                                    ) {
                                         WinKeyHook::set_suppressed(suppressed_fullscreen);
                                         win_key_hook = Some(hook);
                                         cfg.intercept_win_r = target;
@@ -4851,6 +5393,8 @@ fn main() {
                                         cfg.intercept_win_r = false;
                                         surface_settings_feedback(
                                             island_notifications_visible(&cfg, suppressed_fullscreen),
+                                            &mut island_view,
+                                            &gfx,
                                             &mut pending_notifs,
                                             resume_pending_notif,
                                             "Windows Key Hook Failed",
@@ -4862,9 +5406,61 @@ fn main() {
                                 }
                             } else {
                                 cfg.intercept_win_r = false;
-                                win_key_hook = None;
                             }
-                            WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
+                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
+                        }
+                        SettingsAction::SetInterceptWinA(v) => {
+                            if v || cfg.intercept_win_key || cfg.intercept_win_r {
+                                if win_key_hook.is_none() {
+                                    if let Some(hook) = WinKeyHook::start_with_options(
+                                        dock_hwnd,
+                                        cfg.intercept_win_key,
+                                        cfg.intercept_win_r,
+                                        v,
+                                    ) {
+                                        WinKeyHook::set_suppressed(suppressed_fullscreen);
+                                        win_key_hook = Some(hook);
+                                        cfg.intercept_win_a = v;
+                                    } else {
+                                        cfg.intercept_win_a = false;
+                                        surface_settings_feedback(
+                                            island_notifications_visible(&cfg, suppressed_fullscreen),
+                                            &mut island_view,
+                                            &gfx,
+                                            &mut pending_notifs,
+                                            resume_pending_notif,
+                                            "Windows Key Hook Failed",
+                                            "Could not install the low-level Windows key hook.",
+                                        );
+                                    }
+                                } else {
+                                    cfg.intercept_win_a = v;
+                                }
+                            } else {
+                                cfg.intercept_win_a = false;
+                            }
+                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
+                        }
+                        SettingsAction::SetGlobalShortcuts(v) => {
+                            cfg.global_shortcuts_enabled = v;
+                            let conflicts = sync_global_shortcuts(
+                                dock_hwnd,
+                                v,
+                                &mut global_shortcuts_state,
+                            );
+                            if v && !conflicts.is_empty() {
+                                requeue_interrupted_notification(
+                                    island_view.has_notification_toast(),
+                                    &mut active_notif,
+                                    &mut pending_notifs,
+                                    &mut resume_pending_notif,
+                                );
+                                island_view.post_toast(
+                                    "Global Hotkeys".into(),
+                                    format_shortcut_conflict_notice(&conflicts),
+                                    3600,
+                                );
+                            }
                         }
                         SettingsAction::SetSpotlightHotkey(hk) => {
                             if registered_spotlight_hotkey != Some(hk) {
@@ -4886,6 +5482,8 @@ fn main() {
                                     };
                                     surface_settings_feedback(
                                         island_notifications_visible(&cfg, suppressed_fullscreen),
+                                        &mut island_view,
+                                        &gfx,
                                         &mut pending_notifs,
                                         resume_pending_notif,
                                         "Shortcut unavailable",
@@ -4976,6 +5574,8 @@ fn main() {
                             let prev_hotkey = cfg.spotlight_hotkey;
                             let had_custom_weather = cfg.weather_location.is_some();
                             cfg = AppConfig::default();
+                            dock_view.clear_stack_custom_icons();
+                            stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
                             close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                             close_stack_popup(&mut stack_pop, stack_hwnd);
                             if had_custom_weather {
@@ -4993,25 +5593,51 @@ fn main() {
                             );
                             AiAccountStore::set_blur_enabled(true);
                             ai_blur_enabled = AiAccountStore::is_blur_enabled();
-                            if (cfg.intercept_win_key || cfg.intercept_win_r) && win_key_hook.is_none() {
-                                if let Some(hook) = WinKeyHook::install(dock_hwnd) {
+                            if (cfg.intercept_win_key || cfg.intercept_win_r || cfg.intercept_win_a)
+                                && win_key_hook.is_none()
+                            {
+                                if let Some(hook) = WinKeyHook::start_with_options(
+                                    dock_hwnd,
+                                    cfg.intercept_win_key,
+                                    cfg.intercept_win_r,
+                                    cfg.intercept_win_a,
+                                ) {
                                     WinKeyHook::set_suppressed(suppressed_fullscreen);
                                     win_key_hook = Some(hook);
                                 } else {
                                     cfg.intercept_win_key = false;
                                     cfg.intercept_win_r = false;
+                                    cfg.intercept_win_a = false;
                                     surface_settings_feedback(
                                         island_notifications_visible(&cfg, suppressed_fullscreen),
+                                        &mut island_view,
+                                        &gfx,
                                         &mut pending_notifs,
                                         resume_pending_notif,
                                         "Windows Key Hook Failed",
                                         "Could not install the low-level Windows key hook.",
                                     );
                                 }
-                            } else if !cfg.intercept_win_key && !cfg.intercept_win_r {
-                                win_key_hook = None;
                             }
-                            WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
+                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
+                            let conflicts = sync_global_shortcuts(
+                                dock_hwnd,
+                                cfg.global_shortcuts_enabled,
+                                &mut global_shortcuts_state,
+                            );
+                            if cfg.global_shortcuts_enabled && !conflicts.is_empty() {
+                                requeue_interrupted_notification(
+                                    island_view.has_notification_toast(),
+                                    &mut active_notif,
+                                    &mut pending_notifs,
+                                    &mut resume_pending_notif,
+                                );
+                                island_view.post_toast(
+                                    "Global Hotkeys".into(),
+                                    format_shortcut_conflict_notice(&conflicts),
+                                    3600,
+                                );
+                            }
                             if registered_spotlight_hotkey != Some(cfg.spotlight_hotkey) {
                                 let ok = match registered_spotlight_hotkey {
                                     Some(active) => {
@@ -5025,6 +5651,8 @@ fn main() {
                                     cfg.spotlight_hotkey = prev_hotkey;
                                     surface_settings_feedback(
                                         island_notifications_visible(&cfg, suppressed_fullscreen),
+                                        &mut island_view,
+                                        &gfx,
                                         &mut pending_notifs,
                                         resume_pending_notif,
                                         "Shortcut unavailable",
@@ -5784,16 +6412,19 @@ fn main() {
                         StatsAction::OpenTaskManager => {
                             close_stats_popup(&mut stats_pop, stats_hwnd);
                             if !launch_system32_tool("taskmgr.exe") {
+                                let notif = SystemNotification {
+                                    id: -1003,
+                                    app_name: "ChalzDock".into(),
+                                    title: "Could not open tool".into(),
+                                    body: "Task Manager could not be launched.".into(),
+                                    avatar_bgra: None,
+                                    received_unix: now_unix_secs(),
+                                };
+                                island_view.record_notification(&gfx, &notif);
                                 enqueue_pending_notification(
                                     &mut pending_notifs,
                                     resume_pending_notif,
-                                    SystemNotification {
-                                        id: -1003,
-                                        app_name: "ChalzDock".into(),
-                                        title: "Could not open tool".into(),
-                                        body: "Task Manager could not be launched.".into(),
-                                        avatar_bgra: None,
-                                    },
+                                    notif,
                                 );
                             }
                             continue;
@@ -5801,16 +6432,19 @@ fn main() {
                         StatsAction::OpenResourceMonitor => {
                             close_stats_popup(&mut stats_pop, stats_hwnd);
                             if !launch_system32_tool("resmon.exe") {
+                                let notif = SystemNotification {
+                                    id: -1004,
+                                    app_name: "ChalzDock".into(),
+                                    title: "Could not open tool".into(),
+                                    body: "Resource Monitor could not be launched.".into(),
+                                    avatar_bgra: None,
+                                    received_unix: now_unix_secs(),
+                                };
+                                island_view.record_notification(&gfx, &notif);
                                 enqueue_pending_notification(
                                     &mut pending_notifs,
                                     resume_pending_notif,
-                                    SystemNotification {
-                                        id: -1004,
-                                        app_name: "ChalzDock".into(),
-                                        title: "Could not open tool".into(),
-                                        body: "Resource Monitor could not be launched.".into(),
-                                        avatar_bgra: None,
-                                    },
+                                    notif,
                                 );
                             }
                             continue;
@@ -6075,25 +6709,147 @@ fn main() {
                     }
                 }
                 UiEvent::StackMouseUp(x, y) => {
-                    let act = stack_pop
+                    let (prev_size, act) = stack_pop
                         .as_mut()
                         .filter(|h| h.visible)
-                        .and_then(|sh| sh.view.on_mouse_up(x, y));
+                        .map(|sh| {
+                            let prev = sh.view.desired_size();
+                            let action = sh.view.on_mouse_up(x, y);
+                            (Some(prev), action)
+                        })
+                        .unwrap_or((None, None));
                     if let Some(act) = act {
-                        close_stack_popup(&mut stack_pop, stack_hwnd);
                         match act {
                             StackAction::OpenPath(path) | StackAction::OpenFolder(path) => {
+                                close_stack_popup(&mut stack_pop, stack_hwnd);
                                 open_path_shell(&path);
                             }
                             StackAction::UnpinStack(id) => {
+                                close_stack_popup(&mut stack_pop, stack_hwnd);
+                                cfg.dock_stacks.retain(|s| s.id != id);
+                                cfg.save();
+                                force_dock_render = true;
+                                settings_dirty = true;
+                            }
+                            StackAction::SetStackIcon(id, icon) => {
+                                if let Some((new_icon, color)) =
+                                    set_stack_icon_by_id(&mut cfg, &id, icon)
+                                {
+                                    cfg.save();
+                                    if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
+                                        if sh.view.stack_id() == Some(id.as_str()) {
+                                            sh.view.set_stack_appearance(new_icon, color);
+                                            sh.render_now(&gfx, &cfg, 0.0);
+                                        }
+                                    }
+                                    force_dock_render = true;
+                                    settings_dirty = true;
+                                }
+                            }
+                            StackAction::SetStackColor(id, color) => {
+                                if let Some((icon, new_color)) =
+                                    set_stack_color_by_id(&mut cfg, &id, color)
+                                {
+                                    cfg.save();
+                                    if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
+                                        if sh.view.stack_id() == Some(id.as_str()) {
+                                            sh.view.set_stack_appearance(icon, new_color);
+                                            sh.render_now(&gfx, &cfg, 0.0);
+                                        }
+                                    }
+                                    force_dock_render = true;
+                                    settings_dirty = true;
+                                }
+                            }
+                            StackAction::PickStackCustomIcon(id) => {
+                                close_stack_popup(&mut stack_pop, stack_hwnd);
+                                if folder_picker_rx.is_none() && icon_picker_rx.is_none() {
+                                    spawn_stack_icon_picker(
+                                        id,
+                                        HWND::default(),
+                                        None,
+                                        &mut icon_picker_rx,
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
+                        if prev_size != Some(sh.view.desired_size()) {
+                            position_stack_popup(
+                                stack_hwnd,
+                                sh,
+                                mon.work,
+                                mon.bounds,
+                                (dock_origin_x, dock_origin_y),
+                                &dock_view,
+                                dpi_scale,
+                                &cfg,
+                                false,
+                            );
+                        }
+                        sh.render_now(&gfx, &cfg, 0.0);
+                    }
+                }
+                UiEvent::StackRightClick(x, y) => {
+                    let act = stack_pop
+                        .as_mut()
+                        .filter(|h| h.visible)
+                        .and_then(|sh| sh.view.on_right_mouse_up(x, y));
+                    if let Some(act) = act {
+                        match act {
+                            StackAction::PickStackCustomIcon(id) => {
+                                close_stack_popup(&mut stack_pop, stack_hwnd);
+                                if folder_picker_rx.is_none() && icon_picker_rx.is_none() {
+                                    spawn_stack_icon_picker(
+                                        id,
+                                        HWND::default(),
+                                        None,
+                                        &mut icon_picker_rx,
+                                    );
+                                }
+                            }
+                            StackAction::SetStackIcon(id, icon) => {
+                                if let Some((new_icon, color)) =
+                                    set_stack_icon_by_id(&mut cfg, &id, icon)
+                                {
+                                    cfg.save();
+                                    if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
+                                        if sh.view.stack_id() == Some(id.as_str()) {
+                                            sh.view.set_stack_appearance(new_icon, color);
+                                            sh.render_now(&gfx, &cfg, 0.0);
+                                        }
+                                    }
+                                    force_dock_render = true;
+                                    settings_dirty = true;
+                                }
+                            }
+                            StackAction::SetStackColor(id, color) => {
+                                if let Some((icon, new_color)) =
+                                    set_stack_color_by_id(&mut cfg, &id, color)
+                                {
+                                    cfg.save();
+                                    if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
+                                        if sh.view.stack_id() == Some(id.as_str()) {
+                                            sh.view.set_stack_appearance(icon, new_color);
+                                            sh.render_now(&gfx, &cfg, 0.0);
+                                        }
+                                    }
+                                    force_dock_render = true;
+                                    settings_dirty = true;
+                                }
+                            }
+                            StackAction::OpenPath(path) | StackAction::OpenFolder(path) => {
+                                close_stack_popup(&mut stack_pop, stack_hwnd);
+                                open_path_shell(&path);
+                            }
+                            StackAction::UnpinStack(id) => {
+                                close_stack_popup(&mut stack_pop, stack_hwnd);
                                 cfg.dock_stacks.retain(|s| s.id != id);
                                 cfg.save();
                                 force_dock_render = true;
                                 settings_dirty = true;
                             }
                         }
-                    } else if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
-                        sh.render_now(&gfx, &cfg, 0.0);
                     }
                 }
                 UiEvent::StackWheel(delta) => {
@@ -6276,6 +7032,209 @@ fn main() {
                 UiEvent::HotkeyRevealDock => {
                     dock_view.reveal_temporarily();
                     force_dock_render = true;
+                }
+                UiEvent::HotkeyControlCenter => {
+                    if audio_pop.is_visible(|v| v.visible) {
+                        close_audio_popup(&mut audio_pop, audio_hwnd);
+                    } else {
+                        close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_stack_popup(&mut stack_pop, stack_hwnd);
+                        start_pop.close(start_hwnd, |v| v.visible = false);
+                        spot_pop.close(spot_hwnd, |v| v.visible = false);
+                        close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        clock_pop.close(clock_hwnd, |v| v.visible = false);
+                        close_stats_popup(&mut stats_pop, stats_hwnd);
+                        app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                        let was_none = audio_pop.view.is_none();
+                        if let Some(av) = audio_pop.get_or_init(|| {
+                            AudioPopupView::new(&gfx, audio_hwnd, audio_scale, cfg.acrylic_backdrop)
+                        }) {
+                            if was_none {
+                                sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                            }
+                            av.refresh(&mut audio);
+                            av.reset_page();
+                            brightness.request_refresh();
+                            quick_controls.request_refresh();
+                            audio_state = audio.poll().0;
+                            last_audio_brightness = brightness.percent();
+                            let qc_snap = quick_controls.snapshot();
+                            last_qc_version = qc_snap.version;
+                            last_qc_poll = Instant::now();
+                            av.visible = true;
+                            overlay_opened_at = Instant::now();
+                            let fallback = hotkey_dock_fallback_anchor(&dock_view, &cfg);
+                            let anchor = dock_action_anchor_screen(
+                                (dock_origin_x, dock_origin_y),
+                                &dock_view,
+                                DockAction::ToggleAudioPopup,
+                                fallback,
+                                dpi_scale,
+                            );
+                            let (ax, ay) = anchor_popup_to_dock(
+                                mon.work,
+                                mon.bounds,
+                                cfg.dock_position,
+                                cfg.dock_height,
+                                cfg.dock_bottom_gap,
+                                12.0,
+                                anchor,
+                                audio_w_px,
+                                audio_h_px,
+                                dpi_scale,
+                            );
+                            show_overlay(audio_hwnd, ax, ay, audio_w_px, audio_h_px, &cfg);
+                            av.render(&gfx, &cfg, audio_state, last_audio_brightness, &qc_snap);
+                        }
+                    }
+                }
+                UiEvent::HotkeySystemMonitor => {
+                    if stats_pop.is_visible(|v| v.visible) {
+                        close_stats_popup(&mut stats_pop, stats_hwnd);
+                    } else {
+                        close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_stack_popup(&mut stack_pop, stack_hwnd);
+                        start_pop.close(start_hwnd, |v| v.visible = false);
+                        spot_pop.close(spot_hwnd, |v| v.visible = false);
+                        close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        close_audio_popup(&mut audio_pop, audio_hwnd);
+                        clock_pop.close(clock_hwnd, |v| v.visible = false);
+                        app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                        let was_none = stats_pop.view.is_none();
+                        if let Some(sv) = stats_pop.get_or_init(|| {
+                            StatsPopupView::new(&gfx, stats_hwnd, stats_scale, cfg.acrylic_backdrop)
+                        }) {
+                            if was_none {
+                                sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                            }
+                            stats_snap = stats_mon.sample(true);
+                            battery_health = power_mon.health();
+                            if sv.current_tab() == StatsTab::Storage
+                                && storage_snap.drives.is_empty()
+                            {
+                                storage_snap.drives = scan_drives();
+                            }
+                            sv.refresh_processes(true);
+                            sv.on_open();
+                            sv.visible = true;
+                            overlay_opened_at = Instant::now();
+                            let fallback = hotkey_dock_fallback_anchor(&dock_view, &cfg);
+                            let anchor = dock_action_anchor_screen(
+                                (dock_origin_x, dock_origin_y),
+                                &dock_view,
+                                DockAction::ToggleStatsPopup,
+                                fallback,
+                                dpi_scale,
+                            );
+                            let (sx, sy) = anchor_popup_to_dock(
+                                mon.work,
+                                mon.bounds,
+                                cfg.dock_position,
+                                cfg.dock_height,
+                                cfg.dock_bottom_gap,
+                                12.0,
+                                anchor,
+                                stats_w_px,
+                                stats_h_px,
+                                dpi_scale,
+                            );
+                            show_overlay(stats_hwnd, sx, sy, stats_w_px, stats_h_px, &cfg);
+                            sv.render(&cfg, &stats_snap, &battery_health, &storage_snap);
+                        }
+                    }
+                }
+                UiEvent::HotkeyClockPopup => {
+                    if clock_pop.is_visible(|v| v.visible) {
+                        clock_pop.close(clock_hwnd, |v| v.visible = false);
+                    } else {
+                        close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_stack_popup(&mut stack_pop, stack_hwnd);
+                        start_pop.close(start_hwnd, |v| v.visible = false);
+                        spot_pop.close(spot_hwnd, |v| v.visible = false);
+                        close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        close_audio_popup(&mut audio_pop, audio_hwnd);
+                        close_stats_popup(&mut stats_pop, stats_hwnd);
+                        app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                        let was_none = clock_pop.view.is_none();
+                        if let Some(cv) = clock_pop.get_or_init(|| {
+                            ClockPopupView::new(
+                                &gfx,
+                                clock_hwnd,
+                                clock_scale,
+                                cfg.acrylic_backdrop,
+                            )
+                        }) {
+                            if was_none {
+                                sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                            }
+                            cv.reset_to_today();
+                            cv.visible = true;
+                            overlay_opened_at = Instant::now();
+                            let fallback = hotkey_dock_fallback_anchor(&dock_view, &cfg);
+                            let anchor = dock_action_anchor_screen(
+                                (dock_origin_x, dock_origin_y),
+                                &dock_view,
+                                DockAction::ToggleClockPopup,
+                                fallback,
+                                dpi_scale,
+                            );
+                            let (cx, cy) = anchor_popup_to_dock(
+                                mon.work,
+                                mon.bounds,
+                                cfg.dock_position,
+                                cfg.dock_height,
+                                cfg.dock_bottom_gap,
+                                12.0,
+                                anchor,
+                                clock_w_px,
+                                clock_h_px,
+                                dpi_scale,
+                            );
+                            show_overlay(clock_hwnd, cx, cy, clock_w_px, clock_h_px, &cfg);
+                            let is_active = unsafe {
+                                GetForegroundWindow() == clock_hwnd || GetFocus() == clock_hwnd
+                            };
+                            cv.set_window_active(is_active);
+                            cv.render(&cfg);
+                        }
+                    }
+                }
+                UiEvent::HotkeyToggleIsland => {
+                    if let Some(next_expanded) = next_island_expanded_on_hotkey(
+                        dynamic_island_effectively_visible(&cfg, suppressed_fullscreen),
+                        island_view.expanded,
+                        settings_visible,
+                    ) {
+                        island_view.expanded = next_expanded;
+                        if !island_view.expanded {
+                            island_view.close_weather_search();
+                            island_view.close_web_search();
+                            set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
+                            HIT_STATE.with(|h| {
+                                h.borrow_mut().island_keyboard_input_active = false;
+                            });
+                            weather_svc.clear_search();
+                        }
+                        force_island_render = true;
+                    }
+                }
+                UiEvent::HotkeySettings => {
+                    if folder_picker_rx.is_some() || icon_picker_rx.is_some() {
+                        continue;
+                    }
+                    if settings_visible {
+                        release_settings_capture(settings_hwnd);
+                        settings_pop.close(settings_hwnd, |v| {
+                            v.on_mouse_leave();
+                            v.surface.release_refract_snap();
+                        });
+                        settings_visible = false;
+                    } else {
+                        push_event(UiEvent::OpenSettingsWindow);
+                    }
                 }
                 UiEvent::WinKeyPressed => {
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
@@ -6470,8 +7429,12 @@ fn main() {
                         title: format!("Update {} available", info.tag),
                         body: "Click the Update button to download".into(),
                         avatar_bgra: None,
+                        received_unix: now_unix_secs(),
                     };
                     if is_manual {
+                        if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                            island_view.record_notification(&gfx, &notif);
+                        }
                         pending_manual_update_toast = Some(notif);
                     } else {
                         pending_update_notif = Some(notif);
@@ -6480,25 +7443,35 @@ fn main() {
                 Ok(None) => {
                     update_status = UpdateStatus::UpToDate;
                     if is_manual {
-                        pending_manual_update_toast = Some(SystemNotification {
+                        let notif = SystemNotification {
                             id: -1001,
                             app_name: "ChalzDock".into(),
                             title: "ChalzDock is up to date".into(),
                             body: format!("Running v{}", env!("CARGO_PKG_VERSION")),
                             avatar_bgra: None,
-                        });
+                            received_unix: now_unix_secs(),
+                        };
+                        if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                            island_view.record_notification(&gfx, &notif);
+                        }
+                        pending_manual_update_toast = Some(notif);
                     }
                 }
                 Err(err) => {
                     update_status = UpdateStatus::Error(err.clone());
                     if is_manual {
-                        pending_manual_update_toast = Some(SystemNotification {
+                        let notif = SystemNotification {
                             id: -1001,
                             app_name: "ChalzDock".into(),
                             title: "Update check failed".into(),
                             body: err,
                             avatar_bgra: None,
-                        });
+                            received_unix: now_unix_secs(),
+                        };
+                        if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                            island_view.record_notification(&gfx, &notif);
+                        }
+                        pending_manual_update_toast = Some(notif);
                     }
                 }
             }
@@ -6515,24 +7488,34 @@ fn main() {
                     }
                     Err(err) => {
                         update_status = UpdateStatus::Error(err.clone());
-                        pending_manual_update_toast = Some(SystemNotification {
+                        let notif = SystemNotification {
                             id: -1001,
                             app_name: "ChalzDock".into(),
                             title: "Update failed".into(),
                             body: err,
                             avatar_bgra: None,
-                        });
+                            received_unix: now_unix_secs(),
+                        };
+                        if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                            island_view.record_notification(&gfx, &notif);
+                        }
+                        pending_manual_update_toast = Some(notif);
                     }
                 },
                 Err(err) => {
                     update_status = UpdateStatus::Error(err.clone());
-                    pending_manual_update_toast = Some(SystemNotification {
+                    let notif = SystemNotification {
                         id: -1001,
                         app_name: "ChalzDock".into(),
                         title: "Update failed".into(),
                         body: err,
                         avatar_bgra: None,
-                    });
+                        received_unix: now_unix_secs(),
+                    };
+                    if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                        island_view.record_notification(&gfx, &notif);
+                    }
+                    pending_manual_update_toast = Some(notif);
                 }
             }
             settings_dirty = true;
@@ -6883,6 +7866,92 @@ fn main() {
             }
         }
 
+        if let Some((stack_id, disabled_settings, outcome)) = poll_icon_picker_rx(&mut icon_picker_rx)
+        {
+            if disabled_settings {
+                unsafe {
+                    let _ = EnableWindow(settings_hwnd, true);
+                }
+            }
+            match outcome {
+                IconPickerOutcome::Decoded { path, icon } => {
+                    let path_str = path.to_string_lossy().trim().to_string();
+                    if !path_str.is_empty() {
+                        if let Some(stack) = cfg.dock_stacks.iter_mut().find(|s| s.id == stack_id) {
+                            dock_view.invalidate_stack_custom_icon(&path_str);
+                            dock_view.set_stack_custom_icon_pixels(&gfx, &path_str, Some(icon));
+                            stack.custom_icon_path = Some(path_str);
+                            cfg.clamp_in_place();
+                            cfg.save();
+                            force_dock_render = true;
+                            settings_dirty = true;
+                        }
+                    }
+                }
+                IconPickerOutcome::Invalid => {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_toast(
+                        "Stack Icon".into(),
+                        "Unsupported or oversized icon".into(),
+                        3200,
+                    );
+                    force_island_render = true;
+                }
+                IconPickerOutcome::Cancelled => {}
+            }
+            if disabled_settings && settings_visible {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(std::process::id());
+                    let _ = SetForegroundWindow(settings_hwnd);
+                }
+                settings_dirty = true;
+            }
+        }
+
+        if let Some(rx) = stack_icons_rx.as_ref() {
+            let mut disconnected = false;
+            let mut updated = false;
+            loop {
+                match rx.try_recv() {
+                    Ok((path_str, decoded)) => {
+                        let still_referenced = cfg.dock_stacks.iter().any(|s| {
+                            s.custom_icon_path.as_deref().map(str::trim) == Some(path_str.as_str())
+                        });
+                        if still_referenced && !dock_view.has_stack_custom_icon(&path_str) {
+                            dock_view.set_stack_custom_icon_pixels(&gfx, &path_str, decoded);
+                            updated = true;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                stack_icons_rx = None;
+            }
+            if updated {
+                force_dock_render = true;
+            }
+        }
+
+        if !cfg.intercept_win_key
+            && !cfg.intercept_win_r
+            && !cfg.intercept_win_a
+            && win_key_hook
+                .as_ref()
+                .is_some_and(|hook| !hook.has_active_capture())
+        {
+            win_key_hook = None;
+        }
+
         if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
             if sh.view.poll_scan() {
                 position_stack_popup(
@@ -7106,23 +8175,27 @@ fn main() {
         let notifications = notif_svc.drain();
         if notifications_visible {
             if let Some(notif) = pending_update_notif.take() {
+                island_view.record_notification(&gfx, &notif);
                 enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+                force_island_render = true;
             }
             while let Ok((title, body)) = sleep_fail_rx.try_recv() {
-                enqueue_pending_notification(
-                    &mut pending_notifs,
-                    resume_pending_notif,
-                    SystemNotification {
-                        id: -1002,
-                        app_name: "ChalzDock".into(),
-                        title: title.into(),
-                        body: body.into(),
-                        avatar_bgra: None,
-                    },
-                );
+                let notif = SystemNotification {
+                    id: -1002,
+                    app_name: "ChalzDock".into(),
+                    title: title.into(),
+                    body: body.into(),
+                    avatar_bgra: None,
+                    received_unix: now_unix_secs(),
+                };
+                island_view.record_notification(&gfx, &notif);
+                enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+                force_island_render = true;
             }
             for notif in notifications {
+                island_view.record_notification(&gfx, &notif);
                 enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+                force_island_render = true;
             }
             if !island_view.has_any_toast() && !island_view.is_drag_active() {
                 if let Some(notif) = pending_manual_update_toast.take() {
@@ -7160,13 +8233,17 @@ fn main() {
             dock_view.is_hidden,
             cursor_at_top_center,
         );
-        let search_open_now = island_view.is_weather_search_open();
-        if was_weather_search_open && !search_open_now {
+        let kb_open_now = island_view.is_keyboard_input_active();
+        if !was_island_kb_open && kb_open_now {
+            set_island_keyboard_focus(island_hwnd, true, &mut weather_prev_fg);
+        } else if was_island_kb_open && !kb_open_now {
             set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
-            weather_svc.clear_search();
-            last_weather_search_version = u64::MAX;
+            if !island_view.is_weather_search_open() {
+                weather_svc.clear_search();
+                last_weather_search_version = u64::MAX;
+            }
         }
-        was_weather_search_open = search_open_now;
+        was_island_kb_open = kb_open_now;
         if island_view.has_any_toast() {
             requeue_interrupted_notification(
                 !island_view.has_notification_toast(),
@@ -7241,7 +8318,7 @@ fn main() {
                 island_view.pill_rect.bottom,
             );
             st.island_hidden = island_view.is_hidden || !island_effectively_visible;
-            st.island_weather_search_open = search_open_now;
+            st.island_keyboard_input_active = kb_open_now;
         });
 
         // Update Win32 kernel hit-test regions so transparent margins pass clicks natively
@@ -7502,6 +8579,7 @@ fn main() {
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT_ALT);
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT_CTRL);
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_REVEAL_DOCK);
+        let _ = sync_global_shortcuts(dock_hwnd, false, &mut global_shortcuts_state);
         let _ = DestroyWindow(preview_hwnd);
         let _ = DestroyWindow(stack_hwnd);
         let _ = DestroyWindow(run_hwnd);
@@ -7519,6 +8597,110 @@ fn main() {
     }
 }
 
+const GLOBAL_SHORTCUT_SPECS: [(i32, u32, &str); 5] = [
+    (HOTKEY_CONTROL_CENTER, VK_C.0 as u32, "Ctrl+Alt+C"),
+    (HOTKEY_SYSTEM_MONITOR, VK_M.0 as u32, "Ctrl+Alt+M"),
+    (HOTKEY_CLOCK_POPUP, VK_T.0 as u32, "Ctrl+Alt+T"),
+    (HOTKEY_TOGGLE_ISLAND, VK_I.0 as u32, "Ctrl+Alt+I"),
+    (HOTKEY_SETTINGS, VK_OEM_COMMA.0 as u32, "Ctrl+Alt+,"),
+];
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct GlobalShortcutState {
+    registered: [bool; GLOBAL_SHORTCUT_SPECS.len()],
+}
+
+impl GlobalShortcutState {
+    fn sync_with<R, U>(
+        &mut self,
+        enabled: bool,
+        mut register_fn: R,
+        mut unregister_fn: U,
+    ) -> Vec<&'static str>
+    where
+        R: FnMut(i32, u32) -> bool,
+        U: FnMut(i32),
+    {
+        let mut conflicts = Vec::new();
+        for (idx, &(id, vk, label)) in GLOBAL_SHORTCUT_SPECS.iter().enumerate() {
+            if enabled {
+                if !self.registered[idx] {
+                    if register_fn(id, vk) {
+                        self.registered[idx] = true;
+                    } else {
+                        conflicts.push(label);
+                    }
+                }
+            } else if self.registered[idx] {
+                unregister_fn(id);
+                self.registered[idx] = false;
+            }
+        }
+        conflicts
+    }
+}
+
+fn format_shortcut_conflict_notice(conflicts: &[&str]) -> String {
+    match conflicts {
+        [] => String::new(),
+        [single] => format!("Shortcut in use: {single}"),
+        [first, rest @ ..] => format!("Shortcut in use: {first} (+{} more)", rest.len()),
+    }
+}
+
+fn sync_global_shortcuts(
+    dock_hwnd: HWND,
+    enabled: bool,
+    state: &mut GlobalShortcutState,
+) -> Vec<&'static str> {
+    state.sync_with(
+        enabled,
+        |id, vk| unsafe {
+            RegisterHotKey(dock_hwnd, id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, vk).is_ok()
+        },
+        |id| unsafe {
+            let _ = UnregisterHotKey(dock_hwnd, id);
+        },
+    )
+}
+
+fn sync_win_key_hook_options(cfg: &AppConfig, win_key_hook: &mut Option<WinKeyHook>) {
+    WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
+    WinKeyHook::set_win_a_enabled(cfg.intercept_win_a);
+    if !cfg.intercept_win_key
+        && !cfg.intercept_win_r
+        && !cfg.intercept_win_a
+        && win_key_hook
+            .as_ref()
+            .is_some_and(|hook| !hook.has_active_capture())
+    {
+        *win_key_hook = None;
+    }
+}
+
+fn next_island_expanded_on_hotkey(
+    island_visible: bool,
+    currently_expanded: bool,
+    settings_visible: bool,
+) -> Option<bool> {
+    if !island_visible {
+        return None;
+    }
+    if settings_visible && !currently_expanded {
+        return None;
+    }
+    Some(!currently_expanded)
+}
+
+fn hotkey_dock_fallback_anchor(dock_view: &DockView, cfg: &AppConfig) -> (f32, f32) {
+    let dr = dock_view.dock_rect;
+    if cfg.dock_position.is_vertical() {
+        ((dr.left + dr.right) * 0.5, (dr.bottom - 56.0).max(dr.top + 24.0))
+    } else {
+        ((dr.right - 56.0).max(dr.left + 24.0), (dr.top + dr.bottom) * 0.5)
+    }
+}
+
 fn spotlight_hotkey_id(hotkey: SpotlightHotkey) -> i32 {
     match hotkey {
         SpotlightHotkey::AltSpace => HOTKEY_SPOTLIGHT_ALT,
@@ -7529,8 +8711,8 @@ fn spotlight_hotkey_id(hotkey: SpotlightHotkey) -> i32 {
 fn register_spotlight_hotkey(hwnd: HWND, hotkey: SpotlightHotkey) -> bool {
     let id = spotlight_hotkey_id(hotkey);
     let mods = match hotkey {
-        SpotlightHotkey::AltSpace => MOD_ALT,
-        SpotlightHotkey::CtrlSpace => MOD_CONTROL,
+        SpotlightHotkey::AltSpace => MOD_ALT | MOD_NOREPEAT,
+        SpotlightHotkey::CtrlSpace => MOD_CONTROL | MOD_NOREPEAT,
     };
     unsafe { RegisterHotKey(hwnd, id, mods, VK_SPACE.0 as u32).is_ok() }
 }
@@ -7550,23 +8732,24 @@ fn switch_spotlight_hotkey(hwnd: HWND, current: SpotlightHotkey, target: Spotlig
 
 fn surface_settings_feedback(
     notifications_visible: bool,
+    island_view: &mut DynamicIslandView,
+    gfx: &GfxContext,
     pending_notifs: &mut VecDeque<SystemNotification>,
     resume_pending_notif: bool,
     title: &'static str,
     body: &'static str,
 ) {
     if notifications_visible {
-        enqueue_pending_notification(
-            pending_notifs,
-            resume_pending_notif,
-            SystemNotification {
-                id: -1002,
-                app_name: "ChalzDock".into(),
-                title: title.into(),
-                body: body.into(),
-                avatar_bgra: None,
-            },
-        );
+        let notif = SystemNotification {
+            id: -1002,
+            app_name: "ChalzDock".into(),
+            title: title.into(),
+            body: body.into(),
+            avatar_bgra: None,
+            received_unix: now_unix_secs(),
+        };
+        island_view.record_notification(gfx, &notif);
+        enqueue_pending_notification(pending_notifs, resume_pending_notif, notif);
     } else {
         show_warning_alert(title, body);
     }
@@ -7923,17 +9106,9 @@ fn handle_spotlight_action(
             island_view.post_toast("Copied Result".into(), ans, 2200);
         }
         SpotlightAction::WebSearch(q) => {
-            let encoded: String = q
-                .bytes()
-                .map(|b| match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
-                        (b as char).to_string()
-                    }
-                    b' ' => "+".to_string(),
-                    _ => format!("%{:02X}", b),
-                })
-                .collect();
-            launch_target(&format!("https://www.google.com/search?q={}", encoded));
+            if let Some(url) = build_default_browser_search_url(&q) {
+                open_http_url_in_default_browser(&url);
+            }
         }
     }
 }
@@ -8081,7 +9256,7 @@ mod tests {
     }
 
     #[test]
-    fn native_banners_stay_visible_in_fullscreen_or_with_an_expanded_island() {
+    fn native_banners_stay_visible_in_fullscreen_and_suppressed_with_an_expanded_island() {
         for hide_in_fullscreen in [false, true] {
             let cfg = AppConfig {
                 dynamic_island_enabled: true,
@@ -8093,7 +9268,8 @@ mod tests {
 
             assert!(should_suppress_native_toasts(&cfg, false, false, 0));
             assert!(!should_suppress_native_toasts(&cfg, true, false, 0));
-            assert!(!should_suppress_native_toasts(&cfg, false, true, 0));
+            assert!(should_suppress_native_toasts(&cfg, false, true, 0));
+            assert!(!should_suppress_native_toasts(&cfg, true, true, 0));
         }
     }
 
@@ -8128,6 +9304,7 @@ mod tests {
             title: String::new(),
             body: String::new(),
             avatar_bgra: None,
+            received_unix: now_unix_secs(),
         };
         let mut pending_notifs = (1..=MAX_PENDING_NOTIFICATIONS as i64)
             .map(notification)
@@ -8159,6 +9336,7 @@ mod tests {
             title: String::new(),
             body: String::new(),
             avatar_bgra: None,
+            received_unix: now_unix_secs(),
         };
 
         // Without resume_pending_notif: oldest front item is evicted
@@ -8802,6 +9980,272 @@ mod tests {
         drop(tx2);
         assert_eq!(poll_folder_picker_rx(&mut slot2), Some(None));
         assert!(slot2.is_none());
+    }
+
+    #[test]
+    fn icon_picker_rx_and_cycle_stack_icon_clear_custom_path() {
+        let (tx, rx) = mpsc::channel();
+        let mut slot = Some(PendingIconPicker {
+            stack_id: "stack:downloads".into(),
+            disabled_settings: true,
+            rx,
+        });
+        assert!(poll_icon_picker_rx(&mut slot).is_none());
+        let dummy_icon = RawIcon {
+            width: 2,
+            height: 2,
+            bgra: vec![255; 16],
+        };
+        tx.send(IconPickerOutcome::Decoded {
+            path: PathBuf::from(r"C:\Icons\folder.ico"),
+            icon: dummy_icon,
+        })
+        .unwrap();
+        match poll_icon_picker_rx(&mut slot) {
+            Some((id, disabled, IconPickerOutcome::Decoded { path, icon })) => {
+                assert_eq!(id, "stack:downloads");
+                assert!(disabled);
+                assert_eq!(path, PathBuf::from(r"C:\Icons\folder.ico"));
+                assert_eq!((icon.width, icon.height), (2, 2));
+            }
+            _ => panic!("expected Decoded icon outcome"),
+        }
+        assert!(slot.is_none());
+
+        // Invalid/oversized icon yields IconPickerOutcome::Invalid
+        let (tx_bad, rx_bad) = mpsc::channel();
+        let mut slot_bad = Some(PendingIconPicker {
+            stack_id: "stack:bad".into(),
+            disabled_settings: false,
+            rx: rx_bad,
+        });
+        tx_bad.send(IconPickerOutcome::Invalid).unwrap();
+        assert!(matches!(
+            poll_icon_picker_rx(&mut slot_bad),
+            Some((ref id, false, IconPickerOutcome::Invalid)) if id == "stack:bad"
+        ));
+        assert!(slot_bad.is_none());
+
+        // Disconnected worker still yields Cancelled so Settings re-enables
+        let (tx2, rx2) = mpsc::channel::<IconPickerOutcome>();
+        let mut slot2 = Some(PendingIconPicker {
+            stack_id: "stack:code".into(),
+            disabled_settings: true,
+            rx: rx2,
+        });
+        drop(tx2);
+        assert!(matches!(
+            poll_icon_picker_rx(&mut slot2),
+            Some((ref id, true, IconPickerOutcome::Cancelled)) if id == "stack:code"
+        ));
+        assert!(slot2.is_none());
+
+        // Setting stack icon explicitly clears custom_icon_path and applies StackIcon
+        let mut cfg = AppConfig {
+            dock_stacks: vec![DockStackConfig {
+                id: "stack:code".into(),
+                name: "Code".into(),
+                path: r"C:\Code".into(),
+                icon: StackIcon::Auto,
+                color: StackColor::Auto,
+                custom_icon_path: Some(r"C:\Icons\custom.png".into()),
+            }],
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            set_stack_icon_by_id(&mut cfg, "stack:code", StackIcon::Code),
+            Some((StackIcon::Code, StackColor::Auto))
+        );
+        assert_eq!(cfg.dock_stacks[0].icon, StackIcon::Code);
+        assert_eq!(cfg.dock_stacks[0].custom_icon_path, None);
+        assert_eq!(
+            set_stack_icon_by_id(&mut cfg, "stack:missing", StackIcon::Code),
+            None
+        );
+
+        // Setting stack color applies StackColor without resetting icon
+        assert_eq!(
+            set_stack_color_by_id(&mut cfg, "stack:code", StackColor::Teal),
+            Some((StackIcon::Code, StackColor::Teal))
+        );
+        assert_eq!(cfg.dock_stacks[0].color, StackColor::Teal);
+        assert_eq!(
+            set_stack_color_by_id(&mut cfg, "stack:missing", StackColor::Teal),
+            None
+        );
+    }
+
+    #[test]
+    fn build_default_browser_search_url_handles_queries_urls_and_rejects_unsafe_schemes() {
+        assert_eq!(build_default_browser_search_url(""), None);
+        assert_eq!(build_default_browser_search_url("   \t  "), None);
+        assert_eq!(build_default_browser_search_url("hello\0world"), None);
+        assert_eq!(build_default_browser_search_url("hello\nworld"), None);
+
+        assert_eq!(
+            build_default_browser_search_url("rust"),
+            Some("https://www.google.com/search?q=rust".into())
+        );
+        assert_eq!(
+            build_default_browser_search_url("  rust & c++?  "),
+            Some("https://www.google.com/search?q=rust%20%26%20c%2B%2B%3F".into())
+        );
+
+        assert_eq!(
+            build_default_browser_search_url("github.com"),
+            Some("https://github.com".into())
+        );
+        assert_eq!(
+            build_default_browser_search_url("youtube.com/watch?v=123"),
+            Some("https://youtube.com/watch?v=123".into())
+        );
+        assert_eq!(
+            build_default_browser_search_url("https://docs.rs/windows"),
+            Some("https://docs.rs/windows".into())
+        );
+        assert_eq!(
+            build_default_browser_search_url("HTTP://example.com/path"),
+            Some("HTTP://example.com/path".into())
+        );
+
+        // Dangerous schemes must NEVER pass through directly; they fall back to safe Google search
+        let file_url = build_default_browser_search_url("file:///C:/Windows/System32/calc.exe")
+            .expect("file:// should fall back to safe search");
+        assert!(file_url.starts_with("https://www.google.com/search?q="));
+
+        let js_url = build_default_browser_search_url("javascript:alert(document.cookie)")
+            .expect("javascript: should fall back to safe search");
+        assert!(js_url.starts_with("https://www.google.com/search?q="));
+
+        let msdt_url = build_default_browser_search_url("ms-msdt:id/PCWDiagnostic.exe")
+            .expect("ms-msdt: should fall back to safe search");
+        assert!(msdt_url.starts_with("https://www.google.com/search?q="));
+
+        let cmd_url = build_default_browser_search_url("cmd:calc.exe")
+            .expect("cmd: should fall back to safe search");
+        assert!(cmd_url.starts_with("https://www.google.com/search?q="));
+
+        let dotted = build_default_browser_search_url(".hidden.com")
+            .expect("leading dot should fall back to safe search");
+        assert!(dotted.starts_with("https://www.google.com/search?q="));
+    }
+
+    #[test]
+    fn shell_metacharacters_are_percent_encoded_and_never_passed_as_bare_urls() {
+        for raw in [
+            "& calc",
+            "| whoami",
+            "^",
+            "%TEMP%",
+            "\"",
+            "example.com/&calc\"&whoami",
+            "example.com/|whoami",
+            "example.com/^calc",
+            "example.com/%TEMP%",
+            "example.com/\"calc\"",
+            "example.com\\calc",
+            "https://example.com/|whoami",
+            "https://example.com/^calc",
+            "https://example.com/%TEMP%",
+            "https://example.com/\"calc\"",
+            "https://example.com/a\\b",
+        ] {
+            let url = build_default_browser_search_url(raw)
+                .unwrap_or_else(|| panic!("expected safe fallback search URL for {raw:?}"));
+            assert!(
+                url.starts_with("https://www.google.com/search?q="),
+                "metacharacter payload {raw:?} must fall back to Google Search, got {url:?}"
+            );
+            assert!(
+                is_safe_http_url(&url),
+                "generated search URL must pass strict HTTP(S) validation: {url:?}"
+            );
+            let query_part = url.strip_prefix("https://www.google.com/search?q=").unwrap();
+            assert!(!query_part.contains('&'));
+            assert!(!query_part.contains('|'));
+            assert!(!query_part.contains('^'));
+            assert!(!query_part.contains('"'));
+            assert!(!query_part.contains('\\'));
+        }
+
+        // Strict HTTP(S) launcher validator rejects non-HTTP schemes, quotes, backslashes, and spaces
+        assert!(is_safe_http_url("https://www.google.com/search?q=rust%20%26%20calc"));
+        assert!(is_safe_http_url("http://localhost:3000/api?a=1&b=2"));
+        assert!(!is_safe_http_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_safe_http_url("https://example.com/\"&calc"));
+        assert!(!is_safe_http_url("https://example.com/a\\b"));
+        assert!(!is_safe_http_url("https://example.com/a b"));
+        assert!(!is_safe_http_url("https://example.com/%TEMP%"));
+        assert!(!is_safe_http_url("https://example.com/^calc"));
+        assert!(!is_safe_http_url("https://example.com/|whoami"));
+        assert!(!is_safe_http_url("https://"));
+    }
+
+    #[test]
+    fn global_shortcut_state_tracks_registrations_and_reports_conflicts() {
+        let mut state = GlobalShortcutState::default();
+        let mut reg_calls = Vec::new();
+        let mut unreg_calls = Vec::new();
+
+        // First enable: Ctrl+Alt+C fails (in use by another app), others succeed
+        let conflicts = state.sync_with(
+            true,
+            |id, _vk| {
+                reg_calls.push(id);
+                id != HOTKEY_CONTROL_CENTER
+            },
+            |id| unreg_calls.push(id),
+        );
+        assert_eq!(conflicts, vec!["Ctrl+Alt+C"]);
+        assert_eq!(format_shortcut_conflict_notice(&conflicts), "Shortcut in use: Ctrl+Alt+C");
+        assert_eq!(reg_calls.len(), GLOBAL_SHORTCUT_SPECS.len());
+        assert!(unreg_calls.is_empty());
+
+        // Second enable: only retries the unregistered ID (never double-registers active ones)
+        reg_calls.clear();
+        let conflicts2 = state.sync_with(
+            true,
+            |id, _vk| {
+                reg_calls.push(id);
+                true
+            },
+            |id| unreg_calls.push(id),
+        );
+        assert!(conflicts2.is_empty());
+        assert_eq!(reg_calls, vec![HOTKEY_CONTROL_CENTER]);
+
+        // Disable: unregisters every active ID once
+        let conflicts3 = state.sync_with(false, |_, _| true, |id| unreg_calls.push(id));
+        assert!(conflicts3.is_empty());
+        assert_eq!(unreg_calls.len(), GLOBAL_SHORTCUT_SPECS.len());
+
+        // Second disable: no-op (zero redundant UnregisterHotKey calls)
+        unreg_calls.clear();
+        let conflicts4 = state.sync_with(false, |_, _| true, |id| unreg_calls.push(id));
+        assert!(conflicts4.is_empty());
+        assert!(unreg_calls.is_empty());
+
+        assert_eq!(
+            format_shortcut_conflict_notice(&["Ctrl+Alt+C", "Ctrl+Alt+M"]),
+            "Shortcut in use: Ctrl+Alt+C (+1 more)"
+        );
+    }
+
+    #[test]
+    fn hotkey_toggle_island_blocks_expansion_when_settings_visible() {
+        // Hidden Island: no-op regardless of Settings state
+        assert_eq!(next_island_expanded_on_hotkey(false, false, false), None);
+        assert_eq!(next_island_expanded_on_hotkey(false, true, true), None);
+
+        // Settings visible + collapsed Island: MUST NOT expand over Settings
+        assert_eq!(next_island_expanded_on_hotkey(true, false, true), None);
+
+        // Settings visible + already expanded Island: collapsing remains allowed
+        assert_eq!(next_island_expanded_on_hotkey(true, true, true), Some(false));
+
+        // Settings hidden: toggles both ways normally
+        assert_eq!(next_island_expanded_on_hotkey(true, false, false), Some(true));
+        assert_eq!(next_island_expanded_on_hotkey(true, true, false), Some(false));
     }
 
     #[test]

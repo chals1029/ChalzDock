@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "chalz-dock"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Hardware-accelerated macOS-inspired Dock and Dynamic Island for Windows 10/11 in pure Rust"

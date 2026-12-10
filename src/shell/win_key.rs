@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicIsize, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -16,35 +16,42 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_CHALZDOCK_WIN_KEY: u32 = WM_APP + 41;
 pub const WM_CHALZDOCK_RUN_DIALOG: u32 = WM_APP + 42;
+pub const WM_CHALZDOCK_CONTROL_CENTER: u32 = WM_APP + 43;
 
 const MENU_MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 const RUN_KEY: u32 = 0x52;
+const A_KEY: u32 = 0x41;
 static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
-static HOOK_STATE: AtomicWinKeyState = AtomicWinKeyState(AtomicU16::new(OPTIONS));
+static HOOK_STATE: AtomicWinKeyState = AtomicWinKeyState(AtomicU32::new(LEGACY_OPTIONS));
 
-const LEFT_WIN_HELD: u16 = 1 << 0;
-const RIGHT_WIN_HELD: u16 = 1 << 1;
-const WIN_HELD: u16 = LEFT_WIN_HELD | RIGHT_WIN_HELD;
-const SOLO_CANDIDATE: u16 = 1 << 2;
-const SUPPRESSED: u16 = 1 << 3;
-const INTERCEPT_WIN_KEY: u16 = 1 << 4;
-const INTERCEPT_WIN_R: u16 = 1 << 5;
-const OPTIONS: u16 = INTERCEPT_WIN_KEY | INTERCEPT_WIN_R;
-const CHORD_USED: u16 = 1 << 6;
-const RUN_KEY_CAPTURED: u16 = 1 << 7;
-const RUN_KEY_DOWN: u16 = 1 << 8;
+const LEFT_WIN_HELD: u32 = 1 << 0;
+const RIGHT_WIN_HELD: u32 = 1 << 1;
+const WIN_HELD: u32 = LEFT_WIN_HELD | RIGHT_WIN_HELD;
+const SOLO_CANDIDATE: u32 = 1 << 2;
+const SUPPRESSED: u32 = 1 << 3;
+const INTERCEPT_WIN_KEY: u32 = 1 << 4;
+const INTERCEPT_WIN_R: u32 = 1 << 5;
+const CHORD_USED: u32 = 1 << 6;
+const RUN_KEY_CAPTURED: u32 = 1 << 7;
+const RUN_KEY_DOWN: u32 = 1 << 8;
+const INTERCEPT_WIN_A: u32 = 1 << 9;
+const A_KEY_CAPTURED: u32 = 1 << 10;
+const A_KEY_DOWN: u32 = 1 << 11;
+const LEGACY_OPTIONS: u32 = INTERCEPT_WIN_KEY | INTERCEPT_WIN_R;
+const OPTIONS: u32 = LEGACY_OPTIONS | INTERCEPT_WIN_A;
 
-struct WinKeyState(u16);
+struct WinKeyState(u32);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WinKeyAction {
     PassThrough,
     TriggerStartMenu,
     TriggerRunDialog,
+    TriggerControlCenter,
     Swallow,
 }
 
-fn win_bit(vk: u32) -> u16 {
+fn win_bit(vk: u32) -> u32 {
     match vk as u16 {
         vk if vk == VK_LWIN.0 => LEFT_WIN_HELD,
         vk if vk == VK_RWIN.0 => RIGHT_WIN_HELD,
@@ -64,11 +71,26 @@ impl WinKeyState {
             return WinKeyAction::PassThrough;
         }
 
-        if vk == RUN_KEY {
-            if !down || self.0 & RUN_KEY_DOWN != 0 {
-                let captured = self.0 & RUN_KEY_CAPTURED != 0;
+        let shortcut = match vk {
+            RUN_KEY => Some((
+                RUN_KEY_DOWN,
+                RUN_KEY_CAPTURED,
+                INTERCEPT_WIN_R,
+                WinKeyAction::TriggerRunDialog,
+            )),
+            A_KEY => Some((
+                A_KEY_DOWN,
+                A_KEY_CAPTURED,
+                INTERCEPT_WIN_A,
+                WinKeyAction::TriggerControlCenter,
+            )),
+            _ => None,
+        };
+        if let Some((down_bit, capture_bit, _, _)) = shortcut {
+            if !down || self.0 & down_bit != 0 {
+                let captured = self.0 & capture_bit != 0;
                 if !down {
-                    self.0 &= !(RUN_KEY_DOWN | RUN_KEY_CAPTURED);
+                    self.0 &= !(down_bit | capture_bit);
                 }
                 return if captured {
                     WinKeyAction::Swallow
@@ -76,23 +98,20 @@ impl WinKeyState {
                     WinKeyAction::PassThrough
                 };
             }
-            self.0 |= RUN_KEY_DOWN;
+            self.0 |= down_bit;
         }
 
         let win = win_bit(vk);
         if down {
             if win == 0 {
-                let trigger_run = vk == RUN_KEY
-                    && self.0 & WIN_HELD != 0
-                    && self.0 & INTERCEPT_WIN_R != 0
-                    && self.0 & SUPPRESSED == 0
-                    && !chord_blocked;
                 self.0 &= !SOLO_CANDIDATE;
                 if self.0 & WIN_HELD != 0 {
                     self.0 |= CHORD_USED;
-                }
-                if trigger_run {
-                    return WinKeyAction::TriggerRunDialog;
+                    if let Some((_, _, option, action)) = shortcut {
+                        if self.0 & (option | SUPPRESSED) == option && !chord_blocked {
+                            return action;
+                        }
+                    }
                 }
             } else if self.0 & win == 0 {
                 let first_win = self.0 & WIN_HELD == 0;
@@ -100,7 +119,8 @@ impl WinKeyState {
                 if !first_win {
                     self.0 |= CHORD_USED;
                 } else if !chord_blocked
-                    && self.0 & (INTERCEPT_WIN_KEY | SUPPRESSED | RUN_KEY_DOWN) == INTERCEPT_WIN_KEY
+                    && self.0 & (INTERCEPT_WIN_KEY | SUPPRESSED | RUN_KEY_DOWN | A_KEY_DOWN)
+                        == INTERCEPT_WIN_KEY
                 {
                     self.0 |= SOLO_CANDIDATE;
                 }
@@ -121,10 +141,10 @@ impl WinKeyState {
 }
 
 // Suppression and input transitions share one atomic so they cannot restore a canceled tap.
-struct AtomicWinKeyState(AtomicU16);
+struct AtomicWinKeyState(AtomicU32);
 
 impl AtomicWinKeyState {
-    fn update(&self, mut transition: impl FnMut(u16) -> u16) {
+    fn update(&self, mut transition: impl FnMut(u32) -> u32) {
         let mut bits = self.0.load(Ordering::Relaxed);
         loop {
             let next = transition(bits);
@@ -153,7 +173,7 @@ impl AtomicWinKeyState {
 
     fn set_options(&self, intercept_win_key: bool, intercept_win_r: bool) {
         self.update(|bits| {
-            let mut next = bits & !OPTIONS;
+            let mut next = bits & !LEGACY_OPTIONS;
             if intercept_win_key {
                 next |= INTERCEPT_WIN_KEY;
             } else {
@@ -164,6 +184,18 @@ impl AtomicWinKeyState {
             }
             next
         });
+    }
+
+    fn set_win_a_enabled(&self, enabled: bool) {
+        if enabled {
+            self.0.fetch_or(INTERCEPT_WIN_A, Ordering::Relaxed);
+        } else {
+            self.0.fetch_and(!INTERCEPT_WIN_A, Ordering::Relaxed);
+        }
+    }
+
+    fn has_active_capture(&self) -> bool {
+        (self.0.load(Ordering::Relaxed) & (RUN_KEY_CAPTURED | A_KEY_CAPTURED | WIN_HELD)) != 0
     }
 
     fn on_key(
@@ -214,6 +246,9 @@ impl WinKeyHook {
         if key_is_down(VIRTUAL_KEY(RUN_KEY as u16)) {
             held |= RUN_KEY_DOWN;
         }
+        if key_is_down(VIRTUAL_KEY(A_KEY as u16)) {
+            held |= A_KEY_DOWN;
+        }
         HOOK_STATE.0.fetch_or(held, Ordering::Relaxed);
 
         match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0) } {
@@ -225,12 +260,33 @@ impl WinKeyHook {
         }
     }
 
+    /// Installs the hook and opts into the requested shortcuts on the message-pump thread.
+    pub fn start_with_options(
+        target_hwnd: HWND,
+        intercept_win_key: bool,
+        intercept_win_r: bool,
+        intercept_win_a: bool,
+    ) -> Option<Self> {
+        let hook = Self::install(target_hwnd)?;
+        Self::set_options(intercept_win_key, intercept_win_r);
+        Self::set_win_a_enabled(intercept_win_a);
+        Some(hook)
+    }
+
     pub fn set_suppressed(suppressed: bool) {
         HOOK_STATE.set_suppressed(suppressed);
     }
 
     pub fn set_options(intercept_win_key: bool, intercept_win_r: bool) {
         HOOK_STATE.set_options(intercept_win_key, intercept_win_r);
+    }
+
+    pub fn set_win_a_enabled(enabled: bool) {
+        HOOK_STATE.set_win_a_enabled(enabled);
+    }
+
+    pub fn has_active_capture(&self) -> bool {
+        HOOK_STATE.has_active_capture()
     }
 }
 
@@ -267,14 +323,16 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     }
 
     let win_held = HOOK_STATE.0.load(Ordering::Relaxed) & WIN_HELD != 0;
-    let run_candidate = key.vkCode == RUN_KEY && win_held;
+    let shortcut_candidate = win_held && matches!(key.vkCode, RUN_KEY | A_KEY);
     let chord_blocked = down
-        && (run_candidate || (!win_held && win_bit(key.vkCode) != 0))
+        && (shortcut_candidate || (!win_held && win_bit(key.vkCode) != 0))
         && ([VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(key_is_down)
-            || (run_candidate && mouse_button_held()));
-    let (message, swallow) = match HOOK_STATE.on_key(key.vkCode, down, key.flags, chord_blocked) {
-        WinKeyAction::TriggerStartMenu if !mouse_button_held() => (WM_CHALZDOCK_WIN_KEY, false),
-        WinKeyAction::TriggerRunDialog => (WM_CHALZDOCK_RUN_DIALOG, true),
+            || (key.vkCode == RUN_KEY && mouse_button_held()));
+    let action = HOOK_STATE.on_key(key.vkCode, down, key.flags, chord_blocked);
+    let (message, capture_bit) = match action {
+        WinKeyAction::TriggerStartMenu if !mouse_button_held() => (WM_CHALZDOCK_WIN_KEY, 0),
+        WinKeyAction::TriggerRunDialog => (WM_CHALZDOCK_RUN_DIALOG, RUN_KEY_CAPTURED),
+        WinKeyAction::TriggerControlCenter => (WM_CHALZDOCK_CONTROL_CENTER, A_KEY_CAPTURED),
         WinKeyAction::Swallow => return true,
         _ => return false,
     };
@@ -284,10 +342,10 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     {
         return false;
     }
-    if swallow {
-        HOOK_STATE.0.fetch_or(RUN_KEY_CAPTURED, Ordering::Relaxed);
+    if capture_bit != 0 {
+        HOOK_STATE.0.fetch_or(capture_bit, Ordering::Relaxed);
     }
-    swallow
+    capture_bit != 0
 }
 
 fn mouse_button_held() -> bool {
@@ -324,8 +382,10 @@ fn send_menu_mask() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_E, VK_LSHIFT, VK_R, VK_S};
-    use WinKeyAction::{PassThrough, Swallow, TriggerRunDialog, TriggerStartMenu};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_E, VK_LSHIFT, VK_R, VK_S};
+    use WinKeyAction::{
+        PassThrough, Swallow, TriggerControlCenter, TriggerRunDialog, TriggerStartMenu,
+    };
 
     impl Default for WinKeyState {
         fn default() -> Self {
@@ -425,7 +485,7 @@ mod tests {
     #[test]
     fn suppression_at_either_edge_prevents_interception() {
         for (down_suppressed, up_suppressed) in [(true, false), (false, true), (true, true)] {
-            let state = AtomicWinKeyState(AtomicU16::new(OPTIONS));
+            let state = AtomicWinKeyState(AtomicU32::new(OPTIONS));
             state.set_suppressed(down_suppressed);
             assert_eq!(
                 state.on_key(VK_LWIN.0.into(), true, Default::default(), false),
@@ -441,7 +501,7 @@ mod tests {
 
     #[test]
     fn suppression_toggled_mid_hold_cancels_tap_but_allows_next_press() {
-        let state = AtomicWinKeyState(AtomicU16::new(OPTIONS));
+        let state = AtomicWinKeyState(AtomicU32::new(OPTIONS));
         let press = |down| state.on_key(VK_LWIN.0.into(), down, Default::default(), false);
         assert_eq!(press(true), PassThrough);
 
@@ -553,7 +613,7 @@ mod tests {
 
     #[test]
     fn solo_win_can_be_disabled_independently_of_win_r() {
-        let state = AtomicWinKeyState(AtomicU16::new(OPTIONS));
+        let state = AtomicWinKeyState(AtomicU32::new(OPTIONS));
         state.set_options(false, true);
         let press =
             |vk: VIRTUAL_KEY, down| state.on_key(vk.0.into(), down, Default::default(), false);
@@ -561,5 +621,133 @@ mod tests {
         assert_eq!(press(VK_LWIN, false), PassThrough);
         assert_eq!(press(VK_LWIN, true), PassThrough);
         assert_eq!(press(VK_R, true), TriggerRunDialog);
+    }
+
+    #[test]
+    fn win_a_captures_each_fresh_press_and_swallows_repeats_and_release() {
+        for win in [VK_LWIN, VK_RWIN] {
+            let mut state = WinKeyState::default();
+            assert_eq!(key(&mut state, win, true), PassThrough);
+            for release_win_first in [false, true] {
+                assert_eq!(key(&mut state, VK_A, true), TriggerControlCenter);
+                // Capture is recorded after the hook sends the mask and posts the message.
+                state.0 |= A_KEY_CAPTURED;
+                assert_eq!(key(&mut state, VK_A, true), Swallow);
+                if release_win_first {
+                    assert_eq!(key(&mut state, win, false), PassThrough);
+                    assert_eq!(key(&mut state, VK_A, true), Swallow);
+                }
+                assert_eq!(key(&mut state, VK_A, false), Swallow);
+            }
+            assert_eq!(key(&mut state, VK_A, true), PassThrough);
+        }
+    }
+
+    #[test]
+    fn win_a_passes_through_with_a_modifier_even_when_it_is_released_mid_press() {
+        for modifier in [VK_CONTROL, VK_MENU, VK_SHIFT] {
+            let mut state = WinKeyState::default();
+            assert_eq!(key(&mut state, VK_LWIN, true), PassThrough);
+            assert_eq!(key(&mut state, modifier, true), PassThrough);
+            assert_eq!(
+                state.on_key(A_KEY, true, Default::default(), true),
+                PassThrough
+            );
+            assert_eq!(key(&mut state, modifier, false), PassThrough);
+            assert_eq!(key(&mut state, VK_A, true), PassThrough);
+            assert_eq!(key(&mut state, VK_A, false), PassThrough);
+            assert_eq!(key(&mut state, VK_LWIN, false), PassThrough);
+        }
+    }
+
+    #[test]
+    fn win_a_passes_through_when_disabled_or_suppressed() {
+        for options in [LEGACY_OPTIONS, OPTIONS | SUPPRESSED] {
+            let mut state = WinKeyState(options);
+            for (vk, down) in [
+                (VK_LWIN, true),
+                (VK_A, true),
+                (VK_A, true),
+                (VK_A, false),
+                (VK_LWIN, false),
+            ] {
+                assert_eq!(key(&mut state, vk, down), PassThrough);
+            }
+        }
+    }
+
+    #[test]
+    fn preheld_a_or_failed_capture_passes_through_until_release() {
+        let mut state = WinKeyState::default();
+        for (vk, down) in [(VK_A, true), (VK_LWIN, true), (VK_A, true), (VK_A, false)] {
+            assert_eq!(key(&mut state, vk, down), PassThrough);
+        }
+        assert_eq!(key(&mut state, VK_A, true), TriggerControlCenter);
+        assert_eq!(key(&mut state, VK_A, true), PassThrough);
+        assert_eq!(key(&mut state, VK_A, false), PassThrough);
+        assert_eq!(key(&mut state, VK_LWIN, false), PassThrough);
+    }
+
+    #[test]
+    fn win_a_options_and_capture_are_independent_of_start_and_run() {
+        let state = AtomicWinKeyState(AtomicU32::new(LEGACY_OPTIONS));
+        let press =
+            |vk: VIRTUAL_KEY, down| state.on_key(vk.0.into(), down, Default::default(), false);
+
+        state.set_win_a_enabled(true);
+        state.set_options(true, true);
+        assert_eq!(press(VK_LWIN, true), PassThrough);
+        assert_eq!(press(VK_LWIN, false), TriggerStartMenu);
+
+        assert_eq!(press(VK_LWIN, true), PassThrough);
+        assert_eq!(press(VK_A, true), TriggerControlCenter);
+        state.0.fetch_or(A_KEY_CAPTURED, Ordering::Relaxed);
+        assert_eq!(press(VK_R, true), TriggerRunDialog);
+        state.0.fetch_or(RUN_KEY_CAPTURED, Ordering::Relaxed);
+
+        state.set_win_a_enabled(false);
+        assert_eq!(press(VK_A, true), Swallow);
+        assert_eq!(press(VK_A, false), Swallow);
+        assert_eq!(press(VK_R, false), Swallow);
+        assert_eq!(press(VK_A, true), PassThrough);
+        assert_eq!(press(VK_A, false), PassThrough);
+        assert_eq!(press(VK_LWIN, false), PassThrough);
+    }
+
+    #[test]
+    fn disabling_all_options_mid_win_a_capture_keeps_swallowing_until_release() {
+        let state = AtomicWinKeyState(AtomicU32::new(INTERCEPT_WIN_A));
+        let press =
+            |vk: VIRTUAL_KEY, down| state.on_key(vk.0.into(), down, Default::default(), false);
+
+        assert!(!state.has_active_capture());
+        assert_eq!(press(VK_LWIN, true), PassThrough);
+        assert!(state.has_active_capture());
+
+        assert_eq!(press(VK_A, true), TriggerControlCenter);
+        state.0.fetch_or(A_KEY_CAPTURED, Ordering::Relaxed);
+        assert!(state.has_active_capture());
+
+        // Disabling the last enabled Win-hook option mid-capture must not drop capture state.
+        state.set_options(false, false);
+        state.set_win_a_enabled(false);
+        assert!(state.has_active_capture());
+
+        // Auto-repeats and keyup of A stay swallowed even after Win releases first.
+        assert_eq!(press(VK_A, true), Swallow);
+        assert_eq!(press(VK_LWIN, false), PassThrough);
+        assert!(state.has_active_capture());
+        assert_eq!(press(VK_A, true), Swallow);
+        assert_eq!(press(VK_A, false), Swallow);
+
+        // Once both Win and captured A are released, active capture clears and hook may be dropped.
+        assert!(!state.has_active_capture());
+
+        // Subsequent Win+A passes through because INTERCEPT_WIN_A is disabled.
+        assert_eq!(press(VK_LWIN, true), PassThrough);
+        assert_eq!(press(VK_A, true), PassThrough);
+        assert_eq!(press(VK_A, false), PassThrough);
+        assert_eq!(press(VK_LWIN, false), PassThrough);
+        assert!(!state.has_active_capture());
     }
 }

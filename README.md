@@ -6,7 +6,7 @@
 
 **Hardware-accelerated macOS-inspired Dock & Dynamic Island for Windows 10 / 11 — written in pure Rust.**
 
-*v1.1.0 · Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
+*v1.2.0 · Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
 
 </div>
 
@@ -14,9 +14,9 @@
 
 ## Overview
 
-ChalzDock replaces sluggish web-wrapped Windows docks with a single **2.74 MiB (`2,870,272` bytes)** native executable rendered directly on **Direct3D 11 HLSL**, **Direct2D**, **DirectComposition**, and **DirectWrite**.
+ChalzDock replaces sluggish web-wrapped Windows docks with a single **2.83 MiB (`2,962,432` bytes)** native executable rendered directly on **Direct3D 11 HLSL**, **Direct2D**, **DirectComposition**, and **DirectWrite**.
 
-It delivers **4-Edge Dock positioning** (`Bottom`, `Left`, `Right`, `Top`), **Live 60fps DWM Window Preview Peek**, **Liquid Glass Dock Stacks** (pinned folders), signature **Liquid Lift & Pulse** app-launch animations, **precompiled D3D11 HLSL Liquid Glass** with live track-bending `RangeSlider` lenses, `GlassButtonGroup` swells, and traveling `GlassTabs` across Control Center, System Monitor/Storage, and Settings, plus a morphing multi-page **Dynamic Island** (Media via Windows GSMTC, Clipboard & Drag-Drop Shelf, AI Quota monitor, Focus Timer, Customizable City Weather Search, Notifications) — all without Electron, Chromium, WebView2, or .NET.
+It delivers **4-Edge Dock positioning** (`Bottom`, `Left`, `Right`, `Top`), **Live 60fps DWM Window Preview Peek**, **Colorful Customizable Dock Stacks** (visual icon & color picker + custom `.ico`/`.png` icons), **Global Shortcuts Suite** (`Win+A` & `Ctrl+Alt+C` Control Center, `Ctrl+Alt+M` Monitor, `Ctrl+Alt+T` Clock, `Ctrl+Alt+I` Island, `Ctrl+Alt+,` Settings), signature **Liquid Lift & Pulse** app-launch animations, **precompiled D3D11 HLSL Liquid Glass** across Control Center, System Monitor/Storage, and Settings, plus a redesigned upper-`GlassTabs` **Dynamic Island** (Media, Notifications History + zero-flash native toast suppression, Instant Web Search, Clipboard & Drag-Drop Shelf, Customizable City Weather, AI Quota, Focus Timer, and 1-click Settings gear) — all without Electron, Chromium, WebView2, or .NET.
 
 <div align="center">
   <img src="assets/chalzdock-icon-dock.png" alt="Dock" width="64" />&nbsp;&nbsp;
@@ -30,13 +30,13 @@ It delivers **4-Edge Dock positioning** (`Bottom`, `Left`, `Right`, `Top`), **Li
 
 ## Measured Footprint & Architecture Comparison
 
-Sampled on Windows 11 (`ChalzDock.exe`, release build; memory rows from historical `0.1.0` `Get-Process PrivateMemorySize64` sample — current `v1.1.0` with native HLSL Liquid Glass runs ~64 MB cold idle / ~2.1 MB watchdog — binary size & idle pacing reflect `v1.1.0`):
+Sampled on Windows 11 (`ChalzDock.exe`, release build; memory rows from historical `0.1.0` `Get-Process PrivateMemorySize64` sample — current `v1.2.0` with native HLSL Liquid Glass runs ~64 MB cold idle / ~2.1 MB watchdog — binary size & idle pacing reflect `v1.2.0`):
 
 | Area | `ChalzDock.exe` (Local Windows 11 Sample) | `--watchdog` Child Process | .NET / WPF Architecture (Illustrative) | Electron / JS Architecture (Illustrative) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Private Memory (5s Cold Idle)** | **35.87 MB** (`PrivateMemorySize64`) | **1.81 MB** | Managed CLR heap (~60–90 MB typical) | Multi-process Chromium (~150–300+ MB typical) |
 | **Private Memory (Active Popups)** | **51.55 MB** (`PrivateMemorySize64`) | **1.71 MB** | Retained visual tree | Persistent Chromium renderer |
-| **Executable Binary** | **2.74 MiB (`2,870,272` B, 1 EXE)** | Built into `ChalzDock.exe` | App + external .NET desktop runtime | App + bundled Chromium + Node.js runtime |
+| **Executable Binary** | **2.83 MiB (`2,962,432` B, 1 EXE)** | Built into `ChalzDock.exe` | App + external .NET desktop runtime | App + bundled Chromium + Node.js runtime |
 | **Idle Event Pacing** | **150 ms `MsgWaitForMultipleObjects`** | **Kernel `INFINITE` process wait** | Framework dispatcher ticks | Blink / Node event loop |
 
 *Note: ChalzDock figures reflect a single-machine PowerShell `PrivateMemorySize64` sample (`working set` varies with Windows memory management); .NET/WPF and Electron entries describe typical architectural footprints rather than third-party benchmark runs.*
@@ -86,7 +86,7 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 
 ## Privacy & Verification
 
-- **Local-first & zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only when you enable Weather or connect an optional AI Quota provider.
+- **Local-first & zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when signed in or reading local CLI credentials), and user-submitted Web Search.
 - **Reproducible CI builds:** Tagged releases (`v*`) are built on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) with SHA-256 checksums published on [GitHub Releases](https://github.com/chals1029/ChalzDock/releases).
 
 ---

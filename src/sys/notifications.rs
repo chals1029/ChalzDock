@@ -1,16 +1,19 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{Interface, PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, FreeLibrary, BOOL, HMODULE, HWND, LPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, BOOL, HMODULE, HWND, LPARAM, WAIT_FAILED, WPARAM,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -22,11 +25,17 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+    DispatchMessageW, EnumWindows, GetAncestor, GetClassNameW, GetWindowLongPtrW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostThreadMessageW, ShowWindowAsync, CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW,
+    GA_ROOT, GWL_EXSTYLE, MSG, MWMO_INPUTAVAILABLE, OBJID_WINDOW, PM_NOREMOVE, PM_REMOVE,
+    QS_ALLINPUT, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_QUIT, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
 };
 
 const DB_NAME: &str = "wpndatabase.db";
@@ -35,9 +44,10 @@ const AVATAR_SIZE: u32 = 64;
 const MAX_AVATAR_CANDIDATES: usize = 4;
 const MAX_SOURCE_IMAGE_SIZE: u32 = 4096;
 const HIDDEN_WINDOW_LIMIT: usize = 16;
+const ASYNC_HIDE_GRACE: Duration = Duration::from_millis(500);
 const IMAGE_LIMIT: u64 = 2 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const TOAST_INTERVAL: Duration = Duration::from_millis(50);
+const WM_NOTIFICATION_WAKE: u32 = WM_APP;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemNotification {
@@ -46,6 +56,7 @@ pub struct SystemNotification {
     pub title: String,
     pub body: String,
     pub avatar_bgra: Option<(u32, u32, Vec<u8>)>,
+    pub received_unix: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +79,7 @@ struct ServiceState {
     ingestion_healthy: AtomicBool,
     needs_rebaseline: AtomicBool,
     restore_requested: AtomicBool,
+    worker_thread_id: AtomicU32,
     queue: Mutex<VecDeque<SystemNotification>>,
 }
 
@@ -80,6 +92,7 @@ impl ServiceState {
             ingestion_healthy: AtomicBool::new(false),
             needs_rebaseline: AtomicBool::new(true),
             restore_requested: AtomicBool::new(false),
+            worker_thread_id: AtomicU32::new(0),
             queue: Mutex::new(VecDeque::with_capacity(QUEUE_LIMIT)),
         }
     }
@@ -114,7 +127,7 @@ impl NotificationService {
         let worker_state = Arc::clone(&state);
         let worker = thread::Builder::new()
             .name("windows-notifications".into())
-            .spawn(move || watch_notifications(&worker_state))
+            .spawn(move || watch_notifications(worker_state))
             .ok();
         Self { state, worker }
     }
@@ -133,8 +146,11 @@ impl NotificationService {
     }
 
     fn wake_worker(&self) {
-        if let Some(worker) = &self.worker {
-            worker.thread().unpark();
+        let thread_id = self.state.worker_thread_id.load(SeqCst);
+        if thread_id != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(thread_id, WM_NOTIFICATION_WAKE, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
@@ -150,8 +166,8 @@ impl NotificationService {
 impl Drop for NotificationService {
     fn drop(&mut self) {
         self.state.stopping.store(true, SeqCst);
+        self.wake_worker();
         if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
             let _ = worker.join();
         }
     }
@@ -172,7 +188,15 @@ impl Drop for ComApartment {
     }
 }
 
-fn watch_notifications(state: &ServiceState) {
+fn watch_notifications(state: Arc<ServiceState>) {
+    // Create the message queue before publishing the thread ID so settings changes can wake it.
+    unsafe {
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+        state.worker_thread_id.store(GetCurrentThreadId(), SeqCst);
+    }
+    TOAST_WINDOWS.with(|windows| {
+        windows.replace(Some(ToastWindows::new(Arc::clone(&state))));
+    });
     let apartment = ComApartment::initialize();
     let wic = apartment.as_ref().and_then(|_| unsafe {
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
@@ -184,42 +208,34 @@ fn watch_notifications(state: &ServiceState) {
             .join(DB_NAME)
     });
     let mut watermark = 0;
-    let mut hidden = Vec::new();
     let mut next_poll = Instant::now();
-    let mut next_toast = next_poll;
 
     while !state.stopping.load(SeqCst) {
+        service_toast_messages(&state, false);
         let now = Instant::now();
-        restore_native_toasts_if_needed(state, &mut hidden);
         if now >= next_poll {
             next_poll = now + POLL_INTERVAL;
             if state.enabled.load(SeqCst) {
                 if let (Some(sqlite), Some(source)) = (&sqlite, &source) {
-                    poll(
-                        sqlite,
-                        source,
-                        state,
-                        &mut watermark,
-                        wic.as_ref(),
-                        &mut hidden,
-                    );
+                    poll(sqlite, source, &state, &mut watermark, wic.as_ref());
                 }
             }
+            service_toast_messages(&state, true);
         }
-        restore_native_toasts_if_needed(state, &mut hidden);
-        if now >= next_toast {
-            next_toast = now + TOAST_INTERVAL;
-            if state.can_suppress() {
-                suppress_native_toast_windows(state, &mut hidden);
+        if !state.stopping.load(SeqCst) {
+            let remaining = next_poll.saturating_duration_since(Instant::now());
+            // Round up to avoid spinning over the sub-millisecond remainder.
+            let timeout = remaining.as_micros().div_ceil(1_000) as u32;
+            let result = unsafe {
+                MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
+            if result == WAIT_FAILED {
+                thread::sleep(remaining);
             }
         }
-        thread::park_timeout(
-            next_toast
-                .min(next_poll)
-                .saturating_duration_since(Instant::now()),
-        );
     }
-    restore_native_toast_windows(&mut hidden);
+    state.worker_thread_id.store(0, SeqCst);
+    TOAST_WINDOWS.with(|windows| drop(windows.take()));
 }
 
 fn poll(
@@ -228,7 +244,6 @@ fn poll(
     state: &ServiceState,
     watermark: &mut i64,
     wic: Option<&IWICImagingFactory>,
-    hidden: &mut Vec<HiddenToast>,
 ) {
     if !state.enabled.load(SeqCst) {
         return;
@@ -243,18 +258,23 @@ fn poll(
     };
 
     // Decode after closing SQLite so filesystem or codec latency never holds a read transaction.
+    let received_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let mut notifications = Vec::with_capacity(toasts.len());
     for (id, toast) in toasts {
         if state.stopping.load(SeqCst) {
             break;
         }
-        restore_native_toasts_if_needed(state, hidden);
+        service_toast_messages(state, false);
         notifications.push(SystemNotification {
             id,
             app_name: toast.app_name,
             title: toast.title,
             body: toast.body,
-            avatar_bgra: wic.and_then(|wic| load_avatar(wic, &toast.image_paths, state, hidden)),
+            received_unix,
+            avatar_bgra: wic.and_then(|wic| load_avatar(wic, &toast.image_paths, state)),
         });
     }
 
@@ -349,13 +369,12 @@ fn load_avatar(
     wic: &IWICImagingFactory,
     paths: &[PathBuf],
     state: &ServiceState,
-    hidden: &mut Vec<HiddenToast>,
 ) -> Option<(u32, u32, Vec<u8>)> {
     for path in paths.iter().take(MAX_AVATAR_CANDIDATES) {
         if state.stopping.load(SeqCst) {
             return None;
         }
-        restore_native_toasts_if_needed(state, hidden);
+        service_toast_messages(state, false);
         if let Some(avatar) = read_image(path).and_then(|bytes| decode_avatar(wic, &bytes)) {
             return Some(avatar);
         }
@@ -419,12 +438,71 @@ fn decode_avatar(wic: &IWICImagingFactory, bytes: &[u8]) -> Option<(u32, u32, Ve
 struct HiddenToast {
     hwnd: isize,
     pid: u32,
+    hidden_at: Instant,
+    observed_hidden: bool,
 }
 
 impl HiddenToast {
+    fn new(window: HWND, pid: u32, now: Instant) -> Self {
+        Self {
+            hwnd: window.0 as isize,
+            pid,
+            hidden_at: now,
+            observed_hidden: false,
+        }
+    }
+
     fn window(self) -> HWND {
         HWND(self.hwnd as *mut c_void)
     }
+
+    fn matches(self, other: Self) -> bool {
+        self.hwnd == other.hwnd && self.pid == other.pid
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastWindowProbe {
+    Closed,
+    Hidden,
+    Visible,
+}
+
+fn reconcile_hidden_toasts(
+    hidden: &mut Vec<HiddenToast>,
+    now: Instant,
+    mut probe: impl FnMut(HiddenToast) -> ToastWindowProbe,
+) {
+    hidden.retain_mut(|toast| match probe(*toast) {
+        ToastWindowProbe::Closed => false,
+        ToastWindowProbe::Hidden => {
+            toast.observed_hidden = true;
+            true
+        }
+        ToastWindowProbe::Visible => {
+            !toast.observed_hidden && now.saturating_duration_since(toast.hidden_at) < ASYNC_HIDE_GRACE
+        }
+    });
+}
+
+const TOAST_CLASS: &str = "Windows.UI.Core.CoreWindow";
+const TOAST_STYLES: u32 = WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0;
+
+fn is_toast_title(title: &[u16]) -> bool {
+    // Match complete titles so other notification and shell surfaces are left alone.
+    matches!(
+        String::from_utf16_lossy(title).to_lowercase().as_str(),
+        "new notification"
+            | "toast"
+            | "neue benachrichtigung"
+            | "nouvelle notification"
+            | "nueva notificación"
+            | "nuova notifica"
+            | "nova notificação"
+            | "新しい通知"
+            | "새 알림"
+            | "新通知"
+    )
 }
 
 fn toast_window_pid(window: HWND) -> Option<u32> {
@@ -434,17 +512,15 @@ fn toast_window_pid(window: HWND) -> Option<u32> {
         if !class[..class_len]
             .iter()
             .copied()
-            .eq("Windows.UI.Core.CoreWindow".encode_utf16())
+            .eq(TOAST_CLASS.encode_utf16())
+            || GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & TOAST_STYLES != TOAST_STYLES
+            || GetAncestor(window, GA_ROOT) != window
         {
             return None;
         }
         let mut title = [0; 64];
         let title_len = GetWindowTextW(window, &mut title) as usize;
-        if !title[..title_len]
-            .iter()
-            .copied()
-            .eq("New notification".encode_utf16())
-        {
+        if !is_toast_title(&title[..title_len]) {
             return None;
         }
         let mut pid = 0;
@@ -469,77 +545,210 @@ fn matching_toast(window: HWND) -> Option<HiddenToast> {
         let _ = CloseHandle(process);
         if !found
             || !String::from_utf16_lossy(&path[..len as usize])
-                .to_ascii_lowercase()
-                .ends_with(r"\shellexperiencehost.exe")
+                .rsplit('\\')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("ShellExperienceHost.exe"))
             || toast_window_pid(window) != Some(pid)
         {
             return None;
         }
-        Some(HiddenToast {
-            hwnd: window.0 as isize,
-            pid,
-        })
+        Some(HiddenToast::new(window, pid, Instant::now()))
     }
 }
 
-fn restore_native_toasts_if_needed(state: &ServiceState, hidden: &mut Vec<HiddenToast>) {
-    if state.restore_requested.swap(false, SeqCst) || !state.can_suppress() {
-        restore_native_toast_windows(hidden);
+struct ToastHook(HWINEVENTHOOK);
+
+impl ToastHook {
+    fn install() -> Self {
+        // The range also includes DESTROY, which the callback filters out.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_CREATE,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(on_toast_window_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        Self(hook)
     }
 }
 
-fn restore_native_toast_windows(hidden: &mut Vec<HiddenToast>) {
-    for toast in hidden.drain(..) {
-        let window = toast.window();
-        if matching_toast(window) == Some(toast) {
+impl Drop for ToastHook {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
             unsafe {
-                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                let _ = UnhookWinEvent(self.0);
             }
         }
     }
 }
 
-fn suppress_native_toast_windows(state: &ServiceState, hidden: &mut Vec<HiddenToast>) {
-    struct Context<'a> {
-        state: &'a ServiceState,
-        hidden: &'a mut Vec<HiddenToast>,
+struct ToastWindows {
+    state: Arc<ServiceState>,
+    hook: Option<ToastHook>,
+    hidden: Vec<HiddenToast>,
+}
+
+thread_local! {
+    // WinEvent delivery and the sweep run on the same thread. The fallible mutable borrow
+    // lets a reentrant Win32 callback defer its work to the next event or fallback sweep.
+    static TOAST_WINDOWS: RefCell<Option<ToastWindows>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn on_toast_window_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    window: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if object == OBJID_WINDOW.0
+        && child == CHILDID_SELF as i32
+        && matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW)
+    {
+        let _ = TOAST_WINDOWS.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                if let Some(windows) = slot.as_mut() {
+                    windows.hide_if_toast(window);
+                }
+            }
+        });
+    }
+}
+
+fn service_toast_messages(state: &ServiceState, sweep: bool) {
+    let mut message = MSG::default();
+    // Bound the batch so a busy message queue cannot postpone ingestion or shutdown.
+    for _ in 0..64 {
+        if !unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            break;
+        }
+        if message.message == WM_QUIT {
+            state.stopping.store(true, SeqCst);
+            break;
+        }
+        unsafe { DispatchMessageW(&message) };
+    }
+    TOAST_WINDOWS.with(|slot| {
+        if let Some(windows) = slot.borrow_mut().as_mut() {
+            windows.sync(sweep);
+        }
+    });
+}
+
+impl ToastWindows {
+    fn new(state: Arc<ServiceState>) -> Self {
+        Self {
+            state,
+            hook: None,
+            hidden: Vec::new(),
+        }
     }
 
-    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
-        let cx = unsafe { &mut *(data.0 as *mut Context<'_>) };
-        if !cx.state.can_suppress() {
-            return BOOL(0);
-        }
-        if !unsafe { IsWindowVisible(window) }.as_bool() {
-            return BOOL(1);
-        }
-        if let Some(toast) = matching_toast(window) {
-            let tracked = cx.hidden.contains(&toast);
-            if !tracked && cx.hidden.len() == HIDDEN_WINDOW_LIMIT {
-                return BOOL(1);
+    fn reconcile_hidden(&mut self) {
+        let now = Instant::now();
+        reconcile_hidden_toasts(&mut self.hidden, now, |toast| {
+            let window = toast.window();
+            if !unsafe { IsWindow(window) }.as_bool() || toast_window_pid(window) != Some(toast.pid) {
+                ToastWindowProbe::Closed
+            } else if unsafe { IsWindowVisible(window) }.as_bool() {
+                ToastWindowProbe::Visible
+            } else {
+                ToastWindowProbe::Hidden
             }
-            if crate::shell::taskbar::is_any_true_fullscreen_on_primary() {
-                restore_native_toast_windows(cx.hidden);
-                return BOOL(0);
-            }
-            if !cx.state.can_suppress() {
-                return BOOL(0);
-            }
-            if unsafe { ShowWindow(window, SW_HIDE) }.as_bool() && !tracked {
-                cx.hidden.push(toast);
-            }
-        }
-        BOOL(1)
+        });
     }
 
-    if !hidden.is_empty() && crate::shell::taskbar::is_any_true_fullscreen_on_primary() {
-        restore_native_toast_windows(hidden);
-        return;
+    fn sync(&mut self, sweep: bool) {
+        self.reconcile_hidden();
+        if self.state.restore_requested.swap(false, SeqCst) || !self.state.can_suppress() {
+            self.restore();
+        }
+        if !self.state.can_suppress() {
+            drop(self.hook.take());
+            return;
+        }
+        let hook_needed = self.hook.is_none();
+        self.hook.get_or_insert_with(ToastHook::install);
+        if !self.hidden.is_empty() && crate::shell::taskbar::is_any_true_fullscreen_on_primary() {
+            self.restore();
+        } else if hook_needed || sweep {
+            self.sweep();
+        }
     }
-    hidden.retain(|toast| toast_window_pid(toast.window()) == Some(toast.pid));
-    let mut cx = Context { state, hidden };
-    unsafe {
-        let _ = EnumWindows(Some(visit), LPARAM((&mut cx as *mut Context<'_>) as isize));
+
+    fn hide_if_toast(&mut self, window: HWND) {
+        if !self.state.can_suppress() || !unsafe { IsWindowVisible(window) }.as_bool() {
+            return;
+        }
+        let Some(toast) = matching_toast(window) else {
+            return;
+        };
+        if crate::shell::taskbar::is_any_true_fullscreen_on_primary() {
+            self.restore();
+            return;
+        }
+        let existing = self.hidden.iter().position(|h| h.matches(toast));
+        if existing.is_none() && self.hidden.len() >= HIDDEN_WINDOW_LIMIT {
+            self.reconcile_hidden();
+        }
+        if (existing.is_none() && self.hidden.len() >= HIDDEN_WINDOW_LIMIT)
+            || !self.state.can_suppress()
+        {
+            return;
+        }
+        // Non-blocking async hide so a hung ShellExperienceHost can never stall this worker.
+        let posted = unsafe { ShowWindowAsync(window, SW_HIDE) }.as_bool();
+        if posted {
+            if let Some(idx) = existing {
+                self.hidden[idx].hidden_at = toast.hidden_at;
+                self.hidden[idx].observed_hidden = false;
+            } else {
+                self.hidden.push(toast);
+            }
+        }
+    }
+
+    fn sweep(&mut self) {
+        unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
+            let windows = unsafe { &mut *(data.0 as *mut ToastWindows) };
+            if !windows.state.can_suppress() {
+                return BOOL(0);
+            }
+            windows.hide_if_toast(window);
+            BOOL(1)
+        }
+
+        self.reconcile_hidden();
+        unsafe {
+            let _ = EnumWindows(Some(visit), LPARAM((self as *mut Self) as isize));
+        }
+    }
+
+    fn restore(&mut self) {
+        self.reconcile_hidden();
+        for toast in self.hidden.drain(..) {
+            let window = toast.window();
+            // The executable was verified when the window was hidden. Recheck its
+            // identity and signature before showing anything on a potentially reused HWND.
+            if unsafe { IsWindow(window) }.as_bool() && toast_window_pid(window) == Some(toast.pid) {
+                unsafe {
+                    let _ = ShowWindowAsync(window, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ToastWindows {
+    fn drop(&mut self) {
+        drop(self.hook.take());
+        self.restore();
     }
 }
 
@@ -1015,6 +1224,148 @@ mod tests {
     }
 
     #[test]
+    fn captured_notification_records_unix_seconds() {
+        let sqlite = Sqlite::load().unwrap();
+        let source = TestDirectory::create();
+        let db_path = source.0.join(DB_NAME);
+        let writer = open_test_db(&sqlite, &db_path);
+        let state = ServiceState::new(true, false);
+        let mut watermark = 0;
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
+        writer
+            .execute(c"INSERT INTO Notification VALUES (1, 1, 'toast', '<text>Live</text>', 1)")
+            .unwrap();
+
+        let before = UNIX_EPOCH.elapsed().unwrap().as_secs();
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
+        let after = UNIX_EPOCH.elapsed().unwrap().as_secs();
+
+        let received = state.queue.lock().unwrap().pop_front().unwrap();
+        assert!((before..=after).contains(&received.received_unix));
+    }
+
+    #[test]
+    fn toast_titles_exclude_interactive_shell_surfaces() {
+        for title in [
+            "New Notification",
+            "TOAST",
+            "NUEVA NOTIFICACIÓN",
+            "新しい通知",
+        ] {
+            assert!(is_toast_title(&title.encode_utf16().collect::<Vec<_>>()));
+        }
+        for title in [
+            "",
+            "Start",
+            "Action Center",
+            "Notification Center",
+            "Quick Settings",
+            "Clock",
+            "Toast settings",
+            "New notification settings",
+        ] {
+            assert!(!is_toast_title(&title.encode_utf16().collect::<Vec<_>>()));
+        }
+    }
+
+    #[test]
+    fn restores_hidden_toast_on_disable_and_worker_cleanup() {
+        use windows::core::w;
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE,
+            WNDCLASSW, WS_POPUP,
+        };
+
+        unsafe extern "system" fn test_window_proc(
+            window: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+
+        let service = NotificationService {
+            state: Arc::new(ServiceState::new(true, true)),
+            worker: None,
+        };
+        service.state.ingestion_healthy.store(true, SeqCst);
+        let class = w!("Windows.UI.Core.CoreWindow");
+        let instance = unsafe { GetModuleHandleW(None).unwrap() }.into();
+        unsafe {
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(test_window_proc),
+                    hInstance: instance,
+                    lpszClassName: class,
+                    ..Default::default()
+                }),
+                0
+            );
+        }
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0).unwrap() };
+            }
+        }
+        let create_window = |style| unsafe {
+            CreateWindowExW(
+                style,
+                class,
+                w!("Toast"),
+                WS_POPUP,
+                -20_000,
+                -20_000,
+                1,
+                1,
+                None,
+                None,
+                instance,
+                None,
+            )
+            .map(TestWindow)
+            .unwrap()
+        };
+        let window = create_window(WINDOW_EX_STYLE(TOAST_STYLES));
+
+        let pid = toast_window_pid(window.0).unwrap();
+        assert!(matching_toast(window.0).is_none());
+        for style in [WS_EX_TOPMOST, WS_EX_NOACTIVATE] {
+            assert!(toast_window_pid(create_window(style).0).is_none());
+        }
+        let mut windows = ToastWindows::new(Arc::clone(&service.state));
+        let hidden = HiddenToast::new(window.0, pid, Instant::now());
+        windows.hidden.push(hidden);
+
+        let pump_messages = || {
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&msg) };
+            }
+        };
+
+        service.set_suppress_native(false);
+        windows.sync(false);
+        // ShowWindowAsync posts to the owning thread's queue; drain it for this same-thread test window.
+        pump_messages();
+        assert!(unsafe { IsWindowVisible(window.0) }.as_bool());
+        assert!(windows.hidden.is_empty());
+
+        unsafe {
+            assert!(
+                windows::Win32::UI::WindowsAndMessaging::ShowWindow(window.0, SW_HIDE).as_bool()
+            );
+        }
+        windows.hidden.push(hidden);
+        drop(windows);
+        pump_messages();
+        assert!(unsafe { IsWindowVisible(window.0) }.as_bool());
+    }
+
+    #[test]
     fn wal_poll_skips_history_and_fetches_bursts_across_ticks() {
         let sqlite = Sqlite::load().unwrap();
         let source = TestDirectory::create();
@@ -1024,36 +1375,15 @@ mod tests {
         let state = ServiceState::new(true, false);
         let mut watermark = 0;
 
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         assert!(state.queue.lock().unwrap().is_empty());
         assert_eq!(watermark, 1);
 
         writer.execute(c"WITH RECURSIVE ids(id) AS (VALUES(2) UNION ALL SELECT id + 1 FROM ids WHERE id < 21)
             INSERT INTO Notification SELECT id, 1, 'toastCondensed', CAST('<toast><text>New</text></toast>' AS BLOB), 99 FROM ids").unwrap();
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         assert_eq!(watermark, 17);
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         let notifications: Vec<_> = state.queue.lock().unwrap().drain(..).collect();
         assert_eq!(notifications.len(), 16);
         assert_eq!(notifications.first().unwrap().id, 6);
@@ -1062,14 +1392,7 @@ mod tests {
             .iter()
             .all(|item| item.title == "New" && item.app_name == "Chrome"));
 
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         assert!(state.queue.lock().unwrap().is_empty());
     }
 
@@ -1081,54 +1404,26 @@ mod tests {
         let writer = open_test_db(&sqlite, &db_path);
         let state = ServiceState::new(true, true);
         let mut watermark = 0;
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
 
         writer
             .execute(c"INSERT INTO Notification VALUES (1, 1, 'toast', '<text>Queued</text>', 1)")
             .unwrap();
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         assert_eq!(state.queue.lock().unwrap().len(), 1);
         state.set_enabled(false);
         writer
             .execute(c"INSERT INTO Notification VALUES (2, 1, 'toast', '<text>Disabled</text>', 2)")
             .unwrap();
         state.set_enabled(true);
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         assert_eq!(watermark, 2);
         assert!(state.queue.lock().unwrap().is_empty());
 
         writer
             .execute(c"INSERT INTO Notification VALUES (3, 1, 'toast', '<text>Live</text>', 3)")
             .unwrap();
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         let queue = state.queue.lock().unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].title, "Live");
@@ -1142,50 +1437,22 @@ mod tests {
         let state = ServiceState::new(true, true);
         let mut watermark = 0;
         assert!(!state.can_suppress());
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         assert!(!state.can_suppress());
 
         let writer = open_test_db(&sqlite, &db_path);
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         assert!(state.can_suppress());
 
         writer.execute(c"DROP TABLE NotificationHandler").unwrap();
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         assert!(!state.can_suppress());
         writer
             .execute(
                 c"CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT)",
             )
             .unwrap();
-        poll(
-            &sqlite,
-            &db_path,
-            &state,
-            &mut watermark,
-            None,
-            &mut Vec::new(),
-        );
+        poll(&sqlite, &db_path, &state, &mut watermark, None);
         assert!(state.can_suppress());
     }
 
@@ -1277,8 +1544,7 @@ mod tests {
 
         assert_eq!(parsed.image_paths, [logo, hero, other]);
         let state = ServiceState::new(true, false);
-        let (width, height, pixels) =
-            load_avatar(&wic, &parsed.image_paths, &state, &mut Vec::new()).unwrap();
+        let (width, height, pixels) = load_avatar(&wic, &parsed.image_paths, &state).unwrap();
         assert_eq!((width, height), (64, 32));
         assert_eq!(pixels.len(), 64 * 32 * 4);
         assert!(pixels
@@ -1288,7 +1554,7 @@ mod tests {
             .all(|pixel| *pixel == [0, 0, 255, 255]));
 
         state.stopping.store(true, SeqCst);
-        assert!(load_avatar(&wic, &parsed.image_paths, &state, &mut Vec::new()).is_none());
+        assert!(load_avatar(&wic, &parsed.image_paths, &state).is_none());
     }
 
     #[test]
@@ -1403,5 +1669,43 @@ mod tests {
         ] {
             assert_eq!(parse_toast_xml(xml, ""), None);
         }
+    }
+
+    #[test]
+    fn reconcile_hidden_toasts_prunes_closed_and_reshown_windows() {
+        let t0 = Instant::now();
+        let make = |hwnd: isize| HiddenToast {
+            hwnd,
+            pid: 42,
+            hidden_at: t0,
+            observed_hidden: false,
+        };
+        let mut hidden = vec![make(1), make(2), make(3), make(4)];
+
+        // Within async-hide grace window: closed (1) is dropped, hidden (2) marked observed,
+        // still-visible (3 & 4) stay tracked briefly while ShowWindowAsync is in flight.
+        reconcile_hidden_toasts(&mut hidden, t0 + Duration::from_millis(50), |t| match t.hwnd {
+            1 => ToastWindowProbe::Closed,
+            2 => ToastWindowProbe::Hidden,
+            _ => ToastWindowProbe::Visible,
+        });
+        let ids: Vec<isize> = hidden.iter().map(|t| t.hwnd).collect();
+        assert_eq!(ids, vec![2, 3, 4]);
+        assert!(hidden[0].observed_hidden);
+
+        // Once observed-hidden window (2) becomes visible again, it is immediately pruned;
+        // once grace window elapses, never-hidden window (4) is also pruned while hidden (3) stays.
+        reconcile_hidden_toasts(
+            &mut hidden,
+            t0 + ASYNC_HIDE_GRACE + Duration::from_millis(10),
+            |t| match t.hwnd {
+                2 => ToastWindowProbe::Visible,
+                3 => ToastWindowProbe::Hidden,
+                _ => ToastWindowProbe::Visible,
+            },
+        );
+        let ids: Vec<isize> = hidden.iter().map(|t| t.hwnd).collect();
+        assert_eq!(ids, vec![3]);
+        assert!(hidden[0].observed_hidden);
     }
 }

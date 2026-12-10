@@ -51,6 +51,201 @@ impl DockPosition {
 
 pub const MAX_DOCK_STACKS: usize = 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StackIcon {
+    #[default]
+    Auto,
+    Folder,
+    Downloads,
+    Documents,
+    Code,
+    Pictures,
+    Music,
+    Videos,
+    Desktop,
+    Games,
+    Star,
+}
+
+impl StackIcon {
+    pub const ALL: [Self; 11] = [
+        Self::Auto,
+        Self::Folder,
+        Self::Downloads,
+        Self::Documents,
+        Self::Code,
+        Self::Pictures,
+        Self::Music,
+        Self::Videos,
+        Self::Desktop,
+        Self::Games,
+        Self::Star,
+    ];
+
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        Self::ALL
+            .iter()
+            .position(|&icon| icon == self)
+            .map_or(Self::Auto, |index| Self::ALL[(index + 1) % Self::ALL.len()])
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Folder => "Folder",
+            Self::Downloads => "Downloads",
+            Self::Documents => "Documents",
+            Self::Code => "Code",
+            Self::Pictures => "Pictures",
+            Self::Music => "Music",
+            Self::Videos => "Videos",
+            Self::Desktop => "Desktop",
+            Self::Games => "Games",
+            Self::Star => "Star",
+        }
+    }
+
+    pub fn resolve_for_folder(self, name: &str, path: &str) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+
+        let leaf = path
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default();
+        Self::from_folder_hint(name)
+            .or_else(|| Self::from_folder_hint(leaf))
+            .unwrap_or(Self::Folder)
+    }
+
+    fn from_folder_hint(hint: &str) -> Option<Self> {
+        let hint = hint.trim().to_ascii_lowercase();
+        let exact = match hint.as_str() {
+            "downloads" | "download" => Self::Downloads,
+            "documents" | "document" | "docs" => Self::Documents,
+            "pictures" | "picture" | "photos" | "images" | "screenshots" => Self::Pictures,
+            "music" | "audio" | "songs" => Self::Music,
+            "videos" | "video" | "movies" | "recordings" | "clips" => Self::Videos,
+            "desktop" => Self::Desktop,
+            "code" | "project" | "projects" | "dev" | "repo" | "repos" | "github" | "workspace"
+            | "src" | "work" => Self::Code,
+            "games" | "game" | "steam" => Self::Games,
+            _ => Self::Auto,
+        };
+        if exact != Self::Auto {
+            return Some(exact);
+        }
+
+        let keywords: [(Self, &[&str]); 8] = [
+            (Self::Pictures, &["screenshot", "photo", "image", "picture"]),
+            (Self::Downloads, &["download"]),
+            (Self::Documents, &["document", "docs"]),
+            (Self::Music, &["music", "audio", "song"]),
+            (Self::Videos, &["video", "movie", "clip", "recording"]),
+            (Self::Desktop, &["desktop"]),
+            (
+                Self::Code,
+                &["project", "code", "repo", "github", "workspace", "dev"],
+            ),
+            (Self::Games, &["game", "steam"]),
+        ];
+        keywords
+            .into_iter()
+            .find_map(|(icon, terms)| terms.iter().any(|term| hint.contains(term)).then_some(icon))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StackColor {
+    #[default]
+    Auto,
+    Blue,
+    Amber,
+    Teal,
+    Violet,
+    Cobalt,
+    Pink,
+    Orange,
+    Emerald,
+    Purple,
+    Gold,
+    Graphite,
+}
+
+impl StackColor {
+    pub const ALL: [Self; 12] = [
+        Self::Auto,
+        Self::Blue,
+        Self::Amber,
+        Self::Teal,
+        Self::Violet,
+        Self::Cobalt,
+        Self::Pink,
+        Self::Orange,
+        Self::Emerald,
+        Self::Purple,
+        Self::Gold,
+        Self::Graphite,
+    ];
+
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        Self::ALL
+            .iter()
+            .position(|&color| color == self)
+            .map_or(Self::Auto, |index| Self::ALL[(index + 1) % Self::ALL.len()])
+    }
+
+    pub fn resolve_for_icon(self, resolved_icon: StackIcon) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+
+        match resolved_icon {
+            StackIcon::Downloads => Self::Blue,
+            StackIcon::Auto | StackIcon::Folder => Self::Amber,
+            StackIcon::Pictures => Self::Teal,
+            StackIcon::Code => Self::Violet,
+            StackIcon::Documents => Self::Cobalt,
+            StackIcon::Music => Self::Pink,
+            StackIcon::Videos => Self::Orange,
+            StackIcon::Desktop => Self::Emerald,
+            StackIcon::Games => Self::Purple,
+            StackIcon::Star => Self::Gold,
+        }
+    }
+
+    pub fn gradient_rgb(self, resolved_icon: StackIcon) -> ((f32, f32, f32), (f32, f32, f32)) {
+        match self.resolve_for_icon(resolved_icon) {
+            Self::Blue => ((0.22, 0.58, 1.00), (0.09, 0.36, 0.90)),
+            Self::Auto | Self::Amber => ((1.00, 0.75, 0.18), (0.91, 0.52, 0.05)),
+            Self::Teal => ((0.14, 0.82, 0.85), (0.04, 0.58, 0.72)),
+            Self::Violet => ((0.56, 0.38, 1.00), (0.37, 0.20, 0.88)),
+            Self::Cobalt => ((0.30, 0.66, 1.00), (0.14, 0.44, 0.88)),
+            Self::Pink => ((1.00, 0.33, 0.50), (0.85, 0.14, 0.34)),
+            Self::Orange => ((1.00, 0.44, 0.22), (0.86, 0.25, 0.08)),
+            Self::Emerald => ((0.16, 0.83, 0.46), (0.05, 0.60, 0.31)),
+            Self::Purple => ((0.77, 0.32, 1.00), (0.54, 0.16, 0.86)),
+            Self::Gold => ((1.00, 0.83, 0.16), (0.89, 0.59, 0.02)),
+            Self::Graphite => ((0.28, 0.31, 0.37), (0.15, 0.17, 0.22)),
+        }
+    }
+
+    pub fn accent_rgb(self, resolved_icon: StackIcon) -> (f32, f32, f32) {
+        let color = self.resolve_for_icon(resolved_icon);
+        match color {
+            Self::Graphite => (0.58, 0.65, 0.77),
+            _ => color.gradient_rgb(resolved_icon).0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedWeatherLocation {
     pub city: String,
@@ -65,6 +260,12 @@ pub struct DockStackConfig {
     pub id: String,
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub icon: StackIcon,
+    #[serde(default)]
+    pub color: StackColor,
+    #[serde(default)]
+    pub custom_icon_path: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -79,6 +280,9 @@ fn default_dock_stacks() -> Vec<DockStackConfig> {
                 id: "stack:downloads".to_string(),
                 name: "Downloads".to_string(),
                 path: downloads.to_string_lossy().to_string(),
+                icon: StackIcon::Auto,
+                color: StackColor::Auto,
+                custom_icon_path: None,
             }];
         }
     }
@@ -133,6 +337,10 @@ pub struct AppConfig {
     pub island_suppress_native_toasts: bool,
     pub intercept_win_key: bool,
     pub intercept_win_r: bool,
+    #[serde(default = "default_true")]
+    pub intercept_win_a: bool,
+    #[serde(default = "default_true")]
+    pub global_shortcuts_enabled: bool,
     pub spotlight_hotkey: SpotlightHotkey,
     #[serde(default)]
     pub theme: ThemePreset,
@@ -178,6 +386,8 @@ impl Default for AppConfig {
             island_suppress_native_toasts: true,
             intercept_win_key: true,
             intercept_win_r: true,
+            intercept_win_a: true,
+            global_shortcuts_enabled: true,
             spotlight_hotkey: SpotlightHotkey::AltSpace,
             theme: ThemePreset::SmokedObsidian,
             glass_tint: 1.0,
@@ -265,6 +475,15 @@ impl AppConfig {
         }
         self.dock_stacks.retain(|s| !s.path.trim().is_empty());
         self.dock_stacks.truncate(MAX_DOCK_STACKS);
+        for stack in &mut self.dock_stacks {
+            if stack
+                .custom_icon_path
+                .as_deref()
+                .is_some_and(|path| path.trim().is_empty())
+            {
+                stack.custom_icon_path = None;
+            }
+        }
     }
 
     pub fn config_path() -> PathBuf {
@@ -337,6 +556,8 @@ mod tests {
 
         assert!(config.intercept_win_key);
         assert!(config.intercept_win_r);
+        assert!(config.intercept_win_a);
+        assert!(config.global_shortcuts_enabled);
         assert_eq!(config.spotlight_hotkey, SpotlightHotkey::AltSpace);
         assert_eq!(config.dock_height, 52.0);
     }
@@ -346,6 +567,8 @@ mod tests {
         let config = AppConfig {
             intercept_win_key: false,
             intercept_win_r: false,
+            intercept_win_a: false,
+            global_shortcuts_enabled: false,
             spotlight_hotkey: SpotlightHotkey::CtrlSpace,
             ..AppConfig::default()
         };
@@ -356,6 +579,8 @@ mod tests {
 
         assert!(!restored.intercept_win_key);
         assert!(!restored.intercept_win_r);
+        assert!(!restored.intercept_win_a);
+        assert!(!restored.global_shortcuts_enabled);
         assert_eq!(restored.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
     }
 
@@ -644,6 +869,146 @@ mod tests {
     }
 
     #[test]
+    fn stack_icon_resolves_folder_aliases() {
+        for (icon, aliases) in [
+            (StackIcon::Downloads, &["downloads", "download"][..]),
+            (StackIcon::Documents, &["documents", "document", "docs"]),
+            (
+                StackIcon::Pictures,
+                &["pictures", "picture", "photos", "images", "screenshots"],
+            ),
+            (StackIcon::Music, &["music", "audio", "songs"]),
+            (
+                StackIcon::Videos,
+                &["videos", "video", "movies", "recordings", "clips"],
+            ),
+            (StackIcon::Desktop, &["desktop"]),
+            (
+                StackIcon::Code,
+                &[
+                    "code",
+                    "project",
+                    "projects",
+                    "dev",
+                    "repo",
+                    "repos",
+                    "github",
+                    "workspace",
+                    "src",
+                    "work",
+                ],
+            ),
+            (StackIcon::Games, &["games", "game", "steam"]),
+        ] {
+            for alias in aliases {
+                let alias = alias.to_ascii_uppercase();
+                let path = format!(r"C:\Users\demo\{alias}\");
+                assert_eq!(StackIcon::Auto.resolve_for_folder(&alias, ""), icon);
+                assert_eq!(StackIcon::Auto.resolve_for_folder("My folder", &path), icon);
+            }
+        }
+        assert_eq!(
+            StackIcon::Auto.resolve_for_folder("Photos", "C:/demo/Downloads/"),
+            StackIcon::Pictures
+        );
+        assert_eq!(
+            StackIcon::Auto.resolve_for_folder("", "C:/demo/Downloads/"),
+            StackIcon::Downloads
+        );
+        assert_eq!(
+            StackIcon::Auto.resolve_for_folder("My folder", r"C:\Downloads\Custom"),
+            StackIcon::Folder
+        );
+        assert_eq!(
+            StackIcon::Star.resolve_for_folder("Photos", r"C:\Downloads"),
+            StackIcon::Star
+        );
+    }
+
+    #[test]
+    fn stack_icon_cycles_in_display_order() {
+        let mut icon = StackIcon::Auto;
+        for expected in StackIcon::ALL {
+            assert_eq!(icon, expected);
+            icon = icon.next();
+        }
+        assert_eq!(icon, StackIcon::Auto);
+    }
+
+    #[test]
+    fn stack_icon_matches_keywords_in_folder_names_and_path_leaves() {
+        for (name, icon) in [
+            ("Screenshots 1", StackIcon::Pictures),
+            ("My Projects", StackIcon::Code),
+            ("Work Docs", StackIcon::Documents),
+            ("Steam Games", StackIcon::Games),
+            ("Download Archive", StackIcon::Downloads),
+            ("MyAudio", StackIcon::Music),
+            ("Screen-Recordings", StackIcon::Videos),
+            ("Desktop_Backup", StackIcon::Desktop),
+        ] {
+            let path = format!(r"C:\Stacks\{name}\");
+            assert_eq!(StackIcon::Auto.resolve_for_folder(name, ""), icon);
+            assert_eq!(StackIcon::Auto.resolve_for_folder("", &path), icon);
+        }
+    }
+
+    #[test]
+    fn stack_color_cycles_in_display_order() {
+        let mut color = StackColor::Auto;
+        for expected in StackColor::ALL {
+            assert_eq!(color, expected);
+            color = color.next();
+        }
+        assert_eq!(color, StackColor::Auto);
+    }
+
+    #[test]
+    fn stack_color_resolves_auto_and_preserves_explicit_overrides() {
+        for (icon, expected) in [
+            (StackIcon::Auto, StackColor::Amber),
+            (StackIcon::Folder, StackColor::Amber),
+            (StackIcon::Downloads, StackColor::Blue),
+            (StackIcon::Documents, StackColor::Cobalt),
+            (StackIcon::Code, StackColor::Violet),
+            (StackIcon::Pictures, StackColor::Teal),
+            (StackIcon::Music, StackColor::Pink),
+            (StackIcon::Videos, StackColor::Orange),
+            (StackIcon::Desktop, StackColor::Emerald),
+            (StackIcon::Games, StackColor::Purple),
+            (StackIcon::Star, StackColor::Gold),
+        ] {
+            assert_eq!(StackColor::Auto.resolve_for_icon(icon), expected);
+            assert_eq!(
+                StackColor::Graphite.resolve_for_icon(icon),
+                StackColor::Graphite
+            );
+        }
+        assert_eq!(
+            StackColor::Auto.gradient_rgb(StackIcon::Downloads),
+            ((0.22, 0.58, 1.00), (0.09, 0.36, 0.90))
+        );
+        assert_eq!(
+            StackColor::Auto.accent_rgb(StackIcon::Pictures),
+            (0.14, 0.82, 0.85)
+        );
+    }
+
+    #[test]
+    fn legacy_stack_json_defaults_to_auto_with_no_custom_icon() {
+        let config: AppConfig = serde_json::from_str(
+            r#"{"dock_stacks":[{"id":"stack:docs","name":"Docs","path":"C:/Documents"}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.dock_stacks[0].icon, StackIcon::Auto);
+        assert_eq!(config.dock_stacks[0].color, StackColor::Auto);
+        assert_eq!(config.dock_stacks[0].custom_icon_path, None);
+        assert!(config.intercept_win_a);
+        assert!(config.global_shortcuts_enabled);
+    }
+
+    #[test]
     fn weather_location_and_dock_stacks_round_trip_and_clamp() {
         let loc = SavedWeatherLocation {
             city: "Tokyo".to_string(),
@@ -657,11 +1022,17 @@ mod tests {
                 id: "stack:downloads".to_string(),
                 name: "Downloads".to_string(),
                 path: r"C:\Users\demo\Downloads".to_string(),
+                icon: StackIcon::Downloads,
+                color: StackColor::Pink,
+                custom_icon_path: Some(r"C:\Icons\downloads.ico".to_string()),
             },
             DockStackConfig {
                 id: "stack:docs".to_string(),
                 name: "Documents".to_string(),
                 path: r"C:\Users\demo\Documents".to_string(),
+                icon: StackIcon::Auto,
+                color: StackColor::Auto,
+                custom_icon_path: None,
             },
         ];
         let cfg = AppConfig {
@@ -673,6 +1044,10 @@ mod tests {
         };
 
         let json = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["dock_stacks"][0]["icon"],
+            "downloads"
+        );
         let restored: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(!restored.launch_animation_enabled);
         assert!(!restored.window_preview_enabled);
@@ -681,20 +1056,26 @@ mod tests {
 
         // Clamp drops empty paths and caps dock_stacks at MAX_DOCK_STACKS (4)
         let overcrowded = AppConfig {
-            dock_stacks: vec![
-                DockStackConfig { id: "s0".into(), name: "Empty".into(), path: "   ".into() },
-                DockStackConfig { id: "s1".into(), name: "One".into(), path: r"C:\1".into() },
-                DockStackConfig { id: "s2".into(), name: "Two".into(), path: r"C:\2".into() },
-                DockStackConfig { id: "s3".into(), name: "Three".into(), path: r"C:\3".into() },
-                DockStackConfig { id: "s4".into(), name: "Four".into(), path: r"C:\4".into() },
-                DockStackConfig { id: "s5".into(), name: "Five".into(), path: r"C:\5".into() },
-            ],
+            dock_stacks: ["   ", r"C:\1", r"C:\2", r"C:\3", r"C:\4", r"C:\5"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| DockStackConfig {
+                    id: format!("s{index}"),
+                    name: format!("Stack {index}"),
+                    path: path.into(),
+                    icon: StackIcon::Auto,
+                    color: StackColor::Auto,
+                    custom_icon_path: Some(" \t ".into()),
+                })
+                .collect(),
             ..AppConfig::default()
         }
         .clamped();
         assert_eq!(overcrowded.dock_stacks.len(), MAX_DOCK_STACKS);
         assert_eq!(overcrowded.dock_stacks[0].id, "s1");
         assert_eq!(overcrowded.dock_stacks[3].id, "s4");
+        assert_eq!(overcrowded.dock_stacks[0].custom_icon_path, None);
+        assert_eq!(restored.clamped().dock_stacks, stacks);
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {

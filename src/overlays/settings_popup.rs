@@ -1,6 +1,8 @@
 use crate::config::{
-    AppConfig, DockPosition, DockStackConfig, SpotlightHotkey, ThemePreset, MAX_DOCK_STACKS,
+    AppConfig, DockPosition, DockStackConfig, SpotlightHotkey, StackColor, StackIcon, ThemePreset,
+    MAX_DOCK_STACKS,
 };
+use crate::dock::{draw_glossy_stack_squircle, draw_stack_glyph_preview};
 use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
     GlassButtonStyle, LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
@@ -40,6 +42,12 @@ const DOCK_GROUP_GAP: f32 = 8.0;
 const DOCK_LABEL_TO_CARD_GAP: f32 = 4.0;
 const DOCK_ROW_H: f32 = 30.0;
 const DOCK_STACKS_H: f32 = 32.0;
+const GENERAL_BRAND_H: f32 = 46.0;
+const GENERAL_GROUP_GAP: f32 = 8.0;
+const GENERAL_LABEL_TO_CARD_GAP: f32 = 4.0;
+const GENERAL_ROW_H: f32 = 29.0;
+const GENERAL_LEGEND_H: f32 = 84.0;
+const GENERAL_MAINT_H: f32 = 34.0;
 const SECTION_LABEL_H: f32 = 14.0;
 const LABEL_TO_CARD_GAP: f32 = 6.0;
 const GROUP_GAP: f32 = 14.0;
@@ -132,6 +140,7 @@ pub enum SettingsAction {
     SetWindowPreview(bool),
     AddDockStack,
     RemoveDockStack(String),
+    OpenStackCustomizer(String),
     ToggleAcrylic,
     SetTheme(ThemePreset),
     ToggleGlassLiveRefraction,
@@ -150,6 +159,8 @@ pub enum SettingsAction {
     ToggleAiBlur,
     ToggleInterceptWinKey,
     ToggleInterceptWinR,
+    SetInterceptWinA(bool),
+    SetGlobalShortcuts(bool),
     SetSpotlightHotkey(SpotlightHotkey),
     ToggleAutoCheckUpdates,
     CheckForUpdates,
@@ -344,6 +355,7 @@ enum RowIcon {
     AiBlur,
     WinKey,
     Run,
+    ControlCenter,
     Shortcut,
     Update,
     Radar,
@@ -758,6 +770,10 @@ impl SettingsWindowView {
         }
     }
 
+    pub fn on_right_mouse_up(&mut self, _lx: f32, _ly: f32) -> Option<SettingsAction> {
+        None
+    }
+
     pub fn on_mouse_leave(&mut self) {
         self.mouse_pos = None;
         self.on_mouse_up();
@@ -814,6 +830,8 @@ impl SettingsWindowView {
                 ai_blur_enabled,
                 cfg.intercept_win_key,
                 cfg.intercept_win_r,
+                cfg.intercept_win_a,
+                cfg.global_shortcuts_enabled,
                 cfg.spotlight_hotkey,
                 cfg.auto_check_updates,
                 update_status,
@@ -1932,7 +1950,8 @@ impl SettingsWindowView {
         } else {
             for pill in &layout.pills {
                 let rm_hov = self.is_hovered(pill.remove_rect);
-                let pill_hov = self.is_hovered(pill.pill_rect);
+                let body_hov = self.is_hovered(pill.body_rect);
+                let pill_hov = body_hov || rm_hov;
                 self.surface.fill_rounded_rect(
                     pill.pill_rect,
                     6.5,
@@ -1946,22 +1965,49 @@ impl SettingsWindowView {
                     pill.pill_rect,
                     6.5,
                     0.9,
-                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.22 } else { 0.11 }),
+                    (
+                        1.0,
+                        1.0,
+                        1.0,
+                        if body_hov {
+                            if tokens.is_liquid { 0.30 } else { 0.18 }
+                        } else if tokens.is_liquid {
+                            0.22
+                        } else {
+                            0.11
+                        },
+                    ),
                 );
 
-                let text_w = (pill.remove_rect.left - (pill.pill_rect.left + 7.0) - 2.0).max(20.0);
+                // Miniature 14x14 glossy color-coded squircle badge + folder name
+                // Clicking anywhere on the pill body opens the visual Icon & Color Picker over the dock
+                self.draw_stack_mini_badge(
+                    pill.resolved_icon,
+                    pill.stack_color,
+                    pill.has_custom_icon,
+                    pill.icon_rect,
+                    body_hov,
+                );
+
+                let text_x = pill.icon_rect.right + 5.0;
+                let text_w = (pill.remove_rect.left - text_x - 3.0).max(16.0);
                 self.surface.draw_text_themed(
                     cfg,
                     &pill.display_name,
                     &self.fmt_meta,
                     rect_f(
-                        pill.pill_rect.left + 7.0,
+                        text_x,
                         pill.pill_rect.top,
                         text_w,
                         pill.pill_rect.bottom - pill.pill_rect.top,
                     ),
                     tokens.text_primary,
                 );
+
+                self.hits.push((
+                    pill.body_rect,
+                    HitTarget::Action(SettingsAction::OpenStackCustomizer(pill.stack_id.clone())),
+                ));
 
                 // Icon-only × remove button (DESIGN.md rule #2)
                 if rm_hov {
@@ -3324,20 +3370,23 @@ impl SettingsWindowView {
         ai_blur_enabled: bool,
         intercept_win_key: bool,
         intercept_win_r: bool,
+        intercept_win_a: bool,
+        global_shortcuts_enabled: bool,
         spotlight_hotkey: SpotlightHotkey,
         auto_check_updates: bool,
         update_status: &UpdateStatus,
     ) {
         let tokens = ThemeTokens::from_config(cfg);
-        // Brand summary card (y: 60..114, h = 54px)
-        let brand_card_h = 54.0;
-        let brand_card = rect_f(CONTENT_X, PREVIEW_Y, CONTENT_W, brand_card_h);
+        let geom = general_tab_geometry();
+
+        // Brand summary card (y: 60..106, h = 46px)
+        let brand_card = rect_f(CONTENT_X, PREVIEW_Y, CONTENT_W, GENERAL_BRAND_H);
         self.draw_card(cfg, brand_card);
 
         if let Some(bmp) = &self.icon_general {
             self.surface.draw_bitmap(
                 bmp,
-                rect_f(CONTENT_X + 14.0, PREVIEW_Y + 8.0, 38.0, 38.0),
+                rect_f(CONTENT_X + 12.0, PREVIEW_Y + 6.0, 34.0, 34.0),
                 1.0,
             );
         }
@@ -3345,23 +3394,23 @@ impl SettingsWindowView {
             cfg,
             "ChalzDock",
             &self.fmt_brand,
-            rect_f(CONTENT_X + 64.0, PREVIEW_Y + 8.0, 260.0, 20.0),
+            rect_f(CONTENT_X + 56.0, PREVIEW_Y + 5.0, 260.0, 19.0),
             tokens.text_primary,
         );
         self.surface.draw_text_themed(
             cfg,
             "Native Desktop Dock & Dynamic Island",
             &self.fmt_meta,
-            rect_f(CONTENT_X + 64.0, PREVIEW_Y + 29.0, 286.0, 18.0),
+            rect_f(CONTENT_X + 56.0, PREVIEW_Y + 24.0, 286.0, 16.0),
             tokens.text_secondary,
         );
 
         // True crate version badge from Cargo.toml
         let ver_badge = rect_f(
-            CONTENT_X + CONTENT_W - 62.0,
-            PREVIEW_Y + 16.0,
+            CONTENT_X + CONTENT_W - 60.0,
+            PREVIEW_Y + 13.0,
             48.0,
-            22.0,
+            20.0,
         );
         self.surface
             .fill_rounded_rect(ver_badge, 6.0, (1.0, 1.0, 1.0, 0.065));
@@ -3375,95 +3424,285 @@ impl SettingsWindowView {
             tokens.text_secondary,
         );
 
-        let row_h = 31.0;
-
-        // SYSTEM card (y: 148..334, 6 x 31px)
-        let sys_label_y = PREVIEW_Y + brand_card_h + GROUP_GAP; // 128.0
-        self.draw_section_label(cfg, "SYSTEM", sys_label_y);
-        let sys_card_y = sys_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 148.0
-        self.draw_card(cfg, rect_f(CONTENT_X, sys_card_y, CONTENT_W, 6.0 * row_h));
-
-        self.draw_toggle_row(
+        // SYSTEM card (y: 132..190, 2 x 29px)
+        self.draw_section_label(cfg, "SYSTEM", geom.sys_label_y);
+        self.draw_card(
             cfg,
-            sys_card_y,
-            row_h,
-            RowIcon::Startup,
-            "Launch at Windows Startup",
-            startup_enabled,
-            SettingsAction::ToggleStartWithWindows,
+            rect_f(CONTENT_X, geom.sys_card_y, CONTENT_W, 2.0 * GENERAL_ROW_H),
         );
-        self.draw_row_divider(cfg, sys_card_y + row_h);
+        self.draw_paired_toggle_row(
+            cfg,
+            geom.sys_card_y,
+            GENERAL_ROW_H,
+            (
+                RowIcon::Startup,
+                "Startup",
+                startup_enabled,
+                SettingsAction::ToggleStartWithWindows,
+            ),
+            (
+                RowIcon::Update,
+                "Auto Updates",
+                auto_check_updates,
+                SettingsAction::ToggleAutoCheckUpdates,
+            ),
+        );
+        self.draw_row_divider(cfg, geom.sys_card_y + GENERAL_ROW_H);
         self.draw_toggle_row(
             cfg,
-            sys_card_y + row_h,
-            row_h,
+            geom.sys_card_y + GENERAL_ROW_H,
+            GENERAL_ROW_H,
             RowIcon::AiBlur,
             "Hide AI Email & Plan",
             ai_blur_enabled,
             SettingsAction::ToggleAiBlur,
         );
-        self.draw_row_divider(cfg, sys_card_y + 2.0 * row_h);
-        self.draw_toggle_row(
+
+        // SHORTCUTS card (y: 216..303, 3 x 29px)
+        self.draw_section_label(cfg, "SHORTCUTS", geom.shortcuts_label_y);
+        self.draw_card(
             cfg,
-            sys_card_y + 2.0 * row_h,
-            row_h,
-            RowIcon::WinKey,
-            "Windows Key → Start",
-            intercept_win_key,
-            SettingsAction::ToggleInterceptWinKey,
+            rect_f(
+                CONTENT_X,
+                geom.shortcuts_card_y,
+                CONTENT_W,
+                3.0 * GENERAL_ROW_H,
+            ),
         );
-        self.draw_row_divider(cfg, sys_card_y + 3.0 * row_h);
-        self.draw_toggle_row(
+        self.draw_paired_toggle_row(
             cfg,
-            sys_card_y + 3.0 * row_h,
-            row_h,
-            RowIcon::Run,
-            "Modern Run (Win+R)",
-            intercept_win_r,
-            SettingsAction::ToggleInterceptWinR,
+            geom.shortcuts_card_y,
+            GENERAL_ROW_H,
+            (
+                RowIcon::WinKey,
+                "Win Key",
+                intercept_win_key,
+                SettingsAction::ToggleInterceptWinKey,
+            ),
+            (
+                RowIcon::Run,
+                "Win+R Run",
+                intercept_win_r,
+                SettingsAction::ToggleInterceptWinR,
+            ),
         );
-        self.draw_row_divider(cfg, sys_card_y + 4.0 * row_h);
-        self.draw_spotlight_hotkey_row(cfg, sys_card_y + 4.0 * row_h, row_h, spotlight_hotkey);
-        self.draw_row_divider(cfg, sys_card_y + 5.0 * row_h);
-        self.draw_toggle_row(
+        self.draw_row_divider(cfg, geom.shortcuts_card_y + GENERAL_ROW_H);
+        self.draw_paired_toggle_row(
             cfg,
-            sys_card_y + 5.0 * row_h,
-            row_h,
-            RowIcon::Update,
-            "Auto-Check Updates",
-            auto_check_updates,
-            SettingsAction::ToggleAutoCheckUpdates,
+            geom.shortcuts_card_y + GENERAL_ROW_H,
+            GENERAL_ROW_H,
+            (
+                RowIcon::ControlCenter,
+                "Win+A Control",
+                intercept_win_a,
+                SettingsAction::SetInterceptWinA(!intercept_win_a),
+            ),
+            (
+                RowIcon::Shortcut,
+                "Global Hotkeys",
+                global_shortcuts_enabled,
+                SettingsAction::SetGlobalShortcuts(!global_shortcuts_enabled),
+            ),
+        );
+        self.draw_row_divider(cfg, geom.shortcuts_card_y + 2.0 * GENERAL_ROW_H);
+        self.draw_spotlight_hotkey_row(
+            cfg,
+            geom.shortcuts_card_y + 2.0 * GENERAL_ROW_H,
+            GENERAL_ROW_H,
+            spotlight_hotkey,
         );
 
-        // MAINTENANCE card (y: 368..461, 3 x 31px)
-        let maint_label_y = sys_card_y + 6.0 * row_h + GROUP_GAP; // 348.0
-        self.draw_section_label(cfg, "MAINTENANCE", maint_label_y);
-        let maint_card_y = maint_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 352.0
-        self.draw_card(cfg, rect_f(CONTENT_X, maint_card_y, CONTENT_W, 3.0 * row_h));
+        // 2-column monochrome shortcut legend strip (y: 311..395, h = 84px)
+        self.draw_shortcut_legend_strip(
+            cfg,
+            geom.legend_card_y,
+            intercept_win_a,
+            global_shortcuts_enabled,
+        );
 
-        self.draw_updates_row(cfg, maint_card_y, row_h, update_status);
-        self.draw_row_divider(cfg, maint_card_y + row_h);
-        self.draw_action_row(
+        // MAINTENANCE bar (y: 421..455, h = 34px) — Updates status + icon-only Refresh / Reset / Quit
+        self.draw_section_label(cfg, "MAINTENANCE", geom.maint_label_y);
+        self.draw_card(
             cfg,
-            maint_card_y + row_h,
-            row_h,
-            RowIcon::Reset,
-            "Reset Defaults",
-            "",
-            false,
-            SettingsAction::ResetDefaults,
+            rect_f(CONTENT_X, geom.maint_card_y, CONTENT_W, GENERAL_MAINT_H),
         );
-        self.draw_row_divider(cfg, maint_card_y + 2.0 * row_h);
-        self.draw_action_row(
-            cfg,
-            maint_card_y + 2.0 * row_h,
-            row_h,
-            RowIcon::Quit,
-            "Quit ChalzDock",
-            "",
-            true,
-            SettingsAction::ExitChalzDock,
+        self.draw_updates_row(cfg, geom.maint_card_y, GENERAL_MAINT_H, update_status);
+    }
+
+    fn draw_shortcut_legend_strip(
+        &self,
+        cfg: &AppConfig,
+        card_y: f32,
+        intercept_win_a: bool,
+        global_shortcuts_enabled: bool,
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
+        let card = rect_f(CONTENT_X, card_y, CONTENT_W, GENERAL_LEGEND_H);
+        let bg = if tokens.is_liquid {
+            (0.03, 0.036, 0.048, 0.34)
+        } else {
+            STAGE_FILL
+        };
+        let border = if tokens.is_liquid {
+            (1.0, 1.0, 1.0, 0.14)
+        } else {
+            CARD_BORDER
+        };
+        self.surface.fill_rounded_rect(card, CARD_RADIUS, bg);
+        self.surface.stroke_rounded_rect(
+            rect_f(
+                card.left + 0.5,
+                card.top + 0.5,
+                CONTENT_W - 1.0,
+                GENERAL_LEGEND_H - 1.0,
+            ),
+            CARD_RADIUS - 0.5,
+            1.0,
+            border,
         );
+
+        let mid_x = CONTENT_X + CONTENT_W * 0.5;
+        let div_col = if tokens.is_liquid {
+            tokens.divider
+        } else {
+            ROW_DIVIDER
+        };
+        self.surface.draw_line(
+            mid_x,
+            card_y + 7.0,
+            mid_x,
+            card_y + GENERAL_LEGEND_H - 7.0,
+            1.0,
+            div_col,
+        );
+
+        let pad_y = 3.0;
+        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 3.0; // 26.0
+        for r in 1..3 {
+            let ry = card_y + pad_y + r as f32 * row_h;
+            self.surface.draw_line(
+                CONTENT_X + 10.0,
+                ry,
+                mid_x - 8.0,
+                ry,
+                1.0,
+                div_col,
+            );
+            self.surface.draw_line(
+                mid_x + 8.0,
+                ry,
+                CONTENT_X + CONTENT_W - 10.0,
+                ry,
+                1.0,
+                div_col,
+            );
+        }
+
+        let draw_keycap = |x: f32, y: f32, w: f32, h: f32, text: &str, active: bool| {
+            let dim = if active { 1.0 } else { 0.45 };
+            let r = rect_f(x, y, w, h);
+            self.surface.fill_rounded_rect(
+                r,
+                4.5,
+                scale_alpha(
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.12 } else { 0.075 }),
+                    dim,
+                ),
+            );
+            self.surface.stroke_rounded_rect(
+                r,
+                4.5,
+                0.8,
+                scale_alpha(
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.22 } else { 0.13 }),
+                    dim,
+                ),
+            );
+            self.surface.draw_text(
+                text,
+                &self.fmt_monogram,
+                r,
+                scale_alpha(TEXT_VALUE, dim),
+            );
+        };
+
+        struct LegendEntry<'a> {
+            row: usize,
+            col: usize,
+            label: &'a str,
+            caps: &'a [(&'a str, f32, bool)],
+        }
+        let entries = [
+            LegendEntry {
+                row: 0,
+                col: 0,
+                label: "Control",
+                caps: &[
+                    ("Win+A", 42.0, intercept_win_a),
+                    ("Ctrl+Alt+C", 68.0, global_shortcuts_enabled),
+                ],
+            },
+            LegendEntry {
+                row: 0,
+                col: 1,
+                label: "Monitor",
+                caps: &[("Ctrl+Alt+M", 70.0, global_shortcuts_enabled)],
+            },
+            LegendEntry {
+                row: 1,
+                col: 0,
+                label: "Clock",
+                caps: &[("Ctrl+Alt+T", 68.0, global_shortcuts_enabled)],
+            },
+            LegendEntry {
+                row: 1,
+                col: 1,
+                label: "Island",
+                caps: &[("Ctrl+Alt+I", 66.0, global_shortcuts_enabled)],
+            },
+            LegendEntry {
+                row: 2,
+                col: 0,
+                label: "Settings",
+                caps: &[("Ctrl+Alt+,", 66.0, global_shortcuts_enabled)],
+            },
+            LegendEntry {
+                row: 2,
+                col: 1,
+                label: "Dock",
+                caps: &[("Ctrl+Alt+D", 68.0, true)],
+            },
+        ];
+
+        let half_w = CONTENT_W * 0.5;
+        let cap_h = 18.0;
+        for entry in entries {
+            let cell_left = if entry.col == 0 { CONTENT_X } else { mid_x };
+            let cell_right = cell_left + half_w;
+            let ry = card_y + pad_y + entry.row as f32 * row_h;
+            let cap_y = ry + (row_h - cap_h) * 0.5;
+            let any_active = entry.caps.iter().any(|(_, _, a)| *a);
+            self.surface.draw_text_themed(
+                cfg,
+                entry.label,
+                &self.fmt_meta,
+                rect_f(cell_left + 10.0, ry, 62.0, row_h),
+                scale_alpha(
+                    if tokens.is_liquid {
+                        tokens.text_secondary
+                    } else {
+                        TEXT_MUTED
+                    },
+                    if any_active { 1.0 } else { 0.55 },
+                ),
+            );
+            let mut rx = cell_right - 10.0;
+            for &(key_text, key_w, active) in entry.caps.iter().rev() {
+                rx -= key_w;
+                draw_keycap(rx, cap_y, key_w, cap_h, key_text, active);
+                rx -= 4.0;
+            }
+        }
     }
 
     fn draw_spotlight_hotkey_row(
@@ -3487,14 +3726,14 @@ impl SettingsWindowView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Search Shortcut",
+            "Spotlight",
             &self.fmt_label,
-            rect_f(CONTENT_X + 38.0, y, 180.0, h),
+            rect_f(CONTENT_X + 38.0, y, 160.0, h),
             tokens.text_primary,
         );
 
         let trough_w = 166.0;
-        let trough_h = 24.0;
+        let trough_h = (h - 6.0).clamp(20.0, 24.0);
         let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
         let trough_y = cy - trough_h * 0.5;
         let trough = rect_f(trough_x, trough_y, trough_w, trough_h);
@@ -3524,7 +3763,6 @@ impl SettingsWindowView {
 
     fn draw_updates_row(&mut self, cfg: &AppConfig, y: f32, h: f32, update_status: &UpdateStatus) {
         let tokens = ThemeTokens::from_config(cfg);
-        let row_r = rect_f(CONTENT_X + 3.0, y + 3.0, CONTENT_W - 6.0, h - 6.0);
         let cy = y + h * 0.5;
         self.draw_row_icon(
             RowIcon::Update,
@@ -3540,55 +3778,48 @@ impl SettingsWindowView {
             cfg,
             "Updates",
             &self.fmt_label,
-            rect_f(CONTENT_X + 38.0, y, 90.0, h),
+            rect_f(CONTENT_X + 38.0, y, 76.0, h),
             tokens.text_primary,
         );
 
-        let (status_text, status_col, btn_label, btn_action, is_available) = match update_status {
-            UpdateStatus::Idle => ("Ready", TEXT_MUTED, "Check", Some(SettingsAction::CheckForUpdates), false),
-            UpdateStatus::Checking => ("Checking…", TEXT_MUTED, "Checking", None, false),
-            UpdateStatus::UpToDate => ("Up to date", TEXT_MUTED, "Check", Some(SettingsAction::CheckForUpdates), false),
+        let (status_text, status_col, btn_action, is_available) = match update_status {
+            UpdateStatus::Idle => ("Ready", TEXT_MUTED, Some(SettingsAction::CheckForUpdates), false),
+            UpdateStatus::Checking => ("Checking…", TEXT_MUTED, None, false),
+            UpdateStatus::UpToDate => ("Up to date", TEXT_MUTED, Some(SettingsAction::CheckForUpdates), false),
             UpdateStatus::Available(info) => (
                 info.tag.as_str(),
                 (0.95, 0.97, 1.0, 1.0),
-                "Update",
                 Some(SettingsAction::OpenUpdateRelease(info.url.clone())),
                 true,
             ),
-            UpdateStatus::Downloading(_) => ("Downloading…", (0.68, 0.85, 0.98, 1.0), "...", None, false),
-            UpdateStatus::Installing(_) => ("Restarting…", (0.68, 0.85, 0.98, 1.0), "...", None, false),
+            UpdateStatus::Downloading(_) => ("Downloading…", (0.68, 0.85, 0.98, 1.0), None, false),
+            UpdateStatus::Installing(_) => ("Restarting…", (0.68, 0.85, 0.98, 1.0), None, false),
             UpdateStatus::Error(_) => (
                 "Check failed",
                 (0.96, 0.55, 0.55, 0.95),
-                "Check",
                 Some(SettingsAction::CheckForUpdates),
                 false,
             ),
         };
         let display_status = match update_status {
-            UpdateStatus::Available(info) => format!("Update {} available", info.tag),
-            UpdateStatus::Downloading(tag) => format!("Downloading {tag}..."),
-            UpdateStatus::Installing(tag) => format!("Restarting to {tag}..."),
+            UpdateStatus::Available(info) => format!("Update {} ready", info.tag),
+            UpdateStatus::Downloading(tag) => format!("Downloading {tag}…"),
+            UpdateStatus::Installing(tag) => format!("Restarting to {tag}…"),
             _ => status_text.to_string(),
         };
         self.surface.draw_text(
             &display_status,
             &self.fmt_meta,
-            rect_f(CONTENT_X + 126.0, y + 11.0, 200.0, 18.0),
+            rect_f(CONTENT_X + 114.0, y, 200.0, h),
             status_col,
         );
 
-        let btn_w = 70.0;
-        let btn_h = 24.0;
-        let btn_r = rect_f(
-            CONTENT_X + CONTENT_W - 14.0 - btn_w,
-            cy - btn_h * 0.5,
-            btn_w,
-            btn_h,
-        );
-        let hovered = btn_action.is_some() && self.is_hovered(btn_r);
-        let (fill, border, fg) = if is_available {
-            if hovered {
+        // Right-aligned icon-only action buttons (Refresh/Update, Reset, Quit — DESIGN.md rule #2)
+        let (update_r, reset_r, quit_r) = general_maint_button_rects(y, h);
+
+        let upd_hov = btn_action.is_some() && self.is_hovered(update_r);
+        let (upd_fill, upd_border, upd_fg) = if is_available {
+            if upd_hov {
                 (PLATINUM_HOVER, PLATINUM_HOVER, OBSIDIAN_INK)
             } else {
                 (PLATINUM_FILL, PLATINUM_FILL, OBSIDIAN_INK)
@@ -3599,16 +3830,56 @@ impl SettingsWindowView {
                 (1.0, 1.0, 1.0, 0.06),
                 scale_alpha(TEXT_MUTED, 0.45),
             )
-        } else if hovered {
+        } else if upd_hov {
             ((1.0, 1.0, 1.0, 0.14), (1.0, 1.0, 1.0, 0.22), TEXT_HERO)
         } else {
             ((1.0, 1.0, 1.0, 0.07), (1.0, 1.0, 1.0, 0.12), TEXT_MUTED)
         };
-        self.surface.fill_rounded_rect(btn_r, 6.5, fill);
-        self.surface.stroke_rounded_rect(btn_r, 6.5, 0.9, border);
-        self.surface.draw_text(btn_label, &self.fmt_stage_tag, btn_r, fg);
+        self.surface.fill_rounded_rect(update_r, 6.5, upd_fill);
+        self.surface
+            .stroke_rounded_rect(update_r, 6.5, 0.9, upd_border);
+        self.draw_row_icon(
+            RowIcon::Update,
+            (update_r.left + update_r.right) * 0.5 - 7.5,
+            (update_r.top + update_r.bottom) * 0.5 - 7.5,
+            upd_fg,
+        );
         if let Some(act) = btn_action {
-            let _ = row_r;
+            self.hits.push((update_r, HitTarget::Action(act)));
+        }
+
+        for (btn_r, icon, danger, act) in [
+            (reset_r, RowIcon::Reset, false, SettingsAction::ResetDefaults),
+            (quit_r, RowIcon::Quit, true, SettingsAction::ExitChalzDock),
+        ] {
+            let hov = self.is_hovered(btn_r);
+            let (fill, border, fg) = if danger && hov {
+                (
+                    (0.88, 0.24, 0.30, 0.26),
+                    (0.96, 0.44, 0.50, 0.48),
+                    (1.0, 0.88, 0.90, 1.0),
+                )
+            } else if hov {
+                (
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.12 }),
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.30 } else { 0.18 }),
+                    TEXT_HERO,
+                )
+            } else {
+                (
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.06 }),
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.10 }),
+                    tokens.text_secondary,
+                )
+            };
+            self.surface.fill_rounded_rect(btn_r, 6.5, fill);
+            self.surface.stroke_rounded_rect(btn_r, 6.5, 0.9, border);
+            self.draw_row_icon(
+                icon,
+                (btn_r.left + btn_r.right) * 0.5 - 7.5,
+                (btn_r.top + btn_r.bottom) * 0.5 - 7.5,
+                fg,
+            );
             self.hits.push((btn_r, HitTarget::Action(act)));
         }
     }
@@ -4194,96 +4465,6 @@ impl SettingsWindowView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_action_row(
-        &mut self,
-        cfg: &AppConfig,
-        y: f32,
-        h: f32,
-        icon: RowIcon,
-        label: &str,
-        chip_label: &str,
-        danger: bool,
-        action: SettingsAction,
-    ) {
-        let tokens = ThemeTokens::from_config(cfg);
-        let row_r = rect_f(CONTENT_X + 3.0, y + 3.0, CONTENT_W - 6.0, h - 6.0);
-        let hovered = self.is_hovered(row_r);
-
-        if hovered {
-            self.surface.fill_rounded_rect(
-                row_r,
-                8.5,
-                if danger {
-                    (0.86, 0.22, 0.28, 0.14)
-                } else {
-                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.05 })
-                },
-            );
-        }
-
-        let cy = y + h * 0.5;
-        let icon_col = if danger && hovered {
-            (0.98, 0.64, 0.68, 1.0)
-        } else if tokens.is_liquid {
-            tokens.text_secondary
-        } else {
-            ICON_GLYPH
-        };
-        let label_col = if danger && hovered {
-            (0.99, 0.86, 0.88, 1.0)
-        } else {
-            tokens.text_primary
-        };
-
-        self.draw_row_icon(icon, CONTENT_X + 14.0, cy - 7.5, icon_col);
-        self.surface.draw_text_themed(
-            cfg,
-            label,
-            &self.fmt_label,
-            rect_f(CONTENT_X + 38.0, y, 240.0, h),
-            label_col,
-        );
-
-        // Quiet right-aligned icon-only affordance pill (32x24)
-        let chip_w = 32.0;
-        let chip_h = 24.0;
-        let chip_r = rect_f(
-            CONTENT_X + CONTENT_W - 14.0 - chip_w,
-            cy - chip_h * 0.5,
-            chip_w,
-            chip_h,
-        );
-        let (chip_fill, chip_border, chip_fg) = if danger && hovered {
-            (
-                (0.88, 0.24, 0.30, 0.26),
-                (0.96, 0.44, 0.50, 0.48),
-                (1.0, 0.88, 0.90, 1.0),
-            )
-        } else if hovered {
-            (
-                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.12 }),
-                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.30 } else { 0.18 }),
-                TEXT_HERO,
-            )
-        } else {
-            (
-                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.06 }),
-                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.10 }),
-                tokens.text_secondary,
-            )
-        };
-        let _ = chip_label;
-        self.surface.fill_rounded_rect(chip_r, 6.5, chip_fill);
-        self.surface
-            .stroke_rounded_rect(chip_r, 6.5, 0.9, chip_border);
-        let cix = (chip_r.left + chip_r.right) * 0.5 - 7.5;
-        let ciy = (chip_r.top + chip_r.bottom) * 0.5 - 7.5;
-        self.draw_row_icon(icon, cix, ciy, chip_fg);
-
-        self.hits.push((row_r, HitTarget::Action(action)));
-    }
-
     fn is_hovered(&self, rect: D2D_RECT_F) -> bool {
         self.mouse_pos
             .map(|(mx, my)| point_in_rect(mx, my, rect))
@@ -4551,6 +4732,23 @@ impl SettingsWindowView {
                 self.surface
                     .draw_line(x + 8.0, y + 11.2, x + 12.8, y + 11.2, 1.35, col);
             }
+            RowIcon::ControlCenter => {
+                // Classic dual pill-toggle Control Center glyph
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 2.0, y + 2.5, 11.0, 4.4),
+                    2.2,
+                    1.2,
+                    col,
+                );
+                self.surface.fill_ellipse(x + 10.6, y + 4.7, 1.4, 1.4, col);
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 2.0, y + 8.3, 11.0, 4.4),
+                    2.2,
+                    1.2,
+                    col,
+                );
+                self.surface.fill_ellipse(x + 4.4, y + 10.5, 1.4, 1.4, col);
+            }
             RowIcon::Shortcut => {
                 self.surface.stroke_rounded_rect(
                     rect_f(x + 1.8, y + 3.2, 11.4, 8.6),
@@ -4678,6 +4876,44 @@ impl SettingsWindowView {
             }
         }
     }
+
+    /// Miniature 14x14 glossy color-coded squircle badge with crisp white glyph for Settings → Dock → Stacks.
+    fn draw_stack_mini_badge(
+        &self,
+        icon: StackIcon,
+        color: StackColor,
+        has_custom_icon: bool,
+        rect: D2D_RECT_F,
+        hovered: bool,
+    ) {
+        let (top_rgb, bot_rgb) = color.gradient_rgb(icon);
+        draw_glossy_stack_squircle(&self.surface, rect, 3.6, top_rgb, bot_rgb, 0.98, hovered);
+
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        if has_custom_icon {
+            let white = (1.0, 1.0, 1.0, 0.96);
+            self.surface
+                .stroke_rounded_rect(rect_f(cx - 4.0, cy - 3.6, 8.0, 7.2), 1.6, 1.05, white);
+            self.surface.fill_ellipse(cx - 1.6, cy - 1.3, 0.9, 0.9, white);
+            self.surface
+                .draw_line(cx - 2.8, cy + 2.4, cx - 0.3, cy + 0.2, 1.0, white);
+            self.surface
+                .draw_line(cx - 0.3, cy + 0.2, cx + 1.0, cy + 1.5, 1.0, white);
+            self.surface
+                .draw_line(cx + 1.0, cy + 1.5, cx + 2.8, cy - 0.4, 1.0, white);
+            return;
+        }
+        draw_stack_glyph_preview(
+            &self.surface,
+            icon,
+            cx,
+            cy + 0.5,
+            8.6,
+            (0.0, 0.0, 0.0, 0.24),
+        );
+        draw_stack_glyph_preview(&self.surface, icon, cx, cy, 8.6, (1.0, 1.0, 1.0, 0.98));
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4719,12 +4955,66 @@ fn dock_paired_toggle_rects(y: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     (left_r, right_r)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GeneralTabGeometry {
+    sys_label_y: f32,
+    sys_card_y: f32,
+    shortcuts_label_y: f32,
+    shortcuts_card_y: f32,
+    legend_card_y: f32,
+    maint_label_y: f32,
+    maint_card_y: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    maint_bottom: f32,
+}
+
+fn general_tab_geometry() -> GeneralTabGeometry {
+    let header_span = SECTION_LABEL_H + GENERAL_LABEL_TO_CARD_GAP;
+    let sys_label_y = PREVIEW_Y + GENERAL_BRAND_H + GENERAL_GROUP_GAP;
+    let sys_card_y = sys_label_y + header_span;
+    let shortcuts_label_y = sys_card_y + 2.0 * GENERAL_ROW_H + GENERAL_GROUP_GAP;
+    let shortcuts_card_y = shortcuts_label_y + header_span;
+    let legend_card_y = shortcuts_card_y + 3.0 * GENERAL_ROW_H + GENERAL_GROUP_GAP;
+    let maint_label_y = legend_card_y + GENERAL_LEGEND_H + GENERAL_GROUP_GAP;
+    let maint_card_y = maint_label_y + header_span;
+    let maint_bottom = maint_card_y + GENERAL_MAINT_H;
+    GeneralTabGeometry {
+        sys_label_y,
+        sys_card_y,
+        shortcuts_label_y,
+        shortcuts_card_y,
+        legend_card_y,
+        maint_label_y,
+        maint_card_y,
+        maint_bottom,
+    }
+}
+
+fn general_maint_button_rects(y: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    let btn_sz = 24.0;
+    let gap = 6.0;
+    let by = y + (h - btn_sz) * 0.5;
+    let quit_x = CONTENT_X + CONTENT_W - 10.0 - btn_sz;
+    let reset_x = quit_x - gap - btn_sz;
+    let update_x = reset_x - gap - btn_sz;
+    (
+        rect_f(update_x, by, btn_sz, btn_sz),
+        rect_f(reset_x, by, btn_sz, btn_sz),
+        rect_f(quit_x, by, btn_sz, btn_sz),
+    )
+}
+
 #[derive(Debug, Clone)]
 struct DockStackPillLayout {
     pill_rect: D2D_RECT_F,
+    body_rect: D2D_RECT_F,
+    icon_rect: D2D_RECT_F,
     remove_rect: D2D_RECT_F,
     stack_id: String,
     display_name: String,
+    resolved_icon: StackIcon,
+    stack_color: StackColor,
+    has_custom_icon: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4764,33 +5054,47 @@ fn dock_stacks_layout(stacks_card_y: f32, stacks: &[DockStackConfig]) -> DockSta
     let pill_gap = 6.0;
     let pill_h = 22.0;
     let pill_y = stacks_card_y + (DOCK_STACKS_H - pill_h) * 0.5;
-    let rm_sz = 16.0;
+    let rm_sz = 15.0;
+    let icon_sz = 14.0;
 
     let mut pills = Vec::with_capacity(visible);
     if visible > 0 {
         let max_each = (strip_w - (visible - 1) as f32 * pill_gap) / visible as f32;
         let cap = match visible {
-            1 => 132.0,
-            2 => 126.0,
-            3 => 118.0,
+            1 => 144.0,
+            2 => 136.0,
+            3 => 122.0,
             _ => 90.0,
         };
-        let pill_w = max_each.min(cap).max(58.0);
-        let max_chars = ((pill_w - 28.0) / 6.8).floor().max(4.0) as usize;
+        let pill_w = max_each.min(cap).max(66.0);
+        let text_avail = (pill_w - 41.0).max(24.0);
+        let max_chars = (text_avail / 6.5).floor().max(4.0) as usize;
         let mut px = strip_x;
         for stack in stacks.iter().take(MAX_DOCK_STACKS) {
             let pill_rect = rect_f(px, pill_y, pill_w, pill_h);
             let remove_rect = rect_f(
-                px + pill_w - rm_sz - 3.0,
+                px + pill_w - rm_sz - 2.5,
                 pill_y + (pill_h - rm_sz) * 0.5,
                 rm_sz,
                 rm_sz,
             );
+            let icon_rect = rect_f(px + 4.0, pill_y + (pill_h - icon_sz) * 0.5, icon_sz, icon_sz);
+            let body_rect = rect_f(px, pill_y, (remove_rect.left - px - 1.5).max(16.0), pill_h);
+            let resolved_icon = stack.icon.resolve_for_folder(&stack.name, &stack.path);
+            let has_custom_icon = stack
+                .custom_icon_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
             pills.push(DockStackPillLayout {
                 pill_rect,
+                body_rect,
+                icon_rect,
                 remove_rect,
                 stack_id: stack.id.clone(),
                 display_name: truncate_pill_label(&stack.name, max_chars),
+                resolved_icon,
+                stack_color: stack.color,
+                has_custom_icon,
             });
             px += pill_w + pill_gap;
         }
@@ -4821,6 +5125,47 @@ fn dock_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsActio
         if point_in_rect(lx, ly, pill.remove_rect) {
             return Some(SettingsAction::RemoveDockStack(pill.stack_id.clone()));
         }
+        if point_in_rect(lx, ly, pill.body_rect) {
+            return Some(SettingsAction::OpenStackCustomizer(pill.stack_id.clone()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn general_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAction> {
+    let geom = general_tab_geometry();
+    let (startup_r, auto_upd_r) = dock_paired_toggle_rects(geom.sys_card_y, GENERAL_ROW_H);
+    if point_in_rect(lx, ly, startup_r) {
+        return Some(SettingsAction::ToggleStartWithWindows);
+    }
+    if point_in_rect(lx, ly, auto_upd_r) {
+        return Some(SettingsAction::ToggleAutoCheckUpdates);
+    }
+    let (win_r, win_run_r) = dock_paired_toggle_rects(geom.shortcuts_card_y, GENERAL_ROW_H);
+    if point_in_rect(lx, ly, win_r) {
+        return Some(SettingsAction::ToggleInterceptWinKey);
+    }
+    if point_in_rect(lx, ly, win_run_r) {
+        return Some(SettingsAction::ToggleInterceptWinR);
+    }
+    let (win_a_r, global_r) =
+        dock_paired_toggle_rects(geom.shortcuts_card_y + GENERAL_ROW_H, GENERAL_ROW_H);
+    if point_in_rect(lx, ly, win_a_r) {
+        return Some(SettingsAction::SetInterceptWinA(!cfg.intercept_win_a));
+    }
+    if point_in_rect(lx, ly, global_r) {
+        return Some(SettingsAction::SetGlobalShortcuts(
+            !cfg.global_shortcuts_enabled,
+        ));
+    }
+    let (_upd_r, reset_r, quit_r) =
+        general_maint_button_rects(geom.maint_card_y, GENERAL_MAINT_H);
+    if point_in_rect(lx, ly, reset_r) {
+        return Some(SettingsAction::ResetDefaults);
+    }
+    if point_in_rect(lx, ly, quit_r) {
+        return Some(SettingsAction::ExitChalzDock);
     }
     None
 }
@@ -5091,15 +5436,15 @@ mod tests {
         const { assert!(SCAN_BTN_W + 8.0 + SCAN_QUICK_PIN_W + 8.0 + SCAN_UNDO_SIZE <= CONTENT_W) };
         const { assert!(SCAN_MERGE_W + 8.0 + SCAN_REPLACE_W <= CONTENT_W) };
 
-        // General tab: Brand card (60..114) + SYSTEM (6x31) + MAINTENANCE (3x31)
-        let general_brand_bottom = PREVIEW_Y + 54.0;
-        let general_row_h = 31.0;
-        let general_card1_bottom =
-            general_brand_bottom + GROUP_GAP + group_header_span + 6.0 * general_row_h;
-        let general_card2_bottom =
-            general_card1_bottom + GROUP_GAP + group_header_span + 3.0 * general_row_h;
-        assert!(general_card2_bottom <= 462.0);
-        assert!(general_card2_bottom <= max_bottom);
+        // General tab: Brand (60..106) + SYSTEM (2x29) + SHORTCUTS (3x29) + Legend (84) + MAINTENANCE (34)
+        let general_geom = general_tab_geometry();
+        assert!(general_geom.sys_label_y > PREVIEW_Y + GENERAL_BRAND_H);
+        assert!(general_geom.shortcuts_label_y > general_geom.sys_card_y + 2.0 * GENERAL_ROW_H);
+        assert!(general_geom.legend_card_y > general_geom.shortcuts_card_y + 3.0 * GENERAL_ROW_H);
+        assert!(general_geom.maint_label_y > general_geom.legend_card_y + GENERAL_LEGEND_H);
+        assert!(general_geom.maint_bottom <= 462.0);
+        assert!(general_geom.maint_bottom <= max_bottom);
+        assert!(SETTINGS_H as f32 - general_geom.maint_bottom >= 8.0);
 
         // Left sidebar: 6 nav tabs + bottom footer buttons
         assert_eq!(SettingsTab::ALL.len(), 6);
@@ -5129,11 +5474,17 @@ mod tests {
                     id: "stack:downloads".into(),
                     name: "Downloads".into(),
                     path: r"C:\Users\demo\Downloads".into(),
+                    icon: StackIcon::Auto,
+                    color: StackColor::Auto,
+                    custom_icon_path: None,
                 },
                 DockStackConfig {
                     id: "stack:projects".into(),
                     name: "Projects".into(),
                     path: r"C:\Projects".into(),
+                    icon: StackIcon::Auto,
+                    color: StackColor::Auto,
+                    custom_icon_path: None,
                 },
             ],
             ..AppConfig::default()
@@ -5195,11 +5546,17 @@ mod tests {
             id: "stack:docs".into(),
             name: "Documents".into(),
             path: r"C:\Docs".into(),
+            icon: StackIcon::Auto,
+            color: StackColor::Auto,
+            custom_icon_path: None,
         });
         cfg.dock_stacks.push(DockStackConfig {
             id: "stack:media".into(),
             name: "MediaArchiveLongName".into(),
             path: r"C:\Media".into(),
+            icon: StackIcon::Auto,
+            color: StackColor::Auto,
+            custom_icon_path: None,
         });
         let full_layout = dock_stacks_layout(geom.stacks_card_y, &cfg.dock_stacks);
         assert!(!full_layout.can_add);
@@ -5213,6 +5570,92 @@ mod tests {
             ),
             None
         );
+
+        // Verify clean stack pill body (OpenStackCustomizer) and × remove hit targets with zero overlap
+        for pill in &full_layout.pills {
+            assert!(pill.body_rect.left >= pill.pill_rect.left);
+            assert!(pill.body_rect.right < pill.remove_rect.left);
+            assert!(pill.remove_rect.right <= pill.pill_rect.right);
+            assert!(pill.icon_rect.left >= pill.body_rect.left);
+            assert!(pill.icon_rect.right <= pill.body_rect.right);
+            assert!((pill.icon_rect.right - pill.icon_rect.left - 14.0).abs() < 0.01);
+            assert!(pill.pill_rect.top >= geom.stacks_card_y);
+            assert!(pill.pill_rect.bottom <= geom.stacks_card_y + DOCK_STACKS_H);
+            assert!(pill.pill_rect.bottom <= 464.0);
+        }
+        let first = &full_layout.pills[0];
+        assert_eq!(first.resolved_icon, StackIcon::Downloads);
+        // Clicking the icon badge or label area of the pill emits OpenStackCustomizer
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (first.icon_rect.left + first.icon_rect.right) * 0.5,
+                (first.icon_rect.top + first.icon_rect.bottom) * 0.5,
+            ),
+            Some(SettingsAction::OpenStackCustomizer("stack:downloads".into()))
+        );
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (first.icon_rect.right + first.body_rect.right) * 0.5,
+                (first.body_rect.top + first.body_rect.bottom) * 0.5,
+            ),
+            Some(SettingsAction::OpenStackCustomizer("stack:downloads".into()))
+        );
+        // Clicking × emits RemoveDockStack
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (first.remove_rect.left + first.remove_rect.right) * 0.5,
+                (first.remove_rect.top + first.remove_rect.bottom) * 0.5,
+            ),
+            Some(SettingsAction::RemoveDockStack("stack:downloads".into()))
+        );
+    }
+
+    #[test]
+    fn general_tab_shortcuts_suite_toggles_and_bounds_fit_with_zero_overlap() {
+        let cfg = AppConfig {
+            intercept_win_a: true,
+            global_shortcuts_enabled: false,
+            ..AppConfig::default()
+        };
+        let geom = general_tab_geometry();
+        assert!(geom.maint_bottom <= SETTINGS_H as f32 - 12.0);
+        assert!(geom.maint_bottom <= 462.0);
+
+        let (win_r, win_run_r) = dock_paired_toggle_rects(geom.shortcuts_card_y, GENERAL_ROW_H);
+        let (win_a_r, global_r) =
+            dock_paired_toggle_rects(geom.shortcuts_card_y + GENERAL_ROW_H, GENERAL_ROW_H);
+        assert!(win_r.right < win_run_r.left);
+        assert!(win_a_r.right < global_r.left);
+        assert!(win_r.bottom <= win_a_r.top);
+        assert!(global_r.bottom <= geom.legend_card_y);
+        assert!(geom.legend_card_y + GENERAL_LEGEND_H < geom.maint_label_y);
+
+        assert_eq!(
+            general_tab_action_at(
+                &cfg,
+                (win_a_r.left + win_a_r.right) * 0.5,
+                (win_a_r.top + win_a_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::SetInterceptWinA(false))
+        );
+        assert_eq!(
+            general_tab_action_at(
+                &cfg,
+                (global_r.left + global_r.right) * 0.5,
+                (global_r.top + global_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::SetGlobalShortcuts(true))
+        );
+
+        let (upd_r, reset_r, quit_r) =
+            general_maint_button_rects(geom.maint_card_y, GENERAL_MAINT_H);
+        assert!(upd_r.right < reset_r.left);
+        assert!(reset_r.right < quit_r.left);
+        assert!(quit_r.right <= CONTENT_X + CONTENT_W);
+        assert!(quit_r.bottom <= geom.maint_bottom);
     }
 
     #[test]

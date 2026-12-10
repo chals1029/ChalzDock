@@ -40,7 +40,7 @@ export function FooterCta() {
             </a>
 
             <p className="mt-3.5 text-xs text-zinc-500">
-              v1.1.0 · 2.87 MB · GPL-3.0 Unsigned —{' '}
+              v1.2.0 · 2.96 MB · GPL-3.0 Unsigned —{' '}
               <a
                 href="https://github.com/chals1029/ChalzDock/releases"
                 target="_blank"
