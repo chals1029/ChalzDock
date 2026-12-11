@@ -335,6 +335,8 @@ pub struct AppConfig {
     pub dynamic_island_scale: f32,
     pub island_notifications_enabled: bool,
     pub island_suppress_native_toasts: bool,
+    #[serde(default)]
+    pub dnd_enabled: bool,
     pub intercept_win_key: bool,
     pub intercept_win_r: bool,
     #[serde(default = "default_true")]
@@ -384,6 +386,7 @@ impl Default for AppConfig {
             dynamic_island_scale: 1.0,
             island_notifications_enabled: true,
             island_suppress_native_toasts: true,
+            dnd_enabled: false,
             intercept_win_key: true,
             intercept_win_r: true,
             intercept_win_a: true,
@@ -628,6 +631,23 @@ mod tests {
         assert!(config.island_notifications_enabled);
         assert!(config.island_suppress_native_toasts);
         assert!(!config.dynamic_island_enabled);
+    }
+
+    #[test]
+    fn dnd_enabled_defaults_false_on_legacy_json_and_round_trips_true() {
+        assert!(!AppConfig::default().dnd_enabled);
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert!(!legacy.dnd_enabled);
+
+        let enabled = AppConfig {
+            dnd_enabled: true,
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_value(enabled).unwrap();
+        assert_eq!(json["dnd_enabled"], true);
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(restored.dnd_enabled);
     }
 
     #[test]

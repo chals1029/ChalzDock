@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod clock_popup;
 pub mod preview_popup;
 pub mod run_popup;
+pub mod screen_tools;
 pub mod settings_popup;
 pub mod spotlight;
 pub mod stack_popup;

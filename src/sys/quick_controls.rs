@@ -87,6 +87,7 @@ pub struct QuickControlsSnapshot {
     pub night_light_available: bool,
     pub battery_pct: Option<u8>,
     pub battery_charging: bool,
+    pub windows_update_pending: bool,
     pub status_note: Option<String>,
 }
 
@@ -95,6 +96,7 @@ struct Shared {
     snapshot: RwLock<QuickControlsSnapshot>,
     refresh_queued: AtomicBool,
     scan_queued: AtomicBool,
+    update_check_queued: AtomicBool,
 }
 
 impl Shared {
@@ -104,6 +106,14 @@ impl Shared {
         if next != *current {
             next.version = next.version.wrapping_add(1);
             *current = next;
+        }
+    }
+
+    fn publish_windows_update(&self, pending: bool) {
+        let mut current = self.snapshot.write().unwrap();
+        if current.windows_update_pending != pending {
+            current.windows_update_pending = pending;
+            current.version = current.version.wrapping_add(1);
         }
     }
 }
@@ -123,6 +133,7 @@ enum Command {
 pub struct QuickControlsController {
     shared: Arc<Shared>,
     worker: OnceLock<Option<mpsc::Sender<Command>>>,
+    update_worker: OnceLock<Option<mpsc::Sender<()>>>,
 }
 
 impl QuickControlsController {
@@ -130,6 +141,7 @@ impl QuickControlsController {
         Self {
             shared: Arc::new(Shared::default()),
             worker: OnceLock::new(),
+            update_worker: OnceLock::new(),
         }
     }
 
@@ -145,6 +157,28 @@ impl QuickControlsController {
         if !self.shared.refresh_queued.swap(true, Ordering::Relaxed) && !self.send(Command::Refresh)
         {
             self.shared.refresh_queued.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Fast non-blocking Windows Update check on a dedicated worker so Start Menu
+    /// never waits behind Wi-Fi or Bluetooth WinRT radio scans.
+    pub fn request_windows_update_refresh(&self) {
+        if self.shared.update_check_queued.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let worker = self.update_worker.get_or_init(|| {
+            let shared = Arc::clone(&self.shared);
+            let (send, receive) = mpsc::channel();
+            thread::Builder::new()
+                .name("windows-update-check".into())
+                .spawn(move || run_windows_update_worker(shared, receive))
+                .ok()
+                .map(|_| send)
+        });
+        if !worker.as_ref().is_some_and(|send| send.send(()).is_ok()) {
+            self.shared
+                .update_check_queued
+                .store(false, Ordering::Relaxed);
         }
     }
 
@@ -234,6 +268,14 @@ struct WinRt;
 impl Drop for WinRt {
     fn drop(&mut self) {
         unsafe { RoUninitialize() };
+    }
+}
+
+fn run_windows_update_worker(shared: Arc<Shared>, receive: mpsc::Receiver<()>) {
+    for () in receive {
+        shared.update_check_queued.store(false, Ordering::Relaxed);
+        let pending = is_windows_update_reboot_pending();
+        shared.publish_windows_update(pending);
     }
 }
 
@@ -467,6 +509,7 @@ fn read_snapshot(state: &mut QuickControlsSnapshot, winrt: bool) -> Option<Strin
         .and_then(|bytes| NightLightState::parse(&bytes));
     state.night_light_available = night_light.is_some_and(|value| value.usable);
     state.night_light = night_light.is_some_and(|value| value.on && value.usable);
+    state.windows_update_pending = is_windows_update_reboot_pending();
     note
 }
 
@@ -1459,6 +1502,10 @@ impl Drop for RegistryKey {
     }
 }
 
+const WINDOWS_UPDATE_REBOOT_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired";
+const WINDOWS_UPDATE_KEY_ACCESS: REG_SAM_FLAGS = REG_SAM_FLAGS(KEY_READ.0 | KEY_WOW64_64KEY.0);
+
 impl RegistryKey {
     fn night_light(access: REG_SAM_FLAGS) -> Result<Self, WIN32_ERROR> {
         let mut key = HKEY::default();
@@ -1468,6 +1515,26 @@ impl RegistryKey {
             Ok(Self(key))
         } else {
             Err(status)
+        }
+    }
+
+    fn hklm_exists(subkey: &str) -> bool {
+        let wide = HSTRING::from(subkey);
+        let mut key = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wide.as_ptr()),
+                0,
+                WINDOWS_UPDATE_KEY_ACCESS,
+                &mut key,
+            )
+        };
+        if status.0 == 0 {
+            let _guard = Self(key);
+            true
+        } else {
+            false
         }
     }
 
@@ -1814,6 +1881,19 @@ pub fn open_accessibility_settings() {
 
 pub fn open_windows_settings() {
     open_settings("ms-settings:");
+}
+
+pub fn open_windows_update() {
+    open_settings("ms-settings:windowsupdate");
+}
+
+fn is_reboot_key_present<F: FnOnce(&str) -> bool>(key_exists: F) -> bool {
+    key_exists(WINDOWS_UPDATE_REBOOT_KEY)
+}
+
+/// Checks strictly the authoritative Windows Update reboot-required HKLM key (`64-bit` view).
+pub fn is_windows_update_reboot_pending() -> bool {
+    is_reboot_key_present(RegistryKey::hklm_exists)
 }
 
 pub fn open_battery_settings() {
@@ -2339,5 +2419,37 @@ mod tests {
             })
             .unwrap();
         assert_eq!(overlays.previous, None);
+    }
+
+    #[test]
+    fn windows_update_reboot_check_uses_strictly_authoritative_hklm_key_and_64bit_view() {
+        assert!(!QuickControlsSnapshot::default().windows_update_pending);
+        assert_ne!(WINDOWS_UPDATE_KEY_ACCESS.0 & KEY_READ.0, 0);
+        assert_ne!(WINDOWS_UPDATE_KEY_ACCESS.0 & KEY_WOW64_64KEY.0, 0);
+
+        let mut checked = Vec::new();
+        assert!(!is_reboot_key_present(|key| {
+            checked.push(key.to_string());
+            false
+        }));
+        assert_eq!(
+            checked,
+            vec![r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"]
+        );
+        assert!(is_reboot_key_present(|key| key.ends_with("RebootRequired")));
+        assert!(!is_reboot_key_present(|key| {
+            key.contains("Component Based Servicing") || key.contains("PendingFileRenameOperations")
+        }));
+
+        let controller = QuickControlsController::new();
+        controller.shared.publish_windows_update(false);
+        assert_eq!(controller.version(), 0);
+        controller.shared.publish_windows_update(true);
+        assert_eq!(controller.version(), 1);
+        assert!(controller.snapshot().windows_update_pending);
+        controller.shared.publish_windows_update(true);
+        assert_eq!(controller.version(), 1);
+        assert!(controller.worker.get().is_none());
+        assert!(controller.update_worker.get().is_none());
     }
 }

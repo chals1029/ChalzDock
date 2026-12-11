@@ -21,13 +21,18 @@ use crate::gfx::dcomp::{
     apply_dwm_backdrop, backdrop_mode_for, set_window_capture_excluded, wide_null,
     CompositionSurface, GfxContext,
 };
-use crate::island::{DynamicIslandView, IslandAction, IslandPage, ISLAND_HOST_H, ISLAND_HOST_W};
+use crate::island::{
+    DynamicIslandView, IslandAction, IslandPage, LockKeyKind, ISLAND_HOST_H, ISLAND_HOST_W,
+};
 use crate::overlays::app_menu::{AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W};
 use crate::overlays::audio_popup::{AudioPopupOutcome, AudioPopupView, AUDIO_H, AUDIO_W};
 use crate::overlays::catalog::AppCatalog;
 use crate::overlays::clock_popup::{ClockPopupView, CLOCK_H, CLOCK_W};
 use crate::overlays::preview_popup::{PreviewAction, PreviewWindowInfo, WindowPreviewPopup};
 use crate::overlays::run_popup::{RunPopupAction, RunPopupView, RUN_H, RUN_W};
+use crate::overlays::screen_tools::{
+    capture_cursor_monitor, ScreenToolMode, ScreenToolOverlay, ScreenToolResult,
+};
 use crate::overlays::settings_popup::{
     is_header_drag_point, ScanUiState, SettingsAction, SettingsWindowView, SETTINGS_H, SETTINGS_W,
 };
@@ -73,21 +78,23 @@ use crate::sys::storage::{
 use crate::sys::weather::{now_unix_secs, WeatherLocation, WeatherService};
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::os::windows::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND,
-    LPARAM, LRESULT, POINT, RECT, WPARAM,
+    GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint,
     GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, ScreenToClient, SetWindowRgn, MONITORINFO,
@@ -103,21 +110,30 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+    POWERBROADCAST_SETTING,
+};
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
+use windows::Win32::System::SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
 use windows::Win32::System::Threading::{CreateMutexW, CREATE_NO_WINDOW};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetCapture, GetFocus, GetKeyState, RegisterHotKey, ReleaseCapture, SendInput,
-    SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
-    KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_A, VK_B,
-    VK_C, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_I, VK_LWIN, VK_M, VK_OEM_COMMA, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_T, VK_TAB, VK_UP, VK_V,
+    EnableWindow, GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, RegisterHotKey,
+    ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, INPUT,
+    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_B, VK_C, VK_CAPITAL, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE,
+    VK_I, VK_LWIN, VK_M, VK_NUMLOCK, VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT,
+    VK_SPACE, VK_T, VK_TAB, VK_UP, VK_V,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -127,20 +143,24 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MessageBoxW,
-    MsgWaitForMultipleObjects,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SendMessageTimeoutW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HTCAPTION, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, MA_ACTIVATE, MA_NOACTIVATE, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, MSG, PM_REMOVE, QS_ALLINPUT, SMTO_ABORTIFHUNG, SPI_SETDESKWALLPAPER,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE,
-    WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    LoadCursorW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
+    DBT_DEVNODES_CHANGED, DEVICE_NOTIFY_WINDOW_HANDLE, GWL_EXSTYLE, GWL_STYLE, HTCAPTION, HTCLIENT,
+    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_CROSS, MA_ACTIVATE, MA_NOACTIVATE,
+    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, PBT_APMPOWERSTATUSCHANGE,
+    PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, RI_KEY_BREAK, SMTO_ABORTIFHUNG,
+    SPI_SETDESKWALLPAPER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY,
+    WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_THICKFRAME,
 };
 
 const HOTKEY_SPOTLIGHT_ALT: i32 = 101;
@@ -151,6 +171,8 @@ const HOTKEY_SYSTEM_MONITOR: i32 = 105;
 const HOTKEY_CLOCK_POPUP: i32 = 106;
 const HOTKEY_TOGGLE_ISLAND: i32 = 107;
 const HOTKEY_SETTINGS: i32 = 108;
+const HOTKEY_COLOR_PICKER: i32 = 109;
+const HOTKEY_REGION_SNIP: i32 = 110;
 const DOCK_HOST_H: u32 = 136;
 const DOCK_HOST_SIDE_W: u32 = 240;
 const SETTINGS_TOP_CLEARANCE: i32 = 56;
@@ -158,6 +180,10 @@ const MAX_PENDING_NOTIFICATIONS: usize = 8;
 const STARTUP_RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const STARTUP_VALUE: PCWSTR = w!("ChalzDock");
 static OPEN_SETTINGS_MSG: AtomicU32 = AtomicU32::new(0);
+static SCREEN_TOOL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SCREEN_TOOL_DRAGGING: AtomicBool = AtomicBool::new(false);
+static SCREEN_TOOL_RELEASING_CAPTURE: AtomicBool = AtomicBool::new(false);
+static SCREEN_TOOL_DPI: AtomicU32 = AtomicU32::new(0x3F80_0000);
 const CF_UNICODETEXT: u32 = 13;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -268,6 +294,10 @@ enum UiEvent {
     SettingsMoveCompleted,
     DisplayChanged,
     WallpaperChanged,
+    PowerStatusChanged,
+    BrightnessChanged(u8),
+    DeviceTopologyChanged,
+    LockKeyPressed(LockKeyKind),
     HotkeySpotlight,
     HotkeyRevealDock,
     HotkeyControlCenter,
@@ -275,6 +305,14 @@ enum UiEvent {
     HotkeyClockPopup,
     HotkeyToggleIsland,
     HotkeySettings,
+    HotkeyColorPicker,
+    HotkeyRegionSnip,
+    ScreenToolMouseMove(f32, f32),
+    ScreenToolMouseDown(f32, f32),
+    ScreenToolMouseUp(f32, f32),
+    ScreenToolWheel(i32),
+    ScreenToolKeyDown(u16),
+    ScreenToolCancel,
     WinKeyPressed,
     WinRunPressed,
     Quit,
@@ -750,6 +788,12 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 HOTKEY_SETTINGS => {
                     push_event(UiEvent::HotkeySettings);
                 }
+                HOTKEY_COLOR_PICKER => {
+                    push_event(UiEvent::HotkeyColorPicker);
+                }
+                HOTKEY_REGION_SNIP => {
+                    push_event(UiEvent::HotkeyRegionSnip);
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -763,6 +807,46 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 push_event(UiEvent::WallpaperChanged);
             }
             return LRESULT(0);
+        }
+        WM_POWERBROADCAST => {
+            if wp.0 == PBT_APMPOWERSTATUSCHANGE as usize {
+                push_event(UiEvent::PowerStatusChanged);
+            } else if wp.0 == PBT_POWERSETTINGCHANGE as usize {
+                if let Some(pct) = parse_brightness_power_setting(lp.0 as *const u8) {
+                    push_event(UiEvent::BrightnessChanged(pct));
+                }
+            }
+            return LRESULT(1);
+        }
+        WM_DEVICECHANGE => {
+            if wp.0 == DBT_DEVNODES_CHANGED as usize
+                || wp.0 == DBT_DEVICEARRIVAL as usize
+                || wp.0 == DBT_DEVICEREMOVECOMPLETE as usize
+            {
+                push_event(UiEvent::DeviceTopologyChanged);
+            }
+            return LRESULT(1);
+        }
+        WM_INPUT => {
+            let mut raw = RAWINPUT::default();
+            let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+            let copied = GetRawInputData(
+                HRAWINPUT(lp.0 as *mut std::ffi::c_void),
+                RID_INPUT,
+                Some((&mut raw as *mut RAWINPUT).cast()),
+                &mut size,
+                std::mem::size_of::<RAWINPUTHEADER>() as u32,
+            );
+            if copied != u32::MAX && raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+                let kb = raw.data.keyboard;
+                if (u32::from(kb.Flags) & RI_KEY_BREAK) == 0 {
+                    if kb.VKey == VK_CAPITAL.0 {
+                        push_event(UiEvent::LockKeyPressed(LockKeyKind::CapsLock));
+                    } else if kb.VKey == VK_NUMLOCK.0 {
+                        push_event(UiEvent::LockKeyPressed(LockKeyKind::NumLock));
+                    }
+                }
+            }
         }
         WM_CLOSE | WM_DESTROY => {
             push_event(UiEvent::Quit);
@@ -1534,17 +1618,110 @@ unsafe extern "system" fn stack_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+fn screen_tool_dpi() -> f32 {
+    f32::from_bits(SCREEN_TOOL_DPI.load(Ordering::Relaxed)).max(0.5)
+}
+
+unsafe extern "system" fn screen_tool_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SETCURSOR => {
+            if let Ok(cur) = LoadCursorW(None, IDC_CROSS) {
+                SetCursor(cur);
+            }
+            return LRESULT(1);
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = unpack_xy_with_scale(lp, screen_tool_dpi());
+            push_event(UiEvent::ScreenToolMouseMove(x, y));
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            SCREEN_TOOL_DRAGGING.store(true, Ordering::Release);
+            let _ = SetCapture(hwnd);
+            let (x, y) = unpack_xy_with_scale(lp, screen_tool_dpi());
+            push_event(UiEvent::ScreenToolMouseDown(x, y));
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            SCREEN_TOOL_DRAGGING.store(false, Ordering::Release);
+            if GetCapture() == hwnd {
+                SCREEN_TOOL_RELEASING_CAPTURE.store(true, Ordering::Release);
+                let _ = ReleaseCapture();
+                SCREEN_TOOL_RELEASING_CAPTURE.store(false, Ordering::Release);
+            }
+            let (x, y) = unpack_xy_with_scale(lp, screen_tool_dpi());
+            push_event(UiEvent::ScreenToolMouseUp(x, y));
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            let intentional = SCREEN_TOOL_RELEASING_CAPTURE.swap(false, Ordering::AcqRel);
+            let was_dragging = SCREEN_TOOL_DRAGGING.swap(false, Ordering::AcqRel);
+            if !intentional
+                && SCREEN_TOOL_ACTIVE.load(Ordering::Acquire)
+                && lp.0 != (hwnd.0 as isize)
+                && was_dragging
+            {
+                push_event(UiEvent::ScreenToolCancel);
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONDOWN => {
+            push_event(UiEvent::ScreenToolCancel);
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            push_event(UiEvent::ScreenToolWheel(unpack_wheel(wp)));
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            push_event(UiEvent::ScreenToolKeyDown(wp.0 as u16));
+            return LRESULT(0);
+        }
+        WM_KILLFOCUS => {
+            if SCREEN_TOOL_ACTIVE.load(Ordering::Acquire) {
+                push_event(UiEvent::ScreenToolCancel);
+            }
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
 fn register_class(
     class_name: PCWSTR,
     proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
 ) {
+    register_class_with_cursor(class_name, proc, None);
+}
+
+fn register_class_with_cursor(
+    class_name: PCWSTR,
+    proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    cursor_name: Option<PCWSTR>,
+) {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let h_cursor = cursor_name
+            .and_then(|name| LoadCursorW(None, name).ok())
+            .unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(proc),
             hInstance: hinst.into(),
+            hCursor: h_cursor,
             lpszClassName: class_name,
             ..Default::default()
         };
@@ -1730,6 +1907,100 @@ fn restart_pc() {
 
 fn shutdown_pc() {
     let _ = Command::new("shutdown.exe").args(["/s", "/t", "0"]).spawn();
+}
+
+fn run_power_command_checked<F>(
+    runner: F,
+    fail_title: &'static str,
+    fail_body: &'static str,
+    fail_tx: &std::sync::mpsc::Sender<(&'static str, &'static str)>,
+) where
+    F: FnOnce() -> std::io::Result<std::process::ExitStatus>,
+{
+    let ok = matches!(runner(), Ok(status) if status.success());
+    if !ok {
+        let _ = fail_tx.send((fail_title, fail_body));
+    }
+}
+
+fn spawn_power_shutdown_command(
+    thread_name: &str,
+    args: &'static [&'static str],
+    fail_title: &'static str,
+    fail_body: &'static str,
+    fail_tx: &std::sync::mpsc::Sender<(&'static str, &'static str)>,
+) {
+    let tx = fail_tx.clone();
+    if std::thread::Builder::new()
+        .name(thread_name.into())
+        .spawn(move || {
+            run_power_command_checked(
+                || {
+                    Command::new("shutdown.exe")
+                        .args(args)
+                        .creation_flags(CREATE_NO_WINDOW.0)
+                        .status()
+                },
+                fail_title,
+                fail_body,
+                &tx,
+            );
+        })
+        .is_err()
+    {
+        let _ = fail_tx.send((fail_title, fail_body));
+    }
+}
+
+fn update_and_restart_pc(fail_tx: &std::sync::mpsc::Sender<(&'static str, &'static str)>) {
+    spawn_power_shutdown_command(
+        "update-restart-pc",
+        &["/r", "/t", "0", "/d", "p:2:17"],
+        "Restart failed",
+        "Open Windows Update to finish restarting",
+        fail_tx,
+    );
+}
+
+fn update_and_shutdown_pc(fail_tx: &std::sync::mpsc::Sender<(&'static str, &'static str)>) {
+    spawn_power_shutdown_command(
+        "update-shutdown-pc",
+        &["/s", "/t", "0", "/d", "p:2:17"],
+        "Shut down failed",
+        "Open Windows Update to finish restarting",
+        fail_tx,
+    );
+}
+
+fn is_ms_settings_uri(target: &str) -> bool {
+    target.starts_with("ms-settings:")
+}
+
+fn launch_ms_settings_uri(uri: &str) -> bool {
+    if !is_ms_settings_uri(uri) {
+        return false;
+    }
+    let wide = wide_null(uri);
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    }
+    .0 as isize
+        > 32
+}
+
+fn launch_catalog_target(target: &str) {
+    if is_ms_settings_uri(target) {
+        let _ = launch_ms_settings_uri(target);
+    } else {
+        launch_target(target);
+    }
 }
 
 fn show_overlay(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, cfg: &AppConfig) {
@@ -2415,6 +2686,7 @@ struct PreviewWindowSnapshot {
     title: String,
     is_active: bool,
     is_minimized: bool,
+    is_topmost: bool,
 }
 
 fn preview_windows_snapshot(windows: &[PreviewWindowInfo]) -> Vec<PreviewWindowSnapshot> {
@@ -2425,8 +2697,123 @@ fn preview_windows_snapshot(windows: &[PreviewWindowInfo]) -> Vec<PreviewWindowS
             title: w.title.clone(),
             is_active: w.is_active,
             is_minimized: w.is_minimized,
+            is_topmost: w.is_topmost,
         })
         .collect()
+}
+
+fn is_window_topmost(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 }
+}
+
+fn compute_compensated_snap_rect(target: RECT, win_rect: RECT, ext_rect: RECT) -> RECT {
+    let left_border = ext_rect.left - win_rect.left;
+    let top_border = ext_rect.top - win_rect.top;
+    let right_border = win_rect.right - ext_rect.right;
+    let bottom_border = win_rect.bottom - ext_rect.bottom;
+    RECT {
+        left: target.left - left_border,
+        top: target.top - top_border,
+        right: target.right + right_border,
+        bottom: target.bottom + bottom_border,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowControlError {
+    AccessDenied,
+    Failed,
+}
+
+fn is_access_denied_error(err: &windows_core::Error) -> bool {
+    err.code() == ERROR_ACCESS_DENIED.to_hresult()
+}
+
+fn snap_window_half(hwnd: HWND, left: bool) -> Result<(), WindowControlError> {
+    if hwnd.0.is_null() {
+        return Err(WindowControlError::Failed);
+    }
+    unsafe {
+        let was_iconic = IsIconic(hwnd).as_bool();
+        let was_zoomed = IsZoomed(hwnd).as_bool();
+        if was_iconic || was_zoomed {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_THICKFRAME.0) == 0 {
+            let _ = SetForegroundWindow(hwnd);
+            return Ok(());
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let _ = SetForegroundWindow(hwnd);
+            return Err(WindowControlError::Failed);
+        }
+        let work = mi.rcWork;
+        let mid_x = work.left + (work.right - work.left) / 2;
+        let target = if left {
+            RECT {
+                left: work.left,
+                top: work.top,
+                right: mid_x,
+                bottom: work.bottom,
+            }
+        } else {
+            RECT {
+                left: mid_x,
+                top: work.top,
+                right: work.right,
+                bottom: work.bottom,
+            }
+        };
+        // Iconic windows report (-32000, -32000) before the async restore settles,
+        // so skip border probing and snap directly to the work-area half.
+        let snap = if was_iconic {
+            target
+        } else {
+            let mut win_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rect).is_err() {
+                let _ = SetForegroundWindow(hwnd);
+                return Err(WindowControlError::Failed);
+            }
+            let mut ext_rect = win_rect;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut ext_rect as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_err()
+            {
+                ext_rect = win_rect;
+            }
+            compute_compensated_snap_rect(target, win_rect, ext_rect)
+        };
+        if let Err(err) = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            snap.left,
+            snap.top,
+            (snap.right - snap.left).max(1),
+            (snap.bottom - snap.top).max(1),
+            SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+        ) {
+            return Err(if is_access_denied_error(&err) {
+                WindowControlError::AccessDenied
+            } else {
+                WindowControlError::Failed
+            });
+        }
+        let _ = SetForegroundWindow(hwnd);
+        Ok(())
+    }
 }
 
 fn is_valid_preview_target(
@@ -2597,6 +2984,7 @@ fn build_preview_windows(item: &DockAppItem) -> Vec<PreviewWindowInfo> {
                 title: title.clone(),
                 is_active: *hwnd == fg_hwnd,
                 is_minimized: unsafe { IsIconic(*hwnd).as_bool() },
+                is_topmost: is_window_topmost(*hwnd),
             })
             .collect()
     } else {
@@ -2608,6 +2996,7 @@ fn build_preview_windows(item: &DockAppItem) -> Vec<PreviewWindowInfo> {
                 title: item.name.clone(),
                 is_active: *hwnd == fg_hwnd,
                 is_minimized: unsafe { IsIconic(*hwnd).as_bool() },
+                is_topmost: is_window_topmost(*hwnd),
             })
             .collect()
     }
@@ -3250,6 +3639,199 @@ fn release_settings_capture(hwnd: HWND) {
     }
 }
 
+fn island_hud_allowed(cfg: &AppConfig) -> bool {
+    cfg.dynamic_island_enabled && !cfg.dock_position.is_top()
+}
+
+struct PowerSettingNotifyGuard(Option<HPOWERNOTIFY>);
+
+impl Drop for PowerSettingNotifyGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            unsafe {
+                let _ = UnregisterPowerSettingNotification(handle);
+            }
+        }
+    }
+}
+
+unsafe fn parse_brightness_power_setting(ptr: *const u8) -> Option<u8> {
+    if ptr.is_null() {
+        return None;
+    }
+    let guid_off = std::mem::offset_of!(POWERBROADCAST_SETTING, PowerSetting);
+    let len_off = std::mem::offset_of!(POWERBROADCAST_SETTING, DataLength);
+    let data_off = std::mem::offset_of!(POWERBROADCAST_SETTING, Data);
+    let guid = std::ptr::read_unaligned(ptr.add(guid_off).cast::<GUID>());
+    let data_len = std::ptr::read_unaligned(ptr.add(len_off).cast::<u32>());
+    if guid != GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS
+        || data_len < std::mem::size_of::<u32>() as u32
+    {
+        return None;
+    }
+    let raw = std::ptr::read_unaligned(ptr.add(data_off).cast::<u32>());
+    Some(raw.min(100) as u8)
+}
+
+fn is_lock_key_toggled(kind: LockKeyKind) -> bool {
+    let vk = match kind {
+        LockKeyKind::CapsLock => VK_CAPITAL,
+        LockKeyKind::NumLock => VK_NUMLOCK,
+    };
+    unsafe { (GetKeyState(vk.0 as i32) & 1) != 0 }
+}
+
+struct RawInputKeyboardGuard(bool);
+
+impl Drop for RawInputKeyboardGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let dev = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            };
+            unsafe {
+                let _ = RegisterRawInputDevices(
+                    &[dev],
+                    std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+                );
+            }
+            self.0 = false;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BrightnessHudTracker {
+    primed: bool,
+    last_pct: Option<u8>,
+    last_slider_at: Option<Instant>,
+    last_slider_pct: Option<u8>,
+}
+
+impl BrightnessHudTracker {
+    fn on_power_setting_changed(&mut self, pct: u8) -> Option<u8> {
+        self.on_power_setting_changed_at(pct, Instant::now())
+    }
+
+    fn on_power_setting_changed_at(&mut self, pct: u8, now: Instant) -> Option<u8> {
+        let clamped = pct.min(100);
+        if !self.primed {
+            self.primed = true;
+            self.last_pct = Some(clamped);
+            return None;
+        }
+        if let (Some(at), Some(slider_pct)) = (self.last_slider_at, self.last_slider_pct) {
+            if now.saturating_duration_since(at) <= Duration::from_millis(800)
+                && clamped.abs_diff(slider_pct) <= 2
+            {
+                self.last_pct = Some(clamped);
+                return None;
+            }
+        }
+        if self.last_pct == Some(clamped) {
+            return None;
+        }
+        self.last_pct = Some(clamped);
+        Some(clamped)
+    }
+
+    fn on_slider_changed(&mut self, prev_pct: Option<u8>, next_pct: Option<u8>) -> Option<u8> {
+        self.on_slider_changed_at(prev_pct, next_pct, Instant::now())
+    }
+
+    fn on_slider_changed_at(
+        &mut self,
+        prev_pct: Option<u8>,
+        next_pct: Option<u8>,
+        now: Instant,
+    ) -> Option<u8> {
+        let next = next_pct?.min(100);
+        self.primed = true;
+        if prev_pct == Some(next) {
+            self.last_pct.get_or_insert(next);
+            return None;
+        }
+        self.last_slider_at = Some(now);
+        self.last_slider_pct = Some(next);
+        if self.last_pct == Some(next) {
+            return None;
+        }
+        self.last_pct = Some(next);
+        Some(next)
+    }
+}
+
+fn connected_bt_names_from_snapshot(
+    snap: &crate::sys::quick_controls::QuickControlsSnapshot,
+) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = snap
+        .bt_devices
+        .iter()
+        .filter(|d| d.connected)
+        .map(|d| d.name.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if snap.bt_devices.is_empty() {
+        if let Some(name) = snap
+            .bt_connected_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            names.insert(name.to_string());
+        }
+    }
+    names
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct BluetoothHudTracker {
+    initialized: bool,
+    last_connected: BTreeSet<String>,
+    last_version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BluetoothHudTransition {
+    Connected(String),
+    Disconnected(String),
+}
+
+impl BluetoothHudTracker {
+    fn update_from_snapshot(
+        &mut self,
+        snap: &crate::sys::quick_controls::QuickControlsSnapshot,
+    ) -> Vec<BluetoothHudTransition> {
+        if snap.version == 0 {
+            return Vec::new();
+        }
+        self.last_version = snap.version;
+        let next_connected = connected_bt_names_from_snapshot(snap);
+        if !self.initialized {
+            self.initialized = true;
+            self.last_connected = next_connected;
+            return Vec::new();
+        }
+        let mut transitions = Vec::new();
+        for name in next_connected.difference(&self.last_connected) {
+            transitions.push(BluetoothHudTransition::Connected(name.clone()));
+        }
+        if snap.bt_available {
+            for name in self.last_connected.difference(&next_connected) {
+                transitions.push(BluetoothHudTransition::Disconnected(name.clone()));
+            }
+            self.last_connected = next_connected;
+        } else {
+            // Transient enumeration failure: ignore disconnects and keep previously known connected set.
+            self.last_connected.extend(next_connected);
+        }
+        transitions
+    }
+}
+
 fn dynamic_island_effectively_visible(cfg: &AppConfig, suppressed_fullscreen: bool) -> bool {
     cfg.dynamic_island_enabled
         && !cfg.dock_position.is_top()
@@ -3261,6 +3843,10 @@ fn island_notifications_visible(cfg: &AppConfig, suppressed_fullscreen: bool) ->
         && cfg.island_notifications_enabled
 }
 
+fn should_display_notification_banner(dnd_enabled: bool, island_allowed: bool) -> bool {
+    !dnd_enabled && island_allowed
+}
+
 fn should_suppress_native_toasts(
     cfg: &AppConfig,
     suppressed_fullscreen: bool,
@@ -3268,7 +3854,7 @@ fn should_suppress_native_toasts(
     pending_notif_count: usize,
 ) -> bool {
     island_notifications_visible(cfg, false)
-        && cfg.island_suppress_native_toasts
+        && (cfg.island_suppress_native_toasts || cfg.dnd_enabled)
         && !suppressed_fullscreen
         && pending_notif_count < MAX_PENDING_NOTIFICATIONS
 }
@@ -3454,9 +4040,8 @@ fn main() {
     let mut run_w_px = (RUN_W as f32 * run_scale).round() as i32;
     let mut run_h_px = (RUN_H as f32 * run_scale).round() as i32;
     let mut tray_w_px = (TRAY_W as f32 * dpi_scale).round() as i32;
-    let mut audio_scale = fitted_popup_scale(AUDIO_W, AUDIO_H, dpi_scale, avail_w, avail_h);
-    let mut audio_w_px = (AUDIO_W as f32 * audio_scale).round() as i32;
-    let mut audio_h_px = (AUDIO_H as f32 * audio_scale).round() as i32;
+    let (mut audio_scale, mut audio_w_px, mut audio_h_px) =
+        audio_popup_dimensions(mon.work, mon.bounds, &cfg, dpi_scale);
     let mut island_scale = fitted_popup_scale(
         ISLAND_HOST_W,
         ISLAND_HOST_H,
@@ -3490,6 +4075,11 @@ fn main() {
     register_class(w!("ChalzDock_AppMenu"), app_menu_wnd_proc);
     register_class(w!("ChalzDock_Preview"), preview_wnd_proc);
     register_class(w!("ChalzDock_Stack"), stack_wnd_proc);
+    register_class_with_cursor(
+        w!("ChalzDockScreenTool"),
+        screen_tool_wnd_proc,
+        Some(IDC_CROSS),
+    );
 
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let noact_ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
@@ -3806,6 +4396,27 @@ fn main() {
         Ok(v) => v,
         Err(_) => return,
     };
+    island_view.set_dnd_active(cfg.dnd_enabled);
+    let power_brightness_notify = PowerSettingNotifyGuard(unsafe {
+        RegisterPowerSettingNotification(
+            HANDLE(dock_hwnd.0),
+            &GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+        .ok()
+    });
+    let raw_keyboard_guard = {
+        let dev = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: dock_hwnd,
+        };
+        let ok = unsafe {
+            RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+        };
+        RawInputKeyboardGuard(ok)
+    };
     // Popup DirectComposition swapchains are allocated lazily on first open & freed after 10s idle
     let mut settings_pop: LazyPopup<SettingsWindowView> = LazyPopup::default();
     let mut settings_visible = false;
@@ -3826,6 +4437,8 @@ fn main() {
     let mut preview_pop: LazyPopup<PreviewPopupHost> = LazyPopup::default();
     let mut preview_state = PreviewHoverState::default();
     let mut stack_pop: LazyPopup<StackPopupHost> = LazyPopup::default();
+    let mut screen_tool_hwnd: Option<HWND> = None;
+    let mut screen_tool_overlay: Option<ScreenToolOverlay> = None;
     let mut folder_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>> = None;
     let mut icon_picker_rx: Option<PendingIconPicker> = None;
     let mut stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
@@ -3864,8 +4477,18 @@ fn main() {
     let brightness = BrightnessController::new();
     let mut last_audio_brightness = brightness.percent();
     let quick_controls = crate::sys::quick_controls::QuickControlsController::new();
+    quick_controls.request_refresh();
     let mut last_qc_version = quick_controls.version();
+    let mut last_start_update_pending = quick_controls.snapshot().windows_update_pending;
+    let mut last_start_update_poll = Instant::now();
     let mut last_qc_poll = Instant::now();
+    let mut brightness_hud = BrightnessHudTracker::default();
+    let mut bt_hud = BluetoothHudTracker::default();
+    let mut last_bt_device_refresh: Option<Instant> = None;
+    let mut pending_bt_device_refresh = false;
+    let mut last_caps_lock = is_lock_key_toggled(LockKeyKind::CapsLock);
+    let mut last_num_lock = is_lock_key_toggled(LockKeyKind::NumLock);
+    let mut lock_recheck_until: Option<Instant> = None;
     let mut update_status = if just_updated
         && (!cfg.dynamic_island_enabled
             || cfg.dock_position.is_top()
@@ -3890,7 +4513,11 @@ fn main() {
             received_unix: now_unix_secs(),
         };
         island_view.record_notification(&gfx, &notif);
-        Some(notif)
+        if !cfg.dnd_enabled {
+            Some(notif)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -3928,12 +4555,19 @@ fn main() {
     let mut last_media_version: u64 = u64::MAX;
     let ai_mgr = AiQuotaManager::start();
     let mut last_ai_version: u64 = 0;
+    let mut weather_started = cfg.dynamic_island_enabled && !cfg.dock_position.is_top();
     let mut weather_svc = WeatherService::start_if_with_location(
-        cfg.dynamic_island_enabled && !cfg.dock_position.is_top(),
+        weather_started,
         saved_to_weather_loc(cfg.weather_location.as_ref()),
     );
-    let mut last_weather_version: u64 = u64::MAX;
+    let mut weather_snap = weather_svc.snapshot();
+    let mut last_weather_version: u64 = weather_svc.version();
     let mut last_weather_search_version: u64 = u64::MAX;
+    let mut last_island_clock_check = Instant::now();
+    let mut last_island_clock_min: (u16, u16) = unsafe {
+        let st = windows::Win32::System::SystemInformation::GetLocalTime();
+        (st.wHour, st.wMinute)
+    };
     let mut was_island_kb_open = false;
     let mut pending_notifs: VecDeque<SystemNotification> =
         VecDeque::with_capacity(MAX_PENDING_NOTIFICATIONS);
@@ -4064,6 +4698,51 @@ fn main() {
         let mut stats_dirty = false;
         let mut scan_pins_changed = false;
         let mut scan_requested = false;
+        let mut screen_tool_dirty = false;
+        macro_rules! screen_tool_ctx {
+            () => {
+                ScreenToolCtx {
+                    gfx: &gfx,
+                    cfg: &mut cfg,
+                    hinst,
+                    screen_tool_hwnd: &mut screen_tool_hwnd,
+                    screen_tool_overlay: &mut screen_tool_overlay,
+                    shelf_store: &mut shelf_store,
+                    island_view: &mut island_view,
+                    active_notif: &mut active_notif,
+                    pending_notifs: &mut pending_notifs,
+                    resume_pending_notif: &mut resume_pending_notif,
+                    force_island_render: &mut force_island_render,
+                    audio_pop: &mut audio_pop,
+                    audio_hwnd,
+                    audio_dirty: &mut audio_dirty,
+                    pending_manual_update_toast: &mut pending_manual_update_toast,
+                    start_pop: &mut start_pop,
+                    start_hwnd,
+                    spot_pop: &mut spot_pop,
+                    spot_hwnd,
+                    run_pop: &mut run_pop,
+                    run_hwnd,
+                    browse_generation: &mut browse_generation,
+                    preview_pop: &mut preview_pop,
+                    preview_hwnd,
+                    preview_state: &mut preview_state,
+                    stack_pop: &mut stack_pop,
+                    stack_hwnd,
+                    clock_pop: &mut clock_pop,
+                    clock_hwnd,
+                    stats_pop: &mut stats_pop,
+                    stats_hwnd,
+                    tray_pop: &mut tray_pop,
+                    tray_hwnd,
+                    app_menu_pop: &mut app_menu_pop,
+                    app_menu_hwnd,
+                    settings_pop: &mut settings_pop,
+                    settings_hwnd,
+                    settings_visible: &mut settings_visible,
+                }
+            };
+        }
         let drained: Vec<UiEvent> = EVENTS.with(|q| q.borrow_mut().drain(..).collect());
         for ev in drained {
             match ev {
@@ -4142,6 +4821,10 @@ fn main() {
                                     &gfx,
                                     &cfg,
                                     &mut catalog,
+                                    &quick_controls,
+                                    &mut last_qc_version,
+                                    &mut last_start_update_pending,
+                                    &mut last_start_update_poll,
                                     &mut overlay_opened_at,
                                 );
                             }
@@ -5574,12 +6257,16 @@ fn main() {
                             let prev_hotkey = cfg.spotlight_hotkey;
                             let had_custom_weather = cfg.weather_location.is_some();
                             cfg = AppConfig::default();
+                            island_view.set_dnd_active(cfg.dnd_enabled);
+                            pending_manual_update_toast = None;
                             dock_view.clear_stack_custom_icons();
                             stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
                             close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                             close_stack_popup(&mut stack_pop, stack_hwnd);
-                            if had_custom_weather {
+                            if had_custom_weather && weather_started {
                                 weather_svc.set_custom_location(None);
+                                weather_snap = weather_svc.snapshot();
+                                last_weather_version = weather_svc.version();
                             }
                             sync_all_popup_backdrops(&cfg, &popup_hwnds);
                             live_capture_ok = sync_all_capture_affinities(
@@ -5690,6 +6377,27 @@ fn main() {
                     }
                     if matches!(
                         action,
+                        SettingsAction::SetDockPosition(_)
+                            | SettingsAction::SetDockHeight(_)
+                            | SettingsAction::SetDockBottomGap(_)
+                            | SettingsAction::ResetDefaults
+                    ) {
+                        let (next_scale, next_w, next_h) =
+                            audio_popup_dimensions(mon.work, mon.bounds, &cfg, dpi_scale);
+                        if (next_scale - audio_scale).abs() > 0.001
+                            || next_w != audio_w_px
+                            || next_h != audio_h_px
+                        {
+                            close_audio_popup(&mut audio_pop, audio_hwnd);
+                            audio_pop.view = None;
+                            audio_scale = next_scale;
+                            audio_w_px = next_w;
+                            audio_h_px = next_h;
+                            HIT_STATE.with(|h| h.borrow_mut().audio_scale = audio_scale);
+                        }
+                    }
+                    if matches!(
+                        action,
                         SettingsAction::ToggleIslandEnabled
                             | SettingsAction::ToggleIslandNotifications
                             | SettingsAction::SetDockPosition(_)
@@ -5741,7 +6449,14 @@ fn main() {
                         }
                         if let Some(sv) = start_pop.as_mut() {
                             if sv.visible {
-                                sv.render(&gfx, &cfg, &mut catalog);
+                                let qc_snap = quick_controls.snapshot();
+                                last_start_update_pending = qc_snap.windows_update_pending;
+                                sv.render(
+                                    &gfx,
+                                    &cfg,
+                                    &mut catalog,
+                                    qc_snap.windows_update_pending,
+                                );
                             }
                         }
                         if let Some(sv) = spot_pop.as_mut() {
@@ -5796,27 +6511,47 @@ fn main() {
                             force_island_render = true;
                         }
                     }
-                    if cfg.dynamic_island_enabled
-                        && !cfg.dock_position.is_top()
-                        && weather_svc.version() == 0
-                    {
-                        weather_svc = WeatherService::start_with_location(saved_to_weather_loc(
-                            cfg.weather_location.as_ref(),
-                        ));
+                    if should_start_weather_service(
+                        cfg.dynamic_island_enabled,
+                        cfg.dock_position.is_top(),
+                        weather_started,
+                    ) {
+                        weather_svc = WeatherService::start_if_with_location(
+                            true,
+                            saved_to_weather_loc(cfg.weather_location.as_ref()),
+                        );
+                        weather_started = true;
+                        weather_snap = weather_svc.snapshot();
+                        last_weather_version = weather_svc.version();
+                        if island_visible {
+                            force_island_render = true;
+                        }
                     }
                     force_dock_render = true;
                 }
                 UiEvent::StartMouseMove(x, y) => {
                     if let Some(sv) = start_pop.as_mut() {
                         if sv.set_mouse(Some((x, y))) && sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            let qc_snap = quick_controls.snapshot();
+                            sv.render(
+                                &gfx,
+                                &cfg,
+                                &mut catalog,
+                                qc_snap.windows_update_pending,
+                            );
                         }
                     }
                 }
                 UiEvent::StartMouseLeave => {
                     if let Some(sv) = start_pop.as_mut() {
                         if sv.set_mouse(None) && sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            let qc_snap = quick_controls.snapshot();
+                            sv.render(
+                                &gfx,
+                                &cfg,
+                                &mut catalog,
+                                qc_snap.windows_update_pending,
+                            );
                         }
                     }
                 }
@@ -5824,7 +6559,13 @@ fn main() {
                     if let Some(sv) = start_pop.as_mut() {
                         sv.on_wheel(delta);
                         if sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            let qc_snap = quick_controls.snapshot();
+                            sv.render(
+                                &gfx,
+                                &cfg,
+                                &mut catalog,
+                                qc_snap.windows_update_pending,
+                            );
                         }
                     }
                 }
@@ -5832,7 +6573,13 @@ fn main() {
                     if let Some(sv) = start_pop.as_mut() {
                         sv.on_char(ch);
                         if sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            let qc_snap = quick_controls.snapshot();
+                            sv.render(
+                                &gfx,
+                                &cfg,
+                                &mut catalog,
+                                qc_snap.windows_update_pending,
+                            );
                         }
                     }
                 }
@@ -5842,36 +6589,52 @@ fn main() {
                     } else if vk == VK_RETURN.0 {
                         let act = start_pop.as_mut().and_then(|sv| sv.on_enter(&catalog));
                         if let Some(act) = act {
-                            handle_start_action(
+                            if let Some(tool) = handle_start_action(
                                 act,
                                 &mut catalog,
                                 &mut start_pop,
                                 start_hwnd,
                                 &sleep_fail_tx,
-                            );
+                            ) {
+                                dispatch_quick_tool_action(tool, true, &mut screen_tool_ctx!());
+                            }
                         }
                     }
                 }
                 UiEvent::StartClick(x, y) => {
                     let act = start_pop.as_mut().and_then(|sv| sv.on_click(x, y));
                     if let Some(act) = act {
-                        handle_start_action(
+                        if let Some(tool) = handle_start_action(
                             act,
                             &mut catalog,
                             &mut start_pop,
                             start_hwnd,
                             &sleep_fail_tx,
-                        );
+                        ) {
+                            dispatch_quick_tool_action(tool, true, &mut screen_tool_ctx!());
+                        }
                     } else if let Some(sv) = start_pop.as_mut() {
                         if sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            let qc_snap = quick_controls.snapshot();
+                            sv.render(
+                                &gfx,
+                                &cfg,
+                                &mut catalog,
+                                qc_snap.windows_update_pending,
+                            );
                         }
                     }
                 }
                 UiEvent::StartPaint => {
                     if let Some(sv) = start_pop.as_mut() {
                         if sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            let qc_snap = quick_controls.snapshot();
+                            sv.render(
+                                &gfx,
+                                &cfg,
+                                &mut catalog,
+                                qc_snap.windows_update_pending,
+                            );
                         }
                     }
                 }
@@ -5925,13 +6688,16 @@ fn main() {
                                 &mut pending_notifs,
                                 &mut resume_pending_notif,
                             );
-                            handle_spotlight_action(
+                            if let Some(tool) = handle_spotlight_action(
                                 act,
                                 &mut catalog,
                                 &mut spot_pop,
                                 spot_hwnd,
                                 &mut island_view,
-                            );
+                                &sleep_fail_tx,
+                            ) {
+                                dispatch_quick_tool_action(tool, true, &mut screen_tool_ctx!());
+                            }
                             force_island_render = true;
                         }
                     }
@@ -5946,13 +6712,16 @@ fn main() {
                             &mut pending_notifs,
                             &mut resume_pending_notif,
                         );
-                        handle_spotlight_action(
+                        if let Some(tool) = handle_spotlight_action(
                             act,
                             &mut catalog,
                             &mut spot_pop,
                             spot_hwnd,
                             &mut island_view,
-                        );
+                            &sleep_fail_tx,
+                        ) {
+                            dispatch_quick_tool_action(tool, true, &mut screen_tool_ctx!());
+                        }
                         force_island_render = true;
                     }
                 }
@@ -6181,10 +6950,25 @@ fn main() {
                 }
                 UiEvent::AudioMouseMove(x, y) => {
                     if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
+                        let prev_brightness = last_audio_brightness;
                         let changed = av.on_mouse_move(x, y, &mut audio, &brightness);
                         if changed {
                             audio_state = audio.poll().0;
                             last_audio_brightness = brightness.percent();
+                            if let Some(pct) =
+                                brightness_hud.on_slider_changed(prev_brightness, last_audio_brightness)
+                            {
+                                if island_hud_allowed(&cfg) {
+                                    requeue_interrupted_notification(
+                                        island_view.has_notification_toast(),
+                                        &mut active_notif,
+                                        &mut pending_notifs,
+                                        &mut resume_pending_notif,
+                                    );
+                                    island_view.post_brightness_hud(pct);
+                                    force_island_render = true;
+                                }
+                            }
                             force_dock_render = true;
                         }
                         audio_dirty = true;
@@ -6200,9 +6984,24 @@ fn main() {
                 }
                 UiEvent::AudioMouseDown(x, y) => {
                     if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
+                        let prev_brightness = last_audio_brightness;
                         if av.on_mouse_down(x, y, &mut audio, &brightness) {
                             audio_state = audio.poll().0;
                             last_audio_brightness = brightness.percent();
+                            if let Some(pct) =
+                                brightness_hud.on_slider_changed(prev_brightness, last_audio_brightness)
+                            {
+                                if island_hud_allowed(&cfg) {
+                                    requeue_interrupted_notification(
+                                        island_view.has_notification_toast(),
+                                        &mut active_notif,
+                                        &mut pending_notifs,
+                                        &mut resume_pending_notif,
+                                    );
+                                    island_view.post_brightness_hud(pct);
+                                    force_island_render = true;
+                                }
+                            }
                             force_dock_render = true;
                         }
                         audio_dirty = true;
@@ -6220,6 +7019,35 @@ fn main() {
                         AudioPopupOutcome::OpenSoundSettings => {
                             close_audio_popup(&mut audio_pop, audio_hwnd);
                             launch_target("ms-settings:sound");
+                        }
+                        AudioPopupOutcome::ToggleDnd => {
+                            toggle_dnd(
+                                &mut cfg,
+                                &mut island_view,
+                                &mut active_notif,
+                                &mut pending_notifs,
+                                &mut resume_pending_notif,
+                                &mut pending_manual_update_toast,
+                                &mut force_island_render,
+                                &audio_pop,
+                                &mut audio_dirty,
+                            );
+                        }
+                        AudioPopupOutcome::StartColorPicker => {
+                            close_audio_popup(&mut audio_pop, audio_hwnd);
+                            start_screen_tool(
+                                ScreenToolMode::ColorPicker,
+                                true,
+                                &mut screen_tool_ctx!(),
+                            );
+                        }
+                        AudioPopupOutcome::StartRegionSnip => {
+                            close_audio_popup(&mut audio_pop, audio_hwnd);
+                            start_screen_tool(
+                                ScreenToolMode::RegionSnip,
+                                true,
+                                &mut screen_tool_ctx!(),
+                            );
                         }
                         AudioPopupOutcome::None => {
                             if audio_pop.is_visible(|v| v.visible) {
@@ -6421,11 +7249,13 @@ fn main() {
                                     received_unix: now_unix_secs(),
                                 };
                                 island_view.record_notification(&gfx, &notif);
-                                enqueue_pending_notification(
-                                    &mut pending_notifs,
-                                    resume_pending_notif,
-                                    notif,
-                                );
+                                if !cfg.dnd_enabled {
+                                    enqueue_pending_notification(
+                                        &mut pending_notifs,
+                                        resume_pending_notif,
+                                        notif,
+                                    );
+                                }
                             }
                             continue;
                         }
@@ -6441,11 +7271,13 @@ fn main() {
                                     received_unix: now_unix_secs(),
                                 };
                                 island_view.record_notification(&gfx, &notif);
-                                enqueue_pending_notification(
-                                    &mut pending_notifs,
-                                    resume_pending_notif,
-                                    notif,
-                                );
+                                if !cfg.dnd_enabled {
+                                    enqueue_pending_notification(
+                                        &mut pending_notifs,
+                                        resume_pending_notif,
+                                        notif,
+                                    );
+                                }
                             }
                             continue;
                         }
@@ -6645,7 +7477,155 @@ fn main() {
                                     focus_window(target);
                                 }
                             }
-                            PreviewAction::CloseWindow(raw_hwnd) => {
+                            PreviewAction::ToggleAlwaysOnTop(raw_hwnd) => {
+                                if let Some(target) = is_valid_preview_target(
+                                    raw_hwnd,
+                                    shown_app_id.as_deref(),
+                                    &dock_items,
+                                    |h| unsafe { IsWindow(h).as_bool() },
+                                ) {
+                                    if unsafe { IsHungAppWindow(target).as_bool() } {
+                                        if island_hud_allowed(&cfg) {
+                                            requeue_interrupted_notification(
+                                                island_view.has_notification_toast(),
+                                                &mut active_notif,
+                                                &mut pending_notifs,
+                                                &mut resume_pending_notif,
+                                            );
+                                            island_view.post_toast(
+                                                "Window not responding".into(),
+                                                "Wait for app to respond".into(),
+                                                2600,
+                                            );
+                                            force_island_render = true;
+                                        }
+                                        continue;
+                                    }
+                                    let insert_after = if is_window_topmost(target) {
+                                        HWND_NOTOPMOST
+                                    } else {
+                                        HWND_TOPMOST
+                                    };
+                                    let set_res = unsafe {
+                                        SetWindowPos(
+                                            target,
+                                            insert_after,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            SWP_NOMOVE
+                                                | SWP_NOSIZE
+                                                | SWP_NOACTIVATE
+                                                | SWP_ASYNCWINDOWPOS,
+                                        )
+                                    };
+                                    if let Err(ref err) = set_res {
+                                        if is_access_denied_error(err) && island_hud_allowed(&cfg) {
+                                            requeue_interrupted_notification(
+                                                island_view.has_notification_toast(),
+                                                &mut active_notif,
+                                                &mut pending_notifs,
+                                                &mut resume_pending_notif,
+                                            );
+                                            island_view.post_toast(
+                                                "Elevated window".into(),
+                                                "Cannot control admin window".into(),
+                                                2600,
+                                            );
+                                            force_island_render = true;
+                                        }
+                                    }
+                                    if let Some(item) = shown_app_id.as_deref().and_then(|app_id| {
+                                        dock_items
+                                            .iter()
+                                            .find(|it| {
+                                                it.id == app_id
+                                                    && it.is_running
+                                                    && !it.hwnds.is_empty()
+                                            })
+                                            .cloned()
+                                    }) {
+                                        let anchor =
+                                            preview_state.last_anchor_center.unwrap_or((
+                                                mon.bounds.left + 200,
+                                                mon.bounds.bottom - 40,
+                                            ));
+                                        show_or_update_preview_popup(
+                                            &mut preview_pop,
+                                            preview_hwnd,
+                                            &mut preview_state,
+                                            &item,
+                                            anchor,
+                                            mon.work,
+                                            mon.bounds,
+                                            dpi_scale,
+                                            &gfx,
+                                            &cfg,
+                                            &popup_hwnds,
+                                        );
+                                    }
+                                    last_win_poll = Instant::now() - Duration::from_millis(620);
+                                } else {
+                                    last_win_poll = Instant::now() - Duration::from_millis(1000);
+                                    close_preview_popup(
+                                        &mut preview_pop,
+                                        preview_hwnd,
+                                        &mut preview_state,
+                                    );
+                                }
+                            }
+                            PreviewAction::SnapLeft(raw_hwnd)
+                            | PreviewAction::SnapRight(raw_hwnd) => {
+                                let left = matches!(act, PreviewAction::SnapLeft(_));
+                                let valid_target = is_valid_preview_target(
+                                    raw_hwnd,
+                                    shown_app_id.as_deref(),
+                                    &dock_items,
+                                    |h| unsafe { IsWindow(h).as_bool() },
+                                );
+                                close_preview_popup(
+                                    &mut preview_pop,
+                                    preview_hwnd,
+                                    &mut preview_state,
+                                );
+                                if let Some(target) = valid_target {
+                                    if unsafe { IsHungAppWindow(target).as_bool() } {
+                                        if island_hud_allowed(&cfg) {
+                                            requeue_interrupted_notification(
+                                                island_view.has_notification_toast(),
+                                                &mut active_notif,
+                                                &mut pending_notifs,
+                                                &mut resume_pending_notif,
+                                            );
+                                            island_view.post_toast(
+                                                "Window not responding".into(),
+                                                "Wait for app to respond".into(),
+                                                2600,
+                                            );
+                                            force_island_render = true;
+                                        }
+                                    } else if let Err(WindowControlError::AccessDenied) =
+                                        snap_window_half(target, left)
+                                    {
+                                        if island_hud_allowed(&cfg) {
+                                            requeue_interrupted_notification(
+                                                island_view.has_notification_toast(),
+                                                &mut active_notif,
+                                                &mut pending_notifs,
+                                                &mut resume_pending_notif,
+                                            );
+                                            island_view.post_toast(
+                                                "Elevated window".into(),
+                                                "Cannot control admin window".into(),
+                                                2600,
+                                            );
+                                            force_island_render = true;
+                                        }
+                                    }
+                                }
+                            }
+                            PreviewAction::MinimizeWindow(raw_hwnd) => {
                                 if let Some(target) = is_valid_preview_target(
                                     raw_hwnd,
                                     shown_app_id.as_deref(),
@@ -6653,7 +7633,89 @@ fn main() {
                                     |h| unsafe { IsWindow(h).as_bool() },
                                 ) {
                                     unsafe {
-                                        let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                        let _ = ShowWindowAsync(target, SW_MINIMIZE);
+                                    }
+                                    last_win_poll = Instant::now() - Duration::from_millis(620);
+                                    if let Some(item) = shown_app_id.as_deref().and_then(|app_id| {
+                                        dock_items
+                                            .iter()
+                                            .find(|it| {
+                                                it.id == app_id
+                                                    && it.is_running
+                                                    && !it.hwnds.is_empty()
+                                            })
+                                            .cloned()
+                                    }) {
+                                        let anchor =
+                                            preview_state.last_anchor_center.unwrap_or((
+                                                mon.bounds.left + 200,
+                                                mon.bounds.bottom - 40,
+                                            ));
+                                        show_or_update_preview_popup(
+                                            &mut preview_pop,
+                                            preview_hwnd,
+                                            &mut preview_state,
+                                            &item,
+                                            anchor,
+                                            mon.work,
+                                            mon.bounds,
+                                            dpi_scale,
+                                            &gfx,
+                                            &cfg,
+                                            &popup_hwnds,
+                                        );
+                                    }
+                                } else {
+                                    last_win_poll = Instant::now() - Duration::from_millis(1000);
+                                    close_preview_popup(
+                                        &mut preview_pop,
+                                        preview_hwnd,
+                                        &mut preview_state,
+                                    );
+                                }
+                            }
+                            PreviewAction::CloseWindow(raw_hwnd) => {
+                                if let Some(target) = is_valid_preview_target(
+                                    raw_hwnd,
+                                    shown_app_id.as_deref(),
+                                    &dock_items,
+                                    |h| unsafe { IsWindow(h).as_bool() },
+                                ) {
+                                    if unsafe { IsHungAppWindow(target).as_bool() } {
+                                        if island_hud_allowed(&cfg) {
+                                            requeue_interrupted_notification(
+                                                island_view.has_notification_toast(),
+                                                &mut active_notif,
+                                                &mut pending_notifs,
+                                                &mut resume_pending_notif,
+                                            );
+                                            island_view.post_toast(
+                                                "Window not responding".into(),
+                                                "Wait for app to respond".into(),
+                                                2600,
+                                            );
+                                            force_island_render = true;
+                                        }
+                                        continue;
+                                    }
+                                    let post_res = unsafe {
+                                        PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0))
+                                    };
+                                    if let Err(ref err) = post_res {
+                                        if is_access_denied_error(err) && island_hud_allowed(&cfg) {
+                                            requeue_interrupted_notification(
+                                                island_view.has_notification_toast(),
+                                                &mut active_notif,
+                                                &mut pending_notifs,
+                                                &mut resume_pending_notif,
+                                            );
+                                            island_view.post_toast(
+                                                "Elevated window".into(),
+                                                "Cannot control admin window".into(),
+                                                2600,
+                                            );
+                                            force_island_render = true;
+                                        }
                                     }
                                     // Trigger a fast follow-up window refresh so the preview updates
                                     // or closes immediately once the target window exits.
@@ -6890,9 +7952,11 @@ fn main() {
                     run_w_px = (RUN_W as f32 * run_scale).round() as i32;
                     run_h_px = (RUN_H as f32 * run_scale).round() as i32;
                     tray_w_px = (TRAY_W as f32 * dpi_scale).round() as i32;
-                    audio_scale = fitted_popup_scale(AUDIO_W, AUDIO_H, dpi_scale, avail_w, avail_h);
-                    audio_w_px = (AUDIO_W as f32 * audio_scale).round() as i32;
-                    audio_h_px = (AUDIO_H as f32 * audio_scale).round() as i32;
+                    let (next_audio_scale, next_audio_w_px, next_audio_h_px) =
+                        audio_popup_dimensions(mon.work, mon.bounds, &cfg, dpi_scale);
+                    audio_scale = next_audio_scale;
+                    audio_w_px = next_audio_w_px;
+                    audio_h_px = next_audio_h_px;
                     settings_scale = settings_dimensions(dpi_scale, mon.work).0;
                     clock_scale = fitted_popup_scale(CLOCK_W, CLOCK_H, dpi_scale, avail_w, avail_h);
                     stats_scale = fitted_popup_scale(STATS_W, STATS_H, dpi_scale, avail_w, avail_h);
@@ -6970,7 +8034,13 @@ fn main() {
                             cv.render(&cfg);
                         }
                         if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            let qc_snap = quick_controls.snapshot();
+                            sv.render(
+                                &gfx,
+                                &cfg,
+                                &mut catalog,
+                                qc_snap.windows_update_pending,
+                            );
                         }
                         if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
                             sv.render(&gfx, &cfg, &mut catalog);
@@ -6990,6 +8060,81 @@ fn main() {
                         if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
                             sh.render_now(&gfx, &cfg, 0.0);
                         }
+                    }
+                }
+                UiEvent::PowerStatusChanged => {
+                    last_power_poll = Instant::now();
+                    if let Some(ev) = power_mon.poll() {
+                        battery_health = power_mon.health();
+                        if island_hud_allowed(&cfg) {
+                            requeue_interrupted_notification(
+                                island_view.has_notification_toast(),
+                                &mut active_notif,
+                                &mut pending_notifs,
+                                &mut resume_pending_notif,
+                            );
+                            island_view.post_power_hud(ev);
+                            force_island_render = true;
+                        }
+                    }
+                }
+                UiEvent::BrightnessChanged(pct) => {
+                    if audio_pop.is_visible(|v| v.visible) {
+                        brightness.request_refresh();
+                    }
+                    if let Some(next_pct) = brightness_hud.on_power_setting_changed(pct) {
+                        if island_hud_allowed(&cfg) {
+                            requeue_interrupted_notification(
+                                island_view.has_notification_toast(),
+                                &mut active_notif,
+                                &mut pending_notifs,
+                                &mut resume_pending_notif,
+                            );
+                            island_view.post_brightness_hud(next_pct);
+                            force_island_render = true;
+                        }
+                    }
+                }
+                UiEvent::DeviceTopologyChanged => {
+                    let ready = last_bt_device_refresh
+                        .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                        .unwrap_or(true);
+                    if ready {
+                        last_bt_device_refresh = Some(Instant::now());
+                        pending_bt_device_refresh = false;
+                        quick_controls.request_refresh();
+                    } else {
+                        pending_bt_device_refresh = true;
+                    }
+                }
+                UiEvent::LockKeyPressed(kind) => {
+                    let vk = match kind {
+                        LockKeyKind::CapsLock => VK_CAPITAL,
+                        LockKeyKind::NumLock => VK_NUMLOCK,
+                    };
+                    let async_down =
+                        unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 };
+                    let now = is_lock_key_toggled(kind);
+                    let last = match kind {
+                        LockKeyKind::CapsLock => &mut last_caps_lock,
+                        LockKeyKind::NumLock => &mut last_num_lock,
+                    };
+                    if now != *last {
+                        *last = now;
+                        lock_recheck_until = None;
+                        if island_hud_allowed(&cfg) {
+                            requeue_interrupted_notification(
+                                island_view.has_notification_toast(),
+                                &mut active_notif,
+                                &mut pending_notifs,
+                                &mut resume_pending_notif,
+                            );
+                            island_view.post_lock_key_hud(kind, now);
+                            force_island_render = true;
+                        }
+                    } else if async_down || lock_recheck_until.is_none() {
+                        // Foreground app may latch the OS toggle bit a few ms after WM_INPUT arrives.
+                        lock_recheck_until = Some(Instant::now() + Duration::from_millis(80));
                     }
                 }
                 UiEvent::HotkeySpotlight => {
@@ -7236,6 +8381,72 @@ fn main() {
                         push_event(UiEvent::OpenSettingsWindow);
                     }
                 }
+                UiEvent::HotkeyColorPicker => {
+                    start_screen_tool(
+                        ScreenToolMode::ColorPicker,
+                        false,
+                        &mut screen_tool_ctx!(),
+                    );
+                    screen_tool_dirty = false;
+                }
+                UiEvent::HotkeyRegionSnip => {
+                    start_screen_tool(
+                        ScreenToolMode::RegionSnip,
+                        false,
+                        &mut screen_tool_ctx!(),
+                    );
+                    screen_tool_dirty = false;
+                }
+                UiEvent::ScreenToolMouseMove(x, y) => {
+                    if let Some(ov) = screen_tool_overlay.as_mut() {
+                        ov.on_mouse_move(x, y);
+                        screen_tool_dirty = true;
+                    }
+                }
+                UiEvent::ScreenToolMouseDown(x, y) => {
+                    let res = screen_tool_overlay
+                        .as_mut()
+                        .and_then(|ov| ov.on_mouse_down(x, y));
+                    if let Some(result) = res {
+                        finish_screen_tool(result, &mut screen_tool_ctx!());
+                        screen_tool_dirty = false;
+                    } else if screen_tool_overlay.is_some() {
+                        screen_tool_dirty = true;
+                    }
+                }
+                UiEvent::ScreenToolMouseUp(x, y) => {
+                    let res = screen_tool_overlay
+                        .as_mut()
+                        .and_then(|ov| ov.on_mouse_up(x, y));
+                    if let Some(result) = res {
+                        finish_screen_tool(result, &mut screen_tool_ctx!());
+                        screen_tool_dirty = false;
+                    } else if screen_tool_overlay.is_some() {
+                        screen_tool_dirty = true;
+                    }
+                }
+                UiEvent::ScreenToolWheel(delta) => {
+                    if let Some(ov) = screen_tool_overlay.as_mut() {
+                        let clamped = delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                        ov.on_scroll(clamped);
+                        screen_tool_dirty = true;
+                    }
+                }
+                UiEvent::ScreenToolKeyDown(vk) => {
+                    let res = screen_tool_overlay
+                        .as_mut()
+                        .and_then(|ov| ov.on_key_down(vk));
+                    if let Some(result) = res {
+                        finish_screen_tool(result, &mut screen_tool_ctx!());
+                        screen_tool_dirty = false;
+                    }
+                }
+                UiEvent::ScreenToolCancel => {
+                    if screen_tool_overlay.is_some() || screen_tool_hwnd.is_some() {
+                        finish_screen_tool(ScreenToolResult::Cancelled, &mut screen_tool_ctx!());
+                        screen_tool_dirty = false;
+                    }
+                }
                 UiEvent::WinKeyPressed => {
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
@@ -7266,6 +8477,10 @@ fn main() {
                         &gfx,
                         &cfg,
                         &mut catalog,
+                        &quick_controls,
+                        &mut last_qc_version,
+                        &mut last_start_update_pending,
+                        &mut last_start_update_poll,
                         &mut overlay_opened_at,
                     );
                 }
@@ -7311,6 +8526,16 @@ fn main() {
                     }
                 }
             }
+        }
+        if screen_tool_dirty {
+            if let Some(ov) = screen_tool_overlay.as_mut() {
+                ov.render(&gfx, &cfg);
+            }
+        }
+        if screen_tool_overlay.is_some()
+            && (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0
+        {
+            finish_screen_tool(ScreenToolResult::Cancelled, &mut screen_tool_ctx!());
         }
 
         if !running {
@@ -7400,7 +8625,13 @@ fn main() {
             if let Some(stv) = start_pop.as_mut() {
                 stv.invalidate_catalog();
                 if stv.visible {
-                    stv.render(&gfx, &cfg, &mut catalog);
+                    let qc_snap = quick_controls.snapshot();
+                    stv.render(
+                        &gfx,
+                        &cfg,
+                        &mut catalog,
+                        qc_snap.windows_update_pending,
+                    );
                 }
             }
             refresh_scan_pinned_flags(&mut scan_results, &pinned_apps);
@@ -7432,10 +8663,12 @@ fn main() {
                         received_unix: now_unix_secs(),
                     };
                     if is_manual {
-                        if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                        if island_notifications_visible(&cfg, false) {
                             island_view.record_notification(&gfx, &notif);
+                            if !cfg.dnd_enabled {
+                                pending_manual_update_toast = Some(notif);
+                            }
                         }
-                        pending_manual_update_toast = Some(notif);
                     } else {
                         pending_update_notif = Some(notif);
                     }
@@ -7451,10 +8684,12 @@ fn main() {
                             avatar_bgra: None,
                             received_unix: now_unix_secs(),
                         };
-                        if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                        if island_notifications_visible(&cfg, false) {
                             island_view.record_notification(&gfx, &notif);
+                            if !cfg.dnd_enabled {
+                                pending_manual_update_toast = Some(notif);
+                            }
                         }
-                        pending_manual_update_toast = Some(notif);
                     }
                 }
                 Err(err) => {
@@ -7468,10 +8703,12 @@ fn main() {
                             avatar_bgra: None,
                             received_unix: now_unix_secs(),
                         };
-                        if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                        if island_notifications_visible(&cfg, false) {
                             island_view.record_notification(&gfx, &notif);
+                            if !cfg.dnd_enabled {
+                                pending_manual_update_toast = Some(notif);
+                            }
                         }
-                        pending_manual_update_toast = Some(notif);
                     }
                 }
             }
@@ -7496,10 +8733,12 @@ fn main() {
                             avatar_bgra: None,
                             received_unix: now_unix_secs(),
                         };
-                        if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                        if island_notifications_visible(&cfg, false) {
                             island_view.record_notification(&gfx, &notif);
+                            if !cfg.dnd_enabled {
+                                pending_manual_update_toast = Some(notif);
+                            }
                         }
-                        pending_manual_update_toast = Some(notif);
                     }
                 },
                 Err(err) => {
@@ -7512,10 +8751,12 @@ fn main() {
                         avatar_bgra: None,
                         received_unix: now_unix_secs(),
                     };
-                    if island_notifications_visible(&cfg, suppressed_fullscreen) {
+                    if island_notifications_visible(&cfg, false) {
                         island_view.record_notification(&gfx, &notif);
+                        if !cfg.dnd_enabled {
+                            pending_manual_update_toast = Some(notif);
+                        }
                     }
-                    pending_manual_update_toast = Some(notif);
                 }
             }
             settings_dirty = true;
@@ -7539,6 +8780,26 @@ fn main() {
                 }
             }
         }
+        if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
+            if last_start_update_poll.elapsed() >= Duration::from_secs(5) {
+                last_start_update_poll = Instant::now();
+                quick_controls.request_windows_update_refresh();
+            }
+            let qc_ver = quick_controls.version();
+            if qc_ver != last_qc_version {
+                last_qc_version = qc_ver;
+                let qc_snap = quick_controls.snapshot();
+                if qc_snap.windows_update_pending != last_start_update_pending {
+                    last_start_update_pending = qc_snap.windows_update_pending;
+                    sv.render(
+                        &gfx,
+                        &cfg,
+                        &mut catalog,
+                        qc_snap.windows_update_pending,
+                    );
+                }
+            }
+        }
         let cat_entries_ver = catalog.entries_version();
         let cat_icons_ver = catalog.icons_version();
         if cat_entries_ver != last_catalog_entries_ver || cat_icons_ver != last_catalog_icons_ver {
@@ -7548,7 +8809,14 @@ fn main() {
                 sv.render(&gfx, &cfg, &mut catalog);
             }
             if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
-                sv.render(&gfx, &cfg, &mut catalog);
+                let qc_snap = quick_controls.snapshot();
+                last_start_update_pending = qc_snap.windows_update_pending;
+                sv.render(
+                    &gfx,
+                    &cfg,
+                    &mut catalog,
+                    qc_snap.windows_update_pending,
+                );
             }
         }
 
@@ -7738,6 +9006,72 @@ fn main() {
             }
         }
 
+        if pending_bt_device_refresh
+            && last_bt_device_refresh
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+        {
+            pending_bt_device_refresh = false;
+            last_bt_device_refresh = Some(Instant::now());
+            quick_controls.request_refresh();
+        }
+        let qc_ver_now = quick_controls.version();
+        if qc_ver_now != bt_hud.last_version && qc_ver_now > 0 {
+            let qc_snap = quick_controls.snapshot();
+            let transitions = bt_hud.update_from_snapshot(&qc_snap);
+            if !transitions.is_empty() && island_hud_allowed(&cfg) {
+                for transition in transitions {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    match transition {
+                        BluetoothHudTransition::Connected(name) => {
+                            island_view.post_bluetooth_hud(&name, true);
+                        }
+                        BluetoothHudTransition::Disconnected(prev) => {
+                            island_view.post_bluetooth_hud(&prev, false);
+                        }
+                    }
+                }
+                force_island_render = true;
+            }
+        }
+        let caps_now = is_lock_key_toggled(LockKeyKind::CapsLock);
+        if caps_now != last_caps_lock {
+            last_caps_lock = caps_now;
+            lock_recheck_until = None;
+            if island_hud_allowed(&cfg) {
+                requeue_interrupted_notification(
+                    island_view.has_notification_toast(),
+                    &mut active_notif,
+                    &mut pending_notifs,
+                    &mut resume_pending_notif,
+                );
+                island_view.post_lock_key_hud(LockKeyKind::CapsLock, caps_now);
+                force_island_render = true;
+            }
+        }
+        let num_now = is_lock_key_toggled(LockKeyKind::NumLock);
+        if num_now != last_num_lock {
+            last_num_lock = num_now;
+            lock_recheck_until = None;
+            if island_hud_allowed(&cfg) {
+                requeue_interrupted_notification(
+                    island_view.has_notification_toast(),
+                    &mut active_notif,
+                    &mut pending_notifs,
+                    &mut resume_pending_notif,
+                );
+                island_view.post_lock_key_hud(LockKeyKind::NumLock, num_now);
+                force_island_render = true;
+            }
+        }
+        if lock_recheck_until.is_some_and(|until| Instant::now() >= until) {
+            lock_recheck_until = None;
+        }
+
         if last_power_poll.elapsed() >= Duration::from_millis(1500) {
             last_power_poll = Instant::now();
             let ev = power_mon.poll();
@@ -7745,14 +9079,16 @@ fn main() {
                 battery_health = power_mon.health();
             }
             if let Some(ev) = ev {
-                requeue_interrupted_notification(
-                    island_view.has_notification_toast(),
-                    &mut active_notif,
-                    &mut pending_notifs,
-                    &mut resume_pending_notif,
-                );
-                island_view.post_power_hud(ev);
-                force_island_render = true;
+                if island_hud_allowed(&cfg) {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_power_hud(ev);
+                    force_island_render = true;
+                }
             }
         }
 
@@ -7783,7 +9119,9 @@ fn main() {
             dynamic_island_effectively_visible(&cfg, suppressed_fullscreen);
 
         // Keep Dock & Dynamic Island cleanly above borderless maximized apps (Spotify, Chrome, Zeron)
-        if last_topmost_pulse.elapsed() >= Duration::from_millis(1800) {
+        if screen_tool_overlay.is_none()
+            && last_topmost_pulse.elapsed() >= Duration::from_millis(1800)
+        {
             last_topmost_pulse = Instant::now();
             unsafe {
                 let _ = SetWindowPos(
@@ -7987,6 +9325,7 @@ fn main() {
         let preview_blocked = !cfg.window_preview_enabled
             || popup_open
             || settings_visible
+            || screen_tool_overlay.is_some()
             || dock_view.is_hidden
             || dock_view.is_fully_hidden()
             || dock_view.is_dragging();
@@ -8107,7 +9446,13 @@ fn main() {
                         cv.render(&cfg);
                     }
                     if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
-                        sv.render(&gfx, &cfg, &mut catalog);
+                        let qc_snap = quick_controls.snapshot();
+                        sv.render(
+                            &gfx,
+                            &cfg,
+                            &mut catalog,
+                            qc_snap.windows_update_pending,
+                        );
                     }
                     if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
                         sv.render(&gfx, &cfg, &mut catalog);
@@ -8157,9 +9502,26 @@ fn main() {
                 force_island_render = true;
             }
         }
+        if should_poll_island_clock(
+            cfg.dynamic_island_enabled,
+            cfg.dock_position.is_top(),
+            island_view.is_fully_hidden(),
+            last_island_clock_check.elapsed(),
+        ) {
+            last_island_clock_check = Instant::now();
+            let cur_island_clock_min = unsafe {
+                let st = windows::Win32::System::SystemInformation::GetLocalTime();
+                (st.wHour, st.wMinute)
+            };
+            if cur_island_clock_min != last_island_clock_min {
+                last_island_clock_min = cur_island_clock_min;
+                force_island_render = true;
+            }
+        }
         let weather_ver = weather_svc.version();
         if weather_ver != last_weather_version {
             last_weather_version = weather_ver;
+            weather_snap = weather_svc.snapshot();
             if !island_view.is_fully_hidden() {
                 force_island_render = true;
             }
@@ -8173,10 +9535,14 @@ fn main() {
             }
         }
         let notifications = notif_svc.drain();
-        if notifications_visible {
+        let record_notif_history = island_notifications_visible(&cfg, false);
+        let allow_notif_banner = should_display_notification_banner(cfg.dnd_enabled, notifications_visible);
+        if record_notif_history {
             if let Some(notif) = pending_update_notif.take() {
                 island_view.record_notification(&gfx, &notif);
-                enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+                if allow_notif_banner {
+                    enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+                }
                 force_island_render = true;
             }
             while let Ok((title, body)) = sleep_fail_rx.try_recv() {
@@ -8189,14 +9555,20 @@ fn main() {
                     received_unix: now_unix_secs(),
                 };
                 island_view.record_notification(&gfx, &notif);
-                enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+                if allow_notif_banner {
+                    enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+                }
                 force_island_render = true;
             }
             for notif in notifications {
                 island_view.record_notification(&gfx, &notif);
-                enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+                if allow_notif_banner {
+                    enqueue_pending_notification(&mut pending_notifs, resume_pending_notif, notif);
+                }
                 force_island_render = true;
             }
+        }
+        if allow_notif_banner {
             if !island_view.has_any_toast() && !island_view.is_drag_active() {
                 if let Some(notif) = pending_manual_update_toast.take() {
                     island_view.expanded = false;
@@ -8213,7 +9585,7 @@ fn main() {
                 }
             }
         } else {
-            if !cfg.dynamic_island_enabled || !cfg.island_notifications_enabled {
+            if !record_notif_history || cfg.dnd_enabled {
                 pending_manual_update_toast = None;
             }
             pending_notifs.clear();
@@ -8223,13 +9595,16 @@ fn main() {
                 island_view.dismiss_notification_toast();
                 force_island_render = true;
             }
-            while let Ok((title, body)) = sleep_fail_rx.try_recv() {
-                show_warning_alert(title, body);
+            if !record_notif_history {
+                while let Ok((title, body)) = sleep_fail_rx.try_recv() {
+                    show_warning_alert(title, body);
+                }
             }
         }
         let (island_spring, island_wave, island_timer_tick) = island_view.tick(
             dt,
             &media_snap,
+            &weather_snap,
             dock_view.is_hidden,
             cursor_at_top_center,
         );
@@ -8280,7 +9655,6 @@ fn main() {
         if island_effectively_visible
             && (island_spring || island_wave || island_timer_tick || force_island_render)
         {
-            let weather_snap = weather_svc.snapshot();
             island_view.render(
                 &gfx,
                 &cfg,
@@ -8398,30 +9772,16 @@ fn main() {
         {
             (0, 0, 0, 0, 0)
         } else {
-            let x1 = ((island_view.pill_rect.left - 2.0).max(0.0) * island_scale).floor() as i32;
-            // Allow negative y1 while sliding out past the top edge so the pill stays round,
-            // and pin y1 to 0 while drag-hovering from the idle notch so top-edge drags never drop.
-            let y1 = if island_view.drag_hover_active() {
-                0
-            } else {
-                ((island_view.pill_rect.top - 2.0) * island_scale).floor() as i32
-            };
-            let x2 = ((island_view.pill_rect.right + 2.0) * island_scale)
-                .ceil()
-                .min(island_w_px as f32) as i32;
-            let y2 = ((island_view.pill_rect.bottom + 4.0) * island_scale)
-                .ceil()
-                .min(island_h_px as f32) as i32;
-            let h_dip = island_view.pill_rect.bottom - island_view.pill_rect.top;
-            let corner_r = if h_dip <= 40.0 {
-                14.0
-            } else if h_dip <= 50.0 {
-                h_dip * 0.5
-            } else {
-                26.0
-            };
-            let diam = ((corner_r + 2.0) * 2.0 * island_scale).round() as i32;
-            (x1, y1, x2, y2, diam)
+            island_hit_region_bounds(
+                island_view.pill_rect.left,
+                island_view.pill_rect.top,
+                island_view.pill_rect.right,
+                island_view.pill_rect.bottom,
+                island_scale,
+                island_w_px,
+                island_h_px,
+                island_view.drag_hover_active(),
+            )
         };
         if last_island_rgn != Some(want_island_rgn) {
             apply_window_hit_rgn(island_hwnd, want_island_rgn, None);
@@ -8430,7 +9790,13 @@ fn main() {
 
         let start_anim = if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
             if sv.tick(dt) {
-                sv.render(&gfx, &cfg, &mut catalog);
+                let qc_snap = quick_controls.snapshot();
+                sv.render(
+                    &gfx,
+                    &cfg,
+                    &mut catalog,
+                    qc_snap.windows_update_pending,
+                );
                 true
             } else {
                 false
@@ -8553,6 +9919,10 @@ fn main() {
             unsafe {
                 let _ = DwmFlush();
             }
+        } else if lock_recheck_until.is_some() || screen_tool_overlay.is_some() {
+            unsafe {
+                let _ = MsgWaitForMultipleObjects(None, false, 15, QS_ALLINPUT);
+            }
         } else if live_glass_active || preview_timer_pending {
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
@@ -8568,6 +9938,19 @@ fn main() {
         }
     }
 
+    SCREEN_TOOL_ACTIVE.store(false, Ordering::Release);
+    SCREEN_TOOL_DRAGGING.store(false, Ordering::Release);
+    drop(screen_tool_overlay);
+    if let Some(hwnd) = screen_tool_hwnd.take() {
+        unsafe {
+            if GetCapture() == hwnd {
+                SCREEN_TOOL_RELEASING_CAPTURE.store(true, Ordering::Release);
+                let _ = ReleaseCapture();
+                SCREEN_TOOL_RELEASING_CAPTURE.store(false, Ordering::Release);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
     release_settings_capture(settings_hwnd);
     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
     close_stack_popup(&mut stack_pop, stack_hwnd);
@@ -8575,6 +9958,8 @@ fn main() {
     drop(stack_pop);
     drop(settings_pop);
     drop(shelf_drop_guard);
+    drop(raw_keyboard_guard);
+    drop(power_brightness_notify);
     unsafe {
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT_ALT);
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT_CTRL);
@@ -8597,12 +9982,14 @@ fn main() {
     }
 }
 
-const GLOBAL_SHORTCUT_SPECS: [(i32, u32, &str); 5] = [
+const GLOBAL_SHORTCUT_SPECS: [(i32, u32, &str); 7] = [
     (HOTKEY_CONTROL_CENTER, VK_C.0 as u32, "Ctrl+Alt+C"),
     (HOTKEY_SYSTEM_MONITOR, VK_M.0 as u32, "Ctrl+Alt+M"),
     (HOTKEY_CLOCK_POPUP, VK_T.0 as u32, "Ctrl+Alt+T"),
     (HOTKEY_TOGGLE_ISLAND, VK_I.0 as u32, "Ctrl+Alt+I"),
     (HOTKEY_SETTINGS, VK_OEM_COMMA.0 as u32, "Ctrl+Alt+,"),
+    (HOTKEY_COLOR_PICKER, VK_P.0 as u32, "Ctrl+Alt+P"),
+    (HOTKEY_REGION_SNIP, VK_S.0 as u32, "Ctrl+Alt+S"),
 ];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -8782,6 +10169,10 @@ fn toggle_start_menu(
     gfx: &GfxContext,
     cfg: &AppConfig,
     catalog: &mut AppCatalog,
+    quick_controls: &crate::sys::quick_controls::QuickControlsController,
+    last_qc_version: &mut u64,
+    last_start_update_pending: &mut bool,
+    last_start_update_poll: &mut Instant,
     overlay_opened_at: &mut Instant,
 ) {
     if start_pop.is_visible(|v| v.visible) {
@@ -8797,6 +10188,11 @@ fn toggle_start_menu(
             StartMenuView::new(gfx, start_hwnd, start_scale, cfg.acrylic_backdrop)
         }) {
             sv.reset_open();
+            let qc_snap = quick_controls.snapshot();
+            *last_qc_version = qc_snap.version;
+            *last_start_update_pending = qc_snap.windows_update_pending;
+            *last_start_update_poll = Instant::now();
+            quick_controls.request_windows_update_refresh();
             *overlay_opened_at = Instant::now();
             let anchor = if cfg.dock_position.is_vertical() {
                 let fallback = (
@@ -8836,7 +10232,7 @@ fn toggle_start_menu(
                 start_h_px,
                 cfg,
             );
-            sv.render(gfx, cfg, catalog);
+            sv.render(gfx, cfg, catalog, qc_snap.windows_update_pending);
         }
     }
 }
@@ -8873,13 +10269,364 @@ fn toggle_spotlight(
     }
 }
 
+enum QuickToolAction {
+    StartColorPicker,
+    StartRegionSnip,
+    ToggleDnd,
+}
+
+struct ScreenToolCtx<'a> {
+    gfx: &'a GfxContext,
+    cfg: &'a mut AppConfig,
+    hinst: windows::Win32::Foundation::HMODULE,
+    screen_tool_hwnd: &'a mut Option<HWND>,
+    screen_tool_overlay: &'a mut Option<ScreenToolOverlay>,
+    shelf_store: &'a mut ShelfStore,
+    island_view: &'a mut DynamicIslandView,
+    active_notif: &'a mut Option<SystemNotification>,
+    pending_notifs: &'a mut VecDeque<SystemNotification>,
+    resume_pending_notif: &'a mut bool,
+    force_island_render: &'a mut bool,
+    audio_pop: &'a mut LazyPopup<AudioPopupView>,
+    audio_hwnd: HWND,
+    audio_dirty: &'a mut bool,
+    pending_manual_update_toast: &'a mut Option<SystemNotification>,
+    start_pop: &'a mut LazyPopup<StartMenuView>,
+    start_hwnd: HWND,
+    spot_pop: &'a mut LazyPopup<SpotlightView>,
+    spot_hwnd: HWND,
+    run_pop: &'a mut LazyPopup<RunPopupView>,
+    run_hwnd: HWND,
+    browse_generation: &'a mut u64,
+    preview_pop: &'a mut LazyPopup<PreviewPopupHost>,
+    preview_hwnd: HWND,
+    preview_state: &'a mut PreviewHoverState,
+    stack_pop: &'a mut LazyPopup<StackPopupHost>,
+    stack_hwnd: HWND,
+    clock_pop: &'a mut LazyPopup<ClockPopupView>,
+    clock_hwnd: HWND,
+    stats_pop: &'a mut LazyPopup<StatsPopupView>,
+    stats_hwnd: HWND,
+    tray_pop: &'a mut LazyPopup<TrayPopupView>,
+    tray_hwnd: HWND,
+    app_menu_pop: &'a mut LazyPopup<AppMenuPopupView>,
+    app_menu_hwnd: HWND,
+    settings_pop: &'a mut LazyPopup<SettingsWindowView>,
+    settings_hwnd: HWND,
+    settings_visible: &'a mut bool,
+}
+
+fn audio_popup_dimensions(
+    work: RECT,
+    bounds: RECT,
+    cfg: &AppConfig,
+    dpi_scale: f32,
+) -> (f32, i32, i32) {
+    let (avail_w, avail_h) = popup_available_space_px(
+        work,
+        bounds,
+        cfg.dock_position,
+        cfg.dock_height,
+        cfg.dock_bottom_gap,
+        12.0,
+        dpi_scale,
+    );
+    let scale = fitted_popup_scale(AUDIO_W, AUDIO_H, dpi_scale, avail_w, avail_h);
+    let w_px = ((AUDIO_W as f32 * scale).floor() as i32).min(avail_w).max(1);
+    let h_px = ((AUDIO_H as f32 * scale).floor() as i32).min(avail_h).max(1);
+    (scale, w_px, h_px)
+}
+
+fn dispatch_quick_tool_action(
+    tool: QuickToolAction,
+    just_hid_popup: bool,
+    ctx: &mut ScreenToolCtx<'_>,
+) {
+    match tool {
+        QuickToolAction::StartColorPicker => {
+            start_screen_tool(ScreenToolMode::ColorPicker, just_hid_popup, ctx);
+        }
+        QuickToolAction::StartRegionSnip => {
+            start_screen_tool(ScreenToolMode::RegionSnip, just_hid_popup, ctx);
+        }
+        QuickToolAction::ToggleDnd => {
+            toggle_dnd(
+                ctx.cfg,
+                ctx.island_view,
+                ctx.active_notif,
+                ctx.pending_notifs,
+                ctx.resume_pending_notif,
+                ctx.pending_manual_update_toast,
+                ctx.force_island_render,
+                ctx.audio_pop,
+                ctx.audio_dirty,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_dnd(
+    cfg: &mut AppConfig,
+    island_view: &mut DynamicIslandView,
+    active_notif: &mut Option<SystemNotification>,
+    pending_notifs: &mut VecDeque<SystemNotification>,
+    resume_pending_notif: &mut bool,
+    pending_manual_update_toast: &mut Option<SystemNotification>,
+    force_island_render: &mut bool,
+    audio_pop: &LazyPopup<AudioPopupView>,
+    audio_dirty: &mut bool,
+) {
+    cfg.dnd_enabled = !cfg.dnd_enabled;
+    cfg.save();
+    island_view.set_dnd_active(cfg.dnd_enabled);
+    if cfg.dnd_enabled {
+        pending_notifs.clear();
+        *resume_pending_notif = false;
+        *active_notif = None;
+        *pending_manual_update_toast = None;
+        if !island_hud_allowed(cfg) && island_view.has_notification_toast() {
+            island_view.dismiss_notification_toast();
+        }
+    }
+    if island_hud_allowed(cfg) {
+        requeue_interrupted_notification(
+            island_view.has_notification_toast(),
+            active_notif,
+            pending_notifs,
+            resume_pending_notif,
+        );
+        island_view.post_dnd_hud(cfg.dnd_enabled);
+    }
+    *force_island_render = true;
+    if audio_pop.is_visible(|v| v.visible) {
+        *audio_dirty = true;
+    }
+}
+
+fn finish_screen_tool(result: ScreenToolResult, ctx: &mut ScreenToolCtx<'_>) {
+    SCREEN_TOOL_ACTIVE.store(false, Ordering::Release);
+    SCREEN_TOOL_DRAGGING.store(false, Ordering::Release);
+    *ctx.screen_tool_overlay = None;
+    if let Some(hwnd) = ctx.screen_tool_hwnd.take() {
+        unsafe {
+            if GetCapture() == hwnd {
+                SCREEN_TOOL_RELEASING_CAPTURE.store(true, Ordering::Release);
+                let _ = ReleaseCapture();
+                SCREEN_TOOL_RELEASING_CAPTURE.store(false, Ordering::Release);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    match result {
+        ScreenToolResult::PickedColor { r, g, b, hex } => {
+            ctx.shelf_store.push_text(&hex);
+            let top_id = ctx.shelf_store.items().first().map(|i| i.id);
+            let copied = top_id
+                .map(|id| ctx.shelf_store.copy_item_to_clipboard(id))
+                .unwrap_or(false);
+            if island_hud_allowed(ctx.cfg) {
+                requeue_interrupted_notification(
+                    ctx.island_view.has_notification_toast(),
+                    ctx.active_notif,
+                    ctx.pending_notifs,
+                    ctx.resume_pending_notif,
+                );
+                ctx.island_view.post_color_hud(r, g, b, &hex, copied);
+            }
+            *ctx.force_island_render = true;
+        }
+        ScreenToolResult::CapturedSnip {
+            width,
+            height,
+            dib_bytes,
+            thumb_bgra,
+            thumb_w,
+            thumb_h,
+        } => {
+            ctx.shelf_store
+                .push_image(width, height, dib_bytes, thumb_bgra, thumb_w, thumb_h);
+            let top_id = ctx.shelf_store.items().first().map(|i| i.id);
+            let copied = top_id
+                .map(|id| ctx.shelf_store.copy_item_to_clipboard(id))
+                .unwrap_or(false);
+            if island_hud_allowed(ctx.cfg) {
+                requeue_interrupted_notification(
+                    ctx.island_view.has_notification_toast(),
+                    ctx.active_notif,
+                    ctx.pending_notifs,
+                    ctx.resume_pending_notif,
+                );
+                ctx.island_view.post_snip_hud(width, height, copied);
+            }
+            *ctx.force_island_render = true;
+        }
+        ScreenToolResult::Cancelled => {}
+    }
+}
+
+fn start_screen_tool(mode: ScreenToolMode, just_hid_popup: bool, ctx: &mut ScreenToolCtx<'_>) {
+    let mut any_popup_was_visible = just_hid_popup;
+    if ctx.screen_tool_overlay.is_some() || ctx.screen_tool_hwnd.is_some() {
+        any_popup_was_visible = true;
+        finish_screen_tool(ScreenToolResult::Cancelled, ctx);
+    }
+
+    if ctx.audio_pop.is_visible(|v| v.visible) {
+        close_audio_popup(ctx.audio_pop, ctx.audio_hwnd);
+        any_popup_was_visible = true;
+    }
+    if ctx.start_pop.is_visible(|v| v.visible) {
+        ctx.start_pop.close(ctx.start_hwnd, |v| v.visible = false);
+        any_popup_was_visible = true;
+    }
+    if ctx.spot_pop.is_visible(|v| v.visible) {
+        ctx.spot_pop.close(ctx.spot_hwnd, |v| v.visible = false);
+        any_popup_was_visible = true;
+    }
+    if ctx.run_pop.is_visible(|v| v.visible) {
+        close_run_popup(ctx.run_pop, ctx.run_hwnd, ctx.browse_generation);
+        any_popup_was_visible = true;
+    }
+    if ctx.preview_pop.is_visible(|h| h.visible) {
+        close_preview_popup(ctx.preview_pop, ctx.preview_hwnd, ctx.preview_state);
+        any_popup_was_visible = true;
+    }
+    if ctx.stack_pop.is_visible(|h| h.visible) {
+        close_stack_popup(ctx.stack_pop, ctx.stack_hwnd);
+        any_popup_was_visible = true;
+    }
+    if ctx.clock_pop.is_visible(|v| v.visible) {
+        ctx.clock_pop.close(ctx.clock_hwnd, |v| v.visible = false);
+        any_popup_was_visible = true;
+    }
+    if ctx.stats_pop.is_visible(|v| v.visible) {
+        close_stats_popup(ctx.stats_pop, ctx.stats_hwnd);
+        any_popup_was_visible = true;
+    }
+    if ctx.tray_pop.is_visible(|v| v.visible) {
+        ctx.tray_pop.close(ctx.tray_hwnd, |v| v.visible = false);
+        any_popup_was_visible = true;
+    }
+    if ctx.app_menu_pop.is_visible(|v| v.visible) {
+        ctx.app_menu_pop
+            .close(ctx.app_menu_hwnd, |v| v.visible = false);
+        any_popup_was_visible = true;
+    }
+    if *ctx.settings_visible {
+        release_settings_capture(ctx.settings_hwnd);
+        ctx.settings_pop.close(ctx.settings_hwnd, |v| {
+            v.on_mouse_leave();
+            v.surface.release_refract_snap();
+        });
+        *ctx.settings_visible = false;
+        any_popup_was_visible = true;
+    }
+
+    if any_popup_was_visible {
+        std::thread::sleep(Duration::from_millis(35));
+        unsafe {
+            let _ = DwmFlush();
+        }
+    }
+
+    let post_capture_unavailable = |ctx: &mut ScreenToolCtx<'_>| {
+        if island_hud_allowed(ctx.cfg) {
+            requeue_interrupted_notification(
+                ctx.island_view.has_notification_toast(),
+                ctx.active_notif,
+                ctx.pending_notifs,
+                ctx.resume_pending_notif,
+            );
+            ctx.island_view.post_toast(
+                "Screen Capture".into(),
+                "Screen capture unavailable".into(),
+                2600,
+            );
+            *ctx.force_island_render = true;
+        }
+    };
+
+    let Some(capture) = capture_cursor_monitor() else {
+        post_capture_unavailable(ctx);
+        return;
+    };
+
+    let mut cursor_pt = POINT::default();
+    let initial_cursor_dip = if unsafe { GetCursorPos(&mut cursor_pt).is_ok() } {
+        (
+            (cursor_pt.x - capture.origin_x) as f32 / capture.dpi_scale,
+            (cursor_pt.y - capture.origin_y) as f32 / capture.dpi_scale,
+        )
+    } else {
+        (
+            capture.width_px as f32 * 0.5 / capture.dpi_scale,
+            capture.height_px as f32 * 0.5 / capture.dpi_scale,
+        )
+    };
+
+    let origin_x = capture.origin_x;
+    let origin_y = capture.origin_y;
+    let width_px = capture.width_px as i32;
+    let height_px = capture.height_px as i32;
+    SCREEN_TOOL_DPI.store(capture.dpi_scale.to_bits(), Ordering::Relaxed);
+
+    let Ok(hwnd) = (unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            w!("ChalzDockScreenTool"),
+            w!("ChalzDock Screen Tool"),
+            WS_POPUP,
+            origin_x,
+            origin_y,
+            width_px,
+            height_px,
+            None,
+            None,
+            ctx.hinst,
+            None,
+        )
+    }) else {
+        post_capture_unavailable(ctx);
+        return;
+    };
+
+    let Ok(mut overlay) = ScreenToolOverlay::new(ctx.gfx, hwnd, mode, capture, initial_cursor_dip)
+    else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        post_capture_unavailable(ctx);
+        return;
+    };
+
+    overlay.render(ctx.gfx, ctx.cfg);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            origin_x,
+            origin_y,
+            width_px,
+            height_px,
+            SWP_SHOWWINDOW,
+        );
+        let _ = AllowSetForegroundWindow(std::process::id());
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+    }
+    SCREEN_TOOL_ACTIVE.store(true, Ordering::Release);
+    *ctx.screen_tool_hwnd = Some(hwnd);
+    *ctx.screen_tool_overlay = Some(overlay);
+}
+
 fn handle_start_action(
     act: StartMenuAction,
     catalog: &mut AppCatalog,
     start_pop: &mut LazyPopup<StartMenuView>,
     start_hwnd: HWND,
     sleep_fail_tx: &std::sync::mpsc::Sender<(&'static str, &'static str)>,
-) {
+) -> Option<QuickToolAction> {
     start_pop.close(start_hwnd, |v| v.visible = false);
     match act {
         StartMenuAction::Launch(target, name) => {
@@ -8889,9 +10636,19 @@ fn handle_start_action(
                 restart_pc();
             } else if target == "action:shutdown" {
                 shutdown_pc();
+            } else if target == "action:update_restart" {
+                update_and_restart_pc(sleep_fail_tx);
+            } else if target == "action:update_shutdown" {
+                update_and_shutdown_pc(sleep_fail_tx);
+            } else if target == "action:color_picker" {
+                return Some(QuickToolAction::StartColorPicker);
+            } else if target == "action:region_snip" {
+                return Some(QuickToolAction::StartRegionSnip);
+            } else if target == "action:toggle_dnd" {
+                return Some(QuickToolAction::ToggleDnd);
             } else {
                 catalog.record_launch(&name);
-                launch_target(&target);
+                launch_catalog_target(&target);
             }
         }
         StartMenuAction::LockPc => lock_pc(),
@@ -8914,7 +10671,10 @@ fn handle_start_action(
         }
         StartMenuAction::RestartPc => restart_pc(),
         StartMenuAction::ShutDownPc => shutdown_pc(),
+        StartMenuAction::UpdateAndRestartPc => update_and_restart_pc(sleep_fail_tx),
+        StartMenuAction::UpdateAndShutDownPc => update_and_shutdown_pc(sleep_fail_tx),
     }
+    None
 }
 
 fn show_warning_alert(title: &'static str, body: &'static str) {
@@ -9080,13 +10840,59 @@ fn handle_run_action(
     }
 }
 
+fn should_start_weather_service(
+    dynamic_island_enabled: bool,
+    dock_is_top: bool,
+    already_started: bool,
+) -> bool {
+    dynamic_island_enabled && !dock_is_top && !already_started
+}
+
+fn should_poll_island_clock(
+    dynamic_island_enabled: bool,
+    dock_is_top: bool,
+    island_fully_hidden: bool,
+    elapsed: Duration,
+) -> bool {
+    dynamic_island_enabled
+        && !dock_is_top
+        && !island_fully_hidden
+        && elapsed >= Duration::from_secs(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn island_hit_region_bounds(
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    island_scale: f32,
+    host_w_px: u32,
+    host_h_px: u32,
+    drag_hover_active: bool,
+) -> (i32, i32, i32, i32, i32) {
+    let x1 = (left * island_scale).floor().max(0.0) as i32;
+    let y1 = if drag_hover_active {
+        0
+    } else {
+        (top * island_scale).ceil() as i32
+    };
+    let x2 = (right * island_scale).ceil().min(host_w_px as f32) as i32;
+    let y2 = (bottom * island_scale).ceil().min(host_h_px as f32) as i32;
+    let h_dip = bottom - top;
+    let corner_r = if h_dip <= 60.0 { h_dip * 0.5 } else { 28.0 };
+    let diam = (2.0 * corner_r * island_scale).round() as i32;
+    (x1, y1, x2, y2, diam)
+}
+
 fn handle_spotlight_action(
     act: SpotlightAction,
     catalog: &mut AppCatalog,
     spot_pop: &mut LazyPopup<SpotlightView>,
     spot_hwnd: HWND,
     island_view: &mut DynamicIslandView,
-) {
+    sleep_fail_tx: &std::sync::mpsc::Sender<(&'static str, &'static str)>,
+) -> Option<QuickToolAction> {
     spot_pop.close(spot_hwnd, |v| v.visible = false);
     match act {
         SpotlightAction::Launch(target, name) => {
@@ -9096,9 +10902,19 @@ fn handle_spotlight_action(
                 restart_pc();
             } else if target == "action:shutdown" {
                 shutdown_pc();
+            } else if target == "action:update_restart" {
+                update_and_restart_pc(sleep_fail_tx);
+            } else if target == "action:update_shutdown" {
+                update_and_shutdown_pc(sleep_fail_tx);
+            } else if target == "action:color_picker" {
+                return Some(QuickToolAction::StartColorPicker);
+            } else if target == "action:region_snip" {
+                return Some(QuickToolAction::StartRegionSnip);
+            } else if target == "action:toggle_dnd" {
+                return Some(QuickToolAction::ToggleDnd);
             } else {
                 catalog.record_launch(&name);
-                launch_target(&target);
+                launch_catalog_target(&target);
             }
         }
         SpotlightAction::CopyMath(ans) => {
@@ -9111,6 +10927,7 @@ fn handle_spotlight_action(
             }
         }
     }
+    None
 }
 
 #[cfg(test)]
@@ -9781,6 +11598,7 @@ mod tests {
             title: "Doc A".into(),
             is_active: true,
             is_minimized: false,
+            is_topmost: false,
         }]);
         // Same window count (1) but different HWND -> snapshot differs
         let snap_replaced = preview_windows_snapshot(&[PreviewWindowInfo {
@@ -9788,6 +11606,7 @@ mod tests {
             title: "Doc A".into(),
             is_active: true,
             is_minimized: false,
+            is_topmost: false,
         }]);
         assert_ne!(snap_a, snap_replaced);
 
@@ -9797,24 +11616,35 @@ mod tests {
             title: "Doc B".into(),
             is_active: true,
             is_minimized: false,
+            is_topmost: false,
         }]);
         assert_ne!(snap_a, snap_title);
 
-        // Same HWND, changed active or minimized state -> snapshot differs
+        // Same HWND, changed active, minimized, or topmost state -> snapshot differs
         let snap_inactive = preview_windows_snapshot(&[PreviewWindowInfo {
             hwnd: h1,
             title: "Doc A".into(),
             is_active: false,
             is_minimized: false,
+            is_topmost: false,
         }]);
         let snap_min = preview_windows_snapshot(&[PreviewWindowInfo {
             hwnd: h1,
             title: "Doc A".into(),
             is_active: true,
             is_minimized: true,
+            is_topmost: false,
+        }]);
+        let snap_topmost = preview_windows_snapshot(&[PreviewWindowInfo {
+            hwnd: h1,
+            title: "Doc A".into(),
+            is_active: true,
+            is_minimized: false,
+            is_topmost: true,
         }]);
         assert_ne!(snap_a, snap_inactive);
         assert_ne!(snap_a, snap_min);
+        assert_ne!(snap_a, snap_topmost);
 
         let items = vec![DockAppItem {
             id: "pin:editor".into(),
@@ -10298,5 +12128,450 @@ mod tests {
 
         // Immediate batched second click in the same frame must be rejected
         assert_eq!(try_begin_storage_clean(StatsTab::Storage, &mut snap), None);
+    }
+
+    #[test]
+    fn ms_settings_uri_classifier_accepts_only_ms_settings_prefix() {
+        assert!(is_ms_settings_uri("ms-settings:"));
+        assert!(is_ms_settings_uri("ms-settings:windowsupdate"));
+        assert!(!is_ms_settings_uri(""));
+        assert!(!is_ms_settings_uri("ms-settings"));
+        assert!(!is_ms_settings_uri("https://example.com"));
+        assert!(!is_ms_settings_uri("cmd.exe"));
+        assert!(!launch_ms_settings_uri("https://example.com"));
+    }
+
+    #[test]
+    fn power_shutdown_command_reports_spawn_error_and_nonzero_exit() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_power_command_checked(
+            || Ok(ExitStatus::from_raw(0)),
+            "Restart failed",
+            "Open Windows Update to finish restarting",
+            &tx,
+        );
+        assert!(rx.try_recv().is_err());
+
+        run_power_command_checked(
+            || Ok(ExitStatus::from_raw(5)),
+            "Restart failed",
+            "Open Windows Update to finish restarting",
+            &tx,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ("Restart failed", "Open Windows Update to finish restarting")
+        );
+
+        run_power_command_checked(
+            || Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")),
+            "Shut down failed",
+            "Open Windows Update to finish restarting",
+            &tx,
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ("Shut down failed", "Open Windows Update to finish restarting")
+        );
+    }
+
+    #[test]
+    fn compute_compensated_snap_rect_adjusts_dwm_borders_and_falls_back_when_zero() {
+        let win_rect = RECT {
+            left: 93,
+            top: 100,
+            right: 907,
+            bottom: 707,
+        };
+        let ext_rect = RECT {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+
+        // Left half of a 1920x1032 work area
+        let left_target = RECT {
+            left: 0,
+            top: 0,
+            right: 960,
+            bottom: 1032,
+        };
+        let left_snap = compute_compensated_snap_rect(left_target, win_rect, ext_rect);
+        assert_eq!(
+            left_snap,
+            RECT {
+                left: -7,
+                top: 0,
+                right: 967,
+                bottom: 1039,
+            }
+        );
+
+        // Right half of the same work area
+        let right_target = RECT {
+            left: 960,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let right_snap = compute_compensated_snap_rect(right_target, win_rect, ext_rect);
+        assert_eq!(
+            right_snap,
+            RECT {
+                left: 953,
+                top: 0,
+                right: 1927,
+                bottom: 1039,
+            }
+        );
+
+        // Zero-border fallback (ext_rect == win_rect) leaves target unchanged
+        assert_eq!(
+            compute_compensated_snap_rect(left_target, ext_rect, ext_rect),
+            left_target
+        );
+        assert_eq!(
+            compute_compensated_snap_rect(right_target, ext_rect, ext_rect),
+            right_target
+        );
+    }
+
+    #[test]
+    fn parse_brightness_power_setting_handles_unaligned_raw_buffers() {
+        let guid_off = std::mem::offset_of!(POWERBROADCAST_SETTING, PowerSetting);
+        let len_off = std::mem::offset_of!(POWERBROADCAST_SETTING, DataLength);
+        let data_off = std::mem::offset_of!(POWERBROADCAST_SETTING, Data);
+
+        // Allocate extra padding and slice at index 1 to force an unaligned base pointer
+        let mut backing = [0u8; 64];
+        let buf = &mut backing[1..];
+        let guid_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS as *const GUID).cast::<u8>(),
+                std::mem::size_of::<GUID>(),
+            )
+        };
+        buf[guid_off..guid_off + std::mem::size_of::<GUID>()].copy_from_slice(guid_bytes);
+        buf[len_off..len_off + 4].copy_from_slice(&4u32.to_le_bytes());
+        buf[data_off..data_off + 4].copy_from_slice(&72u32.to_le_bytes());
+
+        assert_eq!(unsafe { parse_brightness_power_setting(buf.as_ptr()) }, Some(72));
+
+        // Values > 100 clamp to 100
+        buf[data_off..data_off + 4].copy_from_slice(&145u32.to_le_bytes());
+        assert_eq!(unsafe { parse_brightness_power_setting(buf.as_ptr()) }, Some(100));
+
+        // Short DataLength (< 4) is rejected
+        buf[len_off..len_off + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(unsafe { parse_brightness_power_setting(buf.as_ptr()) }, None);
+
+        // Wrong GUID and null pointer are rejected
+        buf[len_off..len_off + 4].copy_from_slice(&4u32.to_le_bytes());
+        buf[guid_off] ^= 0xFF;
+        assert_eq!(unsafe { parse_brightness_power_setting(buf.as_ptr()) }, None);
+        assert_eq!(unsafe { parse_brightness_power_setting(std::ptr::null()) }, None);
+    }
+
+    #[test]
+    fn bluetooth_hud_tracker_tracks_multi_device_and_guards_transient_failures() {
+        use crate::sys::quick_controls::{BluetoothDevice, QuickControlsSnapshot};
+
+        let dev = |name: &str, address: u64, connected: bool| BluetoothDevice {
+            name: name.into(),
+            address,
+            connected,
+            remembered: true,
+        };
+
+        let mut tracker = BluetoothHudTracker::default();
+
+        // Version 0 never initializes or emits
+        assert!(tracker
+            .update_from_snapshot(&QuickControlsSnapshot::default())
+            .is_empty());
+        assert!(!tracker.initialized);
+
+        // First non-zero snapshot sets baseline silently even if already connected
+        let snap1 = QuickControlsSnapshot {
+            version: 1,
+            bt_available: true,
+            bt_on: true,
+            bt_connected_name: Some("AirPods Pro".into()),
+            bt_devices: vec![dev("AirPods Pro", 1, true), dev("MX Master 3S", 2, false)],
+            ..Default::default()
+        };
+        assert!(tracker.update_from_snapshot(&snap1).is_empty());
+        assert!(tracker.initialized);
+
+        // Connecting a secondary device fires Connected("MX Master 3S") while primary stays connected
+        let snap2 = QuickControlsSnapshot {
+            version: 2,
+            bt_available: true,
+            bt_on: true,
+            bt_connected_name: Some("AirPods Pro".into()),
+            bt_devices: vec![dev("AirPods Pro", 1, true), dev("MX Master 3S", 2, true)],
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker.update_from_snapshot(&snap2),
+            vec![BluetoothHudTransition::Connected("MX Master 3S".into())]
+        );
+
+        // Transient enumeration failure (!bt_available) ignores disconnects
+        let snap_transient_fail = QuickControlsSnapshot {
+            version: 3,
+            bt_available: false,
+            bt_on: false,
+            bt_connected_name: None,
+            bt_devices: Vec::new(),
+            ..Default::default()
+        };
+        assert!(tracker.update_from_snapshot(&snap_transient_fail).is_empty());
+
+        // Recovery with both devices still connected emits nothing (no spurious reconnect)
+        let snap_recovered = QuickControlsSnapshot {
+            version: 4,
+            ..snap2.clone()
+        };
+        assert!(tracker.update_from_snapshot(&snap_recovered).is_empty());
+
+        // Disconnecting secondary device while bt_available is true emits Disconnected("MX Master 3S")
+        let snap5 = QuickControlsSnapshot {
+            version: 5,
+            bt_available: true,
+            bt_on: true,
+            bt_connected_name: Some("AirPods Pro".into()),
+            bt_devices: vec![dev("AirPods Pro", 1, true), dev("MX Master 3S", 2, false)],
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker.update_from_snapshot(&snap5),
+            vec![BluetoothHudTransition::Disconnected("MX Master 3S".into())]
+        );
+
+        // Turning Bluetooth off (bt_available = true, bt_on = false) emits Disconnected for remaining device
+        let snap6 = QuickControlsSnapshot {
+            version: 6,
+            bt_available: true,
+            bt_on: false,
+            bt_connected_name: None,
+            bt_devices: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker.update_from_snapshot(&snap6),
+            vec![BluetoothHudTransition::Disconnected("AirPods Pro".into())]
+        );
+    }
+
+    #[test]
+    fn brightness_hud_tracker_primes_silently_and_suppresses_echo_window() {
+        let mut tracker = BrightnessHudTracker::default();
+        let t0 = Instant::now();
+
+        // Initial PBT_POWERSETTINGCHANGE registration callback primes baseline without firing HUD
+        assert_eq!(tracker.on_power_setting_changed_at(75, t0), None);
+        assert!(tracker.primed);
+        assert_eq!(tracker.last_pct, Some(75));
+
+        // Duplicate notification does not fire
+        assert_eq!(
+            tracker.on_power_setting_changed_at(75, t0 + Duration::from_millis(50)),
+            None
+        );
+
+        // Subsequent external change fires HUD
+        assert_eq!(
+            tracker.on_power_setting_changed_at(80, t0 + Duration::from_millis(100)),
+            Some(80)
+        );
+
+        // Control Center slider drag to 55 fires HUD immediately
+        let t_slide = t0 + Duration::from_millis(200);
+        assert_eq!(
+            tracker.on_slider_changed_at(Some(80), Some(55), t_slide),
+            Some(55)
+        );
+
+        // Delayed +/-1 and +/-2 rounded echoes within 800ms are suppressed
+        assert_eq!(
+            tracker.on_power_setting_changed_at(54, t_slide + Duration::from_millis(150)),
+            None
+        );
+        assert_eq!(
+            tracker.on_power_setting_changed_at(57, t_slide + Duration::from_millis(400)),
+            None
+        );
+
+        // A genuine larger change (> +/-2) within 800ms still fires
+        assert_eq!(
+            tracker.on_power_setting_changed_at(65, t_slide + Duration::from_millis(500)),
+            Some(65)
+        );
+
+        // After 800ms window expires, even +/-1 or +/-2 changes fire normally
+        assert_eq!(
+            tracker.on_power_setting_changed_at(56, t_slide + Duration::from_millis(900)),
+            Some(56)
+        );
+
+        // Unchanged slider drag emits nothing
+        assert_eq!(
+            tracker.on_slider_changed_at(Some(56), Some(56), t_slide + Duration::from_millis(950)),
+            None
+        );
+    }
+
+    #[test]
+    fn island_hit_region_bounds_match_exact_pill_and_stadium_diameter_across_dpi() {
+        let left = 146.0_f32;
+        let top = 10.0_f32;
+        let right = 314.0_f32;
+        let bottom = 40.0_f32; // h = 30.0, r = 15.0
+
+        for (dpi, expected_diam) in [(1.0_f32, 30), (1.25_f32, 38), (1.5_f32, 45)] {
+            let host_w = (460.0 * dpi).round() as u32;
+            let host_h = (410.0 * dpi).round() as u32;
+            let (x1, y1, x2, y2, diam) =
+                island_hit_region_bounds(left, top, right, bottom, dpi, host_w, host_h, false);
+            assert_eq!(x1, (left * dpi).floor() as i32);
+            assert_eq!(y1, (top * dpi).ceil() as i32);
+            assert!(y1 >= (top * dpi).floor() as i32);
+            assert_eq!(x2, (right * dpi).ceil() as i32);
+            assert_eq!(y2, (bottom * dpi).ceil() as i32);
+            assert_eq!(diam, expected_diam);
+        }
+
+        // Drag-hover still pins y1 to 0 so top-edge drops stay active
+        let (_, drag_y1, _, _, _) =
+            island_hit_region_bounds(left, top, right, bottom, 1.25, 575, 513, true);
+        assert_eq!(drag_y1, 0);
+    }
+
+    #[test]
+    fn weather_service_start_and_island_clock_polling_gates_behave_cleanly() {
+        // Starts after ResetDefaults / SetDynamicIslandEnabled(true) when initially disabled
+        assert!(should_start_weather_service(true, false, false));
+        // Does not respawn if already started or if Dock is Top / Island disabled
+        assert!(!should_start_weather_service(true, false, true));
+        assert!(!should_start_weather_service(false, false, false));
+        assert!(!should_start_weather_service(true, true, false));
+
+        // Clock rollover polls only when visible and >= 1s has elapsed
+        assert!(!should_poll_island_clock(
+            true,
+            false,
+            false,
+            Duration::from_millis(999)
+        ));
+        assert!(should_poll_island_clock(
+            true,
+            false,
+            false,
+            Duration::from_secs(1)
+        ));
+        assert!(!should_poll_island_clock(
+            false,
+            false,
+            false,
+            Duration::from_secs(2)
+        ));
+        assert!(!should_poll_island_clock(
+            true,
+            true,
+            false,
+            Duration::from_secs(2)
+        ));
+        assert!(!should_poll_island_clock(
+            true,
+            false,
+            true,
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn should_display_notification_banner_gates_on_dnd_and_island_allowed() {
+        assert!(should_display_notification_banner(false, true));
+        assert!(!should_display_notification_banner(true, true));
+        assert!(!should_display_notification_banner(false, false));
+        assert!(!should_display_notification_banner(true, false));
+    }
+
+    #[test]
+    fn global_shortcut_specs_include_color_picker_and_region_snip() {
+        assert!(GLOBAL_SHORTCUT_SPECS.contains(&(
+            HOTKEY_COLOR_PICKER,
+            VK_P.0 as u32,
+            "Ctrl+Alt+P"
+        )));
+        assert!(GLOBAL_SHORTCUT_SPECS.contains(&(
+            HOTKEY_REGION_SNIP,
+            VK_S.0 as u32,
+            "Ctrl+Alt+S"
+        )));
+    }
+
+    #[test]
+    fn dnd_suppresses_native_toasts_even_when_island_suppress_native_toasts_is_false() {
+        let mut cfg = AppConfig {
+            dynamic_island_enabled: true,
+            island_notifications_enabled: true,
+            island_suppress_native_toasts: false,
+            dnd_enabled: true,
+            ..AppConfig::default()
+        };
+        assert!(should_suppress_native_toasts(&cfg, false, false, 0));
+        assert!(!should_suppress_native_toasts(&cfg, true, false, 0));
+
+        cfg.island_notifications_enabled = false;
+        assert!(!should_suppress_native_toasts(&cfg, false, false, 0));
+
+        cfg.island_notifications_enabled = true;
+        cfg.dynamic_island_enabled = false;
+        assert!(!should_suppress_native_toasts(&cfg, false, false, 0));
+    }
+
+    #[test]
+    fn control_center_clamps_to_work_area_and_dock_on_768p_scaled_displays() {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 768,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 720,
+        };
+        let cfg = AppConfig::default();
+        for dpi in [1.0f32, 1.25, 1.5] {
+            let (scale, w_px, h_px) = audio_popup_dimensions(work, bounds, &cfg, dpi);
+            let (ax, ay) = anchor_popup_to_dock(
+                work,
+                bounds,
+                cfg.dock_position,
+                cfg.dock_height,
+                cfg.dock_bottom_gap,
+                12.0,
+                (683, 730),
+                w_px,
+                h_px,
+                dpi,
+            );
+            let clearance = ((cfg.dock_height + cfg.dock_bottom_gap + 12.0) * dpi).round() as i32;
+            assert!(scale >= 0.5 && scale <= dpi);
+            assert!(ax >= work.left + 8);
+            assert!(ax + w_px <= work.right - 8);
+            assert!(ay >= work.top + 8);
+            assert!(ay + h_px <= work.bottom - 8);
+            assert!(ay + h_px <= bounds.bottom - clearance);
+        }
     }
 }

@@ -375,6 +375,11 @@ fn builtin_entries() -> Vec<AppEntry> {
     let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string());
     let specs = [
         ("Windows Settings", "System settings", "ms-settings:"),
+        (
+            "Windows Update",
+            "Check for Windows updates",
+            "ms-settings:windowsupdate",
+        ),
         ("File Explorer", "Browse files and folders", "explorer.exe"),
         (
             "Task Manager",
@@ -390,6 +395,21 @@ fn builtin_entries() -> Vec<AppEntry> {
         ("Lock PC", "Lock Windows session", "action:lock"),
         ("Restart PC", "Reboot computer", "action:restart"),
         ("Shut Down", "Power off computer", "action:shutdown"),
+        (
+            "Color Picker",
+            "Pick any screen color to Clipboard & Shelf (Ctrl+Alt+P)",
+            "action:color_picker",
+        ),
+        (
+            "Snip to Shelf",
+            "Capture screen region to Clipboard & Shelf (Ctrl+Alt+S)",
+            "action:region_snip",
+        ),
+        (
+            "Do Not Disturb",
+            "Silence Dynamic Island notification alerts",
+            "action:toggle_dnd",
+        ),
     ];
 
     specs
@@ -1010,6 +1030,20 @@ mod tests {
     }
 
     #[test]
+    fn searching_update_finds_windows_update_entry() {
+        let catalog = AppCatalog::default();
+        *catalog.entries.lock().unwrap() = builtin_entries();
+        let results = catalog.search("update", 8);
+        assert!(
+            results
+                .iter()
+                .any(|entry| entry.name == "Windows Update" && entry.target == "ms-settings:windowsupdate"),
+            "expected Windows Update in search results for 'update', got: {:?}",
+            results.iter().map(|e| (&e.name, &e.target)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn apps_folder_scan_finds_store_apps_and_extracts_icon() {
         let _com = ComApartmentGuard::enter();
         let apps = scan_apps_folder();
@@ -1086,5 +1120,26 @@ mod tests {
         let results = catalog.search("store", 6);
         assert!(!results.is_empty());
         assert_eq!(results[0].name, "Microsoft Store");
+    }
+
+    #[test]
+    fn searching_focus_and_tools_entries_finds_exact_targets() {
+        let catalog = AppCatalog::default();
+        *catalog.entries.lock().unwrap() = builtin_entries();
+
+        for (query, expected_name, expected_target) in [
+            ("color", "Color Picker", "action:color_picker"),
+            ("snip", "Snip to Shelf", "action:region_snip"),
+            ("disturb", "Do Not Disturb", "action:toggle_dnd"),
+        ] {
+            let results = catalog.search(query, 8);
+            assert!(
+                results
+                    .iter()
+                    .any(|entry| entry.name == expected_name && entry.target == expected_target),
+                "expected {expected_name} ({expected_target}) for query '{query}', got: {:?}",
+                results.iter().map(|e| (&e.name, &e.target)).collect::<Vec<_>>()
+            );
+        }
     }
 }

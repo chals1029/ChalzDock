@@ -26,9 +26,8 @@ use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 pub const ISLAND_HOST_W: u32 = 460;
 pub const ISLAND_HOST_H: u32 = 410;
 
-const IDLE_NOTCH_W: f32 = 128.0;
-const IDLE_NOTCH_H: f32 = 34.0;
-const IDLE_NOTCH_TOP_Y: f32 = -14.0;
+const IDLE_PILL_H: f32 = 30.0;
+const IDLE_PILL_TOP_Y: f32 = TOP_MARGIN;
 const COMPACT_W: f32 = 308.0;
 const COMPACT_H: f32 = 46.0;
 const EXPANDED_W: f32 = 436.0;
@@ -109,19 +108,318 @@ pub fn page_index_of(page: IslandPage) -> usize {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKeyKind {
+    CapsLock,
+    NumLock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudKind {
+    Generic,
+    Volume,
+    Brightness,
+    Power { charging: bool },
+    LockKey { kind: LockKeyKind, on: bool },
+    Bluetooth { connected: bool },
+    ColorPick { r: u8, g: u8, b: u8 },
+    Snip,
+    Dnd { on: bool },
+    Notification,
+}
+
 #[derive(Debug, Clone)]
 pub struct IslandToast {
     pub title: String,
     pub subtitle: String,
     pub progress: Option<f32>,
     pub muted_speaker: bool,
-    pub is_volume: bool,
-    pub is_power: bool,
-    pub is_charging: bool,
-    pub is_notification: bool,
+    pub hud_kind: HudKind,
     pub app_name: Option<String>,
     pub accent: (f32, f32, f32),
     pub expires_at: Instant,
+}
+
+impl IslandToast {
+    pub fn is_notification(&self) -> bool {
+        matches!(self.hud_kind, HudKind::Notification)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_volume(&self) -> bool {
+        matches!(self.hud_kind, HudKind::Volume)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_power(&self) -> bool {
+        matches!(self.hud_kind, HudKind::Power { .. })
+    }
+
+    #[allow(dead_code)]
+    pub fn is_charging(&self) -> bool {
+        matches!(self.hud_kind, HudKind::Power { charging: true })
+    }
+}
+
+fn build_volume_toast(audio: AudioState, now: Instant) -> IslandToast {
+    let pct = audio.volume.clamp(0.0, 1.0);
+    IslandToast {
+        title: if audio.muted { "Sound Muted" } else { "Volume" }.into(),
+        subtitle: if audio.muted {
+            "Output silenced"
+        } else {
+            "System audio"
+        }
+        .into(),
+        progress: Some(if audio.muted { 0.0 } else { pct }),
+        muted_speaker: audio.muted || pct <= 0.005,
+        hud_kind: HudKind::Volume,
+        app_name: None,
+        accent: if audio.muted {
+            (0.94, 0.27, 0.27)
+        } else {
+            (0.96, 0.97, 0.99)
+        },
+        expires_at: now + Duration::from_millis(1800),
+    }
+}
+
+fn build_brightness_toast(percent: u8, now: Instant) -> IslandToast {
+    let pct = percent.min(100);
+    IslandToast {
+        title: "Brightness".into(),
+        subtitle: format!("{pct}%"),
+        progress: Some((pct as f32 / 100.0).clamp(0.0, 1.0)),
+        muted_speaker: false,
+        hud_kind: HudKind::Brightness,
+        app_name: None,
+        accent: (0.99, 0.88, 0.48),
+        expires_at: now + Duration::from_millis(1800),
+    }
+}
+
+fn build_lock_key_toast(kind: LockKeyKind, on: bool, now: Instant) -> IslandToast {
+    let title = match kind {
+        LockKeyKind::CapsLock => "Caps Lock",
+        LockKeyKind::NumLock => "Num Lock",
+    };
+    IslandToast {
+        title: title.into(),
+        subtitle: if on { "Enabled" } else { "Disabled" }.into(),
+        progress: None,
+        muted_speaker: false,
+        hud_kind: HudKind::LockKey { kind, on },
+        app_name: None,
+        accent: if on {
+            (0.24, 0.86, 0.56)
+        } else {
+            (0.68, 0.72, 0.80)
+        },
+        expires_at: now + Duration::from_millis(1500),
+    }
+}
+
+fn build_bluetooth_toast(device_name: &str, connected: bool, now: Instant) -> IslandToast {
+    let trimmed = device_name.trim();
+    let title = if trimmed.is_empty() {
+        "Bluetooth".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    IslandToast {
+        title,
+        subtitle: if connected {
+            "Connected"
+        } else {
+            "Disconnected"
+        }
+        .into(),
+        progress: None,
+        muted_speaker: false,
+        hud_kind: HudKind::Bluetooth { connected },
+        app_name: None,
+        accent: if connected {
+            (0.15, 0.52, 1.0)
+        } else {
+            (0.68, 0.72, 0.80)
+        },
+        expires_at: now + Duration::from_millis(2400),
+    }
+}
+
+fn build_power_toast(ev: PowerEvent, now: Instant) -> IslandToast {
+    let (title, sub, pct, charging, accent) = match ev {
+        PowerEvent::PluggedIn(p) if p >= 100 => (
+            "Fully Charged".to_string(),
+            "Connected to power".to_string(),
+            p,
+            true,
+            (0.24, 0.84, 0.52),
+        ),
+        PowerEvent::PluggedIn(p) => (
+            "Charging".to_string(),
+            "Power adapter connected".to_string(),
+            p,
+            true,
+            (0.24, 0.84, 0.52),
+        ),
+        PowerEvent::Unplugged(p) => (
+            "On Battery".to_string(),
+            "Running on battery".to_string(),
+            p,
+            false,
+            (0.92, 0.94, 0.98),
+        ),
+        PowerEvent::LowBattery(p) => (
+            "Low Battery".to_string(),
+            "Connect power soon".to_string(),
+            p,
+            false,
+            (0.95, 0.34, 0.34),
+        ),
+    };
+    IslandToast {
+        title,
+        subtitle: sub,
+        progress: Some((pct.min(100) as f32 / 100.0).clamp(0.0, 1.0)),
+        muted_speaker: false,
+        hud_kind: HudKind::Power { charging },
+        app_name: None,
+        accent,
+        expires_at: now + Duration::from_millis(2800),
+    }
+}
+
+fn build_generic_toast(title: String, subtitle: String, ms: u64, now: Instant) -> IslandToast {
+    IslandToast {
+        title,
+        subtitle,
+        progress: None,
+        muted_speaker: false,
+        hud_kind: HudKind::Generic,
+        app_name: None,
+        accent: (0.94, 0.95, 0.98),
+        expires_at: now + Duration::from_millis(ms),
+    }
+}
+
+/// Lifts dark picked colors so the HUD badge glow stays visible against the obsidian pill.
+fn lift_color_accent(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let lum = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+    if lum >= 0.30 {
+        (rf, gf, bf)
+    } else if rf.max(gf).max(bf) < 0.04 {
+        (0.56, 0.60, 0.68)
+    } else {
+        let boost = (0.30 - lum) / (1.0 - lum).max(0.01);
+        (
+            (rf + (1.0 - rf) * boost * 0.75).clamp(0.0, 1.0),
+            (gf + (1.0 - gf) * boost * 0.75).clamp(0.0, 1.0),
+            (bf + (1.0 - bf) * boost * 0.75).clamp(0.0, 1.0),
+        )
+    }
+}
+
+fn build_color_toast(
+    r: u8,
+    g: u8,
+    b: u8,
+    hex: &str,
+    copied: bool,
+    now: Instant,
+) -> IslandToast {
+    IslandToast {
+        title: hex.to_string(),
+        subtitle: if copied {
+            "Copied & saved to Shelf"
+        } else {
+            "Saved to Shelf (Clipboard busy)"
+        }
+        .into(),
+        progress: None,
+        muted_speaker: false,
+        hud_kind: HudKind::ColorPick { r, g, b },
+        app_name: None,
+        accent: lift_color_accent(r, g, b),
+        expires_at: now + Duration::from_millis(2200),
+    }
+}
+
+fn build_snip_toast(width: u32, height: u32, copied: bool, now: Instant) -> IslandToast {
+    IslandToast {
+        title: if copied { "Snip Copied" } else { "Snip Saved" }.into(),
+        subtitle: if copied {
+            format!("{width} × {height} · Saved to Shelf")
+        } else {
+            "Saved to Shelf (Clipboard busy)".into()
+        },
+        progress: None,
+        muted_speaker: false,
+        hud_kind: HudKind::Snip,
+        app_name: None,
+        accent: (0.42, 0.76, 1.0),
+        expires_at: now + Duration::from_millis(2200),
+    }
+}
+
+fn build_dnd_toast(on: bool, now: Instant) -> IslandToast {
+    IslandToast {
+        title: "Do Not Disturb".into(),
+        subtitle: if on {
+            "Silencing alerts"
+        } else {
+            "Notifications restored"
+        }
+        .into(),
+        progress: None,
+        muted_speaker: false,
+        hud_kind: HudKind::Dnd { on },
+        app_name: None,
+        accent: if on {
+            (0.64, 0.48, 1.0)
+        } else {
+            (0.72, 0.76, 0.84)
+        },
+        expires_at: now + Duration::from_millis(1800),
+    }
+}
+
+fn apply_hud_toast_state(
+    expanded: &mut bool,
+    web_search_focused: &mut bool,
+    toast_slot: &mut Option<IslandToast>,
+    toast_avatar: &mut Option<ID2D1Bitmap1>,
+    notif_hover_anchor: &mut Option<Instant>,
+    render_dirty: &mut bool,
+    toast: IslandToast,
+) {
+    *expanded = false;
+    *web_search_focused = false;
+    *toast_avatar = None;
+    *notif_hover_anchor = None;
+    *toast_slot = Some(toast);
+    *render_dirty = true;
+}
+
+fn tick_toast_expiry(
+    toast: &mut Option<IslandToast>,
+    hovering_pill: bool,
+    now: Instant,
+    hover_anchor: &mut Option<Instant>,
+) -> bool {
+    let mut expired = false;
+    if let Some(ref mut t) = toast {
+        sync_notification_hover_pause(t, hovering_pill, now, hover_anchor);
+        if now >= t.expires_at {
+            expired = true;
+        }
+    } else {
+        *hover_anchor = None;
+    }
+    expired
 }
 
 #[derive(Debug, Clone)]
@@ -243,10 +541,7 @@ impl NotifFeedState<'_> {
             subtitle: notif.body.clone(),
             progress: None,
             muted_speaker: false,
-            is_volume: false,
-            is_power: false,
-            is_charging: false,
-            is_notification: true,
+            hud_kind: HudKind::Notification,
             app_name: if notif.app_name.is_empty() {
                 None
             } else {
@@ -349,6 +644,7 @@ pub struct DynamicIslandView {
     pub page_index: usize,
     pub expanded: bool,
     pub is_hidden: bool,
+    dnd_active: bool,
     timer: FocusTimerState,
     hide_spring: Spring,
     top_y_spring: Spring,
@@ -402,6 +698,8 @@ pub struct DynamicIslandView {
     fmt_tiny_center: IDWriteTextFormat,
     fmt_center: IDWriteTextFormat,
     fmt_right: IDWriteTextFormat,
+    fmt_idle_clock: IDWriteTextFormat,
+    fmt_idle_center: IDWriteTextFormat,
     fmt_notif_title: IDWriteTextFormat,
     fmt_notif_app: IDWriteTextFormat,
     fmt_notif_body: IDWriteTextFormat,
@@ -425,6 +723,7 @@ impl DynamicIslandView {
         }
 
         let now = Instant::now();
+        let (idle_w, idle_h, idle_y) = idle_pill_target_size(false, false, false, false, false);
         Ok(Self {
             fmt_title: gfx.create_text_format(12.5, FontWeight::SemiBold, TextAlign::Left, false)?,
             fmt_title_lg: gfx.create_text_format(
@@ -471,6 +770,18 @@ impl DynamicIslandView {
                 TextAlign::Right,
                 false,
             )?,
+            fmt_idle_clock: gfx.create_text_format(
+                11.5,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_idle_center: gfx.create_text_format(
+                11.5,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
             fmt_notif_title: gfx.create_text_format(
                 12.5,
                 FontWeight::Bold,
@@ -492,19 +803,20 @@ impl DynamicIslandView {
             surface,
             host_w: ISLAND_HOST_W as f32,
             pill_rect: rect_f(
-                (ISLAND_HOST_W as f32 - IDLE_NOTCH_W) * 0.5,
-                IDLE_NOTCH_TOP_Y,
-                IDLE_NOTCH_W,
-                IDLE_NOTCH_H,
+                (ISLAND_HOST_W as f32 - idle_w) * 0.5,
+                idle_y,
+                idle_w,
+                idle_h,
             ),
             page_index: 0,
             expanded: false,
             is_hidden: false,
+            dnd_active: false,
             timer: FocusTimerState::new(25),
             hide_spring: Spring::smooth(0.0),
-            top_y_spring: Spring::island_morph(IDLE_NOTCH_TOP_Y),
-            width_spring: Spring::island_morph(IDLE_NOTCH_W),
-            height_spring: Spring::island_morph(IDLE_NOTCH_H),
+            top_y_spring: Spring::island_morph(idle_y),
+            width_spring: Spring::island_morph(idle_w),
+            height_spring: Spring::island_morph(idle_h),
             expand_alpha: Spring::smooth(0.0),
             tab_lens_slot: Spring::liquid_droplet(0.0),
             toast: None,
@@ -607,100 +919,61 @@ impl DynamicIslandView {
         self.timer.set_preset(mins);
     }
 
-    pub fn post_volume_hud(&mut self, audio: AudioState) {
-        let pct = audio.volume.clamp(0.0, 1.0);
-        self.expanded = false;
+    fn post_hud_toast(&mut self, toast: IslandToast) {
         self.close_weather_search();
         self.close_web_search();
-        self.toast_avatar = None;
-        self.notif_hover_anchor = None;
-        self.toast = Some(IslandToast {
-            title: if audio.muted { "Sound Muted" } else { "Volume" }.into(),
-            subtitle: if audio.muted {
-                "Output silenced"
-            } else {
-                "System audio"
-            }
-            .into(),
-            progress: Some(if audio.muted { 0.0 } else { pct }),
-            muted_speaker: audio.muted || pct <= 0.005,
-            is_volume: true,
-            is_power: false,
-            is_charging: false,
-            is_notification: false,
-            app_name: None,
-            accent: if audio.muted {
-                (0.94, 0.27, 0.27)
-            } else {
-                (0.96, 0.97, 0.99)
-            },
-            expires_at: Instant::now() + Duration::from_millis(1800),
-        });
+        apply_hud_toast_state(
+            &mut self.expanded,
+            &mut self.web_search_focused,
+            &mut self.toast,
+            &mut self.toast_avatar,
+            &mut self.notif_hover_anchor,
+            &mut self.render_dirty,
+            toast,
+        );
+    }
+
+    pub fn post_volume_hud(&mut self, audio: AudioState) {
+        self.post_hud_toast(build_volume_toast(audio, Instant::now()));
+    }
+
+    pub fn post_brightness_hud(&mut self, percent: u8) {
+        self.post_hud_toast(build_brightness_toast(percent, Instant::now()));
+    }
+
+    pub fn post_lock_key_hud(&mut self, kind: LockKeyKind, on: bool) {
+        self.post_hud_toast(build_lock_key_toast(kind, on, Instant::now()));
+    }
+
+    pub fn post_bluetooth_hud(&mut self, device_name: &str, connected: bool) {
+        self.post_hud_toast(build_bluetooth_toast(device_name, connected, Instant::now()));
     }
 
     pub fn post_power_hud(&mut self, ev: PowerEvent) {
-        self.expanded = false;
-        self.close_weather_search();
-        self.close_web_search();
-        self.toast_avatar = None;
-        self.notif_hover_anchor = None;
-        let (title, sub, pct, charging, accent) = match ev {
-            PowerEvent::PluggedIn(p) => (
-                "Charging".to_string(),
-                "Power adapter connected".to_string(),
-                p,
-                true,
-                (0.24, 0.84, 0.52),
-            ),
-            PowerEvent::Unplugged(p) => (
-                "On Battery".to_string(),
-                "Running on battery".to_string(),
-                p,
-                false,
-                (0.92, 0.94, 0.98),
-            ),
-            PowerEvent::LowBattery(p) => (
-                "Low Battery".to_string(),
-                "Connect power soon".to_string(),
-                p,
-                false,
-                (0.95, 0.34, 0.34),
-            ),
-        };
-        self.toast = Some(IslandToast {
-            title,
-            subtitle: sub,
-            progress: Some((pct as f32 / 100.0).clamp(0.0, 1.0)),
-            muted_speaker: false,
-            is_volume: false,
-            is_power: true,
-            is_charging: charging,
-            is_notification: false,
-            app_name: None,
-            accent,
-            expires_at: Instant::now() + Duration::from_millis(2800),
-        });
+        self.post_hud_toast(build_power_toast(ev, Instant::now()));
+    }
+
+    pub fn post_color_hud(&mut self, r: u8, g: u8, b: u8, hex: &str, copied: bool) {
+        self.post_hud_toast(build_color_toast(r, g, b, hex, copied, Instant::now()));
+    }
+
+    pub fn post_snip_hud(&mut self, width: u32, height: u32, copied: bool) {
+        self.post_hud_toast(build_snip_toast(width, height, copied, Instant::now()));
+    }
+
+    pub fn post_dnd_hud(&mut self, on: bool) {
+        self.post_hud_toast(build_dnd_toast(on, Instant::now()));
+    }
+
+    pub fn set_dnd_active(&mut self, active: bool) {
+        if self.dnd_active != active {
+            self.dnd_active = active;
+            self.render_dirty = true;
+        }
     }
 
     pub fn post_toast(&mut self, title: String, subtitle: String, ms: u64) {
-        self.expanded = false;
-        self.close_weather_search();
-        self.close_web_search();
-        self.toast_avatar = None;
-        self.notif_hover_anchor = None;
-        self.toast = Some(IslandToast {
-            title,
-            subtitle,
-            progress: None,
-            muted_speaker: false,
-            is_volume: false,
-            is_power: false,
-            is_charging: false,
-            is_notification: false,
-            app_name: None,
-            accent: (0.94, 0.95, 0.98),
-            expires_at: Instant::now() + Duration::from_millis(ms),
-        });
+        self.post_hud_toast(build_generic_toast(title, subtitle, ms, Instant::now()));
     }
 
     fn notif_feed(&mut self) -> NotifFeedState<'_> {
@@ -795,7 +1068,7 @@ impl DynamicIslandView {
     }
 
     pub fn has_notification_toast(&self) -> bool {
-        self.toast.as_ref().is_some_and(|t| t.is_notification)
+        self.toast.as_ref().is_some_and(IslandToast::is_notification)
     }
 
     pub fn dismiss_notification_toast(&mut self) {
@@ -803,6 +1076,7 @@ impl DynamicIslandView {
             self.toast = None;
             self.toast_avatar = None;
             self.notif_hover_anchor = None;
+            self.render_dirty = true;
         }
     }
 
@@ -810,6 +1084,7 @@ impl DynamicIslandView {
         self.toast = None;
         self.toast_avatar = None;
         self.notif_hover_anchor = None;
+        self.render_dirty = true;
     }
 
     pub fn move_page(&mut self, delta: isize) {
@@ -1262,7 +1537,12 @@ impl DynamicIslandView {
         }
     }
 
-    fn target_size(&self, media: &MediaSnapshot) -> (f32, f32, f32) {
+    fn target_size(
+        &self,
+        media: &MediaSnapshot,
+        weather: &WeatherSnapshot,
+        use_24h: bool,
+    ) -> (f32, f32, f32) {
         if let Some(ref t) = self.toast {
             let (w, h) = toast_target_size(t);
             return (w, h, TOP_MARGIN);
@@ -1274,20 +1554,19 @@ impl DynamicIslandView {
         if self.is_compact_timer_pill(media) {
             return (188.0, 38.0, TOP_MARGIN);
         }
-        if self.is_idle_notch(media) {
-            if self.mouse_pos.is_some() {
-                return (
-                    IDLE_NOTCH_W + 10.0,
-                    IDLE_NOTCH_H + 3.0,
-                    IDLE_NOTCH_TOP_Y + 1.0,
-                );
-            }
-            return (IDLE_NOTCH_W, IDLE_NOTCH_H, IDLE_NOTCH_TOP_Y);
+        if self.is_idle_pill(media) {
+            return idle_pill_target_size(
+                weather.has_data,
+                self.unread_notification_count() > 0,
+                self.dnd_active,
+                self.mouse_pos.is_some(),
+                use_24h,
+            );
         }
         (COMPACT_W, COMPACT_H, TOP_MARGIN)
     }
 
-    fn compact_mode_is_idle_notch(&self, media: &MediaSnapshot) -> bool {
+    fn compact_mode_is_idle_pill(&self, media: &MediaSnapshot) -> bool {
         self.toast.is_none()
             && !self.timer.running
             && self.current_page() == IslandPage::Media
@@ -1301,8 +1580,8 @@ impl DynamicIslandView {
                 || (self.current_page() == IslandPage::Media && !media.has_session))
     }
 
-    fn is_idle_notch(&self, media: &MediaSnapshot) -> bool {
-        !self.expanded && self.compact_mode_is_idle_notch(media)
+    fn is_idle_pill(&self, media: &MediaSnapshot) -> bool {
+        !self.expanded && self.compact_mode_is_idle_pill(media)
     }
 
     fn is_compact_timer_pill(&self, media: &MediaSnapshot) -> bool {
@@ -1317,6 +1596,7 @@ impl DynamicIslandView {
         &mut self,
         dt: f32,
         media: &MediaSnapshot,
+        weather: &WeatherSnapshot,
         dock_hidden: bool,
         cursor_at_top_edge: bool,
     ) -> (bool, bool, bool) {
@@ -1336,16 +1616,12 @@ impl DynamicIslandView {
             .mouse_pos
             .map(|(mx, my)| point_in_rect(mx, my, self.pill_rect))
             .unwrap_or(false);
-        let mut expired = false;
-        if let Some(ref mut t) = self.toast {
-            sync_notification_hover_pause(t, hovering_pill, now, &mut self.notif_hover_anchor);
-            if now >= t.expires_at {
-                expired = true;
-            }
-        } else {
-            self.notif_hover_anchor = None;
-        }
-        if expired {
+        if tick_toast_expiry(
+            &mut self.toast,
+            hovering_pill,
+            now,
+            &mut self.notif_hover_anchor,
+        ) {
             self.dismiss_toast();
             animating = true;
         }
@@ -1362,7 +1638,7 @@ impl DynamicIslandView {
             animating = true;
         }
 
-        let (tw, th, ty) = self.target_size(media);
+        let (tw, th, ty) = self.target_size(media, weather, false);
 
         self.width_spring.target = tw;
         self.height_spring.target = th;
@@ -1471,7 +1747,7 @@ impl DynamicIslandView {
                 .and_then(|b| gfx.load_bitmap_from_bytes(&self.surface.dc, b).ok());
         }
 
-        let idle_notch = self.is_idle_notch(media);
+        let idle_pill = self.is_idle_pill(media);
         let w = self.width_spring.value;
         let h = self.height_spring.value;
         let x0 = (self.host_w - w) * 0.5;
@@ -1483,8 +1759,6 @@ impl DynamicIslandView {
             h * 0.5
         } else if h > COMPACT_H + 14.0 {
             28.0
-        } else if idle_notch || base_y < 0.0 {
-            14.0
         } else {
             h * 0.5
         };
@@ -1498,8 +1772,8 @@ impl DynamicIslandView {
             return;
         }
 
-        let glass_op = if idle_notch {
-            (cfg.dynamic_island_opacity + 0.08).min(0.94)
+        let glass_op = if idle_pill {
+            (cfg.dynamic_island_opacity + 0.06).min(0.94)
         } else {
             cfg.dynamic_island_opacity
         };
@@ -1524,8 +1798,8 @@ impl DynamicIslandView {
             if compact_alpha > 0.01 {
                 if self.compact_mode_is_timer_pill(media) {
                     self.draw_compact_timer_pill(x0, y0, w, h, compact_alpha);
-                } else if self.compact_mode_is_idle_notch(media) {
-                    self.draw_idle_notch(x0, y0, w, h, compact_alpha);
+                } else if self.compact_mode_is_idle_pill(media) {
+                    self.draw_idle_pill(cfg, weather, x0, y0, w, h, compact_alpha);
                 } else if w > 210.0 {
                     self.draw_compact_header(
                         page,
@@ -1659,73 +1933,521 @@ impl DynamicIslandView {
         }
     }
 
+    fn draw_hud_sun_glyph(&self, cx: f32, cy: f32, accent: (f32, f32, f32)) {
+        self.surface
+            .fill_ellipse(cx, cy, 9.6, 9.6, (accent.0, accent.1, accent.2, 0.16));
+        self.surface
+            .fill_ellipse(cx, cy, 5.8, 5.8, (accent.0, accent.1, accent.2, 0.28));
+        self.surface
+            .fill_ellipse(cx, cy, 3.8, 3.8, (accent.0, accent.1, accent.2, 0.98));
+        for i in 0..8 {
+            let a = (i as f32 * 45.0).to_radians();
+            let r0 = 5.6;
+            let r1 = 8.4;
+            self.surface.draw_line(
+                cx + r0 * a.cos(),
+                cy + r0 * a.sin(),
+                cx + r1 * a.cos(),
+                cy + r1 * a.sin(),
+                1.45,
+                (accent.0, accent.1, accent.2, 0.94),
+            );
+        }
+    }
+
+    fn draw_hud_lock_key_badge(
+        &self,
+        badge: D2D_RECT_F,
+        kind: LockKeyKind,
+        on: bool,
+        accent: (f32, f32, f32),
+    ) {
+        let bcx = badge.left + 14.0;
+        let bcy = badge.top + 14.0;
+        if on {
+            self.surface.fill_ellipse(
+                bcx,
+                bcy,
+                14.5,
+                14.5,
+                (accent.0, accent.1, accent.2, 0.14),
+            );
+        }
+        self.surface.fill_rounded_rect(
+            badge,
+            8.0,
+            (accent.0, accent.1, accent.2, if on { 0.20 } else { 0.12 }),
+        );
+        self.surface.stroke_rounded_rect(
+            rect_f(badge.left + 2.5, badge.top + 2.5, 23.0, 23.0),
+            6.0,
+            1.15,
+            (accent.0, accent.1, accent.2, if on { 0.72 } else { 0.44 }),
+        );
+        self.surface.draw_line(
+            badge.left + 6.5,
+            badge.bottom - 4.2,
+            badge.right - 6.5,
+            badge.bottom - 4.2,
+            0.85,
+            (accent.0, accent.1, accent.2, if on { 0.34 } else { 0.18 }),
+        );
+
+        let ink = if on {
+            (0.92, 1.0, 0.96, 0.98)
+        } else {
+            (0.80, 0.83, 0.89, 0.88)
+        };
+        match kind {
+            LockKeyKind::CapsLock => {
+                // Crisp vector 'A' on left + up-arrow on right inside the rounded keycap
+                let ax = bcx - 3.2;
+                let ay = bcy + 0.2;
+                self.surface
+                    .draw_line(ax - 3.8, ay + 4.4, ax, ay - 4.6, 1.45, ink);
+                self.surface
+                    .draw_line(ax, ay - 4.6, ax + 3.8, ay + 4.4, 1.45, ink);
+                self.surface
+                    .draw_line(ax - 2.3, ay + 1.3, ax + 2.3, ay + 1.3, 1.25, ink);
+
+                let ux = bcx + 5.6;
+                let uy = bcy - 0.2;
+                self.surface
+                    .draw_line(ux, uy - 3.8, ux, uy + 3.8, 1.35, ink);
+                self.surface
+                    .draw_line(ux - 2.4, uy - 1.3, ux, uy - 3.9, 1.35, ink);
+                self.surface
+                    .draw_line(ux + 2.4, uy - 1.3, ux, uy - 3.9, 1.35, ink);
+            }
+            LockKeyKind::NumLock => {
+                // Crisp vector '1' badge inside the rounded keycap
+                self.surface
+                    .draw_line(bcx + 0.5, bcy - 4.8, bcx + 0.5, bcy + 4.8, 1.7, ink);
+                self.surface
+                    .draw_line(bcx - 2.5, bcy - 2.5, bcx + 0.5, bcy - 4.8, 1.5, ink);
+                self.surface
+                    .draw_line(bcx - 2.8, bcy + 4.8, bcx + 3.5, bcy + 4.8, 1.5, ink);
+            }
+        }
+    }
+
+    fn draw_hud_bluetooth_badge(
+        &self,
+        cx: f32,
+        cy: f32,
+        connected: bool,
+        accent: (f32, f32, f32),
+    ) {
+        if connected {
+            self.surface.fill_ellipse(
+                cx,
+                cy,
+                15.5,
+                15.5,
+                (accent.0, accent.1, accent.2, 0.15),
+            );
+        }
+        self.surface.fill_ellipse(
+            cx,
+            cy,
+            14.0,
+            14.0,
+            (
+                accent.0,
+                accent.1,
+                accent.2,
+                if connected { 0.22 } else { 0.14 },
+            ),
+        );
+        self.surface.stroke_ellipse(
+            cx,
+            cy,
+            13.5,
+            13.5,
+            1.0,
+            (
+                accent.0,
+                accent.1,
+                accent.2,
+                if connected { 0.60 } else { 0.30 },
+            ),
+        );
+
+        let rune = if connected {
+            (0.90, 0.96, 1.0, 0.98)
+        } else {
+            (0.76, 0.80, 0.88, 0.86)
+        };
+        self.surface
+            .draw_line(cx, cy - 7.0, cx, cy + 7.0, 1.45, rune);
+        self.surface
+            .draw_line(cx, cy - 7.0, cx + 4.2, cy - 3.4, 1.45, rune);
+        self.surface
+            .draw_line(cx + 4.2, cy - 3.4, cx - 4.2, cy + 3.4, 1.45, rune);
+        self.surface
+            .draw_line(cx, cy + 7.0, cx + 4.2, cy + 3.4, 1.45, rune);
+        self.surface
+            .draw_line(cx + 4.2, cy + 3.4, cx - 4.2, cy - 3.4, 1.45, rune);
+    }
+
+    fn draw_hud_power_badge(
+        &self,
+        badge: D2D_RECT_F,
+        fill_p: f32,
+        charging: bool,
+        accent: (f32, f32, f32),
+    ) {
+        let bcx = badge.left + 14.0;
+        let bcy = badge.top + 14.0;
+        let is_low_alert = !charging && accent.0 > 0.93 && accent.2 < 0.50;
+        if charging || is_low_alert {
+            self.surface.fill_ellipse(
+                bcx,
+                bcy,
+                14.5,
+                14.5,
+                (accent.0, accent.1, accent.2, if is_low_alert { 0.22 } else { 0.18 }),
+            );
+            self.surface.stroke_rounded_rect(
+                badge,
+                9.0,
+                0.85,
+                (accent.0, accent.1, accent.2, if is_low_alert { 0.44 } else { 0.36 }),
+            );
+        } else {
+            self.surface
+                .stroke_rounded_rect(badge, 9.0, 0.8, (1.0, 1.0, 1.0, 0.16));
+        }
+
+        let ac = (accent.0, accent.1, accent.2, 0.96);
+        let bx = badge.left + 5.8;
+        let by = bcy - 4.8;
+        self.surface
+            .stroke_rounded_rect(rect_f(bx, by, 14.8, 9.6), 2.4, 1.3, ac);
+        self.surface
+            .fill_rounded_rect(rect_f(bx + 15.2, by + 2.8, 1.8, 4.0), 0.8, ac);
+        let clamped_fill = fill_p.clamp(0.08, 1.0);
+        self.surface.fill_rounded_rect(
+            rect_f(bx + 2.0, by + 2.0, 10.8 * clamped_fill, 5.6),
+            1.1,
+            ac,
+        );
+        if charging {
+            let bolt_glow = (0.24, 0.96, 0.58, 0.44);
+            let bolt_core = (0.96, 1.0, 0.98, 0.99);
+            for (w, col) in [(2.7, bolt_glow), (1.45, bolt_core)] {
+                self.surface
+                    .draw_line(bx + 8.3, by - 2.3, bx + 5.7, by + 4.8, w, col);
+                self.surface
+                    .draw_line(bx + 5.7, by + 4.8, bx + 9.3, by + 4.8, w, col);
+                self.surface
+                    .draw_line(bx + 9.3, by + 4.8, bx + 6.7, by + 11.7, w, col);
+            }
+        }
+    }
+
+    fn draw_crescent_moon_glyph(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke: f32,
+        rgba: (f32, f32, f32, f32),
+        glow_rgba: Option<(f32, f32, f32, f32)>,
+    ) {
+        if let Some(glow) = glow_rgba {
+            self.surface
+                .draw_arc(cx, cy, radius, 34.0, 218.0, stroke * 1.9, glow);
+        }
+        self.surface
+            .draw_arc(cx, cy, radius, 34.0, 218.0, stroke, rgba);
+        self.surface.draw_arc(
+            cx - 0.16 * radius,
+            cy + 0.10 * radius,
+            0.76 * radius,
+            54.0,
+            178.0,
+            stroke * 0.72,
+            rgba,
+        );
+    }
+
+    fn draw_hud_color_badge(
+        &self,
+        cx: f32,
+        cy: f32,
+        r: u8,
+        g: u8,
+        b: u8,
+        accent: (f32, f32, f32),
+    ) {
+        self.surface
+            .fill_ellipse(cx, cy, 15.8, 15.8, (accent.0, accent.1, accent.2, 0.22));
+        self.surface
+            .fill_ellipse(cx, cy, 13.4, 13.4, (accent.0, accent.1, accent.2, 0.34));
+        self.surface.fill_ellipse(
+            cx,
+            cy,
+            11.4,
+            11.4,
+            (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0),
+        );
+        self.surface
+            .stroke_ellipse(cx, cy, 11.4, 11.4, 1.2, (1.0, 1.0, 1.0, 0.92));
+    }
+
+    fn draw_hud_snip_badge(&self, cx: f32, cy: f32, accent: (f32, f32, f32)) {
+        self.surface
+            .fill_ellipse(cx, cy, 15.2, 15.2, (accent.0, accent.1, accent.2, 0.14));
+        self.surface
+            .fill_ellipse(cx, cy, 13.8, 13.8, (accent.0, accent.1, accent.2, 0.20));
+        self.surface
+            .stroke_ellipse(cx, cy, 13.3, 13.3, 1.0, (0.76, 0.89, 1.0, 0.48));
+        self.surface.fill_rounded_rect(
+            rect_f(cx - 3.2, cy - 2.6, 6.4, 5.2),
+            1.1,
+            (0.76, 0.90, 1.0, 0.22),
+        );
+        let r = 5.4;
+        let arm = 3.1;
+        let ink = (0.94, 0.98, 1.0, 0.98);
+        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let kx = cx + sx * r;
+            let ky = cy + sy * r;
+            self.surface
+                .draw_line(kx, ky, kx - sx * arm, ky, 1.45, ink);
+            self.surface
+                .draw_line(kx, ky, kx, ky - sy * arm, 1.45, ink);
+        }
+    }
+
+    fn draw_hud_dnd_badge(&self, cx: f32, cy: f32, on: bool, accent: (f32, f32, f32)) {
+        if on {
+            self.surface
+                .fill_ellipse(cx, cy, 15.5, 15.5, (accent.0, accent.1, accent.2, 0.16));
+        }
+        self.surface.fill_ellipse(
+            cx,
+            cy,
+            14.0,
+            14.0,
+            (accent.0, accent.1, accent.2, if on { 0.24 } else { 0.13 }),
+        );
+        self.surface.stroke_ellipse(
+            cx,
+            cy,
+            13.5,
+            13.5,
+            1.0,
+            (accent.0, accent.1, accent.2, if on { 0.62 } else { 0.30 }),
+        );
+        let moon_col = if on {
+            (0.92, 0.88, 1.0, 0.98)
+        } else {
+            (0.76, 0.80, 0.88, 0.86)
+        };
+        let glow = if on {
+            Some((accent.0, accent.1, accent.2, 0.32))
+        } else {
+            None
+        };
+        self.draw_crescent_moon_glyph(cx + 0.5, cy, 5.9, 1.85, moon_col, glow);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hud_status_pill(
+        &self,
+        x0: f32,
+        w: f32,
+        mid_y: f32,
+        on: bool,
+        accent: (f32, f32, f32),
+        on_text_col: (f32, f32, f32, f32),
+    ) {
+        let pill_r = rect_f(x0 + w - 70.0, mid_y - 11.0, 54.0, 22.0);
+        self.surface.fill_rounded_rect(
+            pill_r,
+            11.0,
+            if on {
+                (accent.0, accent.1, accent.2, 0.18)
+            } else {
+                (1.0, 1.0, 1.0, 0.06)
+            },
+        );
+        self.surface.stroke_rounded_rect(
+            pill_r,
+            11.0,
+            0.9,
+            (accent.0, accent.1, accent.2, if on { 0.46 } else { 0.24 }),
+        );
+        let dot_x = pill_r.left + 12.0;
+        if on {
+            self.surface.fill_ellipse(
+                dot_x,
+                mid_y,
+                4.8,
+                4.8,
+                (accent.0, accent.1, accent.2, 0.30),
+            );
+        }
+        self.surface.fill_ellipse(
+            dot_x,
+            mid_y,
+            2.6,
+            2.6,
+            (accent.0, accent.1, accent.2, if on { 0.98 } else { 0.58 }),
+        );
+        self.surface.draw_text(
+            if on { "ON" } else { "OFF" },
+            &self.fmt_tiny_center,
+            rect_f(pill_r.left + 17.0, mid_y - 6.5, 31.0, 14.0),
+            if on {
+                on_text_col
+            } else {
+                (0.74, 0.77, 0.83, 0.88)
+            },
+        );
+    }
+
+    fn draw_hud_progress_bar(
+        &self,
+        track_x: f32,
+        mid_y: f32,
+        track_w: f32,
+        progress: f32,
+        accent: (f32, f32, f32),
+        glowing: bool,
+    ) {
+        let track = rect_f(track_x, mid_y - 3.0, track_w, 6.0);
+        self.surface
+            .fill_rounded_rect(track, 3.0, (1.0, 1.0, 1.0, 0.16));
+        let fill_w = (track_w * progress.clamp(0.0, 1.0)).max(0.0);
+        if fill_w > 1.0 {
+            if glowing {
+                self.surface.fill_rounded_rect(
+                    rect_f(track_x - 1.5, mid_y - 5.0, fill_w + 3.0, 10.0),
+                    5.0,
+                    (accent.0, accent.1, accent.2, 0.24),
+                );
+            }
+            self.surface.fill_rounded_rect(
+                rect_f(track_x, mid_y - 3.0, fill_w, 6.0),
+                3.0,
+                (accent.0, accent.1, accent.2, 0.96),
+            );
+            if glowing && fill_w > 4.0 {
+                self.surface.draw_line(
+                    track_x + 2.0,
+                    mid_y - 2.0,
+                    track_x + fill_w - 2.0,
+                    mid_y - 2.0,
+                    0.8,
+                    (1.0, 1.0, 1.0, 0.42),
+                );
+            }
+        }
+    }
+
     fn draw_toast(&mut self, toast: &IslandToast, x0: f32, y0: f32, w: f32, h: f32) {
-        if toast.is_notification {
+        if toast.is_notification() {
             self.draw_notification_toast(toast, x0, y0, w, h);
             return;
         }
         let mid_y = y0 + h * 0.5;
         let badge = rect_f(x0 + 13.0, mid_y - 14.0, 28.0, 28.0);
-        self.surface.fill_rounded_rect(
-            badge,
-            9.0,
-            (toast.accent.0, toast.accent.1, toast.accent.2, 0.16),
-        );
-
+        let bcx = badge.left + 14.0;
+        let bcy = mid_y;
         let ac = (toast.accent.0, toast.accent.1, toast.accent.2, 0.96);
-        if toast.is_volume {
-            self.surface.draw_speaker_icon(
-                badge.left + 6.0,
-                mid_y,
-                toast.progress.unwrap_or(0.5),
-                toast.muted_speaker,
-                ac,
-            );
-        } else if toast.is_power {
-            let bx = badge.left + 6.0;
-            let by = mid_y - 4.5;
-            self.surface
-                .stroke_rounded_rect(rect_f(bx, by, 14.5, 9.0), 2.2, 1.3, ac);
-            self.surface
-                .fill_rounded_rect(rect_f(bx + 15.0, by + 2.5, 1.8, 4.0), 0.8, ac);
-            let fill_p = toast.progress.unwrap_or(0.5).clamp(0.08, 1.0);
-            self.surface.fill_rounded_rect(
-                rect_f(bx + 2.0, by + 2.0, 10.5 * fill_p, 5.0),
-                1.0,
-                ac,
-            );
-            if toast.is_charging {
-                self.surface.draw_line(
-                    bx + 8.0,
-                    by - 2.0,
-                    bx + 5.8,
-                    by + 4.5,
-                    1.5,
-                    (1.0, 1.0, 1.0, 0.98),
+
+        match toast.hud_kind {
+            HudKind::Volume => {
+                self.surface.fill_rounded_rect(
+                    badge,
+                    9.0,
+                    (toast.accent.0, toast.accent.1, toast.accent.2, 0.16),
                 );
-                self.surface.draw_line(
-                    bx + 5.8,
-                    by + 4.5,
-                    bx + 9.2,
-                    by + 4.5,
-                    1.5,
-                    (1.0, 1.0, 1.0, 0.98),
-                );
-                self.surface.draw_line(
-                    bx + 9.2,
-                    by + 4.5,
-                    bx + 7.0,
-                    by + 11.0,
-                    1.5,
-                    (1.0, 1.0, 1.0, 0.98),
+                self.surface.draw_speaker_icon(
+                    badge.left + 6.0,
+                    mid_y,
+                    toast.progress.unwrap_or(0.5),
+                    toast.muted_speaker,
+                    ac,
                 );
             }
-        } else {
-            self.surface
-                .fill_rounded_rect(rect_f(badge.left + 9.0, mid_y - 5.0, 10.0, 10.0), 5.0, ac);
+            HudKind::Brightness => {
+                self.surface.fill_rounded_rect(
+                    badge,
+                    9.0,
+                    (toast.accent.0, toast.accent.1, toast.accent.2, 0.16),
+                );
+                self.surface.stroke_rounded_rect(
+                    badge,
+                    9.0,
+                    0.8,
+                    (toast.accent.0, toast.accent.1, toast.accent.2, 0.30),
+                );
+                self.draw_hud_sun_glyph(bcx, bcy, toast.accent);
+            }
+            HudKind::Power { charging } => {
+                self.surface.fill_rounded_rect(
+                    badge,
+                    9.0,
+                    (toast.accent.0, toast.accent.1, toast.accent.2, 0.16),
+                );
+                self.draw_hud_power_badge(
+                    badge,
+                    toast.progress.unwrap_or(0.5),
+                    charging,
+                    toast.accent,
+                );
+            }
+            HudKind::LockKey { kind, on } => {
+                self.draw_hud_lock_key_badge(badge, kind, on, toast.accent);
+            }
+            HudKind::Bluetooth { connected } => {
+                self.draw_hud_bluetooth_badge(bcx, bcy, connected, toast.accent);
+            }
+            HudKind::ColorPick { r, g, b } => {
+                self.draw_hud_color_badge(bcx, bcy, r, g, b, toast.accent);
+            }
+            HudKind::Snip => {
+                self.draw_hud_snip_badge(bcx, bcy, toast.accent);
+            }
+            HudKind::Dnd { on } => {
+                self.draw_hud_dnd_badge(bcx, bcy, on, toast.accent);
+            }
+            HudKind::Generic => {
+                self.surface.fill_rounded_rect(
+                    badge,
+                    9.0,
+                    (toast.accent.0, toast.accent.1, toast.accent.2, 0.16),
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(badge.left + 9.0, mid_y - 5.0, 10.0, 10.0),
+                    5.0,
+                    ac,
+                );
+            }
+            HudKind::Notification => {}
         }
 
-        let right_w = if toast.progress.is_some() { 112.0 } else { 22.0 };
+        let right_w = match toast.hud_kind {
+            HudKind::Brightness => 114.0,
+            HudKind::Volume | HudKind::Power { .. } => 112.0,
+            HudKind::LockKey { .. } | HudKind::Dnd { .. } => 78.0,
+            HudKind::Bluetooth { .. } => 34.0,
+            HudKind::ColorPick { .. } | HudKind::Snip | HudKind::Generic | HudKind::Notification => {
+                22.0
+            }
+        };
+        let sub_color = match toast.hud_kind {
+            HudKind::LockKey { on: true, .. } => (0.64, 0.94, 0.78, 0.95),
+            HudKind::Bluetooth { connected: true } => (0.64, 0.80, 1.0, 0.95),
+            HudKind::Brightness => (0.98, 0.90, 0.64, 0.95),
+            HudKind::Snip => (0.72, 0.88, 1.0, 0.95),
+            HudKind::Dnd { on: true } => (0.78, 0.68, 1.0, 0.95),
+            _ => (0.68, 0.71, 0.76, 0.9),
+        };
         self.surface.draw_text(
             &toast.title,
             &self.fmt_title,
@@ -1736,25 +2458,73 @@ impl DynamicIslandView {
             &toast.subtitle,
             &self.fmt_sub,
             rect_f(x0 + 51.0, y0 + 26.0, w - 58.0 - right_w, 16.0),
-            (0.68, 0.71, 0.76, 0.9),
+            sub_color,
         );
 
-        if let Some(p) = toast.progress {
-            let track_x = x0 + w - 110.0;
-            let track = rect_f(track_x, mid_y - 3.0, 62.0, 6.0);
-            self.surface
-                .fill_rounded_rect(track, 3.0, (1.0, 1.0, 1.0, 0.16));
-            let fill_w = (62.0 * p.clamp(0.0, 1.0)).max(0.0);
-            if fill_w > 1.0 {
-                self.surface
-                    .fill_rounded_rect(rect_f(track_x, mid_y - 3.0, fill_w, 6.0), 3.0, ac);
+        match toast.hud_kind {
+            HudKind::Brightness => {
+                let p = toast.progress.unwrap_or(0.0);
+                self.draw_hud_progress_bar(x0 + w - 110.0, mid_y, 94.0, p, toast.accent, true);
             }
-            self.surface.draw_text(
-                &format!("{}%", (p * 100.0).round() as i32),
-                &self.fmt_right,
-                rect_f(track_x + 66.0, y0, 34.0, h),
-                (0.97, 0.98, 1.0, 0.96),
-            );
+            HudKind::Volume | HudKind::Power { .. } => {
+                if let Some(p) = toast.progress {
+                    let track_x = x0 + w - 110.0;
+                    let glowing = matches!(toast.hud_kind, HudKind::Power { .. });
+                    self.draw_hud_progress_bar(track_x, mid_y, 62.0, p, toast.accent, glowing);
+                    self.surface.draw_text(
+                        &format!("{}%", (p * 100.0).round() as i32),
+                        &self.fmt_right,
+                        rect_f(track_x + 66.0, y0, 34.0, h),
+                        (0.97, 0.98, 1.0, 0.96),
+                    );
+                }
+            }
+            HudKind::LockKey { on, .. } => {
+                self.draw_hud_status_pill(
+                    x0,
+                    w,
+                    mid_y,
+                    on,
+                    toast.accent,
+                    (0.72, 0.99, 0.85, 0.98),
+                );
+            }
+            HudKind::Dnd { on } => {
+                self.draw_hud_status_pill(
+                    x0,
+                    w,
+                    mid_y,
+                    on,
+                    toast.accent,
+                    (0.86, 0.78, 1.0, 0.98),
+                );
+            }
+            HudKind::Bluetooth { connected } => {
+                let dot_x = x0 + w - 24.0;
+                if connected {
+                    self.surface.fill_ellipse(
+                        dot_x,
+                        mid_y,
+                        5.8,
+                        5.8,
+                        (toast.accent.0, toast.accent.1, toast.accent.2, 0.28),
+                    );
+                    self.surface.fill_ellipse(dot_x, mid_y, 2.8, 2.8, ac);
+                } else {
+                    self.surface.stroke_ellipse(
+                        dot_x,
+                        mid_y,
+                        3.0,
+                        3.0,
+                        1.2,
+                        (toast.accent.0, toast.accent.1, toast.accent.2, 0.55),
+                    );
+                }
+            }
+            HudKind::ColorPick { .. }
+            | HudKind::Snip
+            | HudKind::Generic
+            | HudKind::Notification => {}
         }
     }
 
@@ -1994,55 +2764,168 @@ impl DynamicIslandView {
         );
     }
 
-    /// Sleek MacBook-style top-docked peek notch shown when idle with no active media.
-    fn draw_idle_notch(&self, x0: f32, y0: f32, w: f32, h: f32, alpha: f32) {
+    /// Floating full-stadium Glanceable Liquid Glass Pill shown when idle with no active media.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_idle_pill(
+        &self,
+        _cfg: &AppConfig,
+        weather: &WeatherSnapshot,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        h: f32,
+        alpha: f32,
+    ) {
         let a = alpha.clamp(0.0, 1.0);
-        let vis_top = y0.max(0.0);
-        let vis_bot = y0 + h;
-        if vis_bot <= vis_top + 4.0 {
+        if h <= 4.0 || w <= 8.0 {
             return;
         }
         let hovered = self.mouse_pos.is_some();
-        let mid_y = (vis_top + vis_bot) * 0.5 - 1.5;
+        let mid_y = y0 + h * 0.5;
+        let radius = h * 0.5;
 
-        // Subtle recessed hardware sensor slit on left-center
-        let slit_w = 24.0;
-        self.surface.fill_rounded_rect(
-            rect_f(x0 + 24.0, mid_y - 1.5, slit_w, 3.0),
-            1.5,
-            (1.0, 1.0, 1.0, (if hovered { 0.17 } else { 0.11 }) * a),
-        );
-
-        // Subtle coral unread indicator dot next to sensor slit when unread notifications exist
-        if self.unread_notification_count() > 0 {
-            self.surface
-                .fill_ellipse(x0 + 56.0, mid_y, 2.4, 2.4, (1.0, 0.36, 0.36, 0.94 * a));
+        if hovered {
+            self.surface.stroke_rounded_rect(
+                rect_f(x0 + 0.75, y0 + 0.75, w - 1.5, h - 1.5),
+                (radius - 0.75).max(0.0),
+                1.0,
+                (1.0, 1.0, 1.0, 0.12 * a),
+            );
+            let sheen_x0 = x0 + radius * 0.8;
+            let sheen_x1 = x0 + w - radius * 0.8;
+            if sheen_x1 > sheen_x0 {
+                self.surface.draw_line(
+                    sheen_x0,
+                    y0 + 1.3,
+                    sheen_x1,
+                    y0 + 1.3,
+                    1.0,
+                    (1.0, 1.0, 1.0, 0.12 * a),
+                );
+            }
         }
 
-        // Iconic optical camera lens dot on right side
-        let cam_cx = x0 + w - 25.0;
-        let cam_cy = mid_y;
-        self.surface
-            .fill_ellipse(cam_cx, cam_cy, 4.6, 4.6, (0.04, 0.05, 0.08, 0.96 * a));
-        self.surface
-            .stroke_ellipse(cam_cx, cam_cy, 4.6, 4.6, 0.9, (1.0, 1.0, 1.0, 0.14 * a));
-        self.surface
-            .fill_ellipse(cam_cx, cam_cy, 2.5, 2.5, (0.10, 0.20, 0.38, 0.92 * a));
-        self.surface.fill_ellipse(
-            cam_cx - 0.95,
-            cam_cy - 0.95,
-            0.85,
-            0.85,
-            (0.78, 0.90, 1.0, 0.68 * a),
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let use_24h = false;
+        let clock_str = format_idle_clock(st.wHour, st.wMinute, use_24h);
+        let has_unread = self.unread_notification_count() > 0;
+        let text_col = (0.97, 0.98, 1.0, 0.96 * a);
+        let (weather_reveal, hover_pad) = idle_pill_reveal_and_padding(
+            w,
+            weather.has_data,
+            has_unread,
+            self.dnd_active,
+            use_24h,
         );
+        let show_weather = weather.has_data && weather_reveal >= 0.15;
 
-        // Subtle bottom-center peek handle pill
-        let handle_w = if hovered { 30.0 } else { 22.0 };
-        self.surface.fill_rounded_rect(
-            rect_f(x0 + (w - handle_w) * 0.5, vis_bot - 5.2, handle_w, 2.2),
-            1.1,
-            (1.0, 1.0, 1.0, (if hovered { 0.46 } else { 0.22 }) * a),
-        );
+        if show_weather {
+            let wa = a * ((weather_reveal - 0.15) / 0.85).clamp(0.0, 1.0);
+            let left_pad = 13.0 + hover_pad;
+            let right_pad = 13.0 + hover_pad;
+            let clock_x = if self.dnd_active {
+                let moon_cx = x0 + left_pad + 5.0;
+                self.draw_crescent_moon_glyph(
+                    moon_cx,
+                    mid_y,
+                    4.2,
+                    1.45,
+                    (0.68, 0.54, 1.0, 0.96 * a),
+                    Some((0.64, 0.48, 1.0, 0.22 * a)),
+                );
+                x0 + left_pad + 16.0
+            } else if has_unread {
+                let dot_cx = x0 + left_pad + 2.5;
+                self.surface
+                    .fill_ellipse(dot_cx, mid_y, 5.0, 5.0, (1.0, 0.36, 0.36, 0.24 * a));
+                self.surface
+                    .fill_ellipse(dot_cx, mid_y, 2.5, 2.5, (1.0, 0.36, 0.36, 0.96 * a));
+                dot_cx + 7.5
+            } else {
+                x0 + left_pad
+            };
+
+            let clock_zone_w = if use_24h { 48.0 } else { 62.0 };
+            self.surface.draw_text(
+                &clock_str,
+                &self.fmt_idle_clock,
+                rect_f(clock_x, y0, clock_zone_w + 4.0, h),
+                text_col,
+            );
+
+            let x_div = clock_x + clock_zone_w + 7.0;
+            let div_h = idle_pill_divider_height(h);
+            if div_h > 0.5 && wa > 0.01 {
+                let div_y0 = y0 + (h - div_h) * 0.5;
+                self.surface.draw_line(
+                    x_div,
+                    div_y0,
+                    x_div,
+                    div_y0 + div_h,
+                    1.0,
+                    (1.0, 1.0, 1.0, 0.18 * wa),
+                );
+            }
+
+            if wa > 0.01 {
+                let icon_cx = x_div + 17.0;
+                self.draw_weather_icon(icon_cx, mid_y, 0.56, weather.kind, wa);
+
+                let temp_str = format!("{}°", weather.temp_c);
+                let temp_x = icon_cx + 9.0;
+                let temp_w = ((x0 + w - right_pad) - temp_x).max(0.0);
+                let temp_col = if weather.error.is_some() {
+                    (0.90, 0.92, 0.96, 0.88 * wa)
+                } else {
+                    (0.97, 0.98, 1.0, 0.96 * wa)
+                };
+                self.surface.draw_text(
+                    &temp_str,
+                    &self.fmt_right,
+                    rect_f(temp_x, y0, temp_w, h),
+                    temp_col,
+                );
+            }
+        } else if self.dnd_active {
+            let moon_cx = x0 + 12.0 + hover_pad + 5.0;
+            self.draw_crescent_moon_glyph(
+                moon_cx,
+                mid_y,
+                4.2,
+                1.45,
+                (0.68, 0.54, 1.0, 0.96 * a),
+                Some((0.64, 0.48, 1.0, 0.22 * a)),
+            );
+            let text_x = moon_cx + 10.0;
+            let text_w = ((x0 + w - (10.0 + hover_pad)) - text_x).max(0.0);
+            self.surface.draw_text(
+                &clock_str,
+                &self.fmt_idle_center,
+                rect_f(text_x, y0, text_w, h),
+                text_col,
+            );
+        } else if has_unread {
+            let dot_cx = x0 + 12.0 + hover_pad + 2.5;
+            self.surface
+                .fill_ellipse(dot_cx, mid_y, 5.0, 5.0, (1.0, 0.36, 0.36, 0.24 * a));
+            self.surface
+                .fill_ellipse(dot_cx, mid_y, 2.5, 2.5, (1.0, 0.36, 0.36, 0.96 * a));
+            let text_x = dot_cx + 6.5;
+            let text_w = ((x0 + w - (10.0 + hover_pad)) - text_x).max(0.0);
+            self.surface.draw_text(
+                &clock_str,
+                &self.fmt_idle_center,
+                rect_f(text_x, y0, text_w, h),
+                text_col,
+            );
+        } else {
+            self.surface.draw_text(
+                &clock_str,
+                &self.fmt_idle_center,
+                rect_f(x0 + 8.0, y0, (w - 16.0).max(0.0), h),
+                text_col,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5774,8 +6657,74 @@ fn usage_color(used: f32) -> (f32, f32, f32, f32) {
     }
 }
 
+fn format_idle_clock(hour: u16, minute: u16, use_24h: bool) -> String {
+    let h = hour % 24;
+    let m = minute % 60;
+    if use_24h {
+        format!("{h:02}:{m:02}")
+    } else {
+        let suffix = if h >= 12 { "PM" } else { "AM" };
+        let h12 = match h % 12 {
+            0 => 12,
+            v => v,
+        };
+        format!("{h12}:{m:02} {suffix}")
+    }
+}
+
+fn idle_pill_target_size(
+    has_weather: bool,
+    has_unread: bool,
+    dnd_active: bool,
+    hovered: bool,
+    use_24h: bool,
+) -> (f32, f32, f32) {
+    let mut w = match (has_weather, use_24h) {
+        (true, false) => 168.0,
+        (true, true) => 156.0,
+        (false, false) => 96.0,
+        (false, true) => 82.0,
+    };
+    if dnd_active {
+        w += 16.0;
+    } else if has_unread {
+        w += 10.0;
+    }
+    let h = if hovered {
+        w += 10.0;
+        IDLE_PILL_H + 2.0
+    } else {
+        IDLE_PILL_H
+    };
+    (w, h, IDLE_PILL_TOP_Y)
+}
+
+fn idle_pill_reveal_and_padding(
+    w: f32,
+    has_weather: bool,
+    has_unread: bool,
+    dnd_active: bool,
+    use_24h: bool,
+) -> (f32, f32) {
+    let (clock_only_w, _, _) =
+        idle_pill_target_size(false, has_unread, dnd_active, false, use_24h);
+    let (full_w, _, _) = idle_pill_target_size(true, has_unread, dnd_active, false, use_24h);
+    let weather_reveal = if has_weather {
+        ((w - clock_only_w) / (full_w - clock_only_w).max(1.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let base_w = if has_weather { full_w } else { clock_only_w };
+    let hover_pad = (w - base_w).clamp(0.0, 10.0) * 0.5;
+    (weather_reveal, hover_pad)
+}
+
+fn idle_pill_divider_height(h: f32) -> f32 {
+    (h - 14.0).clamp(0.0, IDLE_PILL_H - 14.0)
+}
+
 fn toast_target_size(toast: &IslandToast) -> (f32, f32) {
-    if toast.is_notification {
+    if toast.is_notification() {
         (TOAST_NOTIF_W, TOAST_NOTIF_H)
     } else {
         (TOAST_W, TOAST_H)
@@ -5805,7 +6754,7 @@ fn sync_notification_hover_pause(
     now: Instant,
     hover_anchor: &mut Option<Instant>,
 ) {
-    if !toast.is_notification {
+    if !toast.is_notification() {
         *hover_anchor = None;
         return;
     }
@@ -6556,10 +7505,7 @@ mod tests {
             subtitle: "Hey, are you ready for the review?".into(),
             progress: None,
             muted_speaker: false,
-            is_volume: false,
-            is_power: false,
-            is_charging: false,
-            is_notification: true,
+            hud_kind: HudKind::Notification,
             app_name: Some("Discord".into()),
             accent: (0.90, 0.91, 0.94),
             expires_at: now + Duration::from_millis(4500),
@@ -6751,7 +7697,7 @@ mod tests {
             assert!(feed
                 .toast
                 .as_ref()
-                .is_some_and(|t| t.is_notification && t.title == "Alice"));
+                .is_some_and(|t| t.is_notification() && t.title == "Alice"));
         }
 
         // Also verify single-entry dismissal followed by re-posted banner does not resurrect it
@@ -6774,6 +7720,392 @@ mod tests {
         assert!(feed
             .toast
             .as_ref()
-            .is_some_and(|t| t.is_notification && t.title == "Bob"));
+            .is_some_and(|t| t.is_notification() && t.title == "Bob"));
+    }
+
+    #[test]
+    fn alcove_live_system_huds_build_close_search_and_expire_cleanly() {
+        let base = Instant::now();
+
+        // Brightness HUD (72% + clamping above 100%)
+        let bright = build_brightness_toast(72, base);
+        assert_eq!(bright.hud_kind, HudKind::Brightness);
+        assert_eq!(bright.title, "Brightness");
+        assert_eq!(bright.subtitle, "72%");
+        assert!((bright.progress.unwrap() - 0.72).abs() < 1e-5);
+        assert_eq!(bright.accent, (0.99, 0.88, 0.48));
+        assert_eq!(bright.expires_at, base + Duration::from_millis(1800));
+        assert_eq!(toast_target_size(&bright), (TOAST_W, TOAST_H));
+
+        let bright_clamped = build_brightness_toast(140, base);
+        assert_eq!(bright_clamped.subtitle, "100%");
+        assert_eq!(bright_clamped.progress, Some(1.0));
+
+        // Lock Key HUDs: CapsLock on/off, NumLock on/off
+        let caps_on = build_lock_key_toast(LockKeyKind::CapsLock, true, base);
+        assert_eq!(
+            caps_on.hud_kind,
+            HudKind::LockKey {
+                kind: LockKeyKind::CapsLock,
+                on: true
+            }
+        );
+        assert_eq!(caps_on.title, "Caps Lock");
+        assert_eq!(caps_on.subtitle, "Enabled");
+        assert_eq!(caps_on.accent, (0.24, 0.86, 0.56));
+        assert_eq!(caps_on.expires_at, base + Duration::from_millis(1500));
+
+        let caps_off = build_lock_key_toast(LockKeyKind::CapsLock, false, base);
+        assert_eq!(
+            caps_off.hud_kind,
+            HudKind::LockKey {
+                kind: LockKeyKind::CapsLock,
+                on: false
+            }
+        );
+        assert_eq!(caps_off.title, "Caps Lock");
+        assert_eq!(caps_off.subtitle, "Disabled");
+        assert_eq!(caps_off.accent, (0.68, 0.72, 0.80));
+
+        let num_on = build_lock_key_toast(LockKeyKind::NumLock, true, base);
+        assert_eq!(
+            num_on.hud_kind,
+            HudKind::LockKey {
+                kind: LockKeyKind::NumLock,
+                on: true
+            }
+        );
+        assert_eq!(num_on.title, "Num Lock");
+        assert_eq!(num_on.subtitle, "Enabled");
+        assert_eq!(num_on.accent, (0.24, 0.86, 0.56));
+
+        let num_off = build_lock_key_toast(LockKeyKind::NumLock, false, base);
+        assert_eq!(
+            num_off.hud_kind,
+            HudKind::LockKey {
+                kind: LockKeyKind::NumLock,
+                on: false
+            }
+        );
+        assert_eq!(num_off.title, "Num Lock");
+        assert_eq!(num_off.subtitle, "Disabled");
+        assert_eq!(num_off.accent, (0.68, 0.72, 0.80));
+
+        // Bluetooth HUD: connected/disconnected & empty/whitespace fallback
+        let bt_on = build_bluetooth_toast("AirPods Pro", true, base);
+        assert_eq!(bt_on.hud_kind, HudKind::Bluetooth { connected: true });
+        assert_eq!(bt_on.title, "AirPods Pro");
+        assert_eq!(bt_on.subtitle, "Connected");
+        assert_eq!(bt_on.accent, (0.15, 0.52, 1.0));
+        assert_eq!(bt_on.expires_at, base + Duration::from_millis(2400));
+
+        let bt_off = build_bluetooth_toast("MX Master 3S", false, base);
+        assert_eq!(bt_off.hud_kind, HudKind::Bluetooth { connected: false });
+        assert_eq!(bt_off.title, "MX Master 3S");
+        assert_eq!(bt_off.subtitle, "Disconnected");
+        assert_eq!(bt_off.accent, (0.68, 0.72, 0.80));
+
+        let bt_empty = build_bluetooth_toast("   ", true, base);
+        assert_eq!(bt_empty.title, "Bluetooth");
+        assert_eq!(bt_empty.subtitle, "Connected");
+
+        // Power HUD backward-compatible variants
+        let p_in = build_power_toast(PowerEvent::PluggedIn(85), base);
+        assert_eq!(p_in.hud_kind, HudKind::Power { charging: true });
+        assert_eq!(p_in.title, "Charging");
+        assert_eq!(p_in.subtitle, "Power adapter connected");
+        assert!(p_in.is_power() && p_in.is_charging());
+        assert_eq!(p_in.accent, (0.24, 0.84, 0.52));
+
+        let p_full = build_power_toast(PowerEvent::PluggedIn(100), base);
+        assert_eq!(p_full.hud_kind, HudKind::Power { charging: true });
+        assert_eq!(p_full.title, "Fully Charged");
+        assert_eq!(p_full.subtitle, "Connected to power");
+        assert!(p_full.is_power() && p_full.is_charging());
+        assert_eq!(p_full.accent, (0.24, 0.84, 0.52));
+
+        let p_out = build_power_toast(PowerEvent::Unplugged(60), base);
+        assert_eq!(p_out.hud_kind, HudKind::Power { charging: false });
+        assert!(p_out.is_power() && !p_out.is_charging());
+
+        let p_low = build_power_toast(PowerEvent::LowBattery(12), base);
+        assert_eq!(p_low.hud_kind, HudKind::Power { charging: false });
+        assert_eq!(p_low.accent, (0.95, 0.34, 0.34));
+
+        // State clearing (expanded, search states, hover anchor, render_dirty) & expiry settling
+        let mut expanded = true;
+        let mut weather_open = true;
+        let mut weather_query = "Tokyo".to_string();
+        let mut weather_results = vec![WeatherLocation {
+            city: "Tokyo".into(),
+            region: "Tokyo".into(),
+            country: "Japan".into(),
+            lat: 35.68,
+            lon: 139.77,
+        }];
+        let mut weather_loading = true;
+        let mut weather_error = Some("err".to_string());
+        let mut weather_selected = 1usize;
+        let mut weather_version = 4u64;
+        let mut web_focused = true;
+        let mut toast_slot = None;
+        let mut toast_avatar = None;
+        let mut hover_anchor = Some(base);
+        let mut render_dirty = false;
+
+        assert!(weather_search_close(
+            &mut weather_open,
+            &mut weather_query,
+            &mut weather_results,
+            &mut weather_loading,
+            &mut weather_error,
+            &mut weather_selected,
+            &mut weather_version,
+        ));
+        apply_hud_toast_state(
+            &mut expanded,
+            &mut web_focused,
+            &mut toast_slot,
+            &mut toast_avatar,
+            &mut hover_anchor,
+            &mut render_dirty,
+            bright.clone(),
+        );
+        assert!(!expanded);
+        assert!(!weather_open);
+        assert!(weather_query.is_empty());
+        assert!(weather_results.is_empty());
+        assert!(!web_focused);
+        assert!(hover_anchor.is_none());
+        assert!(render_dirty);
+        assert!(toast_slot.is_some());
+
+        // Hovering a system HUD does NOT delay its expiration; once expires_at passes it expires cleanly
+        assert!(!tick_toast_expiry(
+            &mut toast_slot,
+            true,
+            base + Duration::from_millis(1799),
+            &mut hover_anchor,
+        ));
+        assert!(tick_toast_expiry(
+            &mut toast_slot,
+            true,
+            base + Duration::from_millis(1800),
+            &mut hover_anchor,
+        ));
+        toast_slot = None;
+        assert!(toast_slot.is_none());
+
+        // Springs settle to idle (is_animating -> false) once toast clears
+        let (idle_w, idle_h, _) = idle_pill_target_size(false, false, false, false, false);
+        let mut w_spring = Spring::island_morph(TOAST_W);
+        let mut h_spring = Spring::island_morph(TOAST_H);
+        w_spring.target = idle_w;
+        h_spring.target = idle_h;
+        for _ in 0..240 {
+            w_spring.step(1.0 / 60.0);
+            h_spring.step(1.0 / 60.0);
+        }
+        assert!(!w_spring.step(1.0 / 60.0));
+        assert!(!h_spring.step(1.0 / 60.0));
+    }
+
+    #[test]
+    fn idle_clock_formats_12h_and_24h_across_midnight_and_noon() {
+        assert_eq!(format_idle_clock(0, 0, false), "12:00 AM");
+        assert_eq!(format_idle_clock(0, 5, true), "00:05");
+        assert_eq!(format_idle_clock(9, 4, false), "9:04 AM");
+        assert_eq!(format_idle_clock(9, 4, true), "09:04");
+        assert_eq!(format_idle_clock(12, 0, false), "12:00 PM");
+        assert_eq!(format_idle_clock(12, 30, true), "12:30");
+        assert_eq!(format_idle_clock(22, 4, false), "10:04 PM");
+        assert_eq!(format_idle_clock(22, 4, true), "22:04");
+    }
+
+    #[test]
+    fn idle_pill_target_size_adapts_to_weather_unread_hover_and_24h() {
+        // Clock-only (no weather) stays sleek & compact with positive floating top_y
+        let (w, h, y) = idle_pill_target_size(false, false, false, false, false);
+        assert_eq!((w, h, y), (96.0, 30.0, TOP_MARGIN));
+        assert!(y > 0.0);
+        assert_eq!(h * 0.5, 15.0);
+
+        let (w24, h24, y24) = idle_pill_target_size(false, false, false, false, true);
+        assert_eq!((w24, h24, y24), (82.0, 30.0, TOP_MARGIN));
+
+        let (wu, hu, yu) = idle_pill_target_size(false, true, false, false, false);
+        assert_eq!((wu, hu, yu), (106.0, 30.0, TOP_MARGIN));
+
+        // With weather, expands smoothly and adds hover breathing room
+        let (ww, hw, yw) = idle_pill_target_size(true, false, false, false, false);
+        assert_eq!((ww, hw, yw), (168.0, 30.0, TOP_MARGIN));
+
+        let (ww24, hw24, _) = idle_pill_target_size(true, false, false, false, true);
+        assert_eq!((ww24, hw24), (156.0, 30.0));
+
+        let (wwh, hwh, ywh) = idle_pill_target_size(true, true, false, true, false);
+        assert_eq!((wwh, hwh, ywh), (188.0, 32.0, TOP_MARGIN));
+        assert!(ywh > 0.0);
+        assert_eq!(hwh * 0.5, 16.0);
+    }
+
+    #[test]
+    fn idle_pill_target_size_reserves_dnd_moon_and_suppresses_unread_dot() {
+        // DND active adds +16.0px for the violet crescent moon in both clock-only and weather modes
+        let (w_base, h_base, _) = idle_pill_target_size(false, false, false, false, false);
+        let (w_dnd, h_dnd, _) = idle_pill_target_size(false, false, true, false, false);
+        assert_eq!(w_dnd, w_base + 16.0);
+        assert_eq!(h_dnd, h_base);
+
+        // Even with unread notifications present, DND suppresses the +10px coral dot so width stays calm
+        let (w_dnd_unread, _, _) = idle_pill_target_size(false, true, true, false, false);
+        assert_eq!(w_dnd_unread, w_dnd);
+
+        let (ww_base, _, _) = idle_pill_target_size(true, false, false, false, false);
+        let (ww_dnd, _, _) = idle_pill_target_size(true, false, true, false, false);
+        let (ww_dnd_unread, _, _) = idle_pill_target_size(true, true, true, false, false);
+        assert_eq!(ww_dnd, ww_base + 16.0);
+        assert_eq!(ww_dnd_unread, ww_dnd);
+
+        let (rev_mid, pad_mid) = idle_pill_reveal_and_padding(148.0, true, true, true, false);
+        assert!((rev_mid - 0.5).abs() < 1e-4);
+        assert_eq!(pad_mid, 0.0);
+    }
+
+    #[test]
+    fn color_snip_and_dnd_huds_build_collapse_and_expire_cleanly() {
+        let base = Instant::now();
+
+        // ColorPick HUD: bright color preserves normalized RGB accent; dark color lifts accent for glow
+        let color = build_color_toast(0x26, 0x84, 0xFF, "#2684FF", true, base);
+        assert_eq!(
+            color.hud_kind,
+            HudKind::ColorPick {
+                r: 0x26,
+                g: 0x84,
+                b: 0xFF
+            }
+        );
+        assert_eq!(color.title, "#2684FF");
+        assert_eq!(color.subtitle, "Copied & saved to Shelf");
+        assert!((color.accent.0 - (0x26 as f32 / 255.0)).abs() < 1e-5);
+        assert!((color.accent.1 - (0x84 as f32 / 255.0)).abs() < 1e-5);
+        assert!((color.accent.2 - 1.0).abs() < 1e-5);
+        assert_eq!(color.expires_at, base + Duration::from_millis(2200));
+
+        let color_busy = build_color_toast(0x26, 0x84, 0xFF, "#2684FF", false, base);
+        assert_eq!(color_busy.subtitle, "Saved to Shelf (Clipboard busy)");
+
+        let dark_color = build_color_toast(0, 0, 0, "#000000", true, base);
+        assert_eq!(
+            dark_color.hud_kind,
+            HudKind::ColorPick { r: 0, g: 0, b: 0 }
+        );
+        assert!(dark_color.accent.0 > 0.4 && dark_color.accent.1 > 0.4 && dark_color.accent.2 > 0.4);
+
+        let navy_color = build_color_toast(10, 22, 42, "#0A162A", true, base);
+        assert!(navy_color.accent.2 > navy_color.accent.0);
+        assert!(navy_color.accent.2 > 0.25);
+
+        // Snip HUD
+        let snip = build_snip_toast(1920, 1080, true, base);
+        assert_eq!(snip.hud_kind, HudKind::Snip);
+        assert_eq!(snip.title, "Snip Copied");
+        assert_eq!(snip.subtitle, "1920 × 1080 · Saved to Shelf");
+        assert_eq!(snip.accent, (0.42, 0.76, 1.0));
+        assert_eq!(snip.expires_at, base + Duration::from_millis(2200));
+
+        let snip_busy = build_snip_toast(1920, 1080, false, base);
+        assert_eq!(snip_busy.title, "Snip Saved");
+        assert_eq!(snip_busy.subtitle, "Saved to Shelf (Clipboard busy)");
+
+        // DND HUD (ON & OFF)
+        let dnd_on = build_dnd_toast(true, base);
+        assert_eq!(dnd_on.hud_kind, HudKind::Dnd { on: true });
+        assert_eq!(dnd_on.title, "Do Not Disturb");
+        assert_eq!(dnd_on.subtitle, "Silencing alerts");
+        assert_eq!(dnd_on.accent, (0.64, 0.48, 1.0));
+        assert_eq!(dnd_on.expires_at, base + Duration::from_millis(1800));
+
+        let dnd_off = build_dnd_toast(false, base);
+        assert_eq!(dnd_off.hud_kind, HudKind::Dnd { on: false });
+        assert_eq!(dnd_off.title, "Do Not Disturb");
+        assert_eq!(dnd_off.subtitle, "Notifications restored");
+        assert_eq!(dnd_off.accent, (0.72, 0.76, 0.84));
+        assert_eq!(dnd_off.expires_at, base + Duration::from_millis(1800));
+
+        // State clearing (expanded, web search, hover anchor, render_dirty) & expiry settling
+        let mut expanded = true;
+        let mut web_focused = true;
+        let mut toast_slot = None;
+        let mut toast_avatar = None;
+        let mut hover_anchor = Some(base);
+        let mut render_dirty = false;
+        apply_hud_toast_state(
+            &mut expanded,
+            &mut web_focused,
+            &mut toast_slot,
+            &mut toast_avatar,
+            &mut hover_anchor,
+            &mut render_dirty,
+            dnd_on.clone(),
+        );
+        assert!(!expanded);
+        assert!(!web_focused);
+        assert!(hover_anchor.is_none());
+        assert!(render_dirty);
+        assert!(toast_slot.is_some());
+
+        assert!(!tick_toast_expiry(
+            &mut toast_slot,
+            true,
+            base + Duration::from_millis(1799),
+            &mut hover_anchor,
+        ));
+        assert!(tick_toast_expiry(
+            &mut toast_slot,
+            true,
+            base + Duration::from_millis(1800),
+            &mut hover_anchor,
+        ));
+    }
+
+    #[test]
+    fn idle_pill_weather_reveal_padding_and_divider_clamp_behave_smoothly() {
+        // Below 0.15 reveal threshold mid-morph from clock-only to weather, skip weather draw
+        let (rev_start, pad_start) = idle_pill_reveal_and_padding(96.0, true, false, false, false);
+        assert_eq!(rev_start, 0.0);
+        assert_eq!(pad_start, 0.0);
+
+        let (rev_early, _) = idle_pill_reveal_and_padding(106.0, true, false, false, false);
+        assert!(rev_early < 0.15);
+
+        // Mid-morph reveals smoothly without extra hover padding
+        let (rev_mid, pad_mid) = idle_pill_reveal_and_padding(132.0, true, false, false, false);
+        assert!((rev_mid - 0.5).abs() < 1e-4);
+        assert_eq!(pad_mid, 0.0);
+
+        // Hover padding grows continuously with actual pill width rather than snapping
+        let (rev_hover_half, pad_hover_half) =
+            idle_pill_reveal_and_padding(172.0, true, false, false, false);
+        assert_eq!(rev_hover_half, 1.0);
+        assert_eq!(pad_hover_half, 2.0);
+
+        let (rev_hover_full, pad_hover_full) =
+            idle_pill_reveal_and_padding(178.0, true, false, false, false);
+        assert_eq!(rev_hover_full, 1.0);
+        assert_eq!(pad_hover_full, 5.0);
+
+        // Clock-only hover padding also scales continuously
+        let (rev_clock_hover, pad_clock_hover) =
+            idle_pill_reveal_and_padding(101.0, false, false, false, false);
+        assert_eq!(rev_clock_hover, 0.0);
+        assert_eq!(pad_clock_hover, 2.5);
+
+        // Vertical divider stays strictly clamped at 16.0 even while collapsing from tall states
+        assert_eq!(idle_pill_divider_height(30.0), 16.0);
+        assert_eq!(idle_pill_divider_height(46.0), 16.0);
+        assert_eq!(idle_pill_divider_height(220.0), 16.0);
+        assert_eq!(idle_pill_divider_height(10.0), 0.0);
     }
 }

@@ -8,8 +8,8 @@ use crate::sys::audio::{AppAudioSession, AudioController, AudioDeviceInfo, Audio
 use crate::sys::brightness::BrightnessController;
 use crate::sys::quick_controls::{
     open_accessibility_settings, open_battery_settings, open_bluetooth_settings,
-    open_wifi_settings, open_windows_settings, trigger_live_captions, QuickControlsController,
-    QuickControlsSnapshot, WifiSecurity,
+    open_wifi_settings, open_windows_settings, open_windows_update, trigger_live_captions,
+    QuickControlsController, QuickControlsSnapshot, WifiSecurity,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,13 +22,17 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 
 pub const AUDIO_W: u32 = 376;
-pub const AUDIO_H: u32 = 592;
+pub const AUDIO_H: u32 = 628;
 
 const SHELL_PAD_X: f32 = 16.0;
 #[cfg(test)]
 const HEADER_BOTTOM_Y: f32 = 48.0;
 const CONTENT_TOP_Y: f32 = 54.0;
 const FOOTER_H: f32 = 48.0;
+const FOOTER_BTN_H: f32 = 32.0;
+const FOOTER_GROUP_W: f32 = 96.0;
+const FOOTER_LEFT_GAP: f32 = 10.0;
+const FOOTER_SOUND_PILL_W: f32 = 118.0;
 
 // Quick toggles 2x3 GlassButtonGroup grid
 const TILE_GAP: f32 = 10.0;
@@ -37,6 +41,10 @@ const TILE_CAP_GAP: f32 = 4.0;
 const TILE_CAP_H: f32 = 14.0;
 const TILE_ROW_GAP: f32 = 8.0;
 const TILE_ROW_STRIDE: f32 = TILE_BOX_H + TILE_CAP_GAP + TILE_CAP_H + TILE_ROW_GAP;
+
+// Focus & Tools 3-pill Liquid Glass bar
+const TOOL_PILL_H: f32 = 30.0;
+const TOOL_PILL_BOTTOM_GAP: f32 = 8.0;
 
 // Unified translucent sliders plate (Display, Output, Input)
 const SLIDER_PLATE_PAD_Y: f32 = 10.0;
@@ -73,6 +81,9 @@ const LIGHT_GLASS_INK: (f32, f32, f32, f32) = (20.0 / 255.0, 22.0 / 255.0, 27.0 
 pub enum AudioPopupOutcome {
     None,
     OpenSoundSettings,
+    ToggleDnd,
+    StartColorPicker,
+    StartRegionSnip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,10 +137,14 @@ enum HitAction {
     ToggleOutputMute,
     ToggleMicMute,
     OpenBatterySettings,
+    OpenWindowsUpdate,
     OpenWindowsSettings,
     ToggleAppMute(usize),
     SelectDevice(String),
     OpenSoundSettings,
+    ToggleDnd,
+    StartColorPicker,
+    StartRegionSnip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -440,6 +455,9 @@ pub struct AudioPopupView {
     tile_hover: [Spring; 6],
     tile_press: [Spring; 6],
     tile_active: [Spring; 6],
+    tool_hover: [Spring; 3],
+    tool_press: [Spring; 3],
+    tool_focus_active: Spring,
     footer_left_hover: Spring,
     footer_left_press: Spring,
     footer_group_hover: Spring,
@@ -529,6 +547,9 @@ impl AudioPopupView {
                 active_spring(),
                 active_spring(),
             ],
+            tool_hover: [hover_spring(), hover_spring(), hover_spring()],
+            tool_press: [press_spring(), press_spring(), press_spring()],
+            tool_focus_active: active_spring(),
             footer_left_hover: hover_spring(),
             footer_left_press: press_spring(),
             footer_group_hover: hover_spring(),
@@ -569,6 +590,10 @@ impl AudioPopupView {
         for i in 0..6 {
             self.tile_hover[i].snap(0.0);
             self.tile_press[i].snap(0.0);
+        }
+        for i in 0..3 {
+            self.tool_hover[i].snap(0.0);
+            self.tool_press[i].snap(0.0);
         }
         self.footer_left_hover.snap(0.0);
         self.footer_left_press.snap(0.0);
@@ -694,6 +719,17 @@ impl AudioPopupView {
                 animating = true;
             }
         }
+        for i in 0..3 {
+            if self.tool_hover[i].step(dt) {
+                animating = true;
+            }
+            if self.tool_press[i].step(dt) {
+                animating = true;
+            }
+        }
+        if self.tool_focus_active.step(dt) {
+            animating = true;
+        }
         for sp in [
             &mut self.footer_left_hover,
             &mut self.footer_left_press,
@@ -741,6 +777,9 @@ impl AudioPopupView {
             || self.tile_hover.iter().any(|s| !s.is_settled())
             || self.tile_press.iter().any(|s| !s.is_settled())
             || self.tile_active.iter().any(|s| !s.is_settled())
+            || self.tool_hover.iter().any(|s| !s.is_settled())
+            || self.tool_press.iter().any(|s| !s.is_settled())
+            || !self.tool_focus_active.is_settled()
             || !self.footer_left_hover.is_settled()
             || !self.footer_left_press.is_settled()
             || !self.footer_group_hover.is_settled()
@@ -896,7 +935,16 @@ impl AudioPopupView {
         let Some(matched) = resolve_release_action(pressed, &self.hits, lx, ly) else {
             return AudioPopupOutcome::None;
         };
-        let mut outcome = AudioPopupOutcome::None;
+        self.handle_action(matched, audio, qc)
+    }
+
+    fn handle_action(
+        &mut self,
+        matched: HitAction,
+        audio: &mut AudioController,
+        qc: &QuickControlsController,
+    ) -> AudioPopupOutcome {
+        let outcome = outcome_for_hit_action(&matched);
         match matched {
             HitAction::SwitchTab(t) => {
                 self.tab = t;
@@ -1003,6 +1051,7 @@ impl AudioPopupView {
             HitAction::ToggleOutputMute => audio.toggle_mute(),
             HitAction::ToggleMicMute => audio.toggle_mic_mute(),
             HitAction::OpenBatterySettings => open_battery_settings(),
+            HitAction::OpenWindowsUpdate => open_windows_update(),
             HitAction::OpenWindowsSettings => open_windows_settings(),
             HitAction::ToggleAppMute(i) => {
                 if let Some(s) = self.sessions.get_mut(i) {
@@ -1014,7 +1063,10 @@ impl AudioPopupView {
                     self.refresh(audio);
                 }
             }
-            HitAction::OpenSoundSettings => outcome = AudioPopupOutcome::OpenSoundSettings,
+            HitAction::OpenSoundSettings
+            | HitAction::ToggleDnd
+            | HitAction::StartColorPicker
+            | HitAction::StartRegionSnip => {}
         }
         outcome
     }
@@ -1042,12 +1094,14 @@ impl AudioPopupView {
         }
     }
 
-    fn is_hovered(&self, r: D2D_RECT_F) -> bool {
+    fn logical_mouse_pos(&self) -> Option<(f32, f32)> {
         self.mouse_pos
-            .map(|(mx, my)| {
-                let (lx, ly) = self.unfold_transform.to_logical(mx, my);
-                point_in_rect(lx, ly, r)
-            })
+            .map(|(mx, my)| self.unfold_transform.to_logical(mx, my))
+    }
+
+    fn is_hovered(&self, r: D2D_RECT_F) -> bool {
+        self.logical_mouse_pos()
+            .map(|(lx, ly)| point_in_rect(lx, ly, r))
             .unwrap_or(false)
     }
 
@@ -1555,7 +1609,11 @@ impl AudioPopupView {
             HitAction::OpenAccessibilitySettings,
             HitAction::OpenAccessibilitySettings,
         );
-        y += TILE_ROW_STRIDE - TILE_ROW_GAP + 10.0;
+        y += TILE_ROW_STRIDE;
+
+        // 1b. Focus & Tools 3-pill Liquid Glass bar (Focus | Color | Snip)
+        self.draw_focus_tools_bar(cfg, y);
+        y += TOOL_PILL_H + TOOL_PILL_BOTTOM_GAP;
 
         // 2. Sliders Plate (DISPLAY, OUTPUT, INPUT) — ONE clean translucent glass plate, NO nested boxes
         let bri_supported = brightness_pct.is_some();
@@ -2092,6 +2150,144 @@ impl AudioPopupView {
                     .draw_line(icx, icy + 2.2, icx - 2.4, icy + 4.6, 1.3, col);
                 self.surface
                     .draw_line(icx, icy + 2.2, icx + 2.4, icy + 4.6, 1.3, col);
+            }
+        }
+    }
+
+    fn draw_focus_tools_bar(&mut self, cfg: &AppConfig, y: f32) {
+        let rects = focus_tools_pill_bounds(self.w, y);
+        let specs = [
+            (0usize, "Focus", cfg.dnd_enabled, HitAction::ToggleDnd),
+            (1usize, "Color", false, HitAction::StartColorPicker),
+            (2usize, "Snip", false, HitAction::StartRegionSnip),
+        ];
+        self.tool_focus_active.target = if cfg.dnd_enabled { 1.0 } else { 0.0 };
+        let focus_active_t = self.tool_focus_active.value.clamp(0.0, 1.0);
+        let radius = TOOL_PILL_H * 0.5;
+        let ink = (0.97, 0.98, 1.0, 0.98);
+
+        for (idx, label, is_active, action) in specs {
+            let pill_r = rects[idx];
+            let hov = self.is_hovered(pill_r);
+            let press = self.is_action_pressed(&action);
+            self.tool_hover[idx].target = if hov { 1.0 } else { 0.0 };
+            self.tool_press[idx].target = if press { 1.0 } else { 0.0 };
+
+            let hover_t = self.tool_hover[idx].value.clamp(0.0, 1.0);
+            let press_t = self.tool_press[idx].value.clamp(0.0, 1.0);
+
+            if idx == 0 {
+                if focus_active_t < 0.99 {
+                    self.surface.draw_glass_button_capsule(
+                        cfg,
+                        pill_r,
+                        radius,
+                        GlassButtonStyle::DarkGlass,
+                        hover_t,
+                        press_t,
+                        1.0 - focus_active_t * 0.55,
+                    );
+                }
+                if focus_active_t > 0.01 {
+                    self.surface.draw_glass_button_capsule(
+                        cfg,
+                        pill_r,
+                        radius,
+                        GlassButtonStyle::TintedGlass {
+                            r: 139,
+                            g: 92,
+                            b: 246,
+                        },
+                        hover_t,
+                        press_t,
+                        focus_active_t,
+                    );
+                }
+            } else {
+                self.surface.draw_glass_button_capsule(
+                    cfg,
+                    pill_r,
+                    radius,
+                    GlassButtonStyle::DarkGlass,
+                    hover_t,
+                    press_t,
+                    1.0,
+                );
+            }
+
+            let x_nudge = if idx == 2 { 3.0 } else { 0.0 };
+            let icx = pill_r.left + 32.0 + x_nudge;
+            let icy = pill_r.top + TOOL_PILL_H * 0.5;
+            self.draw_focus_tool_icon(icx, icy, idx, ink);
+
+            let text_col = if idx == 0 && (is_active || focus_active_t > 0.5) {
+                (1.0, 1.0, 1.0, 0.98)
+            } else {
+                ink
+            };
+            self.surface.draw_text_themed(
+                cfg,
+                label,
+                &self.fmt_name,
+                rect_f(
+                    pill_r.left + 45.0 + x_nudge,
+                    pill_r.top,
+                    (pill_r.right - pill_r.left) - 52.0 - x_nudge,
+                    TOOL_PILL_H,
+                ),
+                text_col,
+            );
+
+            self.hits.push((pill_r, action));
+        }
+    }
+
+    fn draw_focus_tool_icon(&self, icx: f32, icy: f32, kind: usize, col: (f32, f32, f32, f32)) {
+        match kind {
+            0 => {
+                // Focus: crisp crescent moon
+                self.surface
+                    .draw_arc(icx - 0.8, icy, 5.2, 42.0, 276.0, 1.4, col);
+                self.surface
+                    .draw_arc(icx + 2.2, icy - 1.2, 3.7, 70.0, 190.0, 1.3, col);
+            }
+            1 => {
+                // Color: crisp vector eyedropper
+                self.surface
+                    .fill_ellipse(icx + 3.4, icy - 3.4, 2.0, 2.0, col);
+                self.surface
+                    .draw_line(icx - 0.5, icy - 3.5, icx + 3.5, icy + 0.5, 1.4, col);
+                self.surface
+                    .draw_line(icx + 0.3, icy - 2.3, icx - 4.6, icy + 2.6, 1.3, col);
+                self.surface
+                    .draw_line(icx + 2.3, icy - 0.3, icx - 2.6, icy + 4.6, 1.3, col);
+                self.surface
+                    .draw_line(icx - 4.6, icy + 2.6, icx - 5.2, icy + 5.2, 1.3, col);
+                self.surface
+                    .draw_line(icx - 2.6, icy + 4.6, icx - 5.2, icy + 5.2, 1.3, col);
+            }
+            _ => {
+                // Snip: crisp vector crop/frame brackets + center crosshair
+                self.surface
+                    .draw_line(icx - 5.5, icy - 1.7, icx - 5.5, icy - 5.0, 1.35, col);
+                self.surface
+                    .draw_line(icx - 5.5, icy - 5.0, icx - 2.2, icy - 5.0, 1.35, col);
+                self.surface
+                    .draw_line(icx + 2.2, icy - 5.0, icx + 5.5, icy - 5.0, 1.35, col);
+                self.surface
+                    .draw_line(icx + 5.5, icy - 5.0, icx + 5.5, icy - 1.7, 1.35, col);
+                self.surface
+                    .draw_line(icx - 5.5, icy + 1.7, icx - 5.5, icy + 5.0, 1.35, col);
+                self.surface
+                    .draw_line(icx - 5.5, icy + 5.0, icx - 2.2, icy + 5.0, 1.35, col);
+                self.surface
+                    .draw_line(icx + 2.2, icy + 5.0, icx + 5.5, icy + 5.0, 1.35, col);
+                self.surface
+                    .draw_line(icx + 5.5, icy + 5.0, icx + 5.5, icy + 1.7, 1.35, col);
+                self.surface
+                    .draw_line(icx - 2.0, icy, icx + 2.0, icy, 1.2, col);
+                self.surface
+                    .draw_line(icx, icy - 2.0, icx, icy + 2.0, 1.2, col);
             }
         }
     }
@@ -3159,18 +3355,18 @@ impl AudioPopupView {
     fn draw_footer(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
         let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
-        let btn_h = 32.0;
+        let btn_h = FOOTER_BTN_H;
         let btn_y = footer_y + (FOOTER_H - btn_h) * 0.5;
         let btn_r = btn_h * 0.5;
 
-        // Right-side Unified Icon-Only GlassButtonGroup (Sound Mixer | Windows Settings)
-        let group_w = 76.0;
-        let group_r = rect_f(self.w - SHELL_PAD_X - group_w, btn_y, group_w, btn_h);
-        let (group_split_x, snd_r, gear_r) = split_button_bounds(group_r, 0.5);
-        let snd_hov = self.is_hovered(snd_r);
-        let gear_hov = self.is_hovered(gear_r);
-        let grp_hov = snd_hov || gear_hov;
+        // Right-side Unified Icon-Only GlassButtonGroup (Sound Mixer | Windows Update | Windows Settings)
+        let group_w = FOOTER_GROUP_W;
+        let group_r = footer_group_rect(self.w, self.h);
+        let (split1_x, split2_x, snd_r, upd_r, gear_r) = triple_button_bounds(group_r);
+        let hov_seg = triple_hover_segment(group_r, self.logical_mouse_pos());
+        let grp_hov = hov_seg.is_some();
         let grp_press = self.is_action_pressed(&HitAction::OpenSoundSettings)
+            || self.is_action_pressed(&HitAction::OpenWindowsUpdate)
             || self.is_action_pressed(&HitAction::OpenWindowsSettings);
 
         self.footer_group_hover.target = if grp_hov { 1.0 } else { 0.0 };
@@ -3196,44 +3392,53 @@ impl AudioPopupView {
         let scaled_grp = rect_f(gcx_mid - sw * 0.5, gcy_mid - sh * 0.5, sw, sh);
         let scaled_rad = (btn_r * scale).clamp(0.0, sh * 0.5);
 
-        // Subtle per-half specular hover sheen inside unified GlassButtonGroup using shared `group_split_x`
-        if g_hov_t > 0.02 && grp_hov {
-            let clipped = self.surface.push_rounded_clip(scaled_grp, scaled_rad);
-            let half = if snd_hov {
-                rect_f(
-                    scaled_grp.left,
-                    scaled_grp.top,
-                    (group_split_x - scaled_grp.left).max(0.0),
-                    sh,
-                )
-            } else {
-                rect_f(
-                    group_split_x,
-                    scaled_grp.top,
-                    (scaled_grp.right - group_split_x).max(0.0),
-                    sh,
-                )
-            };
-            self.surface
-                .fill_rounded_rect(half, 0.0, (1.0, 1.0, 1.0, 0.11 * g_hov_t));
-            if clipped {
-                self.surface.pop_rounded_clip();
+        // Subtle per-segment specular hover sheen inside unified GlassButtonGroup using shared dividers
+        if g_hov_t > 0.02 {
+            if let Some(seg_idx) = hov_seg {
+                let clipped = self.surface.push_rounded_clip(scaled_grp, scaled_rad);
+                let seg = match seg_idx {
+                    0 => rect_f(
+                        scaled_grp.left,
+                        scaled_grp.top,
+                        (split1_x - scaled_grp.left).max(0.0),
+                        sh,
+                    ),
+                    1 => rect_f(
+                        split1_x,
+                        scaled_grp.top,
+                        (split2_x - split1_x).max(0.0),
+                        sh,
+                    ),
+                    _ => rect_f(
+                        split2_x,
+                        scaled_grp.top,
+                        (scaled_grp.right - split2_x).max(0.0),
+                        sh,
+                    ),
+                };
+                self.surface
+                    .fill_rounded_rect(seg, 0.0, (1.0, 1.0, 1.0, 0.11 * g_hov_t));
+                if clipped {
+                    self.surface.pop_rounded_clip();
+                }
             }
         }
 
-        // Delicate 1px inner separator hairline at shared `group_split_x`
-        self.surface.draw_line(
-            group_split_x,
-            scaled_grp.top + 7.0,
-            group_split_x,
-            scaled_grp.bottom - 7.0,
-            1.0,
-            (1.0, 1.0, 1.0, 0.18),
-        );
+        // Delicate 1px inner separator hairlines at shared `split1_x` and `split2_x`
+        for sx in [split1_x, split2_x] {
+            self.surface.draw_line(
+                sx,
+                scaled_grp.top + 7.0,
+                sx,
+                scaled_grp.bottom - 7.0,
+                1.0,
+                (1.0, 1.0, 1.0, 0.18),
+            );
+        }
 
         let gcol = (0.95, 0.97, 1.0, 0.96);
-        // Sound Mixer sliders glyph (left half)
-        let scx = scaled_grp.left + sw * 0.25;
+        // Sound Mixer sliders glyph (left segment)
+        let scx = scaled_grp.left + sw * (1.0 / 6.0);
         let scy = gcy_mid;
         self.surface
             .draw_line(scx - 6.2, scy - 3.3, scx + 6.2, scy - 3.3, 1.35, gcol);
@@ -3245,8 +3450,38 @@ impl AudioPopupView {
             .fill_ellipse(scx + 2.0, scy + 3.3, 1.9, 1.9, gcol);
         self.hits.push((snd_r, HitAction::OpenSoundSettings));
 
-        // Windows Settings gear glyph (right half)
-        let gear_cx = scaled_grp.left + sw * 0.75;
+        // Windows Update twin circular sync arcs with arrowheads (middle segment)
+        let ucx = scaled_grp.left + sw * 0.5;
+        let ucy = gcy_mid;
+        let sync_r = 5.4;
+        for (start_deg, end_deg) in [(-150.0f32, -30.0f32), (30.0f32, 150.0f32)] {
+            self.surface
+                .draw_arc(ucx, ucy, sync_r, start_deg, 120.0, 1.4, gcol);
+            let rad = end_deg.to_radians();
+            let (cos_a, sin_a) = (rad.cos(), rad.sin());
+            let ex = ucx + sync_r * cos_a;
+            let ey = ucy + sync_r * sin_a;
+            let (tx, ty) = (-sin_a, cos_a);
+            let (rx, ry) = (cos_a, sin_a);
+            self.surface.fill_triangle(
+                (ex + tx * 1.4, ey + ty * 1.4),
+                (ex - tx * 1.9 + rx * 2.1, ey - ty * 1.9 + ry * 2.1),
+                (ex - tx * 1.9 - rx * 2.1, ey - ty * 1.9 - ry * 2.1),
+                gcol,
+            );
+        }
+        if qc.windows_update_pending {
+            let bx = ucx + 7.2;
+            let by = ucy - 6.2;
+            self.surface
+                .fill_ellipse(bx, by, 4.2, 4.2, (0.96, 0.62, 0.04, 0.28));
+            self.surface
+                .fill_ellipse(bx, by, 2.3, 2.3, (0.96, 0.62, 0.04, 1.0));
+        }
+        self.hits.push((upd_r, HitAction::OpenWindowsUpdate));
+
+        // Windows Settings gear glyph (right segment)
+        let gear_cx = scaled_grp.left + sw * (5.0 / 6.0);
         let gear_cy = gcy_mid;
         self.surface
             .stroke_ellipse(gear_cx, gear_cy, 3.9, 3.9, 1.4, gcol);
@@ -3265,7 +3500,12 @@ impl AudioPopupView {
 
         // Left-side contextual GlassButton pill
         if self.tab == AudioTab::Controls && self.page == ControlPage::WifiPicker {
-            let link_r = rect_f(SHELL_PAD_X, btn_y, group_r.left - SHELL_PAD_X - 10.0, btn_h);
+            let link_r = rect_f(
+                SHELL_PAD_X,
+                btn_y,
+                group_r.left - SHELL_PAD_X - FOOTER_LEFT_GAP,
+                btn_h,
+            );
             let hov = self.is_hovered(link_r);
             let press = self.is_action_pressed(&HitAction::OpenWifiSettings);
             self.footer_left_hover.target = if hov { 1.0 } else { 0.0 };
@@ -3296,7 +3536,12 @@ impl AudioPopupView {
         }
 
         if self.tab == AudioTab::Controls && self.page == ControlPage::BluetoothPicker {
-            let link_r = rect_f(SHELL_PAD_X, btn_y, group_r.left - SHELL_PAD_X - 10.0, btn_h);
+            let link_r = rect_f(
+                SHELL_PAD_X,
+                btn_y,
+                group_r.left - SHELL_PAD_X - FOOTER_LEFT_GAP,
+                btn_h,
+            );
             let hov = self.is_hovered(link_r);
             let press = self.is_action_pressed(&HitAction::OpenBluetoothSettings);
             self.footer_left_hover.target = if hov { 1.0 } else { 0.0 };
@@ -3398,7 +3643,7 @@ impl AudioPopupView {
                 }
             }
         } else {
-            let link_r = rect_f(SHELL_PAD_X, btn_y, 138.0, btn_h);
+            let link_r = rect_f(SHELL_PAD_X, btn_y, FOOTER_SOUND_PILL_W, btn_h);
             let link_hov = self.is_hovered(link_r);
             let link_press = self.is_action_pressed(&HitAction::OpenSoundSettings);
             self.footer_left_hover.target = if link_hov { 1.0 } else { 0.0 };
@@ -3416,7 +3661,12 @@ impl AudioPopupView {
                 cfg,
                 "Sound Settings  ↗",
                 &self.fmt_sub,
-                rect_f(link_r.left + 12.0, link_r.top + 6.0, 116.0, 20.0),
+                rect_f(
+                    link_r.left + 10.0,
+                    link_r.top + 6.0,
+                    FOOTER_SOUND_PILL_W - 20.0,
+                    20.0,
+                ),
                 tokens.text_secondary,
             );
             self.hits.push((link_r, HitAction::OpenSoundSettings));
@@ -3514,6 +3764,26 @@ fn slider_x_to_frac(x: f32, track: D2D_RECT_F, inset: f32) -> f32 {
 
 /// Shared split-button divider X and `(left_rect, right_rect)` used identically for
 /// hairline painting, half-hover highlighting, and hit-testing.
+fn outcome_for_hit_action(action: &HitAction) -> AudioPopupOutcome {
+    match action {
+        HitAction::OpenSoundSettings => AudioPopupOutcome::OpenSoundSettings,
+        HitAction::ToggleDnd => AudioPopupOutcome::ToggleDnd,
+        HitAction::StartColorPicker => AudioPopupOutcome::StartColorPicker,
+        HitAction::StartRegionSnip => AudioPopupOutcome::StartRegionSnip,
+        _ => AudioPopupOutcome::None,
+    }
+}
+
+fn focus_tools_pill_bounds(w: f32, y: f32) -> [D2D_RECT_F; 3] {
+    let content_w = w - SHELL_PAD_X * 2.0;
+    let tile_w = (content_w - TILE_GAP * 2.0) / 3.0;
+    [
+        rect_f(SHELL_PAD_X, y, tile_w, TOOL_PILL_H),
+        rect_f(SHELL_PAD_X + tile_w + TILE_GAP, y, tile_w, TOOL_PILL_H),
+        rect_f(SHELL_PAD_X + (tile_w + TILE_GAP) * 2.0, y, tile_w, TOOL_PILL_H),
+    ]
+}
+
 fn split_button_bounds(rect: D2D_RECT_F, ratio: f32) -> (f32, D2D_RECT_F, D2D_RECT_F) {
     let w = (rect.right - rect.left).max(0.0);
     let h = (rect.bottom - rect.top).max(0.0);
@@ -3521,6 +3791,43 @@ fn split_button_bounds(rect: D2D_RECT_F, ratio: f32) -> (f32, D2D_RECT_F, D2D_RE
     let left_r = rect_f(rect.left, rect.top, (split_x - rect.left).max(0.0), h);
     let right_r = rect_f(split_x, rect.top, (rect.right - split_x).max(0.0), h);
     (split_x, left_r, right_r)
+}
+
+/// Shared 3-segment GlassButtonGroup dividers `(split1_x, split2_x)` and segment rects
+/// `(seg1, seg2, seg3)` used identically for segment hover sheen, vertical hairlines, and hit-testing.
+fn triple_button_bounds(
+    rect: D2D_RECT_F,
+) -> (f32, f32, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    let w = (rect.right - rect.left).max(0.0);
+    let h = (rect.bottom - rect.top).max(0.0);
+    let split1_x = (rect.left + w / 3.0).round();
+    let split2_x = (rect.left + (w * 2.0) / 3.0).round();
+    let seg1 = rect_f(rect.left, rect.top, (split1_x - rect.left).max(0.0), h);
+    let seg2 = rect_f(split1_x, rect.top, (split2_x - split1_x).max(0.0), h);
+    let seg3 = rect_f(split2_x, rect.top, (rect.right - split2_x).max(0.0), h);
+    (split1_x, split2_x, seg1, seg2, seg3)
+}
+
+fn footer_group_rect(w: f32, h: f32) -> D2D_RECT_F {
+    let footer_y = h - FOOTER_H;
+    let btn_y = footer_y + (FOOTER_H - FOOTER_BTN_H) * 0.5;
+    rect_f(w - SHELL_PAD_X - FOOTER_GROUP_W, btn_y, FOOTER_GROUP_W, FOOTER_BTN_H)
+}
+
+/// Resolves which 3-segment footer button `(0, 1, 2)` is hovered in exact reverse hit order
+/// (`seg3` -> `seg2` -> `seg1`), matching `hits.iter().rev()` tie-breaking at `split1_x` / `split2_x`.
+fn triple_hover_segment(group_r: D2D_RECT_F, pos: Option<(f32, f32)>) -> Option<usize> {
+    let (mx, my) = pos?;
+    let (_, _, seg1, seg2, seg3) = triple_button_bounds(group_r);
+    if point_in_rect(mx, my, seg3) {
+        Some(2)
+    } else if point_in_rect(mx, my, seg2) {
+        Some(1)
+    } else if point_in_rect(mx, my, seg1) {
+        Some(0)
+    } else {
+        None
+    }
 }
 
 /// Clips `rect` strictly to `viewport`, returning `None` when completely outside.
@@ -3740,7 +4047,16 @@ mod tests {
 
         let mut y = CONTENT_TOP_Y;
         assert!(y > HEADER_BOTTOM_Y);
-        y += TILE_ROW_STRIDE * 2.0 - TILE_ROW_GAP + 10.0;
+        y += TILE_ROW_STRIDE * 2.0;
+
+        // Focus & Tools 3-pill Liquid Glass bar sits strictly between Row 2 and Sliders Plate
+        let tool_pills = focus_tools_pill_bounds(w, y);
+        for pill in tool_pills {
+            assert!(pill.top >= CONTENT_TOP_Y + TILE_ROW_STRIDE * 2.0 - 0.01);
+            assert!(pill.left >= SHELL_PAD_X - 0.01 && pill.right <= w - SHELL_PAD_X + 0.01);
+        }
+        y += TOOL_PILL_H + TOOL_PILL_BOTTOM_GAP;
+        assert!(tool_pills.iter().all(|p| p.bottom < y));
 
         // Single translucent sliders plate (Display, Output, Input)
         let plate_h = SLIDER_PLATE_PAD_Y * 2.0
@@ -4066,5 +4382,132 @@ mod tests {
         assert!(secret.is_empty());
         let wiped_slice = unsafe { std::slice::from_raw_parts(ptr, 15) };
         assert!(wiped_slice.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn triple_button_bounds_and_footer_pills_never_overlap_and_middle_hits_windows_update() {
+        let group_r = footer_group_rect(AUDIO_W as f32, AUDIO_H as f32);
+        let (split1_x, split2_x, snd_r, upd_r, gear_r) = triple_button_bounds(group_r);
+
+        assert_eq!(snd_r.left, group_r.left);
+        assert_eq!(snd_r.right, split1_x);
+        assert_eq!(upd_r.left, split1_x);
+        assert_eq!(upd_r.right, split2_x);
+        assert_eq!(gear_r.left, split2_x);
+        assert_eq!(gear_r.right, group_r.right);
+        assert_eq!(snd_r.right - snd_r.left, 32.0);
+        assert_eq!(upd_r.right - upd_r.left, 32.0);
+        assert_eq!(gear_r.right - gear_r.left, 32.0);
+        assert_eq!(snd_r.top, group_r.top);
+        assert_eq!(snd_r.bottom, group_r.bottom);
+
+        let hits = vec![
+            (snd_r, HitAction::OpenSoundSettings),
+            (upd_r, HitAction::OpenWindowsUpdate),
+            (gear_r, HitAction::OpenWindowsSettings),
+        ];
+        let mid_x = (upd_r.left + upd_r.right) * 0.5;
+        let mid_y = (upd_r.top + upd_r.bottom) * 0.5;
+        assert_eq!(
+            resolve_release_action(Some(HitAction::OpenWindowsUpdate), &hits, mid_x, mid_y),
+            Some(HitAction::OpenWindowsUpdate)
+        );
+        assert!(!point_in_rect(mid_x, mid_y, snd_r));
+        assert!(!point_in_rect(mid_x, mid_y, gear_r));
+
+        // Exact divider pixels must match identically between hover segment and click target
+        let expected_for_seg = |seg: usize| match seg {
+            0 => HitAction::OpenSoundSettings,
+            1 => HitAction::OpenWindowsUpdate,
+            _ => HitAction::OpenWindowsSettings,
+        };
+        for (px, expected_seg) in [(split1_x, 1usize), (split2_x, 2usize)] {
+            let hov_seg = triple_hover_segment(group_r, Some((px, mid_y))).expect("inside group");
+            assert_eq!(hov_seg, expected_seg);
+            let pressed = hits
+                .iter()
+                .rev()
+                .find(|(r, _)| point_in_rect(px, mid_y, *r))
+                .map(|(_, act)| act.clone());
+            assert_eq!(pressed, Some(expected_for_seg(hov_seg)));
+            assert_eq!(
+                resolve_release_action(pressed, &hits, px, mid_y),
+                Some(expected_for_seg(hov_seg))
+            );
+        }
+
+        // Left contextual pills at AUDIO_W = 376 must stay strictly left of group_r
+        // and leave >= 98px for desktop qc.status_note beside Sound Settings pill
+        let picker_pill = rect_f(
+            SHELL_PAD_X,
+            group_r.top,
+            group_r.left - SHELL_PAD_X - FOOTER_LEFT_GAP,
+            FOOTER_BTN_H,
+        );
+        let battery_pill = rect_f(SHELL_PAD_X, group_r.top, 84.0, FOOTER_BTN_H);
+        let sound_pill = rect_f(SHELL_PAD_X, group_r.top, FOOTER_SOUND_PILL_W, FOOTER_BTN_H);
+        assert!(picker_pill.right <= group_r.left - FOOTER_LEFT_GAP);
+        assert!(battery_pill.right < group_r.left);
+        assert!(sound_pill.right < group_r.left);
+        let desktop_note_w = group_r.left - 8.0 - (sound_pill.right + 8.0);
+        assert!(desktop_note_w >= 98.0, "expected >= 98px, got {desktop_note_w}");
+    }
+
+    #[test]
+    fn focus_tools_pills_fit_without_overlap_above_sliders_and_dispatch_actions() {
+        let w = AUDIO_W as f32;
+        let row2_cap_bottom = CONTENT_TOP_Y + TILE_ROW_STRIDE * 2.0 - TILE_ROW_GAP;
+        let tools_y = CONTENT_TOP_Y + TILE_ROW_STRIDE * 2.0;
+        let slider_plate_top = tools_y + TOOL_PILL_H + TOOL_PILL_BOTTOM_GAP;
+        let pills = focus_tools_pill_bounds(w, tools_y);
+
+        // Equal width matching Quick Toggle tiles, fitting inside AUDIO_W with zero overlap
+        let expected_w = (w - SHELL_PAD_X * 2.0 - TILE_GAP * 2.0) / 3.0;
+        for (i, pill) in pills.iter().enumerate() {
+            assert!((pill.right - pill.left - expected_w).abs() < 1e-4);
+            assert!((pill.bottom - pill.top - TOOL_PILL_H).abs() < 1e-4);
+            assert!(pill.left >= SHELL_PAD_X - 1e-4);
+            assert!(pill.right <= w - SHELL_PAD_X + 1e-4);
+            assert!(pill.top > row2_cap_bottom, "pill {i} must sit below Row 2");
+            assert!(
+                pill.bottom < slider_plate_top,
+                "pill {i} must sit strictly above Sliders Plate"
+            );
+        }
+        assert!((pills[1].left - pills[0].right - TILE_GAP).abs() < 1e-4);
+        assert!((pills[2].left - pills[1].right - TILE_GAP).abs() < 1e-4);
+
+        // Click-dispatch resolves exact HitAction and AudioPopupOutcome per pill
+        let hits = vec![
+            (pills[0], HitAction::ToggleDnd),
+            (pills[1], HitAction::StartColorPicker),
+            (pills[2], HitAction::StartRegionSnip),
+        ];
+        let cases = [
+            (pills[0], HitAction::ToggleDnd, AudioPopupOutcome::ToggleDnd),
+            (
+                pills[1],
+                HitAction::StartColorPicker,
+                AudioPopupOutcome::StartColorPicker,
+            ),
+            (
+                pills[2],
+                HitAction::StartRegionSnip,
+                AudioPopupOutcome::StartRegionSnip,
+            ),
+        ];
+        for (idx, (pill, expected_action, expected_outcome)) in cases.iter().enumerate() {
+            let cx = (pill.left + pill.right) * 0.5;
+            let cy = (pill.top + pill.bottom) * 0.5;
+            for (other_idx, other_pill) in pills.iter().enumerate() {
+                assert_eq!(point_in_rect(cx, cy, *other_pill), idx == other_idx);
+            }
+            let resolved = resolve_release_action(Some(expected_action.clone()), &hits, cx, cy);
+            assert_eq!(resolved.as_ref(), Some(expected_action));
+            assert_eq!(
+                outcome_for_hit_action(resolved.as_ref().unwrap()),
+                *expected_outcome
+            );
+        }
     }
 }

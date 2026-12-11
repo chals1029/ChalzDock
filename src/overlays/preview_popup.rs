@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{
-    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, SurfaceRole, TextAlign,
-    ThemeTokens,
+    point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, GlassButtonStyle,
+    SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
 use crate::shell::icons::RawIcon;
@@ -18,15 +18,15 @@ use windows::Win32::Graphics::Dwm::{
 
 pub const MAX_PREVIEW_CARDS: usize = 4;
 
-const CARD_W: f32 = 220.0;
-const CARD_H: f32 = 152.0;
+const CARD_W: f32 = 232.0;
+const CARD_H: f32 = 172.0;
 const CARD_GAP: f32 = 10.0;
 const OUTER_PAD: f32 = 10.0;
 const OVERFLOW_FOOTER_H: f32 = 22.0;
-const CARD_HEADER_H: f32 = 32.0;
+const CARD_HEADER_H: f32 = 30.0;
+const ACTION_BAR_H: f32 = 28.0;
+const ACTION_BAR_CAPSULE_H: f32 = 24.0;
 const SLOT_INSET: f32 = 8.0;
-const CLOSE_BTN_SIZE: f32 = 20.0;
-const CLOSE_BTN_MARGIN: f32 = 6.0;
 
 #[derive(Debug, Clone)]
 pub struct PreviewWindowInfo {
@@ -34,18 +34,74 @@ pub struct PreviewWindowInfo {
     pub title: String,
     pub is_active: bool,
     pub is_minimized: bool,
+    pub is_topmost: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewAction {
     FocusWindow(isize),
+    ToggleAlwaysOnTop(isize),
+    SnapLeft(isize),
+    SnapRight(isize),
+    MinimizeWindow(isize),
     CloseWindow(isize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewHit {
     CardBody(usize),
+    PinButton(usize),
+    SnapLeftButton(usize),
+    SnapRightButton(usize),
+    MinimizeButton(usize),
     CloseButton(usize),
+}
+
+impl PreviewHit {
+    fn card_index(self) -> usize {
+        match self {
+            Self::CardBody(i)
+            | Self::PinButton(i)
+            | Self::SnapLeftButton(i)
+            | Self::SnapRightButton(i)
+            | Self::MinimizeButton(i)
+            | Self::CloseButton(i) => i,
+        }
+    }
+
+    fn with_card_index(self, idx: usize) -> Self {
+        match self {
+            Self::CardBody(_) => Self::CardBody(idx),
+            Self::PinButton(_) => Self::PinButton(idx),
+            Self::SnapLeftButton(_) => Self::SnapLeftButton(idx),
+            Self::SnapRightButton(_) => Self::SnapRightButton(idx),
+            Self::MinimizeButton(_) => Self::MinimizeButton(idx),
+            Self::CloseButton(_) => Self::CloseButton(idx),
+        }
+    }
+
+    fn action_button_index(self) -> Option<usize> {
+        match self {
+            Self::CardBody(_) => None,
+            Self::PinButton(_) => Some(0),
+            Self::SnapLeftButton(_) => Some(1),
+            Self::SnapRightButton(_) => Some(2),
+            Self::MinimizeButton(_) => Some(3),
+            Self::CloseButton(_) => Some(4),
+        }
+    }
+
+    fn into_action(self, hwnd: HWND) -> PreviewAction {
+        let raw = hwnd.0 as isize;
+        match self {
+            Self::CardBody(_) => PreviewAction::FocusWindow(raw),
+            Self::PinButton(_) => PreviewAction::ToggleAlwaysOnTop(raw),
+            Self::SnapLeftButton(_) => PreviewAction::SnapLeft(raw),
+            Self::SnapRightButton(_) => PreviewAction::SnapRight(raw),
+            Self::MinimizeButton(_) => PreviewAction::MinimizeWindow(raw),
+            Self::CloseButton(_) => PreviewAction::CloseWindow(raw),
+        }
+    }
 }
 
 struct PreviewCardSlot {
@@ -55,7 +111,9 @@ struct PreviewCardSlot {
     last_rc_dest: Option<RECT>,
     last_opacity: Option<u8>,
     hover_t: f32,
-    close_hover_t: f32,
+    bar_hover_t: f32,
+    bar_press_t: f32,
+    action_hover_t: [f32; 5],
 }
 
 struct PreviewTextFormats {
@@ -149,6 +207,15 @@ impl WindowPreviewPopup {
     ) {
         let app_changed = self.app_id.as_deref() != Some(app_id.as_str());
         let overflow_count = windows.len().saturating_sub(MAX_PREVIEW_CARDS);
+        let preserved_press = if app_changed {
+            None
+        } else {
+            self.pressed.and_then(|hit| {
+                self.cards
+                    .get(hit.card_index())
+                    .map(|slot| (slot.info.hwnd, hit))
+            })
+        };
 
         struct ReusedThumb {
             hwnd: HWND,
@@ -197,7 +264,9 @@ impl WindowPreviewPopup {
                 last_rc_dest,
                 last_opacity,
                 hover_t: 0.0,
-                close_hover_t: 0.0,
+                bar_hover_t: 0.0,
+                bar_press_t: 0.0,
+                action_hover_t: [0.0; 5],
             });
         }
 
@@ -222,7 +291,12 @@ impl WindowPreviewPopup {
         self.vertical_dock = vertical_dock;
         self.mouse_pos = None;
         self.hovered = None;
-        self.pressed = None;
+        self.pressed = preserved_press.and_then(|(hwnd, hit)| {
+            self.cards
+                .iter()
+                .position(|slot| slot.info.hwnd == hwnd)
+                .map(|idx| hit.with_card_index(idx))
+        });
         self.thumbnails_dirty = true;
 
         if app_changed {
@@ -393,18 +467,32 @@ impl WindowPreviewPopup {
         let alpha = 1.0 - (-18.0 * dt).exp();
         for (idx, card) in self.cards.iter_mut().enumerate() {
             let target_card = match self.hovered {
-                Some(PreviewHit::CardBody(i)) | Some(PreviewHit::CloseButton(i)) if i == idx => 1.0,
+                Some(hit) if hit.card_index() == idx => 1.0,
                 _ => 0.0,
             };
-            let target_close = match self.hovered {
-                Some(PreviewHit::CloseButton(i)) if i == idx => 1.0,
+            let hovered_btn = match self.hovered {
+                Some(hit) if hit.card_index() == idx => hit.action_button_index(),
+                _ => None,
+            };
+            let target_bar = if hovered_btn.is_some() { 1.0 } else { 0.0 };
+            let target_press = match self.pressed {
+                Some(hit) if hit.card_index() == idx && hit.action_button_index().is_some() => 1.0,
                 _ => 0.0,
             };
             if step_lerp(&mut card.hover_t, target_card, alpha) {
                 active = true;
             }
-            if step_lerp(&mut card.close_hover_t, target_close, alpha) {
+            if step_lerp(&mut card.bar_hover_t, target_bar, alpha) {
                 active = true;
+            }
+            if step_lerp(&mut card.bar_press_t, target_press, alpha) {
+                active = true;
+            }
+            for (b_idx, btn_t) in card.action_hover_t.iter_mut().enumerate() {
+                let target_btn = if hovered_btn == Some(b_idx) { 1.0 } else { 0.0 };
+                if step_lerp(btn_t, target_btn, alpha) {
+                    active = true;
+                }
             }
         }
 
@@ -461,10 +549,10 @@ impl WindowPreviewPopup {
 
         for (idx, card) in self.cards.iter().enumerate() {
             let card_r = card_rect_for(idx, count, vertical);
-            let close_r = close_button_rect(card_r);
             let slot_r = thumbnail_slot_rect(card_r);
             let hovered = card.hover_t > 0.35;
             let active = card.info.is_active;
+            let topmost = card.info.is_topmost;
 
             // Card container surface (recessed obsidian well / Liquid Glass card, platinum rim on hover)
             if tokens.is_liquid {
@@ -498,8 +586,8 @@ impl WindowPreviewPopup {
                 );
             }
 
-            // Card header: 16x16 app icon + optional active dot + truncated title + icon-only × close button
-            let icon_r = rect_f(card_r.left + 9.0, card_r.top + 8.0, 16.0, 16.0);
+            // Card header (30px): 16x16 app icon + full readable title (or hovered action label) + right-side badges
+            let icon_r = rect_f(card_r.left + 9.0, card_r.top + 7.0, 16.0, 16.0);
             if let Some(ref bmp) = self.app_icon_bmp {
                 surface.draw_bitmap(bmp, icon_r, open_t);
             } else {
@@ -515,65 +603,77 @@ impl WindowPreviewPopup {
                 }
             }
 
-            let mut title_x = card_r.left + 31.0;
+            // Right-side indicator badges (active dot + luminous amber/platinum mini pin when topmost)
+            let mut badges_left = card_r.right - 9.0;
+            let header_cy = card_r.top + CARD_HEADER_H * 0.5;
             if active {
-                // Subtle luminous platinum active dot (never a one-sided bar per DESIGN.md)
-                let dot_cx = title_x + 3.0;
-                let dot_cy = card_r.top + 16.0;
-                surface.fill_ellipse(dot_cx, dot_cy, 4.5, 4.5, (1.0, 1.0, 1.0, 0.16 * open_t));
-                surface.fill_ellipse(dot_cx, dot_cy, 2.3, 2.3, (0.94, 0.96, 1.0, 0.96 * open_t));
-                title_x += 11.0;
+                let dot_cx = badges_left - 3.5;
+                surface.fill_ellipse(dot_cx, header_cy, 4.5, 4.5, (1.0, 1.0, 1.0, 0.16 * open_t));
+                surface.fill_ellipse(dot_cx, header_cy, 2.3, 2.3, (0.94, 0.96, 1.0, 0.96 * open_t));
+                badges_left -= 12.0;
+            }
+            if topmost {
+                let pin_cx = badges_left - 4.5;
+                surface.fill_ellipse(
+                    pin_cx,
+                    header_cy,
+                    5.5,
+                    5.5,
+                    (0.96, 0.62, 0.04, 0.22 * open_t),
+                );
+                draw_mini_pin_badge(surface, pin_cx, header_cy, (1.0, 0.80, 0.34, 0.98 * open_t));
+                badges_left -= 14.0;
             }
 
-            let title_w = (close_r.left - title_x - 6.0).max(20.0);
-            let title_r = rect_f(title_x, card_r.top + 6.0, title_w, 20.0);
-            let title_str = if card.info.title.trim().is_empty() {
-                self.app_name.as_str()
-            } else {
-                card.info.title.as_str()
+            let hovered_btn = match self.hovered {
+                Some(hit) if hit.card_index() == idx => hit.action_button_index(),
+                _ => None,
+            };
+            let title_x = card_r.left + 31.0;
+            let title_w = (badges_left - title_x - 4.0).max(20.0);
+            let title_r = rect_f(title_x, card_r.top + 5.0, title_w, 20.0);
+            let (header_str, header_ink) = match hovered_btn {
+                Some(0) => (
+                    if topmost {
+                        "Unpin from Top"
+                    } else {
+                        "Always on Top"
+                    },
+                    if topmost {
+                        (1.0, 0.86, 0.56, 0.98)
+                    } else {
+                        (0.97, 0.98, 1.0, 0.98)
+                    },
+                ),
+                Some(1) => ("Snap Left", (0.97, 0.98, 1.0, 0.98)),
+                Some(2) => ("Snap Right", (0.97, 0.98, 1.0, 0.98)),
+                Some(3) => ("Minimize", (0.97, 0.98, 1.0, 0.98)),
+                Some(4) => ("Close", (1.0, 0.80, 0.82, 0.98)),
+                _ => {
+                    let s = if card.info.title.trim().is_empty() {
+                        self.app_name.as_str()
+                    } else {
+                        card.info.title.as_str()
+                    };
+                    let ink = if active || hovered {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    };
+                    (s, ink)
+                }
             };
             if let Some(ref fmts) = self.formats {
-                let ink = if active || hovered {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                };
                 surface.draw_text_themed(
                     cfg,
-                    title_str,
+                    header_str,
                     &fmts.title,
                     title_r,
-                    scale_alpha(ink, open_t),
+                    scale_alpha(header_ink, open_t),
                 );
             }
 
-            // Icon-only × close button (per DESIGN.md rule #2)
-            let close_bg_a = (0.04 + 0.08 * card.hover_t) * open_t;
-            if card.close_hover_t > 0.02 {
-                surface.fill_rounded_rect(
-                    close_r,
-                    6.0,
-                    (0.88, 0.24, 0.26, (0.86 * card.close_hover_t) * open_t),
-                );
-            } else if close_bg_a > 0.01 {
-                surface.fill_rounded_rect(close_r, 6.0, (1.0, 1.0, 1.0, close_bg_a));
-            }
-            let cx = (close_r.left + close_r.right) * 0.5;
-            let cy = (close_r.top + close_r.bottom) * 0.5;
-            let cross_col = if card.close_hover_t > 0.3 {
-                (1.0, 0.97, 0.97, 0.98 * open_t)
-            } else {
-                (
-                    0.82,
-                    0.85,
-                    0.90,
-                    (0.62 + 0.30 * card.hover_t) * open_t,
-                )
-            };
-            surface.draw_line(cx - 3.4, cy - 3.4, cx + 3.4, cy + 3.4, 1.35, cross_col);
-            surface.draw_line(cx + 3.4, cy - 3.4, cx - 3.4, cy + 3.4, 1.35, cross_col);
-
-            // Recessed thumbnail well (subtle frame behind live DWM thumbnail)
+            // Recessed thumbnail well (strictly inside y = card.top + 32 .. card.bottom - 34)
             let well_fill = if tokens.is_liquid {
                 (0.04, 0.06, 0.10, 0.48 * open_t)
             } else {
@@ -608,7 +708,12 @@ impl WindowPreviewPopup {
                     } else {
                         "Preview unavailable"
                     };
-                    let lbl_r = rect_f(slot_r.left + 8.0, slot_cy + 18.0, slot_r.right - slot_r.left - 16.0, 18.0);
+                    let lbl_r = rect_f(
+                        slot_r.left + 8.0,
+                        slot_cy + 18.0,
+                        slot_r.right - slot_r.left - 16.0,
+                        18.0,
+                    );
                     surface.draw_text_themed(
                         cfg,
                         msg,
@@ -618,6 +723,9 @@ impl WindowPreviewPopup {
                     );
                 }
             }
+
+            // Bottom Liquid Glass 5-button Action Toolbar (completely outside DWM thumbnail rect)
+            self.render_card_action_bar(surface, cfg, card_r, card, open_t);
         }
 
         // Compact overflow footer hint when an app has more than MAX_PREVIEW_CARDS windows
@@ -674,16 +782,9 @@ impl WindowPreviewPopup {
         if released != Some(pressed) {
             return None;
         }
-        match pressed {
-            PreviewHit::CloseButton(idx) => self
-                .cards
-                .get(idx)
-                .map(|c| PreviewAction::CloseWindow(c.info.hwnd.0 as isize)),
-            PreviewHit::CardBody(idx) => self
-                .cards
-                .get(idx)
-                .map(|c| PreviewAction::FocusWindow(c.info.hwnd.0 as isize)),
-        }
+        self.cards
+            .get(pressed.card_index())
+            .map(|c| pressed.into_action(c.info.hwnd))
     }
 
     pub fn on_mouse_leave(&mut self) -> bool {
@@ -706,13 +807,169 @@ impl WindowPreviewPopup {
             if !point_in_rect(x, y, card_r) {
                 continue;
             }
-            let close_r = close_button_rect(card_r);
-            if point_in_rect(x, y, close_r) {
-                return Some(PreviewHit::CloseButton(idx));
+            if let Some(btn_idx) = action_bar_hit_index(card_r, x, y) {
+                return Some(match btn_idx {
+                    0 => PreviewHit::PinButton(idx),
+                    1 => PreviewHit::SnapLeftButton(idx),
+                    2 => PreviewHit::SnapRightButton(idx),
+                    3 => PreviewHit::MinimizeButton(idx),
+                    _ => PreviewHit::CloseButton(idx),
+                });
             }
             return Some(PreviewHit::CardBody(idx));
         }
         None
+    }
+
+    fn render_card_action_bar(
+        &self,
+        surface: &CompositionSurface,
+        cfg: &AppConfig,
+        card_r: D2D_RECT_F,
+        card: &PreviewCardSlot,
+        open_t: f32,
+    ) {
+        let bar_r = action_bar_rect(card_r);
+        let seg_rects = card_action_button_rects(card_r);
+        let bar_w = bar_r.right - bar_r.left;
+        let bar_h = bar_r.bottom - bar_r.top;
+        let bar_rad = bar_h * 0.5;
+        let hov_t = card.bar_hover_t.clamp(0.0, 1.0);
+        let press_t = card.bar_press_t.clamp(0.0, 1.0);
+
+        surface.draw_glass_button_capsule(
+            cfg,
+            bar_r,
+            bar_rad,
+            GlassButtonStyle::DarkGlass,
+            hov_t,
+            press_t,
+            open_t,
+        );
+
+        let scale = 1.0 + 0.025 * hov_t - 0.020 * press_t;
+        let bcx = (bar_r.left + bar_r.right) * 0.5;
+        let bcy = (bar_r.top + bar_r.bottom) * 0.5;
+        let sw = bar_w * scale;
+        let sh = bar_h * scale;
+        let scaled_bar = rect_f(bcx - sw * 0.5, bcy - sh * 0.5, sw, sh);
+        let scaled_rad = (bar_rad * scale).clamp(0.0, sh * 0.5);
+
+        let scale_x = |x: f32| bcx + (x - bcx) * scale;
+
+        // Per-segment highlights (topmost active pill + hover sheen) clipped cleanly inside the capsule
+        let clipped = surface.push_rounded_clip(scaled_bar, scaled_rad);
+        for (seg_idx, seg_r) in seg_rects.iter().enumerate() {
+            let sl = if seg_idx == 0 {
+                scaled_bar.left
+            } else {
+                scale_x(seg_r.left)
+            };
+            let sr = if seg_idx == 4 {
+                scaled_bar.right
+            } else {
+                scale_x(seg_r.right)
+            };
+            let s_rect = D2D_RECT_F {
+                left: sl,
+                top: scaled_bar.top,
+                right: sr,
+                bottom: scaled_bar.bottom,
+            };
+
+            if seg_idx == 0 && card.info.is_topmost {
+                surface.fill_rounded_rect(
+                    s_rect,
+                    0.0,
+                    (0.96, 0.62, 0.04, (0.26 + 0.10 * card.action_hover_t[0]) * open_t),
+                );
+            }
+
+            let seg_hov = card.action_hover_t[seg_idx].clamp(0.0, 1.0);
+            if seg_hov > 0.01 {
+                let col = if seg_idx == 4 {
+                    (0.92, 0.28, 0.30, 0.28 * seg_hov * open_t)
+                } else if seg_idx == 0 && card.info.is_topmost {
+                    (0.98, 0.74, 0.22, 0.14 * seg_hov * open_t)
+                } else {
+                    (1.0, 1.0, 1.0, 0.13 * seg_hov * open_t)
+                };
+                surface.fill_rounded_rect(s_rect, 0.0, col);
+            }
+        }
+        if clipped {
+            surface.pop_rounded_clip();
+        }
+
+        // 4 delicate 1px vertical glass hairlines separating the 5 buttons
+        for seg_r in seg_rects.iter().take(4) {
+            let split_x = scale_x(seg_r.right);
+            surface.draw_line(
+                split_x,
+                scaled_bar.top + 5.0,
+                split_x,
+                scaled_bar.bottom - 5.0,
+                1.0,
+                (1.0, 1.0, 1.0, 0.14 * open_t),
+            );
+        }
+
+        // 5 icon-only vector glyphs (per DESIGN.md Rule #2)
+        for (seg_idx, seg_r) in seg_rects.iter().enumerate() {
+            let seg_hov = card.action_hover_t[seg_idx].clamp(0.0, 1.0);
+            let cx = scale_x((seg_r.left + seg_r.right) * 0.5);
+            let cy = bcy;
+            match seg_idx {
+                0 => {
+                    let col = if card.info.is_topmost {
+                        (1.0, 0.82, 0.34, 0.98 * open_t)
+                    } else {
+                        (
+                            0.86 + 0.10 * seg_hov,
+                            0.88 + 0.10 * seg_hov,
+                            0.94 + 0.05 * seg_hov,
+                            (0.76 + 0.22 * seg_hov) * open_t,
+                        )
+                    };
+                    draw_pin_glyph(surface, cx, cy, card.info.is_topmost, col);
+                }
+                1 => {
+                    let col = (
+                        0.86 + 0.10 * seg_hov,
+                        0.88 + 0.10 * seg_hov,
+                        0.94 + 0.05 * seg_hov,
+                        (0.76 + 0.22 * seg_hov) * open_t,
+                    );
+                    draw_snap_glyph(surface, cx, cy, true, col);
+                }
+                2 => {
+                    let col = (
+                        0.86 + 0.10 * seg_hov,
+                        0.88 + 0.10 * seg_hov,
+                        0.94 + 0.05 * seg_hov,
+                        (0.76 + 0.22 * seg_hov) * open_t,
+                    );
+                    draw_snap_glyph(surface, cx, cy, false, col);
+                }
+                3 => {
+                    let col = (
+                        0.86 + 0.10 * seg_hov,
+                        0.88 + 0.10 * seg_hov,
+                        0.94 + 0.05 * seg_hov,
+                        (0.76 + 0.22 * seg_hov) * open_t,
+                    );
+                    draw_minimize_glyph(surface, cx, cy, col);
+                }
+                _ => {
+                    let col = if seg_hov > 0.25 {
+                        (1.0, 0.95, 0.96, 0.98 * open_t)
+                    } else {
+                        (0.86, 0.88, 0.94, (0.76 + 0.22 * seg_hov) * open_t)
+                    };
+                    draw_close_glyph(surface, cx, cy, col);
+                }
+            }
+        }
     }
 
     fn ensure_icon_bitmap(&mut self, gfx: &GfxContext, surface: &CompositionSurface) {
@@ -791,21 +1048,45 @@ fn card_rect_for(index: usize, card_count: usize, vertical_dock: bool) -> D2D_RE
     rect_f(x, y, CARD_W, CARD_H)
 }
 
-fn close_button_rect(card_r: D2D_RECT_F) -> D2D_RECT_F {
-    rect_f(
-        card_r.right - CLOSE_BTN_MARGIN - CLOSE_BTN_SIZE,
-        card_r.top + CLOSE_BTN_MARGIN,
-        CLOSE_BTN_SIZE,
-        CLOSE_BTN_SIZE,
-    )
+fn action_bar_rect(card_r: D2D_RECT_F) -> D2D_RECT_F {
+    let strip_top = card_r.bottom - ACTION_BAR_H;
+    let bar_y = strip_top + (ACTION_BAR_H - ACTION_BAR_CAPSULE_H) * 0.5;
+    let bar_w = (card_r.right - card_r.left - SLOT_INSET * 2.0).max(0.0);
+    rect_f(card_r.left + SLOT_INSET, bar_y, bar_w, ACTION_BAR_CAPSULE_H)
+}
+
+/// Shared 5-segment GlassButtonGroup bounds `[Pin, SnapLeft, SnapRight, Minimize, Close]`
+/// used identically for paint, hover sheen, and hit-testing.
+fn card_action_button_rects(card: D2D_RECT_F) -> [D2D_RECT_F; 5] {
+    let bar = action_bar_rect(card);
+    let w = (bar.right - bar.left).max(0.0);
+    let h = (bar.bottom - bar.top).max(0.0);
+    let s1 = (bar.left + w * 1.0 / 5.0).round();
+    let s2 = (bar.left + w * 2.0 / 5.0).round();
+    let s3 = (bar.left + w * 3.0 / 5.0).round();
+    let s4 = (bar.left + w * 4.0 / 5.0).round();
+    [
+        rect_f(bar.left, bar.top, (s1 - bar.left).max(0.0), h),
+        rect_f(s1, bar.top, (s2 - s1).max(0.0), h),
+        rect_f(s2, bar.top, (s3 - s2).max(0.0), h),
+        rect_f(s3, bar.top, (s4 - s3).max(0.0), h),
+        rect_f(s4, bar.top, (bar.right - s4).max(0.0), h),
+    ]
+}
+
+/// Resolves which action button `(0..5)` contains `(x, y)` using reverse segment order
+/// so exact interior dividers resolve consistently for both hover highlights and clicks.
+fn action_bar_hit_index(card_r: D2D_RECT_F, x: f32, y: f32) -> Option<usize> {
+    let segs = card_action_button_rects(card_r);
+    (0..5).rev().find(|&i| point_in_rect(x, y, segs[i]))
 }
 
 fn thumbnail_slot_rect(card_r: D2D_RECT_F) -> D2D_RECT_F {
     D2D_RECT_F {
         left: card_r.left + SLOT_INSET,
-        top: card_r.top + CARD_HEADER_H,
+        top: card_r.top + CARD_HEADER_H + 2.0,
         right: card_r.right - SLOT_INSET,
-        bottom: card_r.bottom - SLOT_INSET,
+        bottom: card_r.bottom - ACTION_BAR_H - 6.0,
     }
 }
 
@@ -854,6 +1135,70 @@ pub(crate) fn compute_aspect_fit_rect_px(
         right,
         bottom,
     }
+}
+
+fn draw_pin_glyph(
+    surface: &CompositionSurface,
+    cx: f32,
+    cy: f32,
+    filled: bool,
+    rgba: (f32, f32, f32, f32),
+) {
+    // Top cap bar
+    surface.fill_rounded_rect(rect_f(cx - 2.8, cy - 4.5, 5.6, 1.5), 0.75, rgba);
+    if filled {
+        surface.fill_rounded_rect(rect_f(cx - 2.0, cy - 3.1, 4.0, 3.9), 0.6, rgba);
+    } else {
+        surface.draw_line(cx - 1.6, cy - 3.0, cx - 2.0, cy + 0.8, 1.15, rgba);
+        surface.draw_line(cx + 1.6, cy - 3.0, cx + 2.0, cy + 0.8, 1.15, rgba);
+    }
+    // Collar flange + needle point
+    surface.draw_line(cx - 3.7, cy + 0.9, cx + 3.7, cy + 0.9, 1.35, rgba);
+    surface.draw_line(cx, cy + 1.0, cx, cy + 4.7, 1.3, rgba);
+}
+
+fn draw_mini_pin_badge(
+    surface: &CompositionSurface,
+    cx: f32,
+    cy: f32,
+    rgba: (f32, f32, f32, f32),
+) {
+    surface.fill_rounded_rect(rect_f(cx - 2.1, cy - 3.4, 4.2, 1.2), 0.6, rgba);
+    surface.fill_rounded_rect(rect_f(cx - 1.4, cy - 2.2, 2.8, 2.7), 0.5, rgba);
+    surface.draw_line(cx - 2.7, cy + 0.6, cx + 2.7, cy + 0.6, 1.1, rgba);
+    surface.draw_line(cx, cy + 0.7, cx, cy + 3.5, 1.1, rgba);
+}
+
+fn draw_snap_glyph(
+    surface: &CompositionSurface,
+    cx: f32,
+    cy: f32,
+    left_half: bool,
+    rgba: (f32, f32, f32, f32),
+) {
+    let frame = rect_f(cx - 5.8, cy - 4.2, 11.6, 8.4);
+    surface.stroke_rounded_rect(frame, 1.8, 1.15, rgba);
+    let fill_x = if left_half { cx - 4.6 } else { cx + 0.4 };
+    surface.fill_rounded_rect(rect_f(fill_x, cy - 3.1, 4.2, 6.2), 0.9, rgba);
+}
+
+fn draw_minimize_glyph(
+    surface: &CompositionSurface,
+    cx: f32,
+    cy: f32,
+    rgba: (f32, f32, f32, f32),
+) {
+    surface.draw_line(cx - 4.0, cy + 0.4, cx + 4.0, cy + 0.4, 1.45, rgba);
+}
+
+fn draw_close_glyph(
+    surface: &CompositionSurface,
+    cx: f32,
+    cy: f32,
+    rgba: (f32, f32, f32, f32),
+) {
+    surface.draw_line(cx - 3.2, cy - 3.2, cx + 3.2, cy + 3.2, 1.35, rgba);
+    surface.draw_line(cx + 3.2, cy - 3.2, cx - 3.2, cy + 3.2, 1.35, rgba);
 }
 
 fn draw_window_placeholder_glyph(
@@ -905,6 +1250,7 @@ mod tests {
             title: format!("Window {id}"),
             is_active: active,
             is_minimized: false,
+            is_topmost: false,
         }
     }
 
@@ -915,12 +1261,12 @@ mod tests {
 
         // Horizontal (Bottom/Top dock)
         let horiz_expected = [
-            (1usize, (240, 172)),
-            (2, (470, 172)),
-            (3, (700, 172)),
-            (4, (930, 172)),
-            (5, (930, 194)), // capped at 4 cards + 22px overflow footer
-            (6, (930, 194)),
+            (1usize, (252, 192)),
+            (2, (494, 192)),
+            (3, (736, 192)),
+            (4, (978, 192)),
+            (5, (978, 214)), // capped at 4 cards + 22px overflow footer
+            (6, (978, 214)),
         ];
         for (count, expected) in horiz_expected {
             let wins: Vec<_> = (1..=count as isize).map(|i| fake_window(i, i == 1)).collect();
@@ -931,12 +1277,12 @@ mod tests {
 
         // Vertical (Left/Right dock): 1-2 stack vertically, 3-4 use 2x2 grid capped in height
         let vert_expected = [
-            (1usize, (240, 172)),
-            (2, (240, 334)),
-            (3, (470, 334)),
-            (4, (470, 334)),
-            (5, (470, 356)),
-            (6, (470, 356)),
+            (1usize, (252, 192)),
+            (2, (252, 374)),
+            (3, (494, 374)),
+            (4, (494, 374)),
+            (5, (494, 396)),
+            (6, (494, 396)),
         ];
         for (count, expected) in vert_expected {
             let wins: Vec<_> = (1..=count as isize).map(|i| fake_window(i, i == 1)).collect();
@@ -948,28 +1294,162 @@ mod tests {
     #[test]
     fn aspect_fit_centers_wide_and_tall_sources_within_physical_slot() {
         let card = card_rect_for(0, 1, false);
-        let slot = thumbnail_slot_rect(card); // 204x112 logical -> 306x168 at 1.5x DPI
+        let slot = thumbnail_slot_rect(card); // 216x106 logical -> 324x159 at 1.5x DPI
 
-        // 16:9 widescreen window (1920x1080) inside 306x168 slot -> height-limited (~299x168)
+        // 16:9 widescreen window (1920x1080) inside 324x159 slot -> height-limited (~283x159)
         let wide = compute_aspect_fit_rect_px(slot, 1920, 1080, 1.5);
         let wide_w = wide.right - wide.left;
         let wide_h = wide.bottom - wide.top;
-        assert!((wide_h - 168).abs() <= 1, "expected full height, got {wide_h}");
+        assert!((wide_h - 159).abs() <= 1, "expected full height, got {wide_h}");
         assert!((wide_w as f32 / wide_h as f32 - 16.0 / 9.0).abs() < 0.03);
         assert!(wide.left >= (slot.left * 1.5).floor() as i32);
         assert!(wide.right <= (slot.right * 1.5).ceil() as i32);
 
-        // Portrait window (600x1200) inside 204x112 slot at 1.0x DPI -> height-limited (56x112), centered horizontally
+        // Portrait window (600x1200) inside 216x106 slot at 1.0x DPI -> height-limited (53x106), centered horizontally
         let tall = compute_aspect_fit_rect_px(slot, 600, 1200, 1.0);
-        assert_eq!(tall.bottom - tall.top, 112);
-        assert_eq!(tall.right - tall.left, 56);
+        assert_eq!(tall.bottom - tall.top, 106);
+        assert_eq!(tall.right - tall.left, 53);
         let left_margin = tall.left - slot.left.round() as i32;
         let right_margin = slot.right.round() as i32 - tall.right;
         assert!((left_margin - right_margin).abs() <= 1);
     }
 
     #[test]
-    fn press_and_release_hit_testing_distinguishes_focus_close_and_cancel() {
+    fn action_buttons_are_inside_card_non_overlapping_and_disjoint_from_thumbnail() {
+        let card = card_rect_for(0, 1, false);
+        let slot = thumbnail_slot_rect(card);
+        let btns = card_action_button_rects(card);
+
+        for (i, r) in btns.iter().enumerate() {
+            assert!(r.left >= card.left, "btn {i} left outside card");
+            assert!(r.right <= card.right, "btn {i} right outside card");
+            assert!(r.top >= card.top, "btn {i} top outside card");
+            assert!(r.bottom <= card.bottom, "btn {i} bottom outside card");
+            assert!(r.right > r.left && r.bottom > r.top, "btn {i} empty");
+
+            // Strictly disjoint in Y from the DWM thumbnail rect
+            assert!(
+                r.top > slot.bottom,
+                "btn {i} top ({}) must be strictly below thumbnail slot bottom ({})",
+                r.top,
+                slot.bottom
+            );
+        }
+
+        // Mutually non-overlapping horizontally and contiguous edge-to-edge
+        for pair in btns.windows(2) {
+            assert!(
+                pair[0].right <= pair[1].left,
+                "buttons overlap: {} > {}",
+                pair[0].right,
+                pair[1].left
+            );
+            assert!(
+                (pair[0].right - pair[1].left).abs() < 0.001,
+                "unexpected horizontal gap between buttons"
+            );
+        }
+    }
+
+    #[test]
+    fn press_and_release_hit_testing_emits_all_actions_and_checks_identity() {
+        let mut popup = WindowPreviewPopup::new();
+        let mut w1 = fake_window(101, true);
+        w1.is_topmost = true;
+        let w2 = fake_window(202, false);
+        popup.set_target("app.code".into(), "Code".into(), None, vec![w1, w2], false);
+
+        let card0 = card_rect_for(0, 2, false);
+        let card1 = card_rect_for(1, 2, false);
+        let btns1 = card_action_button_rects(card1);
+
+        // Clicking card 0 thumbnail/header body -> FocusWindow(101)
+        let bx = (card0.left + card0.right) * 0.5;
+        let by = (card0.top + card0.bottom) * 0.5;
+        assert!(popup.on_mouse_down(bx, by));
+        assert_eq!(popup.on_mouse_up(bx, by), Some(PreviewAction::FocusWindow(101)));
+
+        let header_x = card0.left + 60.0;
+        let header_y = card0.top + 12.0;
+        assert!(popup.on_mouse_down(header_x, header_y));
+        assert_eq!(
+            popup.on_mouse_up(header_x, header_y),
+            Some(PreviewAction::FocusWindow(101))
+        );
+
+        // Clicking each of the 5 action buttons on card 1 emits the exact matching PreviewAction
+        let expected_actions = [
+            PreviewAction::ToggleAlwaysOnTop(202),
+            PreviewAction::SnapLeft(202),
+            PreviewAction::SnapRight(202),
+            PreviewAction::MinimizeWindow(202),
+            PreviewAction::CloseWindow(202),
+        ];
+        for (idx, (btn_r, expected)) in btns1.iter().zip(expected_actions).enumerate() {
+            let cx = (btn_r.left + btn_r.right) * 0.5;
+            let cy = (btn_r.top + btn_r.bottom) * 0.5;
+            assert!(popup.on_mouse_down(cx, cy), "down failed for btn {idx}");
+            assert_eq!(popup.on_mouse_up(cx, cy), Some(expected), "up failed for btn {idx}");
+        }
+
+        // Pressing on card 0 body but dragging to close button on card 1 -> cancelled (None)
+        let close1 = btns1[4];
+        let cx = (close1.left + close1.right) * 0.5;
+        let cy = (close1.top + close1.bottom) * 0.5;
+        assert!(popup.on_mouse_down(bx, by));
+        assert_eq!(popup.on_mouse_up(cx, cy), None);
+
+        // Mouse leave clears active press
+        assert!(popup.on_mouse_down(cx, cy));
+        assert!(popup.on_mouse_leave());
+        assert_eq!(popup.on_mouse_up(cx, cy), None);
+
+        // Refreshing via set_target clears pressed so click never misfires on a new HWND
+        assert!(popup.on_mouse_down(cx, cy));
+        popup.set_target(
+            "app.code".into(),
+            "Code".into(),
+            None,
+            vec![fake_window(303, true), fake_window(404, false)],
+            false,
+        );
+        assert_eq!(popup.on_mouse_up(cx, cy), None);
+    }
+
+    #[test]
+    fn exact_interior_divider_resolves_identically_for_hover_and_click() {
+        let mut popup = WindowPreviewPopup::new();
+        popup.set_target(
+            "app.div".into(),
+            "Div".into(),
+            None,
+            vec![fake_window(777, true)],
+            false,
+        );
+
+        let card0 = card_rect_for(0, 1, false);
+        let btns = card_action_button_rects(card0);
+        let mid_y = (btns[0].top + btns[0].bottom) * 0.5;
+
+        // Check all 4 interior divider X coordinates
+        let expected_hits = [
+            (btns[0].right, PreviewHit::SnapLeftButton(0), PreviewAction::SnapLeft(777)),
+            (btns[1].right, PreviewHit::SnapRightButton(0), PreviewAction::SnapRight(777)),
+            (btns[2].right, PreviewHit::MinimizeButton(0), PreviewAction::MinimizeWindow(777)),
+            (btns[3].right, PreviewHit::CloseButton(0), PreviewAction::CloseWindow(777)),
+        ];
+
+        for (div_x, expected_hit, expected_action) in expected_hits {
+            popup.on_mouse_move(div_x, mid_y);
+            assert_eq!(popup.hovered, Some(expected_hit));
+            assert!(popup.on_mouse_down(div_x, mid_y));
+            assert_eq!(popup.hovered, Some(expected_hit));
+            assert_eq!(popup.on_mouse_up(div_x, mid_y), Some(expected_action));
+        }
+    }
+
+    #[test]
+    fn set_target_preserves_and_remaps_held_press_unless_evicted() {
         let mut popup = WindowPreviewPopup::new();
         popup.set_target(
             "app.code".into(),
@@ -979,29 +1459,61 @@ mod tests {
             false,
         );
 
-        let card0 = card_rect_for(0, 2, false);
         let card1 = card_rect_for(1, 2, false);
-        let close1 = close_button_rect(card1);
+        let btns1 = card_action_button_rects(card1);
+        let snap_left_btn = btns1[1];
+        let x1 = (snap_left_btn.left + snap_left_btn.right) * 0.5;
+        let y1 = (snap_left_btn.top + snap_left_btn.bottom) * 0.5;
 
-        // Clicking card 0 body -> FocusWindow(101)
-        let bx = (card0.left + card0.right) * 0.5;
-        let by = (card0.top + card0.bottom) * 0.5;
-        assert!(popup.on_mouse_down(bx, by));
-        assert_eq!(popup.on_mouse_up(bx, by), Some(PreviewAction::FocusWindow(101)));
+        // Hold SnapLeft on card 1 (HWND 202), refresh same order -> held press stays intact
+        assert!(popup.on_mouse_down(x1, y1));
+        assert_eq!(popup.pressed, Some(PreviewHit::SnapLeftButton(1)));
+        let mut w2_updated = fake_window(202, false);
+        w2_updated.title = "Updated Title".into();
+        popup.set_target(
+            "app.code".into(),
+            "Code".into(),
+            None,
+            vec![fake_window(101, true), w2_updated],
+            false,
+        );
+        assert_eq!(popup.pressed, Some(PreviewHit::SnapLeftButton(1)));
+        assert_eq!(popup.on_mouse_up(x1, y1), Some(PreviewAction::SnapLeft(202)));
 
-        // Clicking card 1 close × -> CloseWindow(202)
-        let cx = (close1.left + close1.right) * 0.5;
-        let cy = (close1.top + close1.bottom) * 0.5;
-        assert!(popup.on_mouse_down(cx, cy));
-        assert_eq!(popup.on_mouse_up(cx, cy), Some(PreviewAction::CloseWindow(202)));
+        // Hold Close on card 1 (HWND 202), card 0 closes so HWND 202 shifts to index 0 -> remaps
+        let close1 = btns1[4];
+        let cx1 = (close1.left + close1.right) * 0.5;
+        let cy1 = (close1.top + close1.bottom) * 0.5;
+        assert!(popup.on_mouse_down(cx1, cy1));
+        assert_eq!(popup.pressed, Some(PreviewHit::CloseButton(1)));
+        popup.set_target(
+            "app.code".into(),
+            "Code".into(),
+            None,
+            vec![fake_window(202, true)],
+            false,
+        );
+        assert_eq!(popup.pressed, Some(PreviewHit::CloseButton(0)));
 
-        // Pressing on card 0 body but dragging to close button on card 1 -> cancelled (None)
-        assert!(popup.on_mouse_down(bx, by));
-        assert_eq!(popup.on_mouse_up(cx, cy), None);
+        let card0 = card_rect_for(0, 1, false);
+        let close0 = card_action_button_rects(card0)[4];
+        let cx0 = (close0.left + close0.right) * 0.5;
+        let cy0 = (close0.top + close0.bottom) * 0.5;
+        assert_eq!(
+            popup.on_mouse_up(cx0, cy0),
+            Some(PreviewAction::CloseWindow(202))
+        );
 
-        // Mouse leave clears active press
-        assert!(popup.on_mouse_down(cx, cy));
-        assert!(popup.on_mouse_leave());
-        assert_eq!(popup.on_mouse_up(cx, cy), None);
+        // Hold Close on card 0 (HWND 202), then HWND 202 is evicted -> cleared
+        assert!(popup.on_mouse_down(cx0, cy0));
+        popup.set_target(
+            "app.code".into(),
+            "Code".into(),
+            None,
+            vec![fake_window(303, true)],
+            false,
+        );
+        assert_eq!(popup.pressed, None);
+        assert_eq!(popup.on_mouse_up(cx0, cy0), None);
     }
 }

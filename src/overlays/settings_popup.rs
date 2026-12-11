@@ -46,7 +46,7 @@ const GENERAL_BRAND_H: f32 = 46.0;
 const GENERAL_GROUP_GAP: f32 = 8.0;
 const GENERAL_LABEL_TO_CARD_GAP: f32 = 4.0;
 const GENERAL_ROW_H: f32 = 29.0;
-const GENERAL_LEGEND_H: f32 = 84.0;
+const GENERAL_LEGEND_H: f32 = 90.0;
 const GENERAL_MAINT_H: f32 = 34.0;
 const SECTION_LABEL_H: f32 = 14.0;
 const LABEL_TO_CARD_GAP: f32 = 6.0;
@@ -3512,7 +3512,7 @@ impl SettingsWindowView {
             spotlight_hotkey,
         );
 
-        // 2-column monochrome shortcut legend strip (y: 311..395, h = 84px)
+        // 2-column monochrome shortcut legend strip (y: 311..401, h = 90px)
         self.draw_shortcut_legend_strip(
             cfg,
             geom.legend_card_y,
@@ -3520,7 +3520,7 @@ impl SettingsWindowView {
             global_shortcuts_enabled,
         );
 
-        // MAINTENANCE bar (y: 421..455, h = 34px) — Updates status + icon-only Refresh / Reset / Quit
+        // MAINTENANCE bar (y: 427..461, h = 34px) — Updates status + icon-only Refresh / Reset / Quit
         self.draw_section_label(cfg, "MAINTENANCE", geom.maint_label_y);
         self.draw_card(
             cfg,
@@ -3577,8 +3577,8 @@ impl SettingsWindowView {
         );
 
         let pad_y = 3.0;
-        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 3.0; // 26.0
-        for r in 1..3 {
+        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 4.0; // 21.0
+        for r in 1..4 {
             let ry = card_y + pad_y + r as f32 * row_h;
             self.surface.draw_line(
                 CONTENT_X + 10.0,
@@ -3672,10 +3672,22 @@ impl SettingsWindowView {
                 label: "Dock",
                 caps: &[("Ctrl+Alt+D", 68.0, true)],
             },
+            LegendEntry {
+                row: 3,
+                col: 0,
+                label: "Color",
+                caps: &[("Ctrl+Alt+P", 66.0, global_shortcuts_enabled)],
+            },
+            LegendEntry {
+                row: 3,
+                col: 1,
+                label: "Snip",
+                caps: &[("Ctrl+Alt+S", 66.0, global_shortcuts_enabled)],
+            },
         ];
 
         let half_w = CONTENT_W * 0.5;
-        let cap_h = 18.0;
+        let cap_h = 16.0;
         for entry in entries {
             let cell_left = if entry.col == 0 { CONTENT_X } else { mid_x };
             let cell_right = cell_left + half_w;

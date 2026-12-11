@@ -17,13 +17,15 @@ use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 pub const START_W: u32 = 560;
 pub const START_H: u32 = 510;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartMenuAction {
     Launch(String, String),
     LockPc,
     SleepPc,
     RestartPc,
     ShutDownPc,
+    UpdateAndRestartPc,
+    UpdateAndShutDownPc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,7 +237,13 @@ impl StartMenuView {
         }
     }
 
-    pub fn render(&mut self, gfx: &GfxContext, cfg: &AppConfig, catalog: &mut AppCatalog) {
+    pub fn render(
+        &mut self,
+        gfx: &GfxContext,
+        cfg: &AppConfig,
+        catalog: &mut AppCatalog,
+        windows_update_pending: bool,
+    ) {
         self.ensure_cached_items(catalog);
         let cols = 5usize;
         let grid_x = 20.0;
@@ -530,29 +538,17 @@ impl StartMenuView {
             tokens.text_primary,
         );
 
-        let footer_btns: [(&'static str, u8, StartMenuAction); 6] = [
-            ("Files", 0, StartMenuAction::Launch("explorer.exe".into(), "File Explorer".into())),
-            ("Settings", 1, StartMenuAction::Launch("ms-settings:".into(), "Windows Settings".into())),
-            ("Lock", 2, StartMenuAction::LockPc),
-            ("Sleep", 5, StartMenuAction::SleepPc),
-            ("Restart", 3, StartMenuAction::RestartPc),
-            ("Shut Down", 4, StartMenuAction::ShutDownPc),
-        ];
-        let btn_size = 32.0f32;
-        let btn_gap = 8.0f32;
-        let btn_y = foot_y + 11.0;
-        let mut bx = self.w - 20.0;
+        let footer_btns = footer_buttons(windows_update_pending);
+        let btn_rects = footer_button_rects(self.w, self.h);
         let mut hovered_tip: Option<(&'static str, f32)> = None;
 
-        for (label, icon_kind, act) in footer_btns.into_iter().rev() {
-            bx -= btn_size;
-            let r = rect_f(bx, btn_y, btn_size, btn_size);
+        for ((label, icon_kind, act), r) in footer_btns.into_iter().zip(btn_rects) {
             let hov = hover_pos
                 .map(|(mx, my)| point_in_rect(mx, my, r))
                 .unwrap_or(false);
             let is_power = icon_kind == 4;
-            let icx = r.left + btn_size * 0.5;
-            let icy = r.top + btn_size * 0.5;
+            let icx = r.left + FOOTER_BTN_SIZE * 0.5;
+            let icy = r.top + FOOTER_BTN_SIZE * 0.5;
 
             if hov {
                 hovered_tip = Some((label, icx));
@@ -654,6 +650,26 @@ impl StartMenuView {
                     self.surface
                         .draw_arc(icx + 2.546, icy - 2.546, 4.759, 48.29, 173.42, 1.55, ic);
                 }
+                6 => {
+                    // Windows Update: twin circular sync arcs with arrowheads
+                    let sync_r = 5.4;
+                    for (start_deg, end_deg) in [(-150.0f32, -30.0f32), (30.0f32, 150.0f32)] {
+                        self.surface
+                            .draw_arc(icx, icy, sync_r, start_deg, 120.0, 1.5, ic);
+                        let rad = end_deg.to_radians();
+                        let (cos_a, sin_a) = (rad.cos(), rad.sin());
+                        let ex = icx + sync_r * cos_a;
+                        let ey = icy + sync_r * sin_a;
+                        let (tx, ty) = (-sin_a, cos_a);
+                        let (rx, ry) = (cos_a, sin_a);
+                        self.surface.fill_triangle(
+                            (ex + tx * 1.4, ey + ty * 1.4),
+                            (ex - tx * 1.9 + rx * 2.1, ey - ty * 1.9 + ry * 2.1),
+                            (ex - tx * 1.9 - rx * 2.1, ey - ty * 1.9 - ry * 2.1),
+                            ic,
+                        );
+                    }
+                }
                 _ => {
                     // Power: open-top arc via draw_arc + vertical top stem
                     self.surface
@@ -663,13 +679,21 @@ impl StartMenuView {
                 }
             }
 
+            if windows_update_pending && (icon_kind == 6 || icon_kind == 3 || icon_kind == 4) {
+                let dot_x = r.right - 5.5;
+                let dot_y = r.top + 5.5;
+                self.surface
+                    .fill_ellipse(dot_x, dot_y, 3.8, 3.8, (0.96, 0.62, 0.04, 0.28));
+                self.surface
+                    .fill_ellipse(dot_x, dot_y, 2.3, 2.3, (0.96, 0.62, 0.04, 1.0));
+            }
+
             self.hits.push(HitItem { rect: r, action: act });
-            bx -= btn_gap;
         }
 
         // Floating smoked-glass micro-tooltip pill above hovered footer icon button
         if let Some((tip_label, tip_cx)) = hovered_tip {
-            let tip_w = (tip_label.len() as f32 * 6.8 + 18.0).clamp(48.0, 96.0);
+            let tip_w = footer_tooltip_width(tip_label);
             let tip_x = (tip_cx - tip_w * 0.5).clamp(12.0, self.w - tip_w - 12.0);
             let tip_r = rect_f(tip_x, foot_y - 24.0, tip_w, 22.0);
             self.surface
@@ -691,6 +715,76 @@ impl StartMenuView {
     }
 }
 
+const FOOTER_BTN_SIZE: f32 = 32.0;
+const FOOTER_BTN_GAP: f32 = 8.0;
+
+fn footer_buttons(windows_update_pending: bool) -> [(&'static str, u8, StartMenuAction); 7] {
+    [
+        (
+            "Files",
+            0,
+            StartMenuAction::Launch("explorer.exe".into(), "File Explorer".into()),
+        ),
+        (
+            "Settings",
+            1,
+            StartMenuAction::Launch("ms-settings:".into(), "Windows Settings".into()),
+        ),
+        (
+            if windows_update_pending {
+                "Update Ready"
+            } else {
+                "Update"
+            },
+            6,
+            StartMenuAction::Launch("ms-settings:windowsupdate".into(), "Windows Update".into()),
+        ),
+        ("Lock", 2, StartMenuAction::LockPc),
+        ("Sleep", 5, StartMenuAction::SleepPc),
+        (
+            if windows_update_pending {
+                "Update & Restart"
+            } else {
+                "Restart"
+            },
+            3,
+            if windows_update_pending {
+                StartMenuAction::UpdateAndRestartPc
+            } else {
+                StartMenuAction::RestartPc
+            },
+        ),
+        (
+            if windows_update_pending {
+                "Update & Shut Down"
+            } else {
+                "Shut Down"
+            },
+            4,
+            if windows_update_pending {
+                StartMenuAction::UpdateAndShutDownPc
+            } else {
+                StartMenuAction::ShutDownPc
+            },
+        ),
+    ]
+}
+
+fn footer_button_rects(w: f32, h: f32) -> [D2D_RECT_F; 7] {
+    let foot_y = h - 54.0;
+    let btn_y = foot_y + 11.0;
+    let total_w = 7.0 * FOOTER_BTN_SIZE + 6.0 * FOOTER_BTN_GAP;
+    let start_x = w - 20.0 - total_w;
+    std::array::from_fn(|i| {
+        let x = start_x + i as f32 * (FOOTER_BTN_SIZE + FOOTER_BTN_GAP);
+        rect_f(x, btn_y, FOOTER_BTN_SIZE, FOOTER_BTN_SIZE)
+    })
+}
+
+fn footer_tooltip_width(label: &str) -> f32 {
+    (label.len() as f32 * 6.8 + 18.0).clamp(48.0, 148.0)
+}
+
 fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
     if *open_anim >= 1.0 {
         return false;
@@ -705,7 +799,10 @@ fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::step_open_anim;
+    use super::{
+        footer_button_rects, footer_buttons, footer_tooltip_width, step_open_anim,
+        StartMenuAction, START_H, START_W,
+    };
 
     #[test]
     fn start_menu_open_anim_settles_to_idle() {
@@ -716,7 +813,49 @@ mod tests {
             assert!(frames < 60, "open_anim should settle well under 1s");
         }
         assert_eq!(anim, 1.0);
-        assert!(frames >= 10 && frames <= 20, "expected ~180-210ms (10-20 frames at 60fps), got {frames}");
+        assert!((10..=20).contains(&frames), "expected ~180-210ms (10-20 frames at 60fps), got {frames}");
         assert!(!step_open_anim(&mut anim, 1.0 / 60.0, 24.0));
+    }
+
+    #[test]
+    fn footer_buttons_fit_inside_start_w_with_margin_from_username_and_tooltip_fits() {
+        let rects = footer_button_rects(START_W as f32, START_H as f32);
+        assert_eq!(rects.len(), 7);
+        // Username occupies x = 58..208; 7 buttons should start at 268 (> 208) and end at 540
+        assert_eq!(rects[0].left, 268.0);
+        assert!(rects[0].left > 208.0);
+        assert_eq!(rects[6].right, START_W as f32 - 20.0);
+        for pair in rects.windows(2) {
+            assert_eq!(pair[1].left - pair[0].right, 8.0);
+        }
+
+        let tip = "Update & Shut Down";
+        let tip_w = footer_tooltip_width(tip);
+        assert!(tip_w >= tip.len() as f32 * 6.8 + 18.0 - 0.01);
+        assert!(tip_w <= 148.0);
+
+        let idle = footer_buttons(false);
+        assert_eq!(idle[2].0, "Update");
+        assert_eq!(
+            idle[2].2,
+            StartMenuAction::Launch("ms-settings:windowsupdate".into(), "Windows Update".into())
+        );
+        assert_eq!(idle[5], ("Restart", 3, StartMenuAction::RestartPc));
+        assert_eq!(idle[6], ("Shut Down", 4, StartMenuAction::ShutDownPc));
+
+        let pending = footer_buttons(true);
+        assert_eq!(pending[2].0, "Update Ready");
+        assert_eq!(
+            pending[2].2,
+            StartMenuAction::Launch("ms-settings:windowsupdate".into(), "Windows Update".into())
+        );
+        assert_eq!(
+            pending[5],
+            ("Update & Restart", 3, StartMenuAction::UpdateAndRestartPc)
+        );
+        assert_eq!(
+            pending[6],
+            ("Update & Shut Down", 4, StartMenuAction::UpdateAndShutDownPc)
+        );
     }
 }

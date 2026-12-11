@@ -136,7 +136,7 @@ export function HeroDesktopStage() {
           transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.08, ease: EASE_OUT }}
           className="mx-auto mt-5 max-w-xl text-[15px] leading-relaxed text-[#9EA3B0] sm:text-[16px]"
         >
-          Pure Rust on Direct3D 11, Direct2D, and DirectComposition. Single 2.96 MB executable with zero Chromium bloat.
+          Pure Rust on Direct3D 11, Direct2D, and DirectComposition. Single 2.90 MiB executable with zero Chromium bloat.
         </motion.p>
 
         {/* Compact platinum CTA + subtle secondary GitHub link */}
@@ -167,7 +167,7 @@ export function HeroDesktopStage() {
           </div>
 
           <span className="font-mono-tabular text-[11px] text-[#7D8494]">
-            Windows 10/11 · v1.2.0 · 2.96 MB · GPL-3.0
+            Windows 10/11 · v1.3.0 · 2.90 MiB · GPL-3.0
           </span>
         </motion.div>
       </div>
