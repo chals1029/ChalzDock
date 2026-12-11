@@ -1,4 +1,31 @@
+export type PlatformId = 'windows' | 'linux';
 export type IslandTabId = 'music' | 'shelf' | 'ai' | 'timer' | 'weather';
+
+export const WINDOWS_RELEASE = {
+  version: 'v1.3.0',
+  sizeLabel: '2.90 MiB',
+  sizeBytes: '3,044,352 B',
+  sha256: '25D80DABBF9C2605DB98F8A4EAEBD7A9CF3D4D647160C605C7F5BA0351F79C9D',
+  downloadUrl: '/ChalzDock.exe',
+  fileName: 'ChalzDock.exe',
+  repoUrl: 'https://github.com/chals1029/ChalzDock',
+  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.3.0',
+  releasesUrl: 'https://github.com/chals1029/ChalzDock/releases',
+} as const;
+
+export const LINUX_RELEASE = {
+  version: 'v0.1.0',
+  sizeLabel: '313 KB',
+  sizeBytes: '320,856 B',
+  downloadUrl:
+    'https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz',
+  fileName: 'chalzdock-linux-x86_64.tar.gz',
+  repoUrl: 'https://github.com/chals1029/ChalzDockLinux',
+  releaseUrl: 'https://github.com/chals1029/ChalzDockLinux/releases/tag/v0.1.0',
+  releasesUrl: 'https://github.com/chals1029/ChalzDockLinux/releases',
+  sha256Url:
+    'https://github.com/chals1029/ChalzDockLinux/releases/latest/download/SHA256SUMS.txt',
+} as const;
 
 export interface DockAppSpec {
   id: string;
@@ -31,7 +58,7 @@ export interface CompareRow {
 
 export const BENCHMARKS_IDLE: CompareRow[] = [
   {
-    label: 'Private Memory (5s Cold Idle Sample)',
+    label: 'Private Memory (v0.1.0 5s Cold Idle Sample)',
     chalz: '35.9 MB',
     chalzPct: 15,
     winShell: '239.7 MB measured',
@@ -45,7 +72,7 @@ export const BENCHMARKS_IDLE: CompareRow[] = [
 
 export const BENCHMARKS_ACTIVE: CompareRow[] = [
   {
-    label: 'Private Memory (Active Popups Sample)',
+    label: 'Private Memory (v0.1.0 Active Popups Sample)',
     chalz: '51.6 MB',
     chalzPct: 18,
     winShell: '239.7 MB measured',
@@ -53,6 +80,28 @@ export const BENCHMARKS_ACTIVE: CompareRow[] = [
     wpf: '~95 MB typical',
     wpfPct: 33,
     electron: '~290 MB typical',
+    electronPct: 100,
+  },
+];
+
+export interface LinuxFootprintRow {
+  label: string;
+  chalz: string;
+  chalzPct: number;
+  nativeShell: string;
+  nativeShellPct: number;
+  electron: string;
+  electronPct: number;
+}
+
+export const LINUX_FOOTPRINT_ROWS: LinuxFootprintRow[] = [
+  {
+    label: 'Release Package Footprint (Verified CI Tarball vs Illustrative Bundles)',
+    chalz: '313 KB (320,856 B) Verified',
+    chalzPct: 0.27,
+    nativeShell: '~12 MB illustrative',
+    nativeShellPct: 10,
+    electron: '~120 MB illustrative',
     electronPct: 100,
   },
 ];
@@ -69,7 +118,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '2.96 MB single EXE (2,962,432 B)',
+    chalz: '2.90 MiB single EXE (3,044,352 B)',
     wpf: 'App + .NET runtime',
     electron: 'App + Chromium bundle',
   },
@@ -86,7 +135,7 @@ export const ARCH_SPEC_ROWS_ACTIVE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '1.81 MB --watchdog guard',
+    chalz: '~2.1 MB --watchdog guard',
     wpf: 'External helper process',
     electron: 'Multi-process renderer tree',
   },
@@ -96,6 +145,38 @@ export const ARCH_SPEC_ROWS_ACTIVE: ArchSpecRow[] = [
     chalz: '10s LazyPopup<T> reap (2s poll)',
     wpf: 'Retained in GC heap',
     electron: 'Persistent renderer surface',
+  },
+];
+
+export interface LinuxSpecRow {
+  id: 'packaging' | 'wayland' | 'ci';
+  label: string;
+  chalz: string;
+  nativeShell: string;
+  electron: string;
+}
+
+export const LINUX_SPEC_ROWS: LinuxSpecRow[] = [
+  {
+    id: 'packaging',
+    label: 'Packaging / Runtime',
+    chalz: '313 KB tarball (bin + LICENSE)',
+    nativeShell: 'App + daemon / toolkit bundle',
+    electron: 'App + Chromium + Node.js',
+  },
+  {
+    id: 'wayland',
+    label: 'Wayland Compositor & Audio / Media',
+    chalz: 'gtk4-layer-shell + MPRIS + PipeWire',
+    nativeShell: 'Mixed X11/Wayland shell bridges',
+    electron: 'Ozone / XWayland + D-Bus shims',
+  },
+  {
+    id: 'ci',
+    label: 'CI & 2-Repo Release Sync',
+    chalz: 'Ubuntu 24.04 CI · 22/22 tests · 0 clippy',
+    nativeShell: 'Manual distro builds',
+    electron: 'Multi-runtime build matrix',
   },
 ];
 
@@ -126,7 +207,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '2.96 MB Single EXE',
+    badge: '2.90 MiB Single EXE',
     file: 'src/main.rs',
     role: 'Branches early into --watchdog or initializes the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',
@@ -135,7 +216,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'watchdog',
     title: 'Self-Hosted --watchdog',
     shortLabel: '--watchdog',
-    badge: '1.81 MB Private RAM',
+    badge: '~2.1 MB Private RAM',
     file: 'src/main.rs',
     role: 'Blocks in kernel WaitForSingleObject(INFINITE) until main process exit.',
     mascotSrc: '/brand/settings.png',
@@ -160,11 +241,11 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
   },
   {
     id: 'dcomp',
-    title: 'Direct2D & DirectComposition',
-    shortLabel: 'Direct2D / DComp',
+    title: 'D3D11 HLSL Liquid Glass & DComp',
+    shortLabel: 'D3D11 / HLSL Glass',
     badge: 'Zero WebView',
     file: 'src/gfx/dcomp.rs',
-    role: 'Presents per-pixel alpha DXGI swapchains with Smoked Glass or Windows 11 Acrylic.',
+    role: 'Presents per-pixel alpha DXGI swapchains with custom D3D11 HLSL Liquid Glass shaders or Acrylic.',
     mascotSrc: '/brand/appearance.png',
   },
   {
@@ -196,11 +277,11 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
   },
   {
     id: 'shelf',
-    title: 'Clipboard & Drag Shelf',
-    shortLabel: 'Shelf',
-    badge: 'OLE Drag / Drop',
+    title: 'Screen Tools & Drag Shelf',
+    shortLabel: 'Screen Tools & Shelf',
+    badge: 'Ctrl+Alt+S · Ctrl+Alt+P',
     file: 'src/sys/shelf.rs',
-    role: 'Stages clipboard history and OLE file drops without blocking Win32 frames.',
+    role: 'Instant Region Snip to Island Shelf, Liquid Glass Color Picker, clipboard history, and OLE drops.',
     mascotSrc: '/brand/dock.png',
   },
   {
@@ -211,6 +292,197 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     file: 'src/sys/storage.rs',
     role: 'Scans and cleans user-approved Temp, Browser, and Dev caches on demand.',
     mascotSrc: '/brand/scan.png',
+  },
+];
+
+export type LinuxArchNodeId =
+  | 'main'
+  | 'ui'
+  | 'desktop'
+  | 'physics'
+  | 'media'
+  | 'audio'
+  | 'system'
+  | 'config'
+  | 'ci';
+
+export interface LinuxArchNode {
+  id: LinuxArchNodeId;
+  title: string;
+  shortLabel: string;
+  badge: string;
+  file: string;
+  role: string;
+  mascotSrc: string;
+}
+
+export const LINUX_ARCH_NODES: LinuxArchNode[] = [
+  {
+    id: 'main',
+    title: 'chalzdock Linux Entry',
+    shortLabel: 'chalzdock',
+    badge: '313 KB Tarball',
+    file: 'src/main.rs',
+    role: 'Boots the GTK4 runtime, loads shared XDG config, and launches the Wayland dock and Dynamic Island.',
+    mascotSrc: '/brand/logo.png',
+  },
+  {
+    id: 'ui',
+    title: 'GTK4 & gtk4-layer-shell',
+    shortLabel: 'gtk4-layer-shell',
+    badge: 'wlr-layer-shell',
+    file: 'src/ui/mod.rs',
+    role: 'Anchors surfaces on Hyprland, Sway, River, and Plasma Wayland with graceful floating fallback.',
+    mascotSrc: '/brand/appearance.png',
+  },
+  {
+    id: 'desktop',
+    title: 'GIO .desktop App Launcher',
+    shortLabel: 'GIO .desktop',
+    badge: 'XDG App Scan',
+    file: 'src/desktop.rs',
+    role: 'Parses system and user .desktop entries, strips %u/%U/%f/%F exec codes, and filters hidden apps.',
+    mascotSrc: '/brand/dock.png',
+  },
+  {
+    id: 'physics',
+    title: 'Spring & Cosine Physics',
+    shortLabel: 'Spring Physics',
+    badge: 'Shared Math',
+    file: 'src/physics.rs',
+    role: 'Evaluates damped Spring motion and cosine-falloff dock magnification shared with Windows.',
+    mascotSrc: '/brand/dock.png',
+  },
+  {
+    id: 'media',
+    title: 'MPRIS Media Adapter',
+    shortLabel: 'MPRIS Media',
+    badge: 'playerctl / D-Bus',
+    file: 'src/sys/media.rs',
+    role: 'Tracks active MPRIS player metadata and playback status for the Dynamic Island media capsule.',
+    mascotSrc: '/brand/island.png',
+  },
+  {
+    id: 'audio',
+    title: 'PipeWire / PulseAudio Worker',
+    shortLabel: 'PipeWire / Pulse',
+    badge: 'wpctl / pactl',
+    file: 'src/sys/audio.rs',
+    role: 'Parses and updates sink volume and mute state through wpctl with pactl fallback.',
+    mascotSrc: '/brand/island.png',
+  },
+  {
+    id: 'system',
+    title: '/proc & /sys Telemetry',
+    shortLabel: '/proc & /sys',
+    badge: 'Zero Daemon',
+    file: 'src/sys/system.rs',
+    role: 'Reads /proc/stat CPU %, /proc/meminfo RAM %, and /sys/class/power_supply battery status.',
+    mascotSrc: '/brand/scan.png',
+  },
+  {
+    id: 'config',
+    title: 'Shared XDG Config Schema',
+    shortLabel: 'Shared Config',
+    badge: '~/.config/chalzdock',
+    file: 'src/config.rs',
+    role: 'Reads and persists the same config.json schema (DockPosition, DND, stacks) as Windows.',
+    mascotSrc: '/brand/settings.png',
+  },
+  {
+    id: 'ci',
+    title: '2-Repo GitHub Actions Sync',
+    shortLabel: '2-Repo CI Sync',
+    badge: 'repository_dispatch',
+    file: '.github/workflows/ci-release.yml',
+    role: 'Runs Ubuntu 24.04 clippy (-D warnings) and 22/22 unit tests, syncing on Windows v* releases.',
+    mascotSrc: '/brand/settings.png',
+  },
+];
+
+export interface V130Highlight {
+  id: string;
+  title: string;
+  shortcut?: string;
+  summary: string;
+}
+
+export const V130_HIGHLIGHTS: V130Highlight[] = [
+  {
+    id: 'preview-controls',
+    title: 'Live Window Preview Controls',
+    summary:
+      'DockDoor-style live thumbnails with Always-on-Top Pin, flush Snap Left/Right, Minimize, and Close.',
+  },
+  {
+    id: 'color-picker',
+    title: 'Liquid Glass Color Picker',
+    shortcut: 'Ctrl+Alt+P',
+    summary:
+      'Pixel-accurate desktop loupe with smoked-glass HUD and instant HEX or RGB clipboard copy.',
+  },
+  {
+    id: 'region-snip',
+    title: 'Instant Region Snip → Shelf',
+    shortcut: 'Ctrl+Alt+S',
+    summary:
+      'Capture any screen region and drop it directly onto the Dynamic Island Shelf for drag-and-drop.',
+  },
+  {
+    id: 'pill-huds',
+    title: 'Glanceable Pill & System HUDs',
+    summary:
+      'Idle Liquid Glass status pill plus Alcove-style Brightness, Caps/Num Lock, Bluetooth, and Charging HUDs.',
+  },
+  {
+    id: 'focus-update',
+    title: 'Focus / DND & Smart Windows Update',
+    summary:
+      'One-click Do Not Disturb silence plus pending-reboot badge for Update & Restart or Update & Shut Down.',
+  },
+  {
+    id: 'edges-stacks',
+    title: '4-Edge Dock & Customizable Stacks',
+    summary:
+      'Pin the dock to any screen edge with colorful customizable folder stacks and a global shortcuts suite.',
+  },
+];
+
+export type LinuxDistroId = 'arch' | 'fedora' | 'ubuntu';
+
+export interface LinuxInstallSpec {
+  id: LinuxDistroId;
+  label: string;
+  depsCmd: string;
+  runCmd: string;
+  note: string;
+}
+
+export const LINUX_INSTALL_COMMANDS: LinuxInstallSpec[] = [
+  {
+    id: 'arch',
+    label: 'Arch',
+    depsCmd: 'sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell playerctl wireplumber',
+    runCmd:
+      'curl -fsSL https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz | tar -xz && ./chalzdock',
+    note: 'Installs GTK4, gtk4-layer-shell, MPRIS (playerctl), and PipeWire tools from official repos.',
+  },
+  {
+    id: 'fedora',
+    label: 'Fedora',
+    depsCmd: 'sudo dnf install gcc pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel playerctl wireplumber',
+    runCmd:
+      'curl -fsSL https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz | tar -xz && ./chalzdock',
+    note: 'Installs GTK4, Wayland layer-shell headers, playerctl, and WirePlumber for PipeWire control.',
+  },
+  {
+    id: 'ubuntu',
+    label: 'Ubuntu 24.04',
+    depsCmd:
+      'sudo apt-get update && sudo apt-get install -y build-essential pkg-config git libgtk-4-dev libwayland-dev wayland-protocols meson ninja-build gobject-introspection libgirepository1.0-dev && rm -rf /tmp/gtk4-layer-shell && git clone --branch v1.0.4 --depth 1 https://github.com/wmww/gtk4-layer-shell.git /tmp/gtk4-layer-shell && meson setup /tmp/gtk4-layer-shell/build /tmp/gtk4-layer-shell -Dvapi=false -Dintrospection=false && ninja -C /tmp/gtk4-layer-shell/build && sudo ninja -C /tmp/gtk4-layer-shell/build install && sudo ldconfig',
+    runCmd:
+      'curl -fsSL https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz | tar -xz && ./chalzdock',
+    note: 'Ubuntu 24.04 builds gtk4-layer-shell v1.0.4 from source (identical to the verified CI workflow).',
   },
 ];
 
@@ -260,5 +532,5 @@ export const TRAY_ITEMS: TrayItem[] = [
   { id: 'vpn', name: 'WireGuard', status: 'Idle' },
   { id: 'gpu', name: 'DXGI', status: '120Hz' },
   { id: 'bat', name: 'Power', status: 'AC' },
-  { id: 'guard', name: 'Watchdog', status: '1.8MB' },
+  { id: 'guard', name: 'Watchdog', status: '~2.1MB' },
 ];

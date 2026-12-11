@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Download, Github } from 'lucide-react';
+import { LINUX_RELEASE, WINDOWS_RELEASE, type PlatformId } from '../data/dockData';
 
 const NAV_LINKS = [
   { href: '#stage', label: 'Stage' },
@@ -8,7 +9,11 @@ const NAV_LINKS = [
   { href: '#features', label: 'Modules' },
 ] as const;
 
-export function Navbar() {
+interface NavbarProps {
+  platform: PlatformId;
+}
+
+export function Navbar({ platform }: NavbarProps) {
   const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
@@ -19,6 +24,10 @@ export function Navbar() {
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
+
+  const isWindows = platform === 'windows';
+  const release = isWindows ? WINDOWS_RELEASE : LINUX_RELEASE;
+  const ctaLabel = isWindows ? 'Download .exe' : 'Download .tar.gz';
 
   return (
     <header
@@ -53,34 +62,34 @@ export function Navbar() {
             <a
               key={link.href}
               href={link.href}
-              className="rounded-full px-3.5 py-1.5 text-[13px] font-medium text-[#9EA3B0] transition-colors duration-150 hover:bg-white/[0.06] hover:text-[#F5F7FB]"
+              className="rounded-full px-3.5 py-1.5 text-[13px] font-medium text-[#9EA3B0] transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white/[0.06] hover:text-[#F5F7FB]"
             >
               {link.label}
             </a>
           ))}
         </div>
 
-        {/* Right: GitHub icon + Clean Platinum CTA pill */}
+        {/* Right: GitHub icon + Clean Platinum CTA pill matching active platform */}
         <div className="flex shrink-0 items-center gap-2">
           <a
-            href="https://github.com/chals1029/ChalzDock"
+            href={release.repoUrl}
             target="_blank"
             rel="noopener noreferrer"
-            aria-label="View ChalzDock on GitHub"
-            title="GitHub"
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-[#9EA3B0] transition-colors duration-150 hover:border-white/20 hover:bg-white/[0.08] hover:text-[#F5F7FB] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E4E4E7]"
+            aria-label={isWindows ? 'View ChalzDock on GitHub' : 'View ChalzDockLinux on GitHub'}
+            title={isWindows ? 'ChalzDock on GitHub' : 'ChalzDockLinux on GitHub'}
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-[#9EA3B0] transition-[background-color,border-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/20 hover:bg-white/[0.08] hover:text-[#F5F7FB] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E4E4E7]"
           >
             <Github className="h-4 w-4" />
             <span className="sr-only">GitHub</span>
           </a>
 
           <a
-            href="/ChalzDock.exe"
-            download="ChalzDock.exe"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#E4E4E7] px-3.5 py-1.5 text-xs font-semibold text-[#08090B] shadow-[0_6px_20px_rgba(0,0,0,0.35)] transition-[background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:transition-[background-color,transform] motion-safe:active:scale-[0.97]"
+            href={release.downloadUrl}
+            download={release.fileName}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#E4E4E7] px-3.5 py-1.5 text-xs font-semibold text-[#08090B] shadow-[0_6px_20px_rgba(0,0,0,0.35)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
           >
             <Download className="h-3.5 w-3.5 shrink-0 stroke-[2.2]" />
-            <span className="whitespace-nowrap">Download</span>
+            <span className="whitespace-nowrap">{ctaLabel}</span>
           </a>
         </div>
       </nav>
