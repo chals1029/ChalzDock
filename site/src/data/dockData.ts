@@ -14,14 +14,14 @@ export const WINDOWS_RELEASE = {
 } as const;
 
 export const LINUX_RELEASE = {
-  version: 'v0.1.1',
-  sizeLabel: '314 KB',
-  sizeBytes: '321,822 B',
+  version: 'v0.2.0',
+  sizeLabel: '380 KB',
+  sizeBytes: '389,464 B',
   downloadUrl:
     'https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz',
   fileName: 'chalzdock-linux-x86_64.tar.gz',
   repoUrl: 'https://github.com/chals1029/ChalzDockLinux',
-  releaseUrl: 'https://github.com/chals1029/ChalzDockLinux/releases/tag/v0.1.1',
+  releaseUrl: 'https://github.com/chals1029/ChalzDockLinux/releases/tag/v0.2.0',
   releasesUrl: 'https://github.com/chals1029/ChalzDockLinux/releases',
   sha256Url:
     'https://github.com/chals1029/ChalzDockLinux/releases/latest/download/SHA256SUMS.txt',
@@ -97,8 +97,8 @@ export interface LinuxFootprintRow {
 export const LINUX_FOOTPRINT_ROWS: LinuxFootprintRow[] = [
   {
     label: 'Live Wayland Memory (Ubuntu 24.04 · Sway + gtk4-layer-shell PSS)',
-    chalz: '31.1 MiB PSS (9.1 MiB Private)',
-    chalzPct: 14.1,
+    chalz: '32.5 MiB PSS (10.3 MiB Private)',
+    chalzPct: 14.8,
     nativeShell: '~75 MiB illustrative',
     nativeShellPct: 34.1,
     electron: '~220 MiB illustrative',
@@ -106,8 +106,8 @@ export const LINUX_FOOTPRINT_ROWS: LinuxFootprintRow[] = [
   },
   {
     label: 'Release Package Footprint (Verified CI Tarball vs Illustrative Bundles)',
-    chalz: '314 KB (321,822 B) Verified',
-    chalzPct: 0.27,
+    chalz: '380 KB (389,464 B) Verified',
+    chalzPct: 0.32,
     nativeShell: '~12 MB illustrative',
     nativeShellPct: 10,
     electron: '~120 MB illustrative',
@@ -169,7 +169,7 @@ export const LINUX_SPEC_ROWS: LinuxSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '314 KB tarball · 628 KB ELF',
+    chalz: '380 KB tarball · 791 KB ELF',
     nativeShell: 'App + daemon / toolkit bundle',
     electron: 'App + Chromium + Node.js',
   },
@@ -183,7 +183,7 @@ export const LINUX_SPEC_ROWS: LinuxSpecRow[] = [
   {
     id: 'ci',
     label: 'CI & 2-Repo Release Sync',
-    chalz: 'Ubuntu 24.04 CI · 22/22 tests · 0 clippy',
+    chalz: 'Ubuntu 24.04 CI · 29/29 tests · 0 clippy',
     nativeShell: 'Manual distro builds',
     electron: 'Multi-runtime build matrix',
   },
@@ -330,7 +330,7 @@ export const LINUX_ARCH_NODES: LinuxArchNode[] = [
     id: 'main',
     title: 'chalzdock Linux Entry',
     shortLabel: 'chalzdock',
-    badge: '314 KB Tarball',
+    badge: '380 KB Tarball',
     file: 'src/main.rs',
     role: 'Boots the GTK4 runtime, loads shared XDG config, and launches the Wayland dock and Dynamic Island.',
     mascotSrc: '/brand/logo.png',

@@ -32,7 +32,7 @@ const WIN_SVG_NODES: SvgNodePlacement<ArchNodeId>[] = [
 ];
 
 const LINUX_SVG_NODES: SvgNodePlacement<LinuxArchNodeId>[] = [
-  { id: 'main', x: 18, y: 120, w: 154, h: 64, sub: '314 KB Tarball' },
+  { id: 'main', x: 18, y: 120, w: 154, h: 64, sub: '380 KB Tarball' },
   { id: 'config', x: 250, y: 24, w: 206, h: 56, sub: '~/.config/chalzdock' },
   { id: 'ci', x: 530, y: 24, w: 230, h: 56, sub: 'repository_dispatch' },
   { id: 'physics', x: 226, y: 124, w: 182, h: 58, sub: 'Spring & Cosine' },

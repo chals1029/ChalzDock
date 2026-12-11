@@ -73,7 +73,7 @@ export function OptimizationCompare({ platform, onPlatformChange }: Optimization
               <h2 className="text-2xl font-bold tracking-[-0.03em] text-zinc-100 sm:text-4xl">
                 {isWindows
                   ? 'Native Rust speed. Light private RAM.'
-                  : '31.1 MiB PSS live Wayland RAM. 314 KB tarball.'}
+                  : '32.5 MiB PSS live Wayland RAM. 380 KB tarball.'}
               </h2>
               <p className="mt-1.5 text-sm text-zinc-400">
                 {isWindows
@@ -508,14 +508,14 @@ export function OptimizationCompare({ platform, onPlatformChange }: Optimization
                     <p className="mt-1 text-xs leading-relaxed text-zinc-400">
                       Measured via <code className="font-mono-tabular text-zinc-300">/proc/&lt;pid&gt;/smaps_rollup</code>{' '}
                       running both Dock and Dynamic Island:{' '}
-                      <span className="font-mono-tabular text-zinc-200">9.1 MiB</span> Private Dirty ·{' '}
-                      <span className="font-mono-tabular text-zinc-200">31.1 MiB</span> PSS ·{' '}
-                      <span className="font-mono-tabular text-zinc-200">41.3 MiB</span> total RSS ·{' '}
-                      <span className="font-mono-tabular text-zinc-200">628 KB</span> ELF binary.
+                      <span className="font-mono-tabular text-zinc-200">10.3 MiB</span> Private Dirty ·{' '}
+                      <span className="font-mono-tabular text-zinc-200">32.5 MiB</span> PSS ·{' '}
+                      <span className="font-mono-tabular text-zinc-200">42.6 MiB</span> total RSS ·{' '}
+                      <span className="font-mono-tabular text-zinc-200">791 KB</span> ELF binary.
                     </p>
                   </div>
                   <span className="font-mono-tabular shrink-0 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] text-zinc-200">
-                    Measured · v0.1.1
+                    Measured · v0.2.0
                   </span>
                 </div>
               </div>
@@ -532,7 +532,7 @@ export function OptimizationCompare({ platform, onPlatformChange }: Optimization
                         {spec.label}
                       </h3>
                       <span className="font-mono-tabular text-[11px] text-zinc-400">
-                        v0.1.1 Spec
+                        v0.2.0 Spec
                       </span>
                     </div>
 
@@ -588,11 +588,11 @@ export function OptimizationCompare({ platform, onPlatformChange }: Optimization
 
             <p className="mt-5 text-xs text-zinc-400">
               <span className="font-mono-tabular text-zinc-300">chalzdock-linux-x86_64.tar.gz</span>{' '}
-              is built on Ubuntu 24.04 CI (<span className="font-mono-tabular text-zinc-300">321,822 B</span>{' '}
-              including <span className="font-mono-tabular text-zinc-300">628 KB</span> ELF binary +
+              is built on Ubuntu 24.04 CI (<span className="font-mono-tabular text-zinc-300">389,464 B</span>{' '}
+              including <span className="font-mono-tabular text-zinc-300">791 KB</span> ELF binary +
               GPL-3.0 LICENSE). Memory sampled live on Ubuntu 24.04 + Sway (headless Cairo renderer,{' '}
-              <span className="font-mono-tabular text-zinc-300">31.1 MiB</span> PSS /{' '}
-              <span className="font-mono-tabular text-zinc-300">9.1 MiB</span> Private Dirty); Native
+              <span className="font-mono-tabular text-zinc-300">32.5 MiB</span> PSS /{' '}
+              <span className="font-mono-tabular text-zinc-300">10.3 MiB</span> Private Dirty); Native
               Desktop Shell and Electron lanes are illustrative tiers.
             </p>
           </>
