@@ -19,6 +19,7 @@ import {
   Play,
   RotateCcw,
   Sparkles,
+  Terminal,
 } from 'lucide-react';
 import {
   HERO_VIDEO_CHAPTERS,
@@ -157,6 +158,16 @@ export function HeroDesktopStage() {
             </a>
 
             <a
+              href="https://github.com/chals1029/ChalzDockLinux/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-colors duration-150 hover:border-white/30 hover:bg-white/[0.11] motion-safe:active:scale-[0.97]"
+            >
+              <Terminal className="h-3.5 w-3.5 stroke-[2.1]" />
+              <span>Linux (Wayland)</span>
+            </a>
+
+            <a
               href="https://github.com/chals1029/ChalzDock"
               target="_blank"
               rel="noopener noreferrer"
@@ -167,7 +178,7 @@ export function HeroDesktopStage() {
           </div>
 
           <span className="font-mono-tabular text-[11px] text-[#7D8494]">
-            Windows 10/11 · v1.3.0 · 2.90 MiB · GPL-3.0
+            Windows 10/11 · v1.3.0 · 2.90 MiB &nbsp;·&nbsp; Linux Wayland · v0.1.0 · 313 KB · GPL-3.0
           </span>
         </motion.div>
       </div>

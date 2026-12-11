@@ -1,5 +1,5 @@
 import { motion, useReducedMotion } from 'motion/react';
-import { Download } from 'lucide-react';
+import { Download, Terminal } from 'lucide-react';
 import { SPRING_MASCOT } from '../lib/motionTokens';
 
 export function FooterCta() {
@@ -30,17 +30,29 @@ export function FooterCta() {
           </p>
 
           <div className="mt-8 flex flex-col items-center">
-            <a
-              href="/ChalzDock.exe"
-              download="ChalzDock.exe"
-              className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_32px_rgba(0,0,0,0.65)] motion-safe:transition-colors motion-safe:duration-150 hover:bg-white motion-safe:active:scale-[0.98]"
-            >
-              <Download className="h-4 w-4 stroke-[2.3]" />
-              <span>Download for Windows</span>
-            </a>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <a
+                href="/ChalzDock.exe"
+                download="ChalzDock.exe"
+                className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_32px_rgba(0,0,0,0.65)] motion-safe:transition-colors motion-safe:duration-150 hover:bg-white motion-safe:active:scale-[0.98]"
+              >
+                <Download className="h-4 w-4 stroke-[2.3]" />
+                <span>Download for Windows</span>
+              </a>
+
+              <a
+                href="https://github.com/chals1029/ChalzDockLinux/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-colors duration-150 hover:border-white/30 hover:bg-white/[0.11] motion-safe:active:scale-[0.98]"
+              >
+                <Terminal className="h-3.5 w-3.5 stroke-[2.1]" />
+                <span>Linux (Wayland)</span>
+              </a>
+            </div>
 
             <p className="mt-3.5 text-xs text-zinc-500">
-              v1.3.0 · 2.90 MiB · GPL-3.0 Unsigned —{' '}
+              Windows v1.3.0 (2.90 MiB) · Linux v0.1.0 (313 KB) · GPL-3.0 —{' '}
               <a
                 href="https://github.com/chals1029/ChalzDock/releases"
                 target="_blank"
