@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Download, Github } from 'lucide-react';
-import { LINUX_RELEASE, WINDOWS_RELEASE, type PlatformId } from '../data/dockData';
+import { WINDOWS_RELEASE } from '../data/dockData';
 
 const NAV_LINKS = [
   { href: '#stage', label: 'Stage' },
@@ -9,11 +9,7 @@ const NAV_LINKS = [
   { href: '#features', label: 'Modules' },
 ] as const;
 
-interface NavbarProps {
-  platform: PlatformId;
-}
-
-export function Navbar({ platform }: NavbarProps) {
+export function Navbar() {
   const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
@@ -24,10 +20,6 @@ export function Navbar({ platform }: NavbarProps) {
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
-
-  const isWindows = platform === 'windows';
-  const release = isWindows ? WINDOWS_RELEASE : LINUX_RELEASE;
-  const ctaLabel = isWindows ? 'Download .exe' : 'Download .tar.gz';
 
   return (
     <header
@@ -69,14 +61,14 @@ export function Navbar({ platform }: NavbarProps) {
           ))}
         </div>
 
-        {/* Right: GitHub icon + Clean Platinum CTA pill matching active platform */}
+        {/* Right: GitHub icon + Clean Platinum CTA pill */}
         <div className="flex shrink-0 items-center gap-2">
           <a
-            href={release.repoUrl}
+            href={WINDOWS_RELEASE.repoUrl}
             target="_blank"
             rel="noopener noreferrer"
-            aria-label={isWindows ? 'View ChalzDock on GitHub' : 'View ChalzDockLinux on GitHub'}
-            title={isWindows ? 'ChalzDock on GitHub' : 'ChalzDockLinux on GitHub'}
+            aria-label="View ChalzDock on GitHub"
+            title="ChalzDock on GitHub"
             className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-[#9EA3B0] transition-[background-color,border-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/20 hover:bg-white/[0.08] hover:text-[#F5F7FB] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E4E4E7]"
           >
             <Github className="h-4 w-4" />
@@ -84,12 +76,12 @@ export function Navbar({ platform }: NavbarProps) {
           </a>
 
           <a
-            href={release.downloadUrl}
-            download={release.fileName}
+            href={WINDOWS_RELEASE.downloadUrl}
+            download={WINDOWS_RELEASE.fileName}
             className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#E4E4E7] px-3.5 py-1.5 text-xs font-semibold text-[#08090B] shadow-[0_6px_20px_rgba(0,0,0,0.35)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
           >
             <Download className="h-3.5 w-3.5 shrink-0 stroke-[2.2]" />
-            <span className="whitespace-nowrap">{ctaLabel}</span>
+            <span className="whitespace-nowrap">Download</span>
           </a>
         </div>
       </nav>

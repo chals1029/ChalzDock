@@ -1,4 +1,3 @@
-export type PlatformId = 'windows' | 'linux';
 export type IslandTabId = 'music' | 'shelf' | 'ai' | 'timer' | 'weather';
 
 export const WINDOWS_RELEASE = {
@@ -11,20 +10,6 @@ export const WINDOWS_RELEASE = {
   repoUrl: 'https://github.com/chals1029/ChalzDock',
   releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.3.0',
   releasesUrl: 'https://github.com/chals1029/ChalzDock/releases',
-} as const;
-
-export const LINUX_RELEASE = {
-  version: 'v0.2.0',
-  sizeLabel: '380 KB',
-  sizeBytes: '389,464 B',
-  downloadUrl:
-    'https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz',
-  fileName: 'chalzdock-linux-x86_64.tar.gz',
-  repoUrl: 'https://github.com/chals1029/ChalzDockLinux',
-  releaseUrl: 'https://github.com/chals1029/ChalzDockLinux/releases/tag/v0.2.0',
-  releasesUrl: 'https://github.com/chals1029/ChalzDockLinux/releases',
-  sha256Url:
-    'https://github.com/chals1029/ChalzDockLinux/releases/latest/download/SHA256SUMS.txt',
 } as const;
 
 export interface DockAppSpec {
@@ -84,37 +69,6 @@ export const BENCHMARKS_ACTIVE: CompareRow[] = [
   },
 ];
 
-export interface LinuxFootprintRow {
-  label: string;
-  chalz: string;
-  chalzPct: number;
-  nativeShell: string;
-  nativeShellPct: number;
-  electron: string;
-  electronPct: number;
-}
-
-export const LINUX_FOOTPRINT_ROWS: LinuxFootprintRow[] = [
-  {
-    label: 'Live Wayland Memory (Ubuntu 24.04 · Sway + gtk4-layer-shell PSS)',
-    chalz: '32.5 MiB PSS (10.3 MiB Private)',
-    chalzPct: 14.8,
-    nativeShell: '~75 MiB illustrative',
-    nativeShellPct: 34.1,
-    electron: '~220 MiB illustrative',
-    electronPct: 100,
-  },
-  {
-    label: 'Release Package Footprint (Verified CI Tarball vs Illustrative Bundles)',
-    chalz: '380 KB (389,464 B) Verified',
-    chalzPct: 0.32,
-    nativeShell: '~12 MB illustrative',
-    nativeShellPct: 10,
-    electron: '~120 MB illustrative',
-    electronPct: 100,
-  },
-];
-
 export interface ArchSpecRow {
   id: 'packaging' | 'pacing';
   label: string;
@@ -154,38 +108,6 @@ export const ARCH_SPEC_ROWS_ACTIVE: ArchSpecRow[] = [
     chalz: '10s LazyPopup<T> reap (2s poll)',
     wpf: 'Retained in GC heap',
     electron: 'Persistent renderer surface',
-  },
-];
-
-export interface LinuxSpecRow {
-  id: 'packaging' | 'wayland' | 'ci';
-  label: string;
-  chalz: string;
-  nativeShell: string;
-  electron: string;
-}
-
-export const LINUX_SPEC_ROWS: LinuxSpecRow[] = [
-  {
-    id: 'packaging',
-    label: 'Packaging / Runtime',
-    chalz: '380 KB tarball · 791 KB ELF',
-    nativeShell: 'App + daemon / toolkit bundle',
-    electron: 'App + Chromium + Node.js',
-  },
-  {
-    id: 'wayland',
-    label: 'Wayland Compositor & Audio / Media',
-    chalz: 'gtk4-layer-shell + MPRIS + PipeWire',
-    nativeShell: 'Mixed X11/Wayland shell bridges',
-    electron: 'Ozone / XWayland + D-Bus shims',
-  },
-  {
-    id: 'ci',
-    label: 'CI & 2-Repo Release Sync',
-    chalz: 'Ubuntu 24.04 CI · 29/29 tests · 0 clippy',
-    nativeShell: 'Manual distro builds',
-    electron: 'Multi-runtime build matrix',
   },
 ];
 
@@ -304,111 +226,6 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
   },
 ];
 
-export type LinuxArchNodeId =
-  | 'main'
-  | 'ui'
-  | 'desktop'
-  | 'physics'
-  | 'media'
-  | 'audio'
-  | 'system'
-  | 'config'
-  | 'ci';
-
-export interface LinuxArchNode {
-  id: LinuxArchNodeId;
-  title: string;
-  shortLabel: string;
-  badge: string;
-  file: string;
-  role: string;
-  mascotSrc: string;
-}
-
-export const LINUX_ARCH_NODES: LinuxArchNode[] = [
-  {
-    id: 'main',
-    title: 'chalzdock Linux Entry',
-    shortLabel: 'chalzdock',
-    badge: '380 KB Tarball',
-    file: 'src/main.rs',
-    role: 'Boots the GTK4 runtime, loads shared XDG config, and launches the Wayland dock and Dynamic Island.',
-    mascotSrc: '/brand/logo.png',
-  },
-  {
-    id: 'ui',
-    title: 'GTK4 & gtk4-layer-shell',
-    shortLabel: 'gtk4-layer-shell',
-    badge: 'wlr-layer-shell',
-    file: 'src/ui/mod.rs',
-    role: 'Anchors surfaces on Hyprland, Sway, River, and Plasma Wayland with graceful floating fallback.',
-    mascotSrc: '/brand/appearance.png',
-  },
-  {
-    id: 'desktop',
-    title: 'GIO .desktop App Launcher',
-    shortLabel: 'GIO .desktop',
-    badge: 'XDG App Scan',
-    file: 'src/desktop.rs',
-    role: 'Parses system and user .desktop entries, strips %u/%U/%f/%F exec codes, and filters hidden apps.',
-    mascotSrc: '/brand/dock.png',
-  },
-  {
-    id: 'physics',
-    title: 'Spring & Cosine Physics',
-    shortLabel: 'Spring Physics',
-    badge: 'Shared Math',
-    file: 'src/physics.rs',
-    role: 'Evaluates damped Spring motion and cosine-falloff dock magnification shared with Windows.',
-    mascotSrc: '/brand/dock.png',
-  },
-  {
-    id: 'media',
-    title: 'MPRIS Media Adapter',
-    shortLabel: 'MPRIS Media',
-    badge: 'playerctl / D-Bus',
-    file: 'src/sys/media.rs',
-    role: 'Tracks active MPRIS player metadata and playback status for the Dynamic Island media capsule.',
-    mascotSrc: '/brand/island.png',
-  },
-  {
-    id: 'audio',
-    title: 'PipeWire / PulseAudio Worker',
-    shortLabel: 'PipeWire / Pulse',
-    badge: 'wpctl / pactl',
-    file: 'src/sys/audio.rs',
-    role: 'Parses and updates sink volume and mute state through wpctl with pactl fallback.',
-    mascotSrc: '/brand/island.png',
-  },
-  {
-    id: 'system',
-    title: '/proc & /sys Telemetry',
-    shortLabel: '/proc & /sys',
-    badge: 'Zero Daemon',
-    file: 'src/sys/system.rs',
-    role: 'Reads /proc/stat CPU %, /proc/meminfo RAM %, and /sys/class/power_supply battery status.',
-    mascotSrc: '/brand/scan.png',
-  },
-  {
-    id: 'config',
-    title: 'Shared XDG Config Schema',
-    shortLabel: 'Shared Config',
-    badge: '~/.config/chalzdock',
-    file: 'src/config.rs',
-    role: 'Reads and persists the same config.json schema (DockPosition, DND, stacks) as Windows.',
-    mascotSrc: '/brand/settings.png',
-  },
-  {
-    id: 'ci',
-    title: '2-Repo GitHub Actions Sync',
-    shortLabel: '2-Repo CI Sync',
-    badge: 'repository_dispatch',
-    file: '.github/workflows/ci-release.yml',
-    role: 'Runs Ubuntu 24.04 clippy (-D warnings) and 22/22 unit tests, syncing on Windows v* releases.',
-    mascotSrc: '/brand/settings.png',
-  },
-];
-
 export interface V130Highlight {
   id: string;
   title: string;
@@ -454,44 +271,6 @@ export const V130_HIGHLIGHTS: V130Highlight[] = [
     title: '4-Edge Dock & Customizable Stacks',
     summary:
       'Pin the dock to any screen edge with colorful customizable folder stacks and a global shortcuts suite.',
-  },
-];
-
-export type LinuxDistroId = 'arch' | 'fedora' | 'ubuntu';
-
-export interface LinuxInstallSpec {
-  id: LinuxDistroId;
-  label: string;
-  depsCmd: string;
-  runCmd: string;
-  note: string;
-}
-
-export const LINUX_INSTALL_COMMANDS: LinuxInstallSpec[] = [
-  {
-    id: 'arch',
-    label: 'Arch',
-    depsCmd: 'sudo pacman -S --needed base-devel pkgconf gtk4 gtk4-layer-shell playerctl wireplumber',
-    runCmd:
-      'curl -fsSL https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz | tar -xz && ./chalzdock',
-    note: 'Installs GTK4, gtk4-layer-shell, MPRIS (playerctl), and PipeWire tools from official repos.',
-  },
-  {
-    id: 'fedora',
-    label: 'Fedora',
-    depsCmd: 'sudo dnf install gcc pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel playerctl wireplumber',
-    runCmd:
-      'curl -fsSL https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz | tar -xz && ./chalzdock',
-    note: 'Installs GTK4, Wayland layer-shell headers, playerctl, and WirePlumber for PipeWire control.',
-  },
-  {
-    id: 'ubuntu',
-    label: 'Ubuntu 24.04',
-    depsCmd:
-      'sudo apt-get update && sudo apt-get install -y build-essential pkg-config git libgtk-4-dev libwayland-dev wayland-protocols meson ninja-build gobject-introspection libgirepository1.0-dev && rm -rf /tmp/gtk4-layer-shell && git clone --branch v1.0.4 --depth 1 https://github.com/wmww/gtk4-layer-shell.git /tmp/gtk4-layer-shell && meson setup /tmp/gtk4-layer-shell/build /tmp/gtk4-layer-shell -Dvapi=false -Dintrospection=false && ninja -C /tmp/gtk4-layer-shell/build && sudo ninja -C /tmp/gtk4-layer-shell/build install && sudo ldconfig',
-    runCmd:
-      'curl -fsSL https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz | tar -xz && ./chalzdock',
-    note: 'Ubuntu 24.04 builds gtk4-layer-shell v1.0.4 from source (identical to the verified CI workflow).',
   },
 ];
 

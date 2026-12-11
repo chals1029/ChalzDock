@@ -1,13 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Activity,
   BellOff,
   Calendar,
-  Check,
-  Copy,
-  Download,
-  ExternalLink,
   HardDrive,
   Layers,
   LayoutGrid,
@@ -16,17 +12,10 @@ import {
   Scissors,
   Sliders,
   Sparkles,
-  Terminal,
   type LucideIcon,
 } from 'lucide-react';
-import {
-  LINUX_INSTALL_COMMANDS,
-  LINUX_RELEASE,
-  V130_HIGHLIGHTS,
-  type LinuxDistroId,
-  type PlatformId,
-} from '../data/dockData';
-import { EASE_OUT_STRONG, REDUCED_INSTANT, SPRING_NODE } from '../lib/motionTokens';
+import { V130_HIGHLIGHTS } from '../data/dockData';
+import { EASE_OUT_STRONG, REDUCED_INSTANT } from '../lib/motionTokens';
 
 type PanelId = 'stats' | 'island' | 'tray' | 'settings';
 
@@ -155,11 +144,7 @@ const SHOWCASE_PANELS: ShowcasePanel[] = [
   },
 ];
 
-interface FeatureShowcaseProps {
-  platform: PlatformId;
-}
-
-export function FeatureShowcase({ platform }: FeatureShowcaseProps) {
+export function FeatureShowcase() {
   const reduceMotion = useReducedMotion() ?? false;
   const [activeIndex, setActiveIndex] = useState<Record<PanelId, 0 | 1>>({
     stats: 0,
@@ -167,92 +152,6 @@ export function FeatureShowcase({ platform }: FeatureShowcaseProps) {
     tray: 0,
     settings: 0,
   });
-  const [distro, setDistro] = useState<LinuxDistroId>('arch');
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [copyErrorKey, setCopyErrorKey] = useState<string | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-  const copyTokenRef = useRef(0);
-  const tabRefs = useRef<Partial<Record<LinuxDistroId, HTMLButtonElement | null>>>({});
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTokenRef.current += 1;
-    };
-  }, []);
-
-  const currentDistro =
-    LINUX_INSTALL_COMMANDS.find((item) => item.id === distro) ?? LINUX_INSTALL_COMMANDS[0];
-
-  const selectDistro = (nextId: LinuxDistroId, moveFocus = false) => {
-    setDistro(nextId);
-    setCopiedKey(null);
-    setCopyErrorKey(null);
-    copyTokenRef.current += 1;
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-    if (moveFocus) {
-      tabRefs.current[nextId]?.focus();
-    }
-  };
-
-  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const count = LINUX_INSTALL_COMMANDS.length;
-    let nextIndex: number | null = null;
-
-    if (event.key === 'ArrowRight') {
-      nextIndex = (index + 1) % count;
-    } else if (event.key === 'ArrowLeft') {
-      nextIndex = (index - 1 + count) % count;
-    } else if (event.key === 'Home') {
-      nextIndex = 0;
-    } else if (event.key === 'End') {
-      nextIndex = count - 1;
-    }
-
-    if (nextIndex !== null) {
-      event.preventDefault();
-      selectDistro(LINUX_INSTALL_COMMANDS[nextIndex].id, true);
-    }
-  };
-
-  const handleCopy = async (field: 'deps' | 'run', text: string) => {
-    const key = `${distro}:${field}`;
-    const token = ++copyTokenRef.current;
-
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Clipboard unavailable');
-      }
-      await navigator.clipboard.writeText(text);
-      if (copyTokenRef.current !== token) return;
-      setCopyErrorKey(null);
-      setCopiedKey(key);
-      copyTimerRef.current = window.setTimeout(() => {
-        if (copyTokenRef.current !== token) return;
-        setCopiedKey(null);
-        copyTimerRef.current = null;
-      }, 1800);
-    } catch {
-      if (copyTokenRef.current !== token) return;
-      setCopiedKey(null);
-      setCopyErrorKey(key);
-      copyTimerRef.current = window.setTimeout(() => {
-        if (copyTokenRef.current !== token) return;
-        setCopyErrorKey(null);
-        copyTimerRef.current = null;
-      }, 2200);
-    }
-  };
 
   return (
     <section id="features" className="border-t border-white/[0.07] py-20 sm:py-24">
@@ -271,8 +170,7 @@ export function FeatureShowcase({ platform }: FeatureShowcaseProps) {
               Every daily tool built into one bar.
             </h2>
             <p className="mt-1.5 text-sm text-zinc-400">
-              Real Direct2D captures from ChalzDock&apos;s core modules, v1.3.0 desktop tools, and
-              Wayland quick-start.
+              Real Direct2D captures from ChalzDock&apos;s core modules and v1.3.0 desktop tools.
             </p>
           </div>
         </div>
@@ -406,180 +304,6 @@ export function FeatureShowcase({ platform }: FeatureShowcaseProps) {
                 </div>
               );
             })}
-          </div>
-        </div>
-
-        {/* Linux Wayland Quick-Start Panel */}
-        <div
-          id="linux-quickstart"
-          className={`mt-14 scroll-mt-24 rounded-2xl border p-6 transition-[border-color,background-color] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] sm:p-7 ${
-            platform === 'linux'
-              ? 'border-white/20 bg-[#11141B]'
-              : 'border-white/[0.09] bg-[#0D0F14]'
-          }`}
-        >
-          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-            <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#161920] text-[#E4E4E7]">
-                <Terminal className="h-4 w-4" />
-              </div>
-              <div>
-                <h3 className="text-base font-semibold tracking-[-0.01em] text-zinc-100">
-                  Linux Wayland Quick-Start
-                </h3>
-                <p className="text-xs text-zinc-400">
-                  Hyprland, Sway, River, Plasma Wayland · Shared{' '}
-                  <code className="font-mono-tabular text-zinc-300">~/.config/chalzdock/config.json</code>
-                </p>
-              </div>
-            </div>
-
-            <div
-              role="tablist"
-              aria-label="Linux distribution install commands"
-              className="inline-flex max-w-full flex-wrap shrink-0 self-start rounded-full border border-white/10 bg-[#0A0B0F] p-1 sm:self-auto"
-            >
-              {LINUX_INSTALL_COMMANDS.map((item, index) => {
-                const active = distro === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    ref={(el) => {
-                      tabRefs.current[item.id] = el;
-                    }}
-                    id={`distro-tab-${item.id}`}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    aria-controls={`distro-panel-${item.id}`}
-                    tabIndex={active ? 0 : -1}
-                    onClick={() => selectDistro(item.id)}
-                    onKeyDown={(e) => handleTabKeyDown(e, index)}
-                    className={`relative rounded-full px-3.5 py-1 text-xs font-medium transition-colors duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E4E4E7] ${
-                      active ? 'text-[#08090B]' : 'text-zinc-400 hover:text-zinc-100'
-                    }`}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="linux-distro-pill"
-                        transition={reduceMotion ? REDUCED_INSTANT : SPRING_NODE}
-                        aria-hidden="true"
-                        className="absolute inset-0 rounded-full bg-[#E4E4E7]"
-                      />
-                    )}
-                    <span className="relative z-10">{item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Distro Tabpanel */}
-          <div
-            role="tabpanel"
-            id={`distro-panel-${currentDistro.id}`}
-            aria-labelledby={`distro-tab-${currentDistro.id}`}
-            tabIndex={0}
-            className="mt-5 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#E4E4E7]"
-          >
-            <div className="space-y-3">
-              {/* Step 1: System Dependencies */}
-              {(() => {
-                const depsKey = `${currentDistro.id}:deps`;
-                const isCopied = copiedKey === depsKey;
-                const isError = copyErrorKey === depsKey;
-                return (
-                  <div className="flex items-start justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#08090B]/90 px-4 py-3">
-                    <div className="min-w-0 flex-1">
-                      <span className="font-mono-tabular block text-[10px] uppercase tracking-wider text-zinc-500">
-                        1 · System dependencies ({currentDistro.label})
-                      </span>
-                      <code className="font-mono-tabular mt-1 block overflow-x-auto whitespace-nowrap text-xs text-zinc-200">
-                        {currentDistro.depsCmd}
-                      </code>
-                      {isError && (
-                        <span className="font-mono-tabular mt-1 block text-[11px] text-zinc-400">
-                          Copy failed — clipboard permission blocked
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleCopy('deps', currentDistro.depsCmd)}
-                      aria-label={`Copy ${currentDistro.label} dependency command`}
-                      title={isCopied ? 'Copied' : isError ? 'Copy failed' : 'Copy command'}
-                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-300 transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.08] hover:text-white motion-safe:active:scale-95"
-                    >
-                      {isCopied ? (
-                        <Check className="h-3.5 w-3.5 text-[#E4E4E7]" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                  </div>
-                );
-              })()}
-
-              {/* Step 2: Download & Run */}
-              {(() => {
-                const runKey = `${currentDistro.id}:run`;
-                const isCopied = copiedKey === runKey;
-                const isError = copyErrorKey === runKey;
-                return (
-                  <div className="flex items-start justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#08090B]/90 px-4 py-3">
-                    <div className="min-w-0 flex-1">
-                      <span className="font-mono-tabular block text-[10px] uppercase tracking-wider text-zinc-500">
-                        2 · Fetch release tarball ({LINUX_RELEASE.sizeLabel}) &amp; launch
-                      </span>
-                      <code className="font-mono-tabular mt-1 block overflow-x-auto whitespace-nowrap text-xs text-zinc-200">
-                        {currentDistro.runCmd}
-                      </code>
-                      {isError && (
-                        <span className="font-mono-tabular mt-1 block text-[11px] text-zinc-400">
-                          Copy failed — clipboard permission blocked
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleCopy('run', currentDistro.runCmd)}
-                      aria-label="Copy Linux tarball launch command"
-                      title={isCopied ? 'Copied' : isError ? 'Copy failed' : 'Copy command'}
-                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-zinc-300 transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.08] hover:text-white motion-safe:active:scale-95"
-                    >
-                      {isCopied ? (
-                        <Check className="h-3.5 w-3.5 text-[#E4E4E7]" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                  </div>
-                );
-              })()}
-            </div>
-
-            <div className="mt-4 flex flex-col justify-between gap-3 pt-1 sm:flex-row sm:items-center">
-              <p className="text-xs text-zinc-400">{currentDistro.note}</p>
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
-                <a
-                  href={LINUX_RELEASE.downloadUrl}
-                  download={LINUX_RELEASE.fileName}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[#E4E4E7] px-3.5 py-1.5 text-xs font-semibold text-[#08090B] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
-                >
-                  <Download className="h-3.5 w-3.5 stroke-[2.2]" />
-                  <span>Download .tar.gz</span>
-                </a>
-                <a
-                  href={LINUX_RELEASE.repoUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.08] motion-safe:active:scale-[0.97]"
-                >
-                  <span>ChalzDockLinux</span>
-                  <ExternalLink className="h-3 w-3" />
-                </a>
-              </div>
-            </div>
           </div>
         </div>
       </div>

@@ -19,14 +19,12 @@ import {
   Play,
   RotateCcw,
   Sparkles,
-  Terminal,
 } from 'lucide-react';
-import { LINUX_RELEASE, WINDOWS_RELEASE, type PlatformId } from '../data/dockData';
+import { WINDOWS_RELEASE } from '../data/dockData';
 import {
   HERO_VIDEO_CHAPTERS,
   type HeroChapterIconId,
 } from '../data/stageData';
-import { REDUCED_INSTANT, SPRING_NODE } from '../lib/motionTokens';
 
 const CHAPTER_ICONS: Record<HeroChapterIconId, typeof Monitor> = {
   monitor: Monitor,
@@ -41,19 +39,8 @@ const CHAPTER_ICONS: Record<HeroChapterIconId, typeof Monitor> = {
 
 const EASE_OUT = [0.23, 1, 0.32, 1] as const;
 
-interface HeroDesktopStageProps {
-  platform: PlatformId;
-  onPlatformChange: (platform: PlatformId) => void;
-}
-
-const PLATFORM_TABS: { id: PlatformId; label: string; version: string }[] = [
-  { id: 'windows', label: 'Windows', version: WINDOWS_RELEASE.version },
-  { id: 'linux', label: 'Linux Wayland', version: LINUX_RELEASE.version },
-];
-
-export function HeroDesktopStage({ platform, onPlatformChange }: HeroDesktopStageProps) {
+export function HeroDesktopStage() {
   const prefersReduced = useReducedMotion() ?? false;
-  const isWindows = platform === 'windows';
 
   const stageWrapperRef = useRef<HTMLDivElement>(null);
   const { scrollYProgress } = useScroll({
@@ -141,7 +128,7 @@ export function HeroDesktopStage({ platform, onPlatformChange }: HeroDesktopStag
           className="text-balance font-bold leading-[0.98] tracking-[-0.035em] text-[#F5F7FB]"
           style={{ fontSize: 'clamp(2.5rem, 5.8vw, 4.95rem)' }}
         >
-          Native Dock and Dynamic Island for Windows &amp; Linux.
+          Native Dock and Dynamic Island for Windows.
         </motion.h1>
 
         <motion.p
@@ -150,101 +137,29 @@ export function HeroDesktopStage({ platform, onPlatformChange }: HeroDesktopStag
           transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.08, ease: EASE_OUT }}
           className="mx-auto mt-5 max-w-xl text-[15px] leading-relaxed text-[#9EA3B0] sm:text-[16px]"
         >
-          {isWindows
-            ? 'Pure Rust on Direct3D 11, Direct2D, and DirectComposition. Single 2.90 MiB executable with HLSL Liquid Glass and zero Chromium bloat.'
-            : 'Pure Rust on GTK4 and gtk4-layer-shell for Wayland. 380 KB tarball · 32.5 MiB PSS live Wayland RAM · zero Chromium bloat.'}
+          Pure Rust on Direct3D 11, Direct2D, and DirectComposition. Single 2.90 MiB executable
+          with zero Chromium bloat.
         </motion.p>
 
-        {/* Tactile Monochrome Windows v1.3.0 | Linux v0.1.0 Switcher + Direct CTAs */}
+        {/* Primary Windows CTA + GitHub Pill */}
         <motion.div
           initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.12, ease: EASE_OUT }}
           className="mt-7 flex flex-col items-center gap-4"
         >
-          <div
-            role="group"
-            aria-label="Target platform"
-            className="inline-flex max-w-full flex-wrap items-center justify-center rounded-full border border-white/10 bg-[#101216] p-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
-          >
-            {PLATFORM_TABS.map((tab) => {
-              const active = platform === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onPlatformChange(tab.id)}
-                  className={`relative inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-medium transition-colors duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E4E4E7] motion-safe:active:scale-[0.98] ${
-                    active ? 'text-[#08090B]' : 'text-[#9EA3B0] hover:text-[#F5F7FB]'
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="hero-platform-pill"
-                      transition={prefersReduced ? REDUCED_INSTANT : SPRING_NODE}
-                      aria-hidden="true"
-                      className="absolute inset-0 rounded-full bg-[#E4E4E7] shadow-[0_2px_10px_rgba(228,228,231,0.2)]"
-                    />
-                  )}
-                  <span className="relative z-10 font-semibold">{tab.label}</span>
-                  <span
-                    className={`font-mono-tabular relative z-10 text-[11px] ${
-                      active ? 'text-[#08090B]/70' : 'text-[#7D8494]'
-                    }`}
-                  >
-                    {tab.version}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
           <div className="flex flex-wrap items-center justify-center gap-2.5">
-            {isWindows ? (
-              <>
-                <a
-                  href={WINDOWS_RELEASE.downloadUrl}
-                  download={WINDOWS_RELEASE.fileName}
-                  className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_10px_30px_rgba(228,228,231,0.14)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
-                >
-                  <Download className="h-4 w-4 stroke-[2.3]" />
-                  <span>Download for Windows</span>
-                </a>
-
-                <a
-                  href={LINUX_RELEASE.downloadUrl}
-                  download={LINUX_RELEASE.fileName}
-                  className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/30 hover:bg-white/[0.11] motion-safe:active:scale-[0.97]"
-                >
-                  <Terminal className="h-3.5 w-3.5 stroke-[2.1]" />
-                  <span>Linux (.tar.gz)</span>
-                </a>
-              </>
-            ) : (
-              <>
-                <a
-                  href={LINUX_RELEASE.downloadUrl}
-                  download={LINUX_RELEASE.fileName}
-                  className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_10px_30px_rgba(228,228,231,0.14)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
-                >
-                  <Terminal className="h-4 w-4 stroke-[2.3]" />
-                  <span>Download for Linux</span>
-                </a>
-
-                <a
-                  href={WINDOWS_RELEASE.downloadUrl}
-                  download={WINDOWS_RELEASE.fileName}
-                  className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/30 hover:bg-white/[0.11] motion-safe:active:scale-[0.97]"
-                >
-                  <Download className="h-3.5 w-3.5 stroke-[2.1]" />
-                  <span>Windows (.exe)</span>
-                </a>
-              </>
-            )}
+            <a
+              href={WINDOWS_RELEASE.downloadUrl}
+              download={WINDOWS_RELEASE.fileName}
+              className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_10px_30px_rgba(228,228,231,0.14)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
+            >
+              <Download className="h-4 w-4 stroke-[2.3]" />
+              <span>Download for Windows</span>
+            </a>
 
             <a
-              href={isWindows ? WINDOWS_RELEASE.repoUrl : LINUX_RELEASE.repoUrl}
+              href={WINDOWS_RELEASE.repoUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.04] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.08] motion-safe:active:scale-[0.97]"
@@ -254,7 +169,7 @@ export function HeroDesktopStage({ platform, onPlatformChange }: HeroDesktopStag
           </div>
 
           <span className="font-mono-tabular text-[11px] text-[#7D8494]">
-            Windows 10/11 · {WINDOWS_RELEASE.version} · {WINDOWS_RELEASE.sizeLabel} ({WINDOWS_RELEASE.sizeBytes}) &nbsp;·&nbsp; Linux Wayland · {LINUX_RELEASE.version} · {LINUX_RELEASE.sizeLabel} · GPL-3.0
+            Windows 10/11 · {WINDOWS_RELEASE.version} · {WINDOWS_RELEASE.sizeLabel} · GPL-3.0
           </span>
         </motion.div>
       </div>
