@@ -14,14 +14,14 @@ export const WINDOWS_RELEASE = {
 } as const;
 
 export const LINUX_RELEASE = {
-  version: 'v0.1.0',
-  sizeLabel: '313 KB',
-  sizeBytes: '320,856 B',
+  version: 'v0.1.1',
+  sizeLabel: '314 KB',
+  sizeBytes: '321,822 B',
   downloadUrl:
     'https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz',
   fileName: 'chalzdock-linux-x86_64.tar.gz',
   repoUrl: 'https://github.com/chals1029/ChalzDockLinux',
-  releaseUrl: 'https://github.com/chals1029/ChalzDockLinux/releases/tag/v0.1.0',
+  releaseUrl: 'https://github.com/chals1029/ChalzDockLinux/releases/tag/v0.1.1',
   releasesUrl: 'https://github.com/chals1029/ChalzDockLinux/releases',
   sha256Url:
     'https://github.com/chals1029/ChalzDockLinux/releases/latest/download/SHA256SUMS.txt',
@@ -96,8 +96,17 @@ export interface LinuxFootprintRow {
 
 export const LINUX_FOOTPRINT_ROWS: LinuxFootprintRow[] = [
   {
+    label: 'Live Wayland Memory (Ubuntu 24.04 · Sway + gtk4-layer-shell PSS)',
+    chalz: '31.1 MiB PSS (9.1 MiB Private)',
+    chalzPct: 14.1,
+    nativeShell: '~75 MiB illustrative',
+    nativeShellPct: 34.1,
+    electron: '~220 MiB illustrative',
+    electronPct: 100,
+  },
+  {
     label: 'Release Package Footprint (Verified CI Tarball vs Illustrative Bundles)',
-    chalz: '313 KB (320,856 B) Verified',
+    chalz: '314 KB (321,822 B) Verified',
     chalzPct: 0.27,
     nativeShell: '~12 MB illustrative',
     nativeShellPct: 10,
@@ -160,7 +169,7 @@ export const LINUX_SPEC_ROWS: LinuxSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '313 KB tarball (bin + LICENSE)',
+    chalz: '314 KB tarball · 628 KB ELF',
     nativeShell: 'App + daemon / toolkit bundle',
     electron: 'App + Chromium + Node.js',
   },
@@ -321,7 +330,7 @@ export const LINUX_ARCH_NODES: LinuxArchNode[] = [
     id: 'main',
     title: 'chalzdock Linux Entry',
     shortLabel: 'chalzdock',
-    badge: '313 KB Tarball',
+    badge: '314 KB Tarball',
     file: 'src/main.rs',
     role: 'Boots the GTK4 runtime, loads shared XDG config, and launches the Wayland dock and Dynamic Island.',
     mascotSrc: '/brand/logo.png',

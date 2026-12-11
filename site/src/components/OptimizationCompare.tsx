@@ -73,7 +73,7 @@ export function OptimizationCompare({ platform, onPlatformChange }: Optimization
               <h2 className="text-2xl font-bold tracking-[-0.03em] text-zinc-100 sm:text-4xl">
                 {isWindows
                   ? 'Native Rust speed. Light private RAM.'
-                  : '313 KB release tarball. Zero Electron bloat.'}
+                  : '31.1 MiB PSS live Wayland RAM. 314 KB tarball.'}
               </h2>
               <p className="mt-1.5 text-sm text-zinc-400">
                 {isWindows
@@ -495,25 +495,27 @@ export function OptimizationCompare({ platform, onPlatformChange }: Optimization
                 </div>
               ))}
 
-              {/* Honest Live Wayland RAM Status Callout */}
+              {/* Measured Live Wayland RAM Breakdown */}
               <div className="py-6">
-                <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#101216] px-4 py-3.5 sm:flex-row sm:items-center">
+                <div className="flex flex-col justify-between gap-3 rounded-xl border border-white/15 bg-[#101216] px-4 py-3.5 sm:flex-row sm:items-center">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="h-2 w-2 shrink-0 rounded-full bg-[#E4E4E7]" />
                       <span className="text-xs font-semibold text-zinc-100">
-                        Live Wayland RAM Sample — Pending live Linux desktop profiling
+                        Verified Ubuntu 24.04 Wayland Sample (Sway + gtk4-layer-shell)
                       </span>
                     </div>
                     <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                      Zero Chromium and zero Node.js processes. ChalzDockLinux links system GTK4
-                      and <code className="font-mono-tabular text-zinc-300">gtk4-layer-shell</code>{' '}
-                      directly; measured RSS numbers will be published once profiled on live Wayland
-                      desktop hardware.
+                      Measured via <code className="font-mono-tabular text-zinc-300">/proc/&lt;pid&gt;/smaps_rollup</code>{' '}
+                      running both Dock and Dynamic Island:{' '}
+                      <span className="font-mono-tabular text-zinc-200">9.1 MiB</span> Private Dirty ·{' '}
+                      <span className="font-mono-tabular text-zinc-200">31.1 MiB</span> PSS ·{' '}
+                      <span className="font-mono-tabular text-zinc-200">41.3 MiB</span> total RSS ·{' '}
+                      <span className="font-mono-tabular text-zinc-200">628 KB</span> ELF binary.
                     </p>
                   </div>
-                  <span className="font-mono-tabular shrink-0 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-[11px] text-zinc-300">
-                    Unmeasured · No Guesswork
+                  <span className="font-mono-tabular shrink-0 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] text-zinc-200">
+                    Measured · v0.1.1
                   </span>
                 </div>
               </div>
@@ -530,7 +532,7 @@ export function OptimizationCompare({ platform, onPlatformChange }: Optimization
                         {spec.label}
                       </h3>
                       <span className="font-mono-tabular text-[11px] text-zinc-400">
-                        v0.1.0 Spec
+                        v0.1.1 Spec
                       </span>
                     </div>
 
@@ -586,11 +588,12 @@ export function OptimizationCompare({ platform, onPlatformChange }: Optimization
 
             <p className="mt-5 text-xs text-zinc-400">
               <span className="font-mono-tabular text-zinc-300">chalzdock-linux-x86_64.tar.gz</span>{' '}
-              is built on Ubuntu 24.04 CI (<span className="font-mono-tabular text-zinc-300">320,856 B</span>{' '}
-              including binary + GPL-3.0 LICENSE). Bar widths use a linear scale relative to{' '}
-              <span className="font-mono-tabular text-zinc-300">120 MB</span> (with a 6px visible
-              marker for <span className="font-mono-tabular text-zinc-300">0.27%</span>); Native
-              Desktop Shell and Electron bundles are illustrative tiers.
+              is built on Ubuntu 24.04 CI (<span className="font-mono-tabular text-zinc-300">321,822 B</span>{' '}
+              including <span className="font-mono-tabular text-zinc-300">628 KB</span> ELF binary +
+              GPL-3.0 LICENSE). Memory sampled live on Ubuntu 24.04 + Sway (headless Cairo renderer,{' '}
+              <span className="font-mono-tabular text-zinc-300">31.1 MiB</span> PSS /{' '}
+              <span className="font-mono-tabular text-zinc-300">9.1 MiB</span> Private Dirty); Native
+              Desktop Shell and Electron lanes are illustrative tiers.
             </p>
           </>
         )}

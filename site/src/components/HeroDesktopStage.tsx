@@ -152,7 +152,7 @@ export function HeroDesktopStage({ platform, onPlatformChange }: HeroDesktopStag
         >
           {isWindows
             ? 'Pure Rust on Direct3D 11, Direct2D, and DirectComposition. Single 2.90 MiB executable with HLSL Liquid Glass and zero Chromium bloat.'
-            : 'Pure Rust on GTK4 and gtk4-layer-shell for Wayland. Single 313 KB release tarball with MPRIS, PipeWire, and zero Chromium bloat.'}
+            : 'Pure Rust on GTK4 and gtk4-layer-shell for Wayland. 314 KB tarball · 31.1 MiB PSS live Wayland RAM · zero Chromium bloat.'}
         </motion.p>
 
         {/* Tactile Monochrome Windows v1.3.0 | Linux v0.1.0 Switcher + Direct CTAs */}
