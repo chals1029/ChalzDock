@@ -158,9 +158,8 @@ export function HeroDesktopStage() {
             </a>
 
             <a
-              href="https://github.com/chals1029/ChalzDockLinux/releases/latest"
-              target="_blank"
-              rel="noopener noreferrer"
+              href="https://github.com/chals1029/ChalzDockLinux/releases/latest/download/chalzdock-linux-x86_64.tar.gz"
+              download="chalzdock-linux-x86_64.tar.gz"
               className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-colors duration-150 hover:border-white/30 hover:bg-white/[0.11] motion-safe:active:scale-[0.97]"
             >
               <Terminal className="h-3.5 w-3.5 stroke-[2.1]" />
