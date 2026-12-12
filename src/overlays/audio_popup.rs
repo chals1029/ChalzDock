@@ -42,8 +42,9 @@ const TILE_CAP_H: f32 = 14.0;
 const TILE_ROW_GAP: f32 = 8.0;
 const TILE_ROW_STRIDE: f32 = TILE_BOX_H + TILE_CAP_GAP + TILE_CAP_H + TILE_ROW_GAP;
 
-// Focus & Tools 3-pill Liquid Glass bar
+// Focus & Tools 5-pill Liquid Glass bar
 const TOOL_PILL_H: f32 = 30.0;
+const TOOL_PILL_GAP: f32 = 6.0;
 const TOOL_PILL_BOTTOM_GAP: f32 = 8.0;
 
 // Unified translucent sliders plate (Display, Output, Input)
@@ -82,8 +83,10 @@ pub enum AudioPopupOutcome {
     None,
     OpenSoundSettings,
     ToggleDnd,
+    CycleAwake,
     StartColorPicker,
     StartRegionSnip,
+    StartTextExtract,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,8 +146,10 @@ enum HitAction {
     SelectDevice(String),
     OpenSoundSettings,
     ToggleDnd,
+    CycleAwake,
     StartColorPicker,
     StartRegionSnip,
+    StartTextExtract,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -443,6 +448,7 @@ pub struct AudioPopupView {
     drag_start_pos: Option<(f32, f32)>,
     drag_moved: bool,
     live_captions_pulse_until: Option<Instant>,
+    awake_badge: Option<String>,
     list_scroll_y: f32,
     max_list_scroll_y: f32,
     unfold_transform: UnfoldTransform,
@@ -455,9 +461,10 @@ pub struct AudioPopupView {
     tile_hover: [Spring; 6],
     tile_press: [Spring; 6],
     tile_active: [Spring; 6],
-    tool_hover: [Spring; 3],
-    tool_press: [Spring; 3],
+    tool_hover: [Spring; 5],
+    tool_press: [Spring; 5],
     tool_focus_active: Spring,
+    tool_awake_active: Spring,
     footer_left_hover: Spring,
     footer_left_press: Spring,
     footer_group_hover: Spring,
@@ -516,6 +523,7 @@ impl AudioPopupView {
             drag_start_pos: None,
             drag_moved: false,
             live_captions_pulse_until: None,
+            awake_badge: None,
             list_scroll_y: 0.0,
             max_list_scroll_y: 0.0,
             unfold_transform: UnfoldTransform::identity(AUDIO_W as f32, AUDIO_H as f32),
@@ -547,9 +555,10 @@ impl AudioPopupView {
                 active_spring(),
                 active_spring(),
             ],
-            tool_hover: [hover_spring(), hover_spring(), hover_spring()],
-            tool_press: [press_spring(), press_spring(), press_spring()],
+            tool_hover: std::array::from_fn(|_| hover_spring()),
+            tool_press: std::array::from_fn(|_| press_spring()),
             tool_focus_active: active_spring(),
+            tool_awake_active: active_spring(),
             footer_left_hover: hover_spring(),
             footer_left_press: press_spring(),
             footer_group_hover: hover_spring(),
@@ -591,7 +600,7 @@ impl AudioPopupView {
             self.tile_hover[i].snap(0.0);
             self.tile_press[i].snap(0.0);
         }
-        for i in 0..3 {
+        for i in 0..5 {
             self.tool_hover[i].snap(0.0);
             self.tool_press[i].snap(0.0);
         }
@@ -601,6 +610,11 @@ impl AudioPopupView {
         self.footer_group_press.snap(0.0);
         self.sub_back_hover.snap(0.0);
         self.sub_scan_hover.snap(0.0);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_awake_badge(&mut self, badge: Option<String>) {
+        self.awake_badge = badge;
     }
 
     pub fn reset_page(&mut self) {
@@ -719,7 +733,7 @@ impl AudioPopupView {
                 animating = true;
             }
         }
-        for i in 0..3 {
+        for i in 0..5 {
             if self.tool_hover[i].step(dt) {
                 animating = true;
             }
@@ -728,6 +742,9 @@ impl AudioPopupView {
             }
         }
         if self.tool_focus_active.step(dt) {
+            animating = true;
+        }
+        if self.tool_awake_active.step(dt) {
             animating = true;
         }
         for sp in [
@@ -780,6 +797,7 @@ impl AudioPopupView {
             || self.tool_hover.iter().any(|s| !s.is_settled())
             || self.tool_press.iter().any(|s| !s.is_settled())
             || !self.tool_focus_active.is_settled()
+            || !self.tool_awake_active.is_settled()
             || !self.footer_left_hover.is_settled()
             || !self.footer_left_press.is_settled()
             || !self.footer_group_hover.is_settled()
@@ -1065,8 +1083,10 @@ impl AudioPopupView {
             }
             HitAction::OpenSoundSettings
             | HitAction::ToggleDnd
+            | HitAction::CycleAwake
             | HitAction::StartColorPicker
-            | HitAction::StartRegionSnip => {}
+            | HitAction::StartRegionSnip
+            | HitAction::StartTextExtract => {}
         }
         outcome
     }
@@ -1611,7 +1631,7 @@ impl AudioPopupView {
         );
         y += TILE_ROW_STRIDE;
 
-        // 1b. Focus & Tools 3-pill Liquid Glass bar (Focus | Color | Snip)
+        // 1b. Focus & Tools 5-pill Liquid Glass bar (Focus | Awake | Color | Snip | OCR)
         self.draw_focus_tools_bar(cfg, y);
         y += TOOL_PILL_H + TOOL_PILL_BOTTOM_GAP;
 
@@ -2156,13 +2176,19 @@ impl AudioPopupView {
 
     fn draw_focus_tools_bar(&mut self, cfg: &AppConfig, y: f32) {
         let rects = focus_tools_pill_bounds(self.w, y);
-        let specs = [
-            (0usize, "Focus", cfg.dnd_enabled, HitAction::ToggleDnd),
-            (1usize, "Color", false, HitAction::StartColorPicker),
-            (2usize, "Snip", false, HitAction::StartRegionSnip),
+        let awake_label = self.awake_badge.as_deref().unwrap_or("Awake").to_string();
+        let awake_active = self.awake_badge.is_some();
+        let specs: [(usize, &str, bool, HitAction); 5] = [
+            (0, "Focus", cfg.dnd_enabled, HitAction::ToggleDnd),
+            (1, awake_label.as_str(), awake_active, HitAction::CycleAwake),
+            (2, "Color", false, HitAction::StartColorPicker),
+            (3, "Snip", false, HitAction::StartRegionSnip),
+            (4, "OCR", false, HitAction::StartTextExtract),
         ];
         self.tool_focus_active.target = if cfg.dnd_enabled { 1.0 } else { 0.0 };
+        self.tool_awake_active.target = if awake_active { 1.0 } else { 0.0 };
         let focus_active_t = self.tool_focus_active.value.clamp(0.0, 1.0);
+        let awake_active_t = self.tool_awake_active.value.clamp(0.0, 1.0);
         let radius = TOOL_PILL_H * 0.5;
         let ink = (0.97, 0.98, 1.0, 0.98);
 
@@ -2176,8 +2202,14 @@ impl AudioPopupView {
             let hover_t = self.tool_hover[idx].value.clamp(0.0, 1.0);
             let press_t = self.tool_press[idx].value.clamp(0.0, 1.0);
 
-            if idx == 0 {
-                if focus_active_t < 0.99 {
+            let (active_t, tint_rgb) = match idx {
+                0 => (focus_active_t, Some((139u8, 92u8, 246u8))),
+                1 => (awake_active_t, Some((229u8, 149u8, 26u8))),
+                _ => (0.0, None),
+            };
+
+            if let Some((r, g, b)) = tint_rgb {
+                if active_t < 0.99 {
                     self.surface.draw_glass_button_capsule(
                         cfg,
                         pill_r,
@@ -2185,22 +2217,18 @@ impl AudioPopupView {
                         GlassButtonStyle::DarkGlass,
                         hover_t,
                         press_t,
-                        1.0 - focus_active_t * 0.55,
+                        1.0 - active_t * 0.55,
                     );
                 }
-                if focus_active_t > 0.01 {
+                if active_t > 0.01 {
                     self.surface.draw_glass_button_capsule(
                         cfg,
                         pill_r,
                         radius,
-                        GlassButtonStyle::TintedGlass {
-                            r: 139,
-                            g: 92,
-                            b: 246,
-                        },
+                        GlassButtonStyle::TintedGlass { r, g, b },
                         hover_t,
                         press_t,
-                        focus_active_t,
+                        active_t,
                     );
                 }
             } else {
@@ -2215,26 +2243,30 @@ impl AudioPopupView {
                 );
             }
 
-            let x_nudge = if idx == 2 { 3.0 } else { 0.0 };
-            let icx = pill_r.left + 32.0 + x_nudge;
+            let pill_w = (pill_r.right - pill_r.left).max(0.0);
+            let icon_w = 11.0;
+            let icon_gap = 3.5;
+            let text_w = measure_text_width(&self.dwrite, &self.fmt_sec, label)
+                .unwrap_or(32.0)
+                .min((pill_w - icon_w - icon_gap - 10.0).max(0.0));
+            let group_w = icon_w + icon_gap + text_w;
+            let start_x = ((pill_w - group_w) * 0.5).max(5.0);
+            let icx = pill_r.left + start_x + icon_w * 0.5;
             let icy = pill_r.top + TOOL_PILL_H * 0.5;
             self.draw_focus_tool_icon(icx, icy, idx, ink);
 
-            let text_col = if idx == 0 && (is_active || focus_active_t > 0.5) {
+            let text_col = if (idx == 0 || idx == 1) && (is_active || active_t > 0.5) {
                 (1.0, 1.0, 1.0, 0.98)
             } else {
                 ink
             };
+            let text_x = pill_r.left + start_x + icon_w + icon_gap;
+            let avail_text_w = (pill_r.right - 4.0 - text_x).max(0.0);
             self.surface.draw_text_themed(
                 cfg,
                 label,
-                &self.fmt_name,
-                rect_f(
-                    pill_r.left + 45.0 + x_nudge,
-                    pill_r.top,
-                    (pill_r.right - pill_r.left) - 52.0 - x_nudge,
-                    TOOL_PILL_H,
-                ),
+                &self.fmt_sec,
+                rect_f(text_x, pill_r.top, avail_text_w, TOOL_PILL_H),
                 text_col,
             );
 
@@ -2245,49 +2277,89 @@ impl AudioPopupView {
     fn draw_focus_tool_icon(&self, icx: f32, icy: f32, kind: usize, col: (f32, f32, f32, f32)) {
         match kind {
             0 => {
-                // Focus: crisp crescent moon
+                // Focus: crisp crescent moon (11px box)
                 self.surface
-                    .draw_arc(icx - 0.8, icy, 5.2, 42.0, 276.0, 1.4, col);
+                    .draw_arc(icx - 0.5, icy, 4.6, 42.0, 276.0, 1.3, col);
                 self.surface
-                    .draw_arc(icx + 2.2, icy - 1.2, 3.7, 70.0, 190.0, 1.3, col);
+                    .draw_arc(icx + 2.1, icy - 1.1, 3.3, 70.0, 190.0, 1.2, col);
             }
             1 => {
-                // Color: crisp vector eyedropper
+                // Awake: crisp vector coffee-cup glyph (11px box)
+                self.surface.stroke_rounded_rect(
+                    rect_f(icx - 4.2, icy - 0.5, 6.4, 5.0),
+                    1.8,
+                    1.25,
+                    col,
+                );
                 self.surface
-                    .fill_ellipse(icx + 3.4, icy - 3.4, 2.0, 2.0, col);
+                    .draw_arc(icx + 2.2, icy + 1.8, 1.8, -90.0, 180.0, 1.2, col);
                 self.surface
-                    .draw_line(icx - 0.5, icy - 3.5, icx + 3.5, icy + 0.5, 1.4, col);
+                    .draw_line(icx - 2.1, icy - 2.1, icx - 1.6, icy - 4.3, 1.1, col);
                 self.surface
-                    .draw_line(icx + 0.3, icy - 2.3, icx - 4.6, icy + 2.6, 1.3, col);
+                    .draw_line(icx + 0.3, icy - 2.1, icx + 0.8, icy - 4.3, 1.1, col);
+            }
+            2 => {
+                // Color: crisp vector eyedropper (11px box)
                 self.surface
-                    .draw_line(icx + 2.3, icy - 0.3, icx - 2.6, icy + 4.6, 1.3, col);
+                    .fill_ellipse(icx + 3.1, icy - 3.1, 1.9, 1.9, col);
                 self.surface
-                    .draw_line(icx - 4.6, icy + 2.6, icx - 5.2, icy + 5.2, 1.3, col);
+                    .draw_line(icx - 0.5, icy - 3.2, icx + 3.2, icy + 0.5, 1.3, col);
                 self.surface
-                    .draw_line(icx - 2.6, icy + 4.6, icx - 5.2, icy + 5.2, 1.3, col);
+                    .draw_line(icx + 0.2, icy - 2.1, icx - 4.3, icy + 2.4, 1.2, col);
+                self.surface
+                    .draw_line(icx + 2.1, icy - 0.2, icx - 2.4, icy + 4.3, 1.2, col);
+                self.surface
+                    .draw_line(icx - 4.3, icy + 2.4, icx - 4.9, icy + 4.9, 1.2, col);
+                self.surface
+                    .draw_line(icx - 2.4, icy + 4.3, icx - 4.9, icy + 4.9, 1.2, col);
+            }
+            3 => {
+                // Snip: crisp vector crop/frame brackets + center crosshair (11px box)
+                self.surface
+                    .draw_line(icx - 5.0, icy - 1.7, icx - 5.0, icy - 4.8, 1.25, col);
+                self.surface
+                    .draw_line(icx - 5.0, icy - 4.8, icx - 1.9, icy - 4.8, 1.25, col);
+                self.surface
+                    .draw_line(icx + 1.9, icy - 4.8, icx + 5.0, icy - 4.8, 1.25, col);
+                self.surface
+                    .draw_line(icx + 5.0, icy - 4.8, icx + 5.0, icy - 1.7, 1.25, col);
+                self.surface
+                    .draw_line(icx - 5.0, icy + 1.7, icx - 5.0, icy + 4.8, 1.25, col);
+                self.surface
+                    .draw_line(icx - 5.0, icy + 4.8, icx - 1.9, icy + 4.8, 1.25, col);
+                self.surface
+                    .draw_line(icx + 1.9, icy + 4.8, icx + 5.0, icy + 4.8, 1.25, col);
+                self.surface
+                    .draw_line(icx + 5.0, icy + 4.8, icx + 5.0, icy + 1.7, 1.25, col);
+                self.surface
+                    .draw_line(icx - 1.9, icy, icx + 1.9, icy, 1.15, col);
+                self.surface
+                    .draw_line(icx, icy - 1.9, icx, icy + 1.9, 1.15, col);
             }
             _ => {
-                // Snip: crisp vector crop/frame brackets + center crosshair
+                // OCR: crisp scan-text frame glyph (11px box)
                 self.surface
-                    .draw_line(icx - 5.5, icy - 1.7, icx - 5.5, icy - 5.0, 1.35, col);
+                    .draw_line(icx - 5.0, icy - 2.3, icx - 5.0, icy - 4.8, 1.25, col);
                 self.surface
-                    .draw_line(icx - 5.5, icy - 5.0, icx - 2.2, icy - 5.0, 1.35, col);
+                    .draw_line(icx - 5.0, icy - 4.8, icx - 2.3, icy - 4.8, 1.25, col);
                 self.surface
-                    .draw_line(icx + 2.2, icy - 5.0, icx + 5.5, icy - 5.0, 1.35, col);
+                    .draw_line(icx + 2.3, icy - 4.8, icx + 5.0, icy - 4.8, 1.25, col);
                 self.surface
-                    .draw_line(icx + 5.5, icy - 5.0, icx + 5.5, icy - 1.7, 1.35, col);
+                    .draw_line(icx + 5.0, icy - 4.8, icx + 5.0, icy - 2.3, 1.25, col);
                 self.surface
-                    .draw_line(icx - 5.5, icy + 1.7, icx - 5.5, icy + 5.0, 1.35, col);
+                    .draw_line(icx - 5.0, icy + 2.3, icx - 5.0, icy + 4.8, 1.25, col);
                 self.surface
-                    .draw_line(icx - 5.5, icy + 5.0, icx - 2.2, icy + 5.0, 1.35, col);
+                    .draw_line(icx - 5.0, icy + 4.8, icx - 2.3, icy + 4.8, 1.25, col);
                 self.surface
-                    .draw_line(icx + 2.2, icy + 5.0, icx + 5.5, icy + 5.0, 1.35, col);
+                    .draw_line(icx + 2.3, icy + 4.8, icx + 5.0, icy + 4.8, 1.25, col);
                 self.surface
-                    .draw_line(icx + 5.5, icy + 5.0, icx + 5.5, icy + 1.7, 1.35, col);
+                    .draw_line(icx + 5.0, icy + 4.8, icx + 5.0, icy + 2.3, 1.25, col);
                 self.surface
-                    .draw_line(icx - 2.0, icy, icx + 2.0, icy, 1.2, col);
+                    .draw_line(icx - 2.5, icy - 1.9, icx + 2.5, icy - 1.9, 1.15, col);
                 self.surface
-                    .draw_line(icx, icy - 2.0, icx, icy + 2.0, 1.2, col);
+                    .draw_line(icx - 2.5, icy, icx + 2.5, icy, 1.15, col);
+                self.surface
+                    .draw_line(icx - 2.5, icy + 1.9, icx + 1.2, icy + 1.9, 1.15, col);
             }
         }
     }
@@ -3768,20 +3840,25 @@ fn outcome_for_hit_action(action: &HitAction) -> AudioPopupOutcome {
     match action {
         HitAction::OpenSoundSettings => AudioPopupOutcome::OpenSoundSettings,
         HitAction::ToggleDnd => AudioPopupOutcome::ToggleDnd,
+        HitAction::CycleAwake => AudioPopupOutcome::CycleAwake,
         HitAction::StartColorPicker => AudioPopupOutcome::StartColorPicker,
         HitAction::StartRegionSnip => AudioPopupOutcome::StartRegionSnip,
+        HitAction::StartTextExtract => AudioPopupOutcome::StartTextExtract,
         _ => AudioPopupOutcome::None,
     }
 }
 
-fn focus_tools_pill_bounds(w: f32, y: f32) -> [D2D_RECT_F; 3] {
+fn focus_tools_pill_bounds(w: f32, y: f32) -> [D2D_RECT_F; 5] {
     let content_w = w - SHELL_PAD_X * 2.0;
-    let tile_w = (content_w - TILE_GAP * 2.0) / 3.0;
-    [
-        rect_f(SHELL_PAD_X, y, tile_w, TOOL_PILL_H),
-        rect_f(SHELL_PAD_X + tile_w + TILE_GAP, y, tile_w, TOOL_PILL_H),
-        rect_f(SHELL_PAD_X + (tile_w + TILE_GAP) * 2.0, y, tile_w, TOOL_PILL_H),
-    ]
+    let pill_w = (content_w - TOOL_PILL_GAP * 4.0) / 5.0;
+    std::array::from_fn(|i| {
+        rect_f(
+            SHELL_PAD_X + (pill_w + TOOL_PILL_GAP) * i as f32,
+            y,
+            pill_w,
+            TOOL_PILL_H,
+        )
+    })
 }
 
 fn split_button_bounds(rect: D2D_RECT_F, ratio: f32) -> (f32, D2D_RECT_F, D2D_RECT_F) {
@@ -4049,7 +4126,7 @@ mod tests {
         assert!(y > HEADER_BOTTOM_Y);
         y += TILE_ROW_STRIDE * 2.0;
 
-        // Focus & Tools 3-pill Liquid Glass bar sits strictly between Row 2 and Sliders Plate
+        // Focus & Tools 5-pill Liquid Glass bar sits strictly between Row 2 and Sliders Plate
         let tool_pills = focus_tools_pill_bounds(w, y);
         for pill in tool_pills {
             assert!(pill.top >= CONTENT_TOP_Y + TILE_ROW_STRIDE * 2.0 - 0.01);
@@ -4461,8 +4538,9 @@ mod tests {
         let slider_plate_top = tools_y + TOOL_PILL_H + TOOL_PILL_BOTTOM_GAP;
         let pills = focus_tools_pill_bounds(w, tools_y);
 
-        // Equal width matching Quick Toggle tiles, fitting inside AUDIO_W with zero overlap
-        let expected_w = (w - SHELL_PAD_X * 2.0 - TILE_GAP * 2.0) / 3.0;
+        // 5 equal 64x30px pills across 344px content width with 6px gaps, fitting inside AUDIO_W
+        let expected_w = (w - SHELL_PAD_X * 2.0 - TOOL_PILL_GAP * 4.0) / 5.0;
+        assert!((expected_w - 64.0).abs() < 1e-4);
         for (i, pill) in pills.iter().enumerate() {
             assert!((pill.right - pill.left - expected_w).abs() < 1e-4);
             assert!((pill.bottom - pill.top - TOOL_PILL_H).abs() < 1e-4);
@@ -4473,29 +4551,36 @@ mod tests {
                 pill.bottom < slider_plate_top,
                 "pill {i} must sit strictly above Sliders Plate"
             );
+            if i > 0 {
+                assert!((pill.left - pills[i - 1].right - TOOL_PILL_GAP).abs() < 1e-4);
+            }
         }
-        assert!((pills[1].left - pills[0].right - TILE_GAP).abs() < 1e-4);
-        assert!((pills[2].left - pills[1].right - TILE_GAP).abs() < 1e-4);
+        assert!((pills[4].right - (w - SHELL_PAD_X)).abs() < 1e-4);
 
         // Click-dispatch resolves exact HitAction and AudioPopupOutcome per pill
-        let hits = vec![
-            (pills[0], HitAction::ToggleDnd),
-            (pills[1], HitAction::StartColorPicker),
-            (pills[2], HitAction::StartRegionSnip),
-        ];
         let cases = [
             (pills[0], HitAction::ToggleDnd, AudioPopupOutcome::ToggleDnd),
+            (pills[1], HitAction::CycleAwake, AudioPopupOutcome::CycleAwake),
             (
-                pills[1],
+                pills[2],
                 HitAction::StartColorPicker,
                 AudioPopupOutcome::StartColorPicker,
             ),
             (
-                pills[2],
+                pills[3],
                 HitAction::StartRegionSnip,
                 AudioPopupOutcome::StartRegionSnip,
             ),
+            (
+                pills[4],
+                HitAction::StartTextExtract,
+                AudioPopupOutcome::StartTextExtract,
+            ),
         ];
+        let hits: Vec<(D2D_RECT_F, HitAction)> = cases
+            .iter()
+            .map(|(pill, action, _)| (*pill, action.clone()))
+            .collect();
         for (idx, (pill, expected_action, expected_outcome)) in cases.iter().enumerate() {
             let cx = (pill.left + pill.right) * 0.5;
             let cy = (pill.top + pill.bottom) * 0.5;

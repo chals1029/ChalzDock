@@ -1,9 +1,11 @@
 pub mod audio;
+pub mod awake;
 // Builder 2 wires these backend APIs into the application.
 #[allow(dead_code)]
 pub mod brightness;
 pub mod media;
 pub mod notifications;
+pub mod ocr;
 pub mod power;
 pub mod quick_controls;
 pub mod run_dialog;

@@ -410,6 +410,16 @@ fn builtin_entries() -> Vec<AppEntry> {
             "Silence Dynamic Island notification alerts",
             "action:toggle_dnd",
         ),
+        (
+            "Text Extractor (OCR)",
+            "Extract offline text from screen to Clipboard & Shelf (Ctrl+Alt+O)",
+            "action:text_extract",
+        ),
+        (
+            "Keep Awake (Caffeine)",
+            "Prevent display and system sleep (30m / 1h / \u{221e})",
+            "action:cycle_awake",
+        ),
     ];
 
     specs
@@ -1131,6 +1141,10 @@ mod tests {
             ("color", "Color Picker", "action:color_picker"),
             ("snip", "Snip to Shelf", "action:region_snip"),
             ("disturb", "Do Not Disturb", "action:toggle_dnd"),
+            ("ocr", "Text Extractor (OCR)", "action:text_extract"),
+            ("text extractor", "Text Extractor (OCR)", "action:text_extract"),
+            ("awake", "Keep Awake (Caffeine)", "action:cycle_awake"),
+            ("caffeine", "Keep Awake (Caffeine)", "action:cycle_awake"),
         ] {
             let results = catalog.search(query, 8);
             assert!(

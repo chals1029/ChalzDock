@@ -1,17 +1,23 @@
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HMODULE, HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
     VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetWindowThreadProcessId, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KBDLLHOOKSTRUCT_FLAGS, LLKHF_INJECTED, WH_KEYBOARD_LL,
-    WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
+    KBDLLHOOKSTRUCT_FLAGS, LLKHF_INJECTED, MSG, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WM_APP,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 pub const WM_CHALZDOCK_WIN_KEY: u32 = WM_APP + 41;
@@ -22,7 +28,9 @@ const MENU_MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 const RUN_KEY: u32 = 0x52;
 const A_KEY: u32 = 0x41;
 static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
-static HOOK_STATE: AtomicWinKeyState = AtomicWinKeyState(AtomicU32::new(LEGACY_OPTIONS));
+static HOOK_GENERATION: AtomicU64 = AtomicU64::new(0);
+static HOOK_STATE: AtomicWinKeyState =
+    AtomicWinKeyState(AtomicU32::new(LEGACY_OPTIONS | BLOCK_WIN_FULLSCREEN));
 
 const LEFT_WIN_HELD: u32 = 1 << 0;
 const RIGHT_WIN_HELD: u32 = 1 << 1;
@@ -37,8 +45,10 @@ const RUN_KEY_DOWN: u32 = 1 << 8;
 const INTERCEPT_WIN_A: u32 = 1 << 9;
 const A_KEY_CAPTURED: u32 = 1 << 10;
 const A_KEY_DOWN: u32 = 1 << 11;
+const BLOCK_WIN_FULLSCREEN: u32 = 1 << 12;
+const FS_SOLO_CANDIDATE: u32 = 1 << 13;
 const LEGACY_OPTIONS: u32 = INTERCEPT_WIN_KEY | INTERCEPT_WIN_R;
-const OPTIONS: u32 = LEGACY_OPTIONS | INTERCEPT_WIN_A;
+const OPTIONS: u32 = LEGACY_OPTIONS | INTERCEPT_WIN_A | BLOCK_WIN_FULLSCREEN;
 
 struct WinKeyState(u32);
 
@@ -46,6 +56,7 @@ struct WinKeyState(u32);
 enum WinKeyAction {
     PassThrough,
     TriggerStartMenu,
+    BlockStartMenu,
     TriggerRunDialog,
     TriggerControlCenter,
     Swallow,
@@ -104,7 +115,7 @@ impl WinKeyState {
         let win = win_bit(vk);
         if down {
             if win == 0 {
-                self.0 &= !SOLO_CANDIDATE;
+                self.0 &= !(SOLO_CANDIDATE | FS_SOLO_CANDIDATE);
                 if self.0 & WIN_HELD != 0 {
                     self.0 |= CHORD_USED;
                     if let Some((_, _, option, action)) = shortcut {
@@ -115,25 +126,35 @@ impl WinKeyState {
                 }
             } else if self.0 & win == 0 {
                 let first_win = self.0 & WIN_HELD == 0;
-                self.0 = (self.0 & !SOLO_CANDIDATE) | win;
+                self.0 = (self.0 & !(SOLO_CANDIDATE | FS_SOLO_CANDIDATE)) | win;
                 if !first_win {
                     self.0 |= CHORD_USED;
-                } else if !chord_blocked
-                    && self.0 & (INTERCEPT_WIN_KEY | SUPPRESSED | RUN_KEY_DOWN | A_KEY_DOWN)
-                        == INTERCEPT_WIN_KEY
-                {
-                    self.0 |= SOLO_CANDIDATE;
+                } else if !chord_blocked && (self.0 & (RUN_KEY_DOWN | A_KEY_DOWN)) == 0 {
+                    if self.0 & SUPPRESSED == 0 {
+                        if self.0 & INTERCEPT_WIN_KEY != 0 {
+                            self.0 |= SOLO_CANDIDATE;
+                        }
+                    } else if self.0 & BLOCK_WIN_FULLSCREEN != 0 {
+                        self.0 |= FS_SOLO_CANDIDATE;
+                    }
                 }
             }
         } else if win != 0 && self.0 & win != 0 {
-            let trigger = self.0 & (SOLO_CANDIDATE | INTERCEPT_WIN_KEY | SUPPRESSED | CHORD_USED)
+            let trigger_desktop = self.0
+                & (SOLO_CANDIDATE | INTERCEPT_WIN_KEY | SUPPRESSED | CHORD_USED)
                 == (SOLO_CANDIDATE | INTERCEPT_WIN_KEY);
-            self.0 &= !(win | SOLO_CANDIDATE);
+            let block_fullscreen = self.0
+                & (FS_SOLO_CANDIDATE | BLOCK_WIN_FULLSCREEN | SUPPRESSED | CHORD_USED)
+                == (FS_SOLO_CANDIDATE | BLOCK_WIN_FULLSCREEN | SUPPRESSED);
+            self.0 &= !(win | SOLO_CANDIDATE | FS_SOLO_CANDIDATE);
             if self.0 & WIN_HELD == 0 {
                 self.0 &= !CHORD_USED;
             }
-            if trigger {
+            if trigger_desktop {
                 return WinKeyAction::TriggerStartMenu;
+            }
+            if block_fullscreen {
+                return WinKeyAction::BlockStartMenu;
             }
         }
         WinKeyAction::PassThrough
@@ -166,7 +187,7 @@ impl AtomicWinKeyState {
             if suppressed {
                 (bits | SUPPRESSED) & !SOLO_CANDIDATE
             } else {
-                bits & !SUPPRESSED
+                bits & !(SUPPRESSED | FS_SOLO_CANDIDATE)
             }
         });
     }
@@ -194,8 +215,25 @@ impl AtomicWinKeyState {
         }
     }
 
+    fn set_block_in_fullscreen(&self, enabled: bool) {
+        self.update(|bits| {
+            if enabled {
+                bits | BLOCK_WIN_FULLSCREEN
+            } else {
+                bits & !(BLOCK_WIN_FULLSCREEN | FS_SOLO_CANDIDATE)
+            }
+        });
+    }
+
     fn has_active_capture(&self) -> bool {
         (self.0.load(Ordering::Relaxed) & (RUN_KEY_CAPTURED | A_KEY_CAPTURED | WIN_HELD)) != 0
+    }
+
+    fn clear_stale_win_held(&self) {
+        self.0.fetch_and(
+            !(WIN_HELD | SOLO_CANDIDATE | FS_SOLO_CANDIDATE | CHORD_USED),
+            Ordering::Relaxed,
+        );
     }
 
     fn on_key(
@@ -215,62 +253,188 @@ impl AtomicWinKeyState {
     }
 }
 
+struct StopSignal {
+    stopped: AtomicBool,
+    event: isize,
+}
+
+impl StopSignal {
+    fn new() -> Option<Arc<Self>> {
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        Some(Arc::new(Self {
+            stopped: AtomicBool::new(false),
+            event: handle.0 as isize,
+        }))
+    }
+
+    fn event_handle(&self) -> HANDLE {
+        HANDLE(self.event as *mut _)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn trigger(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = unsafe { SetEvent(self.event_handle()) };
+    }
+}
+
+impl Drop for StopSignal {
+    fn drop(&mut self) {
+        if self.event != 0 {
+            let _ = unsafe { CloseHandle(self.event_handle()) };
+        }
+    }
+}
+
 pub struct WinKeyHook {
-    hook: HHOOK,
+    generation: u64,
+    stop_signal: Arc<StopSignal>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WinKeyHook {
-    /// Installs one hook on the target window's message-pump thread.
+    /// Installs one low-level keyboard hook on a dedicated non-stalling message thread.
     pub fn install(target_hwnd: HWND) -> Option<Self> {
         let target = target_hwnd.0 as isize;
-        if target == 0
-            || unsafe { GetWindowThreadProcessId(target_hwnd, None) != GetCurrentThreadId() }
-        {
+        if target == 0 {
             return None;
         }
         let module = unsafe { GetModuleHandleW(None) }.ok()?;
+        let module_raw = module.0 as isize;
+        let stop_signal = StopSignal::new()?;
         HOOK_TARGET_HWND
             .compare_exchange(0, target, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
+        let my_gen = HOOK_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
 
-        // Keys held across installation must finish their existing press first.
-        let mut held = 0;
-        for key in [VK_LWIN, VK_RWIN] {
-            if key_is_down(key) {
-                held |= win_bit(u32::from(key.0));
-            }
-        }
-        if held != 0 {
-            held |= CHORD_USED;
-        }
-        if key_is_down(VIRTUAL_KEY(RUN_KEY as u16)) {
-            held |= RUN_KEY_DOWN;
-        }
-        if key_is_down(VIRTUAL_KEY(A_KEY as u16)) {
-            held |= A_KEY_DOWN;
-        }
-        HOOK_STATE.0.fetch_or(held, Ordering::Relaxed);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+        let worker_stop = Arc::clone(&stop_signal);
+        let thread = match std::thread::Builder::new()
+            .name("win-key-hook".into())
+            .spawn(move || {
+                if worker_stop.is_stopped() || HOOK_GENERATION.load(Ordering::Acquire) != my_gen {
+                    clear_hook_state_for_generation(my_gen);
+                    let _ = ready_tx.send(false);
+                    return;
+                }
 
-        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0) } {
-            Ok(hook) => Some(Self { hook }),
+                let module = HMODULE(module_raw as *mut _);
+                let hook = match unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0)
+                } {
+                    Ok(hook) => hook,
+                    Err(_) => {
+                        clear_hook_state_for_generation(my_gen);
+                        let _ = ready_tx.send(false);
+                        return;
+                    }
+                };
+
+                if worker_stop.is_stopped() || HOOK_GENERATION.load(Ordering::Acquire) != my_gen {
+                    let _ = unsafe { UnhookWindowsHookEx(hook) };
+                    clear_hook_state_for_generation(my_gen);
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+
+                // Sample initial held keys AFTER SetWindowsHookExW installs so no edge is missed.
+                let mut held = 0;
+                for key in [VK_LWIN, VK_RWIN] {
+                    if key_is_down(key) {
+                        held |= win_bit(u32::from(key.0));
+                    }
+                }
+                if held != 0 {
+                    held |= CHORD_USED;
+                }
+                if key_is_down(VIRTUAL_KEY(RUN_KEY as u16)) {
+                    held |= RUN_KEY_DOWN;
+                }
+                if key_is_down(VIRTUAL_KEY(A_KEY as u16)) {
+                    held |= A_KEY_DOWN;
+                }
+                if held != 0 && HOOK_GENERATION.load(Ordering::Acquire) == my_gen {
+                    HOOK_STATE.0.fetch_or(held, Ordering::Relaxed);
+                }
+
+                if ready_tx.send(true).is_err() {
+                    let _ = unsafe { UnhookWindowsHookEx(hook) };
+                    clear_hook_state_for_generation(my_gen);
+                    return;
+                }
+
+                let stop_event = worker_stop.event_handle();
+                let mut msg = MSG::default();
+                while !worker_stop.is_stopped() {
+                    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+                        if msg.message == WM_QUIT {
+                            worker_stop.trigger();
+                            break;
+                        }
+                        unsafe {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    if worker_stop.is_stopped() {
+                        break;
+                    }
+                    let wait = unsafe {
+                        MsgWaitForMultipleObjects(Some(&[stop_event]), false, INFINITE, QS_ALLINPUT)
+                    };
+                    if wait == WAIT_FAILED {
+                        break;
+                    }
+                }
+
+                let _ = unsafe { UnhookWindowsHookEx(hook) };
+                clear_hook_state_for_generation(my_gen);
+            }) {
+            Ok(handle) => handle,
             Err(_) => {
-                clear_hook_state();
+                clear_hook_state_for_generation(my_gen);
+                return None;
+            }
+        };
+
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => Some(Self {
+                generation: my_gen,
+                stop_signal,
+                thread: Some(thread),
+            }),
+            Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                stop_signal.trigger();
+                let _ = thread.join();
+                clear_hook_state_for_generation(my_gen);
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                stop_signal.trigger();
+                drop(ready_rx);
+                clear_hook_state_for_generation(my_gen);
                 None
             }
         }
     }
 
-    /// Installs the hook and opts into the requested shortcuts on the message-pump thread.
-    pub fn start_with_options(
+    /// Configures all hook options and suppression state before activating the hook thread.
+    pub fn start_with_all_options(
         target_hwnd: HWND,
         intercept_win_key: bool,
         intercept_win_r: bool,
         intercept_win_a: bool,
+        block_in_fullscreen: bool,
+        suppressed_fullscreen: bool,
     ) -> Option<Self> {
-        let hook = Self::install(target_hwnd)?;
         Self::set_options(intercept_win_key, intercept_win_r);
         Self::set_win_a_enabled(intercept_win_a);
-        Some(hook)
+        Self::set_block_in_fullscreen(block_in_fullscreen);
+        Self::set_suppressed(suppressed_fullscreen);
+        Self::install(target_hwnd)
     }
 
     pub fn set_suppressed(suppressed: bool) {
@@ -285,21 +449,39 @@ impl WinKeyHook {
         HOOK_STATE.set_win_a_enabled(enabled);
     }
 
+    pub fn set_block_in_fullscreen(enabled: bool) {
+        HOOK_STATE.set_block_in_fullscreen(enabled);
+    }
+
     pub fn has_active_capture(&self) -> bool {
         HOOK_STATE.has_active_capture()
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
     }
 }
 
 impl Drop for WinKeyHook {
     fn drop(&mut self) {
-        let _ = unsafe { UnhookWindowsHookEx(self.hook) };
-        clear_hook_state();
+        self.stop_signal.trigger();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        clear_hook_state_for_generation(self.generation);
     }
 }
 
-fn clear_hook_state() {
-    HOOK_STATE.0.fetch_and(OPTIONS, Ordering::Relaxed);
-    HOOK_TARGET_HWND.store(0, Ordering::Release);
+fn clear_hook_state_for_generation(generation: u64) {
+    if HOOK_GENERATION
+        .compare_exchange(generation, generation + 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        HOOK_STATE.0.fetch_and(OPTIONS, Ordering::Relaxed);
+        HOOK_TARGET_HWND.store(0, Ordering::Release);
+    }
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -322,7 +504,12 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         return false;
     }
 
-    let win_held = HOOK_STATE.0.load(Ordering::Relaxed) & WIN_HELD != 0;
+    let mut win_held = HOOK_STATE.0.load(Ordering::Relaxed) & WIN_HELD != 0;
+    if win_held && down && win_bit(key.vkCode) == 0 && !(key_is_down(VK_LWIN) || key_is_down(VK_RWIN))
+    {
+        HOOK_STATE.clear_stale_win_held();
+        win_held = false;
+    }
     let shortcut_candidate = win_held && matches!(key.vkCode, RUN_KEY | A_KEY);
     let chord_blocked = down
         && (shortcut_candidate || (!win_held && win_bit(key.vkCode) != 0))
@@ -330,7 +517,25 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
             || (key.vkCode == RUN_KEY && mouse_button_held()));
     let action = HOOK_STATE.on_key(key.vkCode, down, key.flags, chord_blocked);
     let (message, capture_bit) = match action {
-        WinKeyAction::TriggerStartMenu if !mouse_button_held() => (WM_CHALZDOCK_WIN_KEY, 0),
+        WinKeyAction::TriggerStartMenu if !mouse_button_held() => {
+            let win_vk = VIRTUAL_KEY(key.vkCode as u16);
+            if !send_masked_win_release(win_vk) {
+                return false;
+            }
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(target as *mut _),
+                    WM_CHALZDOCK_WIN_KEY,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            return true;
+        }
+        WinKeyAction::BlockStartMenu if !mouse_button_held() => {
+            let win_vk = VIRTUAL_KEY(key.vkCode as u16);
+            return send_masked_win_release(win_vk);
+        }
         WinKeyAction::TriggerRunDialog => (WM_CHALZDOCK_RUN_DIALOG, RUN_KEY_CAPTURED),
         WinKeyAction::TriggerControlCenter => (WM_CHALZDOCK_CONTROL_CENTER, A_KEY_CAPTURED),
         WinKeyAction::Swallow => return true,
@@ -358,6 +563,36 @@ fn key_is_down(key: VIRTUAL_KEY) -> bool {
     (unsafe { GetAsyncKeyState(i32::from(key.0)) }) < 0
 }
 
+fn masked_win_release_inputs(win_vk: VIRTUAL_KEY) -> [INPUT; 3] {
+    [
+        (MENU_MASK_KEY, KEYBD_EVENT_FLAGS::default()),
+        (MENU_MASK_KEY, KEYEVENTF_KEYUP),
+        (win_vk, KEYEVENTF_KEYUP),
+    ]
+    .map(|(vk, flags)| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    })
+}
+
+fn send_masked_win_release(win_vk: VIRTUAL_KEY) -> bool {
+    let inputs = masked_win_release_inputs(win_vk);
+    let input_size = std::mem::size_of::<INPUT>() as i32;
+    let sent = unsafe { SendInput(&inputs, input_size) };
+    if sent == 1 {
+        // The mask keydown was accepted; release it before falling back to physical keyup.
+        let _ = unsafe { SendInput(&inputs[1..2], input_size) };
+        return false;
+    }
+    sent == inputs.len() as u32
+}
+
 fn send_menu_mask() -> bool {
     let inputs = [KEYBD_EVENT_FLAGS::default(), KEYEVENTF_KEYUP].map(|flags| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -382,9 +617,12 @@ fn send_menu_mask() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_E, VK_LSHIFT, VK_R, VK_S};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_A, VK_D, VK_E, VK_G, VK_L, VK_LSHIFT, VK_R, VK_S, VK_TAB,
+    };
     use WinKeyAction::{
-        PassThrough, Swallow, TriggerControlCenter, TriggerRunDialog, TriggerStartMenu,
+        BlockStartMenu, PassThrough, Swallow, TriggerControlCenter, TriggerRunDialog,
+        TriggerStartMenu,
     };
 
     impl Default for WinKeyState {
@@ -485,7 +723,7 @@ mod tests {
     #[test]
     fn suppression_at_either_edge_prevents_interception() {
         for (down_suppressed, up_suppressed) in [(true, false), (false, true), (true, true)] {
-            let state = AtomicWinKeyState(AtomicU32::new(OPTIONS));
+            let state = AtomicWinKeyState(AtomicU32::new(OPTIONS & !BLOCK_WIN_FULLSCREEN));
             state.set_suppressed(down_suppressed);
             assert_eq!(
                 state.on_key(VK_LWIN.0.into(), true, Default::default(), false),
@@ -495,6 +733,23 @@ mod tests {
             assert_eq!(
                 state.on_key(VK_LWIN.0.into(), false, Default::default(), false),
                 PassThrough
+            );
+        }
+        for (down_suppressed, up_suppressed, expected_up) in [
+            (true, false, PassThrough),
+            (false, true, PassThrough),
+            (true, true, BlockStartMenu),
+        ] {
+            let state = AtomicWinKeyState(AtomicU32::new(OPTIONS));
+            state.set_suppressed(down_suppressed);
+            assert_eq!(
+                state.on_key(VK_LWIN.0.into(), true, Default::default(), false),
+                PassThrough
+            );
+            state.set_suppressed(up_suppressed);
+            assert_eq!(
+                state.on_key(VK_LWIN.0.into(), false, Default::default(), false),
+                expected_up
             );
         }
     }
@@ -749,5 +1004,148 @@ mod tests {
         assert_eq!(press(VK_A, false), PassThrough);
         assert_eq!(press(VK_LWIN, false), PassThrough);
         assert!(!state.has_active_capture());
+    }
+
+    #[test]
+    fn fullscreen_blocks_solo_win_tap_while_passing_chords_through() {
+        for initial in [OPTIONS, BLOCK_WIN_FULLSCREEN] {
+            let state = AtomicWinKeyState(AtomicU32::new(initial));
+            state.set_suppressed(true);
+            let press =
+                |vk: VIRTUAL_KEY, down| state.on_key(vk.0.into(), down, Default::default(), false);
+
+            for win in [VK_LWIN, VK_RWIN] {
+                assert_eq!(press(win, true), PassThrough);
+                assert_eq!(press(win, true), PassThrough);
+                assert_eq!(press(win, false), BlockStartMenu);
+                assert_eq!(press(win, false), PassThrough);
+            }
+
+            for chord_key in [VK_D, VK_TAB, VK_G, VK_L] {
+                assert_eq!(press(VK_LWIN, true), PassThrough);
+                assert_eq!(press(chord_key, true), PassThrough);
+                assert_eq!(press(chord_key, false), PassThrough);
+                assert_eq!(press(VK_LWIN, false), PassThrough);
+            }
+
+            for (vk, down) in [
+                (VK_LWIN, true),
+                (VK_LSHIFT, true),
+                (VK_S, true),
+                (VK_S, false),
+                (VK_LSHIFT, false),
+                (VK_LWIN, false),
+            ] {
+                assert_eq!(press(vk, down), PassThrough);
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_solo_win_passes_through_when_block_disabled() {
+        let state = AtomicWinKeyState(AtomicU32::new(OPTIONS));
+        state.set_suppressed(true);
+        state.set_block_in_fullscreen(false);
+        let press =
+            |vk: VIRTUAL_KEY, down| state.on_key(vk.0.into(), down, Default::default(), false);
+
+        for win in [VK_LWIN, VK_RWIN] {
+            assert_eq!(press(win, true), PassThrough);
+            assert_eq!(press(win, false), PassThrough);
+        }
+    }
+
+    #[test]
+    fn masked_win_release_builds_exact_three_input_sequence() {
+        for win in [VK_LWIN, VK_RWIN] {
+            let inputs = masked_win_release_inputs(win);
+            assert_eq!(inputs.len(), 3);
+            for input in &inputs {
+                assert_eq!(input.r#type, INPUT_KEYBOARD);
+            }
+            unsafe {
+                assert_eq!(inputs[0].Anonymous.ki.wVk, MENU_MASK_KEY);
+                assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS::default());
+                assert_eq!(inputs[1].Anonymous.ki.wVk, MENU_MASK_KEY);
+                assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+                assert_eq!(inputs[2].Anonymous.ki.wVk, win);
+                assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            }
+        }
+    }
+
+    static HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn dedicated_hook_thread_installs_and_drops_cleanly() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap();
+        let prev_options = HOOK_STATE.0.load(Ordering::Relaxed) & OPTIONS;
+        let fake_hwnd = HWND(0x1234usize as *mut _);
+
+        let hook = WinKeyHook::start_with_all_options(fake_hwnd, true, true, true, true, true)
+            .expect("win-key-hook thread should install");
+        assert!(hook.is_alive());
+        assert_eq!(HOOK_TARGET_HWND.load(Ordering::Acquire), 0x1234);
+        assert_ne!(
+            hook.thread.as_ref().unwrap().thread().id(),
+            std::thread::current().id()
+        );
+        assert_eq!(
+            HOOK_STATE.0.load(Ordering::Relaxed) & (OPTIONS | SUPPRESSED),
+            OPTIONS | SUPPRESSED
+        );
+        drop(hook);
+        assert_eq!(HOOK_TARGET_HWND.load(Ordering::Acquire), 0);
+        assert_eq!(HOOK_STATE.0.load(Ordering::Relaxed) & SUPPRESSED, 0);
+
+        let second = WinKeyHook::start_with_all_options(fake_hwnd, false, false, false, true, false)
+            .expect("win-key-hook thread should reinstall");
+        assert!(second.is_alive());
+        assert_eq!(
+            HOOK_STATE.0.load(Ordering::Relaxed) & (OPTIONS | SUPPRESSED),
+            BLOCK_WIN_FULLSCREEN
+        );
+        drop(second);
+        assert_eq!(HOOK_TARGET_HWND.load(Ordering::Acquire), 0);
+        HOOK_STATE.0.store(prev_options, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn generation_scoped_cleanup_never_clobbers_newer_hook() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap();
+        let prev_options = HOOK_STATE.0.load(Ordering::Relaxed) & OPTIONS;
+        let fake_hwnd = HWND(0x5678usize as *mut _);
+
+        let hook = WinKeyHook::start_with_all_options(fake_hwnd, true, true, true, true, true)
+            .expect("win-key-hook thread should install");
+        let stale_gen = hook.generation - 1;
+        clear_hook_state_for_generation(stale_gen);
+
+        assert_eq!(HOOK_TARGET_HWND.load(Ordering::Acquire), 0x5678);
+        assert_eq!(
+            HOOK_STATE.0.load(Ordering::Relaxed) & (OPTIONS | SUPPRESSED),
+            OPTIONS | SUPPRESSED
+        );
+        assert!(hook.is_alive());
+
+        drop(hook);
+        assert_eq!(HOOK_TARGET_HWND.load(Ordering::Acquire), 0);
+        HOOK_STATE.0.store(prev_options, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn stale_win_held_is_cleared_for_plain_r_and_a() {
+        let state = AtomicWinKeyState(AtomicU32::new(
+            OPTIONS | LEFT_WIN_HELD | SOLO_CANDIDATE | FS_SOLO_CANDIDATE | CHORD_USED,
+        ));
+        state.clear_stale_win_held();
+        assert_eq!(state.0.load(Ordering::Relaxed), OPTIONS);
+
+        let press =
+            |vk: VIRTUAL_KEY, down| state.on_key(vk.0.into(), down, Default::default(), false);
+        assert_eq!(press(VK_R, true), PassThrough);
+        assert_eq!(press(VK_R, false), PassThrough);
+        assert_eq!(press(VK_A, true), PassThrough);
+        assert_eq!(press(VK_A, false), PassThrough);
     }
 }

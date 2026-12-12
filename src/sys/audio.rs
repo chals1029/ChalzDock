@@ -268,9 +268,7 @@ impl AudioController {
 
     pub fn set_default_device(&mut self, device_id: &str) -> bool {
         let ok = set_default_endpoint_com(device_id);
-        if ok {
-            self.reconnect();
-        }
+        self.reconnect();
         ok
     }
 
@@ -478,8 +476,26 @@ fn set_default_endpoint_com(device_id: &str) -> bool {
         let r0 = set_default(raw_ptr, pcw, eConsole.0);
         let r1 = set_default(raw_ptr, pcw, eMultimedia.0);
         let r2 = set_default(raw_ptr, pcw, eCommunications.0);
+        let _ = r2;
         release(raw_ptr);
 
-        r0.is_ok() || r1.is_ok() || r2.is_ok()
+        default_switch_succeeded(r0.is_ok(), r1.is_ok())
+    }
+}
+
+fn default_switch_succeeded(console_ok: bool, multimedia_ok: bool) -> bool {
+    console_ok && multimedia_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_device_switch_requires_console_and_multimedia_roles() {
+        assert!(default_switch_succeeded(true, true));
+        assert!(!default_switch_succeeded(true, false));
+        assert!(!default_switch_succeeded(false, true));
+        assert!(!default_switch_succeeded(false, false));
     }
 }

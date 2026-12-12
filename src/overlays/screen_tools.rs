@@ -37,10 +37,11 @@ const LOUPE_ZOOM_LEVELS: [usize; 3] = [7, 11, 15];
 pub enum ScreenToolMode {
     ColorPicker,
     RegionSnip,
+    TextExtract,
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScreenToolResult {
     PickedColor { r: u8, g: u8, b: u8, hex: String },
     CapturedSnip {
@@ -50,6 +51,11 @@ pub enum ScreenToolResult {
         thumb_bgra: Vec<u8>,
         thumb_w: u32,
         thumb_h: u32,
+    },
+    CapturedOcrRegion {
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
     },
     Cancelled,
 }
@@ -319,14 +325,15 @@ pub fn loupe_card_rect(cursor_x: f32, cursor_y: f32, view_w: f32, view_h: f32) -
 }
 
 #[allow(dead_code)]
-struct CropRegion {
-    x0: u32,
-    y0: u32,
-    cw: u32,
-    ch: u32,
-    out_w: u32,
-    out_h: u32,
-    bottom_up: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CropRegion {
+    pub x0: u32,
+    pub y0: u32,
+    pub cw: u32,
+    pub ch: u32,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub bottom_up: bool,
 }
 
 #[allow(dead_code)]
@@ -488,12 +495,67 @@ pub fn crop_bgra_to_dib_and_thumb(
     Some((dib, thumb_bgra, thumb_w, thumb_h))
 }
 
+/// Crops a top-down BGRA image region into contiguous top-down opaque 32-bit BGRA (`alpha = 255`)
+/// for WinRT OCR, clamping partial out-of-bounds extents to the source image.
 #[allow(dead_code)]
-pub struct ScreenToolOverlay {
-    surface: CompositionSurface,
+pub fn crop_bgra_top_down(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    region: CropRegion,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 || region.cw == 0 || region.ch == 0 {
+        return None;
+    }
+    if region.x0 >= src_w || region.y0 >= src_h {
+        return None;
+    }
+    let expected_len = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+    if bgra.len() < expected_len {
+        return None;
+    }
+
+    let cw = region.cw.min(src_w - region.x0);
+    let ch = region.ch.min(src_h - region.y0);
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+
+    let out_w = if region.out_w == 0 || region.out_w == region.cw {
+        cw
+    } else {
+        region.out_w
+    };
+    let out_h = if region.out_h == 0 || region.out_h == region.ch {
+        ch
+    } else {
+        region.out_h
+    };
+    let out_len = (out_w as usize).checked_mul(out_h as usize)?.checked_mul(4)?;
+    if out_len > isize::MAX as usize {
+        return None;
+    }
+
+    let pixels = area_average_crop(
+        bgra,
+        src_w,
+        CropRegion {
+            x0: region.x0,
+            y0: region.y0,
+            cw,
+            ch,
+            out_w,
+            out_h,
+            bottom_up: false,
+        },
+    );
+    Some((out_w, out_h, pixels))
+}
+
+#[allow(dead_code)]
+struct ScreenToolState {
     mode: ScreenToolMode,
     capture: CapturedMonitor,
-    desktop_bmp: ID2D1Bitmap1,
     view_w: f32,
     view_h: f32,
     cursor_x: f32,
@@ -501,6 +563,189 @@ pub struct ScreenToolOverlay {
     grid_cells: usize,
     drag_start: Option<(f32, f32)>,
     drag_end: Option<(f32, f32)>,
+}
+
+#[allow(dead_code)]
+impl ScreenToolState {
+    fn new(mode: ScreenToolMode, capture: CapturedMonitor, initial_cursor_dip: (f32, f32)) -> Self {
+        let view_w = capture.width_px as f32 / capture.dpi_scale;
+        let view_h = capture.height_px as f32 / capture.dpi_scale;
+        Self {
+            mode,
+            capture,
+            view_w,
+            view_h,
+            cursor_x: initial_cursor_dip.0.clamp(0.0, view_w),
+            cursor_y: initial_cursor_dip.1.clamp(0.0, view_h),
+            grid_cells: 11,
+            drag_start: None,
+            drag_end: None,
+        }
+    }
+
+    fn on_mouse_move(&mut self, x: f32, y: f32) {
+        self.cursor_x = x.clamp(0.0, self.view_w);
+        self.cursor_y = y.clamp(0.0, self.view_h);
+        if matches!(
+            self.mode,
+            ScreenToolMode::RegionSnip | ScreenToolMode::TextExtract
+        ) && self.drag_start.is_some()
+        {
+            self.drag_end = Some((self.cursor_x, self.cursor_y));
+        }
+    }
+
+    fn on_mouse_down(&mut self, x: f32, y: f32) -> Option<ScreenToolResult> {
+        self.cursor_x = x.clamp(0.0, self.view_w);
+        self.cursor_y = y.clamp(0.0, self.view_h);
+        match self.mode {
+            ScreenToolMode::ColorPicker => {
+                let (px, py) = self.cursor_pixel();
+                let (r, g, b) = sample_pixel_rgb(
+                    &self.capture.bgra,
+                    self.capture.width_px,
+                    self.capture.height_px,
+                    px,
+                    py,
+                );
+                let (hex, _) = format_hex_rgb(r, g, b);
+                Some(ScreenToolResult::PickedColor { r, g, b, hex })
+            }
+            ScreenToolMode::RegionSnip | ScreenToolMode::TextExtract => {
+                let pt = (self.cursor_x, self.cursor_y);
+                self.drag_start = Some(pt);
+                self.drag_end = Some(pt);
+                None
+            }
+        }
+    }
+
+    fn on_mouse_up(&mut self, x: f32, y: f32) -> Option<ScreenToolResult> {
+        self.cursor_x = x.clamp(0.0, self.view_w);
+        self.cursor_y = y.clamp(0.0, self.view_h);
+        if !matches!(
+            self.mode,
+            ScreenToolMode::RegionSnip | ScreenToolMode::TextExtract
+        ) {
+            return None;
+        }
+        let start = self.drag_start.take()?;
+        self.drag_end = None;
+
+        let rect = normalized_selection_rect(
+            start,
+            (self.cursor_x, self.cursor_y),
+            self.view_w,
+            self.view_h,
+        );
+        let x0 = (rect.left * self.capture.dpi_scale)
+            .round()
+            .clamp(0.0, self.capture.width_px as f32) as u32;
+        let y0 = (rect.top * self.capture.dpi_scale)
+            .round()
+            .clamp(0.0, self.capture.height_px as f32) as u32;
+        let x1 = (rect.right * self.capture.dpi_scale)
+            .round()
+            .clamp(0.0, self.capture.width_px as f32) as u32;
+        let y1 = (rect.bottom * self.capture.dpi_scale)
+            .round()
+            .clamp(0.0, self.capture.height_px as f32) as u32;
+        let cw = x1.saturating_sub(x0);
+        let ch = y1.saturating_sub(y0);
+
+        match self.mode {
+            ScreenToolMode::RegionSnip => {
+                if cw < 2 || ch < 2 {
+                    return None;
+                }
+                let (dib_bytes, thumb_bgra, thumb_w, thumb_h) = crop_bgra_to_dib_and_thumb(
+                    &self.capture.bgra,
+                    self.capture.width_px,
+                    self.capture.height_px,
+                    x0,
+                    y0,
+                    cw,
+                    ch,
+                )?;
+                let width = i32::from_le_bytes(dib_bytes[4..8].try_into().ok()?) as u32;
+                let height = i32::from_le_bytes(dib_bytes[8..12].try_into().ok()?) as u32;
+
+                Some(ScreenToolResult::CapturedSnip {
+                    width,
+                    height,
+                    dib_bytes,
+                    thumb_bgra,
+                    thumb_w,
+                    thumb_h,
+                })
+            }
+            ScreenToolMode::TextExtract => {
+                if cw < 4 || ch < 4 {
+                    return None;
+                }
+                let (width, height, bgra) = crop_bgra_top_down(
+                    &self.capture.bgra,
+                    self.capture.width_px,
+                    self.capture.height_px,
+                    CropRegion {
+                        x0,
+                        y0,
+                        cw,
+                        ch,
+                        out_w: cw,
+                        out_h: ch,
+                        bottom_up: false,
+                    },
+                )?;
+                Some(ScreenToolResult::CapturedOcrRegion {
+                    width,
+                    height,
+                    bgra,
+                })
+            }
+            ScreenToolMode::ColorPicker => None,
+        }
+    }
+
+    fn on_scroll(&mut self, delta: i16) {
+        if delta == 0 || self.mode != ScreenToolMode::ColorPicker {
+            return;
+        }
+        let idx = LOUPE_ZOOM_LEVELS
+            .iter()
+            .position(|&v| v == self.grid_cells)
+            .unwrap_or(1);
+        let next = if delta > 0 {
+            (idx + LOUPE_ZOOM_LEVELS.len() - 1) % LOUPE_ZOOM_LEVELS.len()
+        } else {
+            (idx + 1) % LOUPE_ZOOM_LEVELS.len()
+        };
+        self.grid_cells = LOUPE_ZOOM_LEVELS[next];
+    }
+
+    fn on_key_down(&mut self, vk: u16) -> Option<ScreenToolResult> {
+        if vk == VK_ESCAPE.0 {
+            return Some(ScreenToolResult::Cancelled);
+        }
+        None
+    }
+
+    fn cursor_pixel(&self) -> (i32, i32) {
+        dip_to_pixel(
+            self.cursor_x,
+            self.cursor_y,
+            self.capture.dpi_scale,
+            self.capture.width_px,
+            self.capture.height_px,
+        )
+    }
+}
+
+#[allow(dead_code)]
+pub struct ScreenToolOverlay {
+    surface: CompositionSurface,
+    desktop_bmp: ID2D1Bitmap1,
+    state: ScreenToolState,
     fmt_hex: IDWriteTextFormat,
     fmt_rgb: IDWriteTextFormat,
     fmt_pill: IDWriteTextFormat,
@@ -529,21 +774,11 @@ impl ScreenToolOverlay {
             capture.height_px,
             &capture.bgra,
         )?;
-        let view_w = capture.width_px as f32 / capture.dpi_scale;
-        let view_h = capture.height_px as f32 / capture.dpi_scale;
 
         Ok(Self {
             surface,
-            mode,
-            capture,
             desktop_bmp,
-            view_w,
-            view_h,
-            cursor_x: initial_cursor_dip.0.clamp(0.0, view_w),
-            cursor_y: initial_cursor_dip.1.clamp(0.0, view_h),
-            grid_cells: 11,
-            drag_start: None,
-            drag_end: None,
+            state: ScreenToolState::new(mode, capture, initial_cursor_dip),
             fmt_hex: gfx.create_text_format(13.5, FontWeight::Bold, TextAlign::Left, false)?,
             fmt_rgb: gfx.create_text_format(10.0, FontWeight::Normal, TextAlign::Left, false)?,
             fmt_pill: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Center, false)?,
@@ -552,90 +787,19 @@ impl ScreenToolOverlay {
     }
 
     pub fn mode(&self) -> ScreenToolMode {
-        self.mode
+        self.state.mode
     }
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
-        self.cursor_x = x.clamp(0.0, self.view_w);
-        self.cursor_y = y.clamp(0.0, self.view_h);
-        if self.mode == ScreenToolMode::RegionSnip && self.drag_start.is_some() {
-            self.drag_end = Some((self.cursor_x, self.cursor_y));
-        }
+        self.state.on_mouse_move(x, y);
     }
 
     pub fn on_mouse_down(&mut self, x: f32, y: f32) -> Option<ScreenToolResult> {
-        self.cursor_x = x.clamp(0.0, self.view_w);
-        self.cursor_y = y.clamp(0.0, self.view_h);
-        match self.mode {
-            ScreenToolMode::ColorPicker => {
-                let (px, py) = self.cursor_pixel();
-                let (r, g, b) = sample_pixel_rgb(
-                    &self.capture.bgra,
-                    self.capture.width_px,
-                    self.capture.height_px,
-                    px,
-                    py,
-                );
-                let (hex, _) = format_hex_rgb(r, g, b);
-                Some(ScreenToolResult::PickedColor { r, g, b, hex })
-            }
-            ScreenToolMode::RegionSnip => {
-                let pt = (self.cursor_x, self.cursor_y);
-                self.drag_start = Some(pt);
-                self.drag_end = Some(pt);
-                None
-            }
-        }
+        self.state.on_mouse_down(x, y)
     }
 
     pub fn on_mouse_up(&mut self, x: f32, y: f32) -> Option<ScreenToolResult> {
-        self.cursor_x = x.clamp(0.0, self.view_w);
-        self.cursor_y = y.clamp(0.0, self.view_h);
-        if self.mode != ScreenToolMode::RegionSnip {
-            return None;
-        }
-        let start = self.drag_start.take()?;
-        self.drag_end = None;
-
-        let rect = normalized_selection_rect(start, (self.cursor_x, self.cursor_y), self.view_w, self.view_h);
-        let x0 = (rect.left * self.capture.dpi_scale)
-            .round()
-            .clamp(0.0, self.capture.width_px as f32) as u32;
-        let y0 = (rect.top * self.capture.dpi_scale)
-            .round()
-            .clamp(0.0, self.capture.height_px as f32) as u32;
-        let x1 = (rect.right * self.capture.dpi_scale)
-            .round()
-            .clamp(0.0, self.capture.width_px as f32) as u32;
-        let y1 = (rect.bottom * self.capture.dpi_scale)
-            .round()
-            .clamp(0.0, self.capture.height_px as f32) as u32;
-        let cw = x1.saturating_sub(x0);
-        let ch = y1.saturating_sub(y0);
-        if cw < 2 || ch < 2 {
-            return None;
-        }
-
-        let (dib_bytes, thumb_bgra, thumb_w, thumb_h) = crop_bgra_to_dib_and_thumb(
-            &self.capture.bgra,
-            self.capture.width_px,
-            self.capture.height_px,
-            x0,
-            y0,
-            cw,
-            ch,
-        )?;
-        let width = i32::from_le_bytes(dib_bytes[4..8].try_into().ok()?) as u32;
-        let height = i32::from_le_bytes(dib_bytes[8..12].try_into().ok()?) as u32;
-
-        Some(ScreenToolResult::CapturedSnip {
-            width,
-            height,
-            dib_bytes,
-            thumb_bgra,
-            thumb_w,
-            thumb_h,
-        })
+        self.state.on_mouse_up(x, y)
     }
 
     pub fn on_right_click(&mut self) -> ScreenToolResult {
@@ -643,33 +807,18 @@ impl ScreenToolOverlay {
     }
 
     pub fn on_scroll(&mut self, delta: i16) {
-        if delta == 0 || self.mode != ScreenToolMode::ColorPicker {
-            return;
-        }
-        let idx = LOUPE_ZOOM_LEVELS
-            .iter()
-            .position(|&v| v == self.grid_cells)
-            .unwrap_or(1);
-        let next = if delta > 0 {
-            (idx + LOUPE_ZOOM_LEVELS.len() - 1) % LOUPE_ZOOM_LEVELS.len()
-        } else {
-            (idx + 1) % LOUPE_ZOOM_LEVELS.len()
-        };
-        self.grid_cells = LOUPE_ZOOM_LEVELS[next];
+        self.state.on_scroll(delta);
     }
 
     pub fn on_key_down(&mut self, vk: u16) -> Option<ScreenToolResult> {
-        if vk == VK_ESCAPE.0 {
-            return Some(ScreenToolResult::Cancelled);
-        }
-        None
+        self.state.on_key_down(vk)
     }
 
     pub fn render(&mut self, _gfx: &GfxContext, cfg: &AppConfig) {
         let tokens = ThemeTokens::from_config(cfg);
         self.surface.begin_draw();
 
-        let full_rect = rect_f(0.0, 0.0, self.view_w, self.view_h);
+        let full_rect = rect_f(0.0, 0.0, self.state.view_w, self.state.view_h);
         unsafe {
             self.surface.dc.DrawBitmap(
                 &self.desktop_bmp,
@@ -681,22 +830,18 @@ impl ScreenToolOverlay {
             );
         }
 
-        match self.mode {
+        match self.state.mode {
             ScreenToolMode::ColorPicker => self.render_color_picker(cfg, &tokens),
-            ScreenToolMode::RegionSnip => self.render_region_snip(cfg, &tokens),
+            ScreenToolMode::RegionSnip | ScreenToolMode::TextExtract => {
+                self.render_region_snip(cfg, &tokens)
+            }
         }
 
         self.surface.end_draw();
     }
 
     fn cursor_pixel(&self) -> (i32, i32) {
-        dip_to_pixel(
-            self.cursor_x,
-            self.cursor_y,
-            self.capture.dpi_scale,
-            self.capture.width_px,
-            self.capture.height_px,
-        )
+        self.state.cursor_pixel()
     }
 
     fn fill_rect(&self, rect: D2D_RECT_F, rgba: (f32, f32, f32, f32)) {
@@ -779,9 +924,14 @@ impl ScreenToolOverlay {
     }
 
     fn render_color_picker(&self, cfg: &AppConfig, tokens: &ThemeTokens) {
-        self.draw_crosshair(self.cursor_x, self.cursor_y);
+        self.draw_crosshair(self.state.cursor_x, self.state.cursor_y);
 
-        let card = loupe_card_rect(self.cursor_x, self.cursor_y, self.view_w, self.view_h);
+        let card = loupe_card_rect(
+            self.state.cursor_x,
+            self.state.cursor_y,
+            self.state.view_w,
+            self.state.view_h,
+        );
         let card_radius = if cfg.is_liquid_glass() || tokens.is_liquid {
             18.0
         } else {
@@ -798,7 +948,7 @@ impl ScreenToolOverlay {
         );
 
         let (px, py) = self.cursor_pixel();
-        let n = self.grid_cells.max(3);
+        let n = self.state.grid_cells.max(3);
         let half = (n / 2) as i32;
         let cell_sz = LOUPE_VIEWPORT_SIZE / n as f32;
 
@@ -807,9 +957,9 @@ impl ScreenToolOverlay {
             for gy in 0..n {
                 for gx in 0..n {
                     let (r, g, b) = sample_pixel_rgb(
-                        &self.capture.bgra,
-                        self.capture.width_px,
-                        self.capture.height_px,
+                        &self.state.capture.bgra,
+                        self.state.capture.width_px,
+                        self.state.capture.height_px,
                         px + gx as i32 - half,
                         py + gy as i32 - half,
                     );
@@ -881,9 +1031,9 @@ impl ScreenToolOverlay {
 
         // Bottom strip: 22x22 circular swatch + bold #RRGGBB + muted rgb(R, G, B)
         let (cr, cg, cb) = sample_pixel_rgb(
-            &self.capture.bgra,
-            self.capture.width_px,
-            self.capture.height_px,
+            &self.state.capture.bgra,
+            self.state.capture.width_px,
+            self.state.capture.height_px,
             px,
             py,
         );
@@ -929,17 +1079,23 @@ impl ScreenToolOverlay {
 
     fn render_region_snip(&self, cfg: &AppConfig, tokens: &ThemeTokens) {
         let veil = (0.03, 0.04, 0.07, 0.48);
+        let is_ocr = self.state.mode == ScreenToolMode::TextExtract;
 
-        let Some(start) = self.drag_start else {
-            self.fill_rect(rect_f(0.0, 0.0, self.view_w, self.view_h), veil);
-            self.draw_crosshair(self.cursor_x, self.cursor_y);
+        let Some(start) = self.state.drag_start else {
+            self.fill_rect(rect_f(0.0, 0.0, self.state.view_w, self.state.view_h), veil);
+            self.draw_crosshair(self.state.cursor_x, self.state.cursor_y);
 
-            let pill_w = 340.0f32.min((self.view_w - 24.0).max(180.0));
+            let pill_w = 340.0f32.min((self.state.view_w - 24.0).max(180.0));
             let pill_h = 34.0;
-            let pill_rect = rect_f((self.view_w - pill_w) * 0.5, 22.0, pill_w, pill_h);
+            let pill_rect = rect_f((self.state.view_w - pill_w) * 0.5, 22.0, pill_w, pill_h);
             self.draw_glass_card(pill_rect, 17.0, cfg, tokens);
+            let hint = if is_ocr {
+                "Drag over text to extract offline  ·  Esc to cancel"
+            } else {
+                "Drag to snip to Clipboard & Shelf  ·  Esc to cancel"
+            };
             self.surface.draw_text(
-                "Drag to snip to Clipboard & Shelf  ·  Esc to cancel",
+                hint,
                 &self.fmt_hint,
                 pill_rect,
                 tokens.text_primary,
@@ -947,15 +1103,18 @@ impl ScreenToolOverlay {
             return;
         };
 
-        let end = self.drag_end.unwrap_or((self.cursor_x, self.cursor_y));
-        let sel = normalized_selection_rect(start, end, self.view_w, self.view_h);
+        let end = self
+            .state
+            .drag_end
+            .unwrap_or((self.state.cursor_x, self.state.cursor_y));
+        let sel = normalized_selection_rect(start, end, self.state.view_w, self.state.view_h);
 
         // 4 outer veil bands leaving the interior 100% crystal clear
         self.fill_rect(
             D2D_RECT_F {
                 left: 0.0,
                 top: 0.0,
-                right: self.view_w,
+                right: self.state.view_w,
                 bottom: sel.top,
             },
             veil,
@@ -964,8 +1123,8 @@ impl ScreenToolOverlay {
             D2D_RECT_F {
                 left: 0.0,
                 top: sel.bottom,
-                right: self.view_w,
-                bottom: self.view_h,
+                right: self.state.view_w,
+                bottom: self.state.view_h,
             },
             veil,
         );
@@ -982,7 +1141,7 @@ impl ScreenToolOverlay {
             D2D_RECT_F {
                 left: sel.right,
                 top: sel.top,
-                right: self.view_w,
+                right: self.state.view_w,
                 bottom: sel.bottom,
             },
             veil,
@@ -991,12 +1150,20 @@ impl ScreenToolOverlay {
         let sel_w = sel.right - sel.left;
         let sel_h = sel.bottom - sel.top;
         if sel_w >= 1.0 && sel_h >= 1.0 {
-            let border = (0.94, 0.95, 0.98, 0.96);
+            let border = if is_ocr {
+                (0.98, 0.78, 0.34, 0.95)
+            } else {
+                (0.94, 0.95, 0.98, 0.96)
+            };
             self.stroke_rect(sel, 1.5, border);
 
             // Subtle 4px corner accent ticks
             let tick = 4.0f32.min(sel_w * 0.4).min(sel_h * 0.4);
-            let accent = (1.0, 1.0, 1.0, 1.0);
+            let accent = if is_ocr {
+                (0.98, 0.78, 0.34, 1.0)
+            } else {
+                (1.0, 1.0, 1.0, 1.0)
+            };
             let w_tick = 2.2;
             // Top-left
             self.surface.draw_line(sel.left, sel.top, sel.left + tick, sel.top, w_tick, accent);
@@ -1012,16 +1179,18 @@ impl ScreenToolOverlay {
             self.surface.draw_line(sel.right, sel.bottom - tick, sel.right, sel.bottom, w_tick, accent);
 
             // Floating dark-glass W × H pill
-            let px_w = (sel_w * self.capture.dpi_scale).round().max(1.0) as u32;
-            let px_h = (sel_h * self.capture.dpi_scale).round().max(1.0) as u32;
+            let px_w = (sel_w * self.state.capture.dpi_scale).round().max(1.0) as u32;
+            let px_h = (sel_h * self.state.capture.dpi_scale).round().max(1.0) as u32;
             let label = format!("{px_w} × {px_h}");
             let pill_w = (label.len() as f32 * 7.5 + 22.0).max(76.0);
             let pill_h = 24.0;
-            let pill_x = sel.left.clamp(8.0, (self.view_w - pill_w - 8.0).max(8.0));
+            let pill_x = sel
+                .left
+                .clamp(8.0, (self.state.view_w - pill_w - 8.0).max(8.0));
             let pill_y = if sel.top >= pill_h + 10.0 {
                 sel.top - pill_h - 6.0
             } else {
-                (sel.top + 8.0).min((self.view_h - pill_h - 8.0).max(0.0))
+                (sel.top + 8.0).min((self.state.view_h - pill_h - 8.0).max(0.0))
             };
             let pill_rect = rect_f(pill_x, pill_y, pill_w, pill_h);
             self.draw_glass_card(pill_rect, 12.0, cfg, tokens);
@@ -1162,5 +1331,134 @@ mod tests {
             }
         }
         assert_eq!(dip_to_pixel(-10.0, 9999.0, 1.5, 1920, 1080), (0, 1079));
+    }
+
+    #[test]
+    fn crop_bgra_top_down_preserves_pixel_order_alpha_and_clamps_bounds() {
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let idx = ((y * 4 + x) * 4) as usize;
+                src[idx] = (x * 10 + y) as u8;
+                src[idx + 1] = (y * 20 + x) as u8;
+                src[idx + 2] = (x + y + 100) as u8;
+                src[idx + 3] = 0; // verify alpha=255 enforcement
+            }
+        }
+
+        // Exact top-down 2x2 crop from (1, 1)
+        let (w, h, out) = crop_bgra_top_down(
+            &src,
+            4,
+            4,
+            CropRegion {
+                x0: 1,
+                y0: 1,
+                cw: 2,
+                ch: 2,
+                out_w: 2,
+                out_h: 2,
+                bottom_up: true, // must still return top-down!
+            },
+        )
+        .unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            out,
+            vec![
+                11, 21, 102, 255, // (1,1)
+                21, 22, 103, 255, // (2,1)
+                12, 41, 103, 255, // (1,2)
+                22, 42, 104, 255, // (2,2)
+            ]
+        );
+
+        // Partial out-of-bounds clamps to source edge
+        let (cw, ch, clamped) = crop_bgra_top_down(
+            &src,
+            4,
+            4,
+            CropRegion {
+                x0: 2,
+                y0: 3,
+                cw: 10,
+                ch: 10,
+                out_w: 10,
+                out_h: 10,
+                bottom_up: false,
+            },
+        )
+        .unwrap();
+        assert_eq!((cw, ch), (2, 1));
+        assert_eq!(
+            clamped,
+            vec![
+                23, 62, 105, 255, // (2,3)
+                33, 63, 106, 255, // (3,3)
+            ]
+        );
+
+        // Origin completely out of bounds returns None
+        assert!(crop_bgra_top_down(
+            &src,
+            4,
+            4,
+            CropRegion {
+                x0: 4,
+                y0: 0,
+                cw: 1,
+                ch: 1,
+                out_w: 1,
+                out_h: 1,
+                bottom_up: false,
+            }
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn text_extract_drag_release_emits_captured_ocr_region() {
+        let w = 12u32;
+        let h = 10u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                bgra[idx] = x as u8;
+                bgra[idx + 1] = y as u8;
+                bgra[idx + 2] = 200;
+                bgra[idx + 3] = 255;
+            }
+        }
+        let capture = CapturedMonitor {
+            origin_x: 0,
+            origin_y: 0,
+            width_px: w,
+            height_px: h,
+            dpi_scale: 1.0,
+            bgra,
+        };
+        let mut state = ScreenToolState::new(ScreenToolMode::TextExtract, capture, (0.0, 0.0));
+
+        // Too-small (< 4x4) drag is ignored
+        assert!(state.on_mouse_down(1.0, 1.0).is_none());
+        state.on_mouse_move(3.0, 4.0);
+        assert!(state.on_mouse_up(3.0, 4.0).is_none());
+
+        // >= 4x4 drag emits CapturedOcrRegion with top-down BGRA
+        assert!(state.on_mouse_down(2.0, 1.0).is_none());
+        state.on_mouse_move(7.0, 6.0);
+        let res = state.on_mouse_up(7.0, 6.0).unwrap();
+        match res {
+            ScreenToolResult::CapturedOcrRegion { width, height, bgra } => {
+                assert_eq!((width, height), (5, 5));
+                assert_eq!(bgra.len(), 5 * 5 * 4);
+                // First pixel is (2, 1), last pixel is (6, 5)
+                assert_eq!(&bgra[0..4], &[2, 1, 200, 255]);
+                let last = bgra.len() - 4;
+                assert_eq!(&bgra[last..], &[6, 5, 200, 255]);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }

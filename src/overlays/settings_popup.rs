@@ -43,10 +43,10 @@ const DOCK_LABEL_TO_CARD_GAP: f32 = 4.0;
 const DOCK_ROW_H: f32 = 30.0;
 const DOCK_STACKS_H: f32 = 32.0;
 const GENERAL_BRAND_H: f32 = 46.0;
-const GENERAL_GROUP_GAP: f32 = 8.0;
+const GENERAL_GROUP_GAP: f32 = 7.0;
 const GENERAL_LABEL_TO_CARD_GAP: f32 = 4.0;
-const GENERAL_ROW_H: f32 = 29.0;
-const GENERAL_LEGEND_H: f32 = 90.0;
+const GENERAL_ROW_H: f32 = 28.0;
+const GENERAL_LEGEND_H: f32 = 96.0;
 const GENERAL_MAINT_H: f32 = 34.0;
 const SECTION_LABEL_H: f32 = 14.0;
 const LABEL_TO_CARD_GAP: f32 = 6.0;
@@ -3512,7 +3512,7 @@ impl SettingsWindowView {
             spotlight_hotkey,
         );
 
-        // 2-column monochrome shortcut legend strip (y: 311..401, h = 90px)
+        // 2-column monochrome shortcut legend strip (5 rows within GENERAL_LEGEND_H = 96px)
         self.draw_shortcut_legend_strip(
             cfg,
             geom.legend_card_y,
@@ -3577,8 +3577,8 @@ impl SettingsWindowView {
         );
 
         let pad_y = 3.0;
-        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 4.0; // 21.0
-        for r in 1..4 {
+        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 5.0; // 18.0
+        for r in 1..5 {
             let ry = card_y + pad_y + r as f32 * row_h;
             self.surface.draw_line(
                 CONTENT_X + 10.0,
@@ -3626,68 +3626,10 @@ impl SettingsWindowView {
             );
         };
 
-        struct LegendEntry<'a> {
-            row: usize,
-            col: usize,
-            label: &'a str,
-            caps: &'a [(&'a str, f32, bool)],
-        }
-        let entries = [
-            LegendEntry {
-                row: 0,
-                col: 0,
-                label: "Control",
-                caps: &[
-                    ("Win+A", 42.0, intercept_win_a),
-                    ("Ctrl+Alt+C", 68.0, global_shortcuts_enabled),
-                ],
-            },
-            LegendEntry {
-                row: 0,
-                col: 1,
-                label: "Monitor",
-                caps: &[("Ctrl+Alt+M", 70.0, global_shortcuts_enabled)],
-            },
-            LegendEntry {
-                row: 1,
-                col: 0,
-                label: "Clock",
-                caps: &[("Ctrl+Alt+T", 68.0, global_shortcuts_enabled)],
-            },
-            LegendEntry {
-                row: 1,
-                col: 1,
-                label: "Island",
-                caps: &[("Ctrl+Alt+I", 66.0, global_shortcuts_enabled)],
-            },
-            LegendEntry {
-                row: 2,
-                col: 0,
-                label: "Settings",
-                caps: &[("Ctrl+Alt+,", 66.0, global_shortcuts_enabled)],
-            },
-            LegendEntry {
-                row: 2,
-                col: 1,
-                label: "Dock",
-                caps: &[("Ctrl+Alt+D", 68.0, true)],
-            },
-            LegendEntry {
-                row: 3,
-                col: 0,
-                label: "Color",
-                caps: &[("Ctrl+Alt+P", 66.0, global_shortcuts_enabled)],
-            },
-            LegendEntry {
-                row: 3,
-                col: 1,
-                label: "Snip",
-                caps: &[("Ctrl+Alt+S", 66.0, global_shortcuts_enabled)],
-            },
-        ];
+        let entries = shortcut_legend_entries(intercept_win_a, global_shortcuts_enabled);
 
         let half_w = CONTENT_W * 0.5;
-        let cap_h = 16.0;
+        let cap_h = 15.0;
         for entry in entries {
             let cell_left = if entry.col == 0 { CONTENT_X } else { mid_x };
             let cell_right = cell_left + half_w;
@@ -4967,6 +4909,113 @@ fn dock_paired_toggle_rects(y: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     (left_r, right_r)
 }
 
+struct ShortcutLegendEntry {
+    row: usize,
+    col: usize,
+    label: &'static str,
+    caps: &'static [(&'static str, f32, bool)],
+}
+
+fn shortcut_legend_entries(
+    intercept_win_a: bool,
+    global_shortcuts_enabled: bool,
+) -> [ShortcutLegendEntry; 9] {
+    [
+        ShortcutLegendEntry {
+            row: 0,
+            col: 0,
+            label: "Control",
+            caps: if intercept_win_a {
+                if global_shortcuts_enabled {
+                    &[("Win+A", 42.0, true), ("Ctrl+Alt+C", 68.0, true)]
+                } else {
+                    &[("Win+A", 42.0, true), ("Ctrl+Alt+C", 68.0, false)]
+                }
+            } else if global_shortcuts_enabled {
+                &[("Win+A", 42.0, false), ("Ctrl+Alt+C", 68.0, true)]
+            } else {
+                &[("Win+A", 42.0, false), ("Ctrl+Alt+C", 68.0, false)]
+            },
+        },
+        ShortcutLegendEntry {
+            row: 0,
+            col: 1,
+            label: "Monitor",
+            caps: if global_shortcuts_enabled {
+                &[("Ctrl+Alt+M", 70.0, true)]
+            } else {
+                &[("Ctrl+Alt+M", 70.0, false)]
+            },
+        },
+        ShortcutLegendEntry {
+            row: 1,
+            col: 0,
+            label: "Clock",
+            caps: if global_shortcuts_enabled {
+                &[("Ctrl+Alt+T", 68.0, true)]
+            } else {
+                &[("Ctrl+Alt+T", 68.0, false)]
+            },
+        },
+        ShortcutLegendEntry {
+            row: 1,
+            col: 1,
+            label: "Island",
+            caps: if global_shortcuts_enabled {
+                &[("Ctrl+Alt+I", 66.0, true)]
+            } else {
+                &[("Ctrl+Alt+I", 66.0, false)]
+            },
+        },
+        ShortcutLegendEntry {
+            row: 2,
+            col: 0,
+            label: "Settings",
+            caps: if global_shortcuts_enabled {
+                &[("Ctrl+Alt+,", 66.0, true)]
+            } else {
+                &[("Ctrl+Alt+,", 66.0, false)]
+            },
+        },
+        ShortcutLegendEntry {
+            row: 2,
+            col: 1,
+            label: "Dock",
+            caps: &[("Ctrl+Alt+D", 68.0, true)],
+        },
+        ShortcutLegendEntry {
+            row: 3,
+            col: 0,
+            label: "Color",
+            caps: if global_shortcuts_enabled {
+                &[("Ctrl+Alt+P", 66.0, true)]
+            } else {
+                &[("Ctrl+Alt+P", 66.0, false)]
+            },
+        },
+        ShortcutLegendEntry {
+            row: 3,
+            col: 1,
+            label: "Snip",
+            caps: if global_shortcuts_enabled {
+                &[("Ctrl+Alt+S", 66.0, true)]
+            } else {
+                &[("Ctrl+Alt+S", 66.0, false)]
+            },
+        },
+        ShortcutLegendEntry {
+            row: 4,
+            col: 0,
+            label: "OCR",
+            caps: if global_shortcuts_enabled {
+                &[("Ctrl+Alt+O", 68.0, true)]
+            } else {
+                &[("Ctrl+Alt+O", 68.0, false)]
+            },
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Copy)]
 struct GeneralTabGeometry {
     sys_label_y: f32,
@@ -5448,7 +5497,7 @@ mod tests {
         const { assert!(SCAN_BTN_W + 8.0 + SCAN_QUICK_PIN_W + 8.0 + SCAN_UNDO_SIZE <= CONTENT_W) };
         const { assert!(SCAN_MERGE_W + 8.0 + SCAN_REPLACE_W <= CONTENT_W) };
 
-        // General tab: Brand (60..106) + SYSTEM (2x29) + SHORTCUTS (3x29) + Legend (84) + MAINTENANCE (34)
+        // General tab: Brand (60..106) + SYSTEM (2x28) + SHORTCUTS (3x28) + Legend (96) + MAINTENANCE (34)
         let general_geom = general_tab_geometry();
         assert!(general_geom.sys_label_y > PREVIEW_Y + GENERAL_BRAND_H);
         assert!(general_geom.shortcuts_label_y > general_geom.sys_card_y + 2.0 * GENERAL_ROW_H);
@@ -5668,6 +5717,34 @@ mod tests {
         assert!(reset_r.right < quit_r.left);
         assert!(quit_r.right <= CONTENT_X + CONTENT_W);
         assert!(quit_r.bottom <= geom.maint_bottom);
+
+        // All 9 shortcut legend entries (8 Ctrl+Alt+* shortcuts incl. OCR) fit inside GENERAL_LEGEND_H with zero overlap
+        let entries = shortcut_legend_entries(true, true);
+        assert!(entries.iter().any(|e| e.label == "OCR" && e.caps[0].0 == "Ctrl+Alt+O"));
+        let pad_y = 3.0;
+        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 5.0;
+        let cap_h = 15.0;
+        let half_w = CONTENT_W * 0.5;
+        let mid_x = CONTENT_X + half_w;
+        assert!(row_h >= cap_h + 2.0);
+        for (i, entry) in entries.iter().enumerate() {
+            assert!(entry.row < 5 && entry.col < 2);
+            let cell_left = if entry.col == 0 { CONTENT_X } else { mid_x };
+            let cell_right = cell_left + half_w;
+            let ry = geom.legend_card_y + pad_y + entry.row as f32 * row_h;
+            let cap_y = ry + (row_h - cap_h) * 0.5;
+            assert!(cap_y >= geom.legend_card_y + pad_y);
+            assert!(cap_y + cap_h <= geom.legend_card_y + GENERAL_LEGEND_H - pad_y);
+            let mut rx = cell_right - 10.0;
+            for &(_, key_w, _) in entry.caps.iter().rev() {
+                rx -= key_w;
+                assert!(rx > cell_left + 10.0 + 62.0, "keycap overlapped label on {}", entry.label);
+                rx -= 4.0;
+            }
+            for other in &entries[i + 1..] {
+                assert!(!(other.row == entry.row && other.col == entry.col));
+            }
+        }
     }
 
     #[test]

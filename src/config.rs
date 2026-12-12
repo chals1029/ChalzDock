@@ -342,6 +342,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub intercept_win_a: bool,
     #[serde(default = "default_true")]
+    pub block_win_key_in_fullscreen: bool,
+    #[serde(default = "default_true")]
     pub global_shortcuts_enabled: bool,
     pub spotlight_hotkey: SpotlightHotkey,
     #[serde(default)]
@@ -390,6 +392,7 @@ impl Default for AppConfig {
             intercept_win_key: true,
             intercept_win_r: true,
             intercept_win_a: true,
+            block_win_key_in_fullscreen: true,
             global_shortcuts_enabled: true,
             spotlight_hotkey: SpotlightHotkey::AltSpace,
             theme: ThemePreset::SmokedObsidian,
@@ -560,6 +563,7 @@ mod tests {
         assert!(config.intercept_win_key);
         assert!(config.intercept_win_r);
         assert!(config.intercept_win_a);
+        assert!(config.block_win_key_in_fullscreen);
         assert!(config.global_shortcuts_enabled);
         assert_eq!(config.spotlight_hotkey, SpotlightHotkey::AltSpace);
         assert_eq!(config.dock_height, 52.0);
@@ -571,6 +575,7 @@ mod tests {
             intercept_win_key: false,
             intercept_win_r: false,
             intercept_win_a: false,
+            block_win_key_in_fullscreen: false,
             global_shortcuts_enabled: false,
             spotlight_hotkey: SpotlightHotkey::CtrlSpace,
             ..AppConfig::default()
@@ -578,11 +583,13 @@ mod tests {
 
         let json = serde_json::to_value(config).unwrap();
         assert_eq!(json["spotlight_hotkey"], "ctrl_space");
+        assert_eq!(json["block_win_key_in_fullscreen"], false);
         let restored: AppConfig = serde_json::from_value(json).unwrap();
 
         assert!(!restored.intercept_win_key);
         assert!(!restored.intercept_win_r);
         assert!(!restored.intercept_win_a);
+        assert!(!restored.block_win_key_in_fullscreen);
         assert!(!restored.global_shortcuts_enabled);
         assert_eq!(restored.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
     }

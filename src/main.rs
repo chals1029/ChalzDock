@@ -59,7 +59,9 @@ use crate::shell::windows::{
     try_save_pinned_apps, unpin_app_from_dock, DockAppItem,
 };
 use crate::sys::audio::AudioController;
+use crate::sys::awake::{AwakeController, AwakeMode};
 use crate::sys::brightness::{sleep_pc, BrightnessController};
+use crate::sys::ocr::{extract_text_from_bgra, ocr_preview_summary};
 use crate::sys::run_dialog::{
     browse_for_executable, execute_run_command, load_run_mru, save_run_mru_entry,
 };
@@ -128,7 +130,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, INPUT,
     INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_B, VK_C, VK_CAPITAL, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE,
-    VK_I, VK_LWIN, VK_M, VK_NUMLOCK, VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT,
+    VK_I, VK_LWIN, VK_M, VK_NUMLOCK, VK_O, VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT,
     VK_SPACE, VK_T, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::Input::{
@@ -157,7 +159,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY,
     WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT,
     WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WS_THICKFRAME,
@@ -173,6 +175,7 @@ const HOTKEY_TOGGLE_ISLAND: i32 = 107;
 const HOTKEY_SETTINGS: i32 = 108;
 const HOTKEY_COLOR_PICKER: i32 = 109;
 const HOTKEY_REGION_SNIP: i32 = 110;
+const HOTKEY_TEXT_EXTRACT: i32 = 111;
 const DOCK_HOST_H: u32 = 136;
 const DOCK_HOST_SIDE_W: u32 = 240;
 const SETTINGS_TOP_CLEARANCE: i32 = 56;
@@ -307,6 +310,7 @@ enum UiEvent {
     HotkeySettings,
     HotkeyColorPicker,
     HotkeyRegionSnip,
+    HotkeyTextExtract,
     ScreenToolMouseMove(f32, f32),
     ScreenToolMouseDown(f32, f32),
     ScreenToolMouseUp(f32, f32),
@@ -793,6 +797,9 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 HOTKEY_REGION_SNIP => {
                     push_event(UiEvent::HotkeyRegionSnip);
+                }
+                HOTKEY_TEXT_EXTRACT => {
+                    push_event(UiEvent::HotkeyTextExtract);
                 }
                 _ => {}
             }
@@ -4350,18 +4357,20 @@ fn main() {
     gfx.set_live_capture_allowed(live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction);
 
     let mut suppressed_fullscreen = is_any_true_fullscreen_on_primary();
-    let mut win_key_hook = if cfg.intercept_win_key || cfg.intercept_win_r || cfg.intercept_win_a {
-        let hook = WinKeyHook::start_with_options(
+    let mut win_key_hook = if should_keep_win_key_hook(&cfg) {
+        WinKeyHook::start_with_all_options(
             dock_hwnd,
             cfg.intercept_win_key,
             cfg.intercept_win_r,
             cfg.intercept_win_a,
-        );
-        WinKeyHook::set_suppressed(suppressed_fullscreen);
-        hook
+            cfg.block_win_key_in_fullscreen,
+            suppressed_fullscreen,
+        )
     } else {
         WinKeyHook::set_options(false, false);
         WinKeyHook::set_win_a_enabled(false);
+        WinKeyHook::set_block_in_fullscreen(false);
+        WinKeyHook::set_suppressed(suppressed_fullscreen);
         None
     };
     let mut registered_spotlight_hotkey = if register_spotlight_hotkey(dock_hwnd, cfg.spotlight_hotkey) {
@@ -4474,6 +4483,9 @@ fn main() {
     let mut icon_cache: HashMap<String, Option<RawIcon>> = HashMap::new();
     let mut audio = AudioController::new();
     let (mut audio_state, _) = audio.poll();
+    let mut awake_ctrl = AwakeController::new();
+    let mut last_awake_poll = Instant::now();
+    let mut last_awake_badge_sync = Instant::now();
     let brightness = BrightnessController::new();
     let mut last_audio_brightness = brightness.percent();
     let quick_controls = crate::sys::quick_controls::QuickControlsController::new();
@@ -4601,6 +4613,8 @@ fn main() {
     }
     let mut drag_dirty = false;
     let (auth_tx, auth_rx) = mpsc::channel::<AuthToastEvent>();
+    let (ocr_tx, ocr_rx) = mpsc::channel::<(u64, Result<String, String>)>();
+    let mut ocr_gen: u64 = 0;
 
     let mut last_frame = Instant::now();
     let mut last_win_poll = Instant::now() - Duration::from_secs(5);
@@ -4651,6 +4665,57 @@ fn main() {
             island_view.post_toast(ev.title, ev.subtitle, 3200);
             ai_mgr.request_refresh(ev.provider);
             force_island_render = true;
+        }
+
+        // Drain background OCR completions (ignore stale generations)
+        while let Ok((gen_id, res)) = ocr_rx.try_recv() {
+            if gen_id != ocr_gen {
+                continue;
+            }
+            match res {
+                Ok(text) if !text.trim().is_empty() => {
+                    shelf_store.push_text(&text);
+                    let top_id = shelf_store.items().first().map(|i| i.id);
+                    let copied = top_id
+                        .map(|id| shelf_store.copy_item_to_clipboard(id))
+                        .unwrap_or(false);
+                    let (words, preview) = ocr_preview_summary(&text);
+                    if island_hud_allowed(&cfg) {
+                        requeue_interrupted_notification(
+                            island_view.has_notification_toast(),
+                            &mut active_notif,
+                            &mut pending_notifs,
+                            &mut resume_pending_notif,
+                        );
+                        island_view.post_ocr_hud(words, &preview, copied);
+                    }
+                    force_island_render = true;
+                }
+                Ok(_) => {
+                    if island_hud_allowed(&cfg) {
+                        requeue_interrupted_notification(
+                            island_view.has_notification_toast(),
+                            &mut active_notif,
+                            &mut pending_notifs,
+                            &mut resume_pending_notif,
+                        );
+                        island_view.post_ocr_hud(0, "", false);
+                        force_island_render = true;
+                    }
+                }
+                Err(err_msg) => {
+                    if island_hud_allowed(&cfg) {
+                        requeue_interrupted_notification(
+                            island_view.has_notification_toast(),
+                            &mut active_notif,
+                            &mut pending_notifs,
+                            &mut resume_pending_notif,
+                        );
+                        island_view.post_toast("Text Extractor".into(), err_msg, 2400);
+                        force_island_render = true;
+                    }
+                }
+            }
         }
 
         while let Ok(ev) = drag_rx.try_recv() {
@@ -4705,8 +4770,12 @@ fn main() {
                     gfx: &gfx,
                     cfg: &mut cfg,
                     hinst,
+                    dock_hwnd,
                     screen_tool_hwnd: &mut screen_tool_hwnd,
                     screen_tool_overlay: &mut screen_tool_overlay,
+                    ocr_tx: &ocr_tx,
+                    ocr_gen: &mut ocr_gen,
+                    awake_ctrl: &mut awake_ctrl,
                     shelf_store: &mut shelf_store,
                     island_view: &mut island_view,
                     active_notif: &mut active_notif,
@@ -4887,6 +4956,9 @@ fn main() {
                                         }
                                         av.refresh(&mut audio);
                                         av.reset_page();
+                                        let now_awake = Instant::now();
+                                        av.set_awake_badge(awake_ctrl.badge_label(now_awake));
+                                        last_awake_badge_sync = now_awake;
                                         brightness.request_refresh();
                                         quick_controls.request_refresh();
                                         audio_state = audio.poll().0;
@@ -5304,6 +5376,36 @@ fn main() {
                                 audio.set_volume(v);
                                 audio_state = audio.poll().0;
                                 force_dock_render = true;
+                            }
+                            IslandAction::RefreshAudioOutputs => {
+                                let outputs = audio.list_devices(false);
+                                island_view.set_audio_outputs(outputs);
+                            }
+                            IslandAction::SelectAudioOutput(dev_id) => {
+                                let switched = audio.set_default_device(&dev_id);
+                                let outputs = audio.list_devices(false);
+                                island_view.set_audio_outputs(outputs);
+                                audio_state = audio.poll().0;
+                                force_dock_render = true;
+                                if audio_pop.is_visible(|v| v.visible) {
+                                    if let Some(av) = audio_pop.as_mut() {
+                                        av.refresh(&mut audio);
+                                    }
+                                    audio_dirty = true;
+                                }
+                                if !switched && island_hud_allowed(&cfg) {
+                                    requeue_interrupted_notification(
+                                        island_view.has_notification_toast(),
+                                        &mut active_notif,
+                                        &mut pending_notifs,
+                                        &mut resume_pending_notif,
+                                    );
+                                    island_view.post_toast(
+                                        "Audio Output".into(),
+                                        "Could not switch output device".into(),
+                                        2400,
+                                    );
+                                }
                             }
                             IslandAction::SelectAiAccount(prov, id) => {
                                 AiAccountStore::set_active_slot(prov, &id);
@@ -6028,15 +6130,21 @@ fn main() {
                         }
                         SettingsAction::ToggleInterceptWinKey => {
                             let target = !cfg.intercept_win_key;
-                            if target || cfg.intercept_win_r || cfg.intercept_win_a {
+                            prune_dead_win_key_hook(&mut win_key_hook);
+                            if target
+                                || cfg.intercept_win_r
+                                || cfg.intercept_win_a
+                                || cfg.block_win_key_in_fullscreen
+                            {
                                 if win_key_hook.is_none() {
-                                    if let Some(hook) = WinKeyHook::start_with_options(
+                                    if let Some(hook) = WinKeyHook::start_with_all_options(
                                         dock_hwnd,
                                         target,
                                         cfg.intercept_win_r,
                                         cfg.intercept_win_a,
+                                        cfg.block_win_key_in_fullscreen,
+                                        suppressed_fullscreen,
                                     ) {
-                                        WinKeyHook::set_suppressed(suppressed_fullscreen);
                                         win_key_hook = Some(hook);
                                         cfg.intercept_win_key = target;
                                     } else {
@@ -6061,15 +6169,21 @@ fn main() {
                         }
                         SettingsAction::ToggleInterceptWinR => {
                             let target = !cfg.intercept_win_r;
-                            if target || cfg.intercept_win_key || cfg.intercept_win_a {
+                            prune_dead_win_key_hook(&mut win_key_hook);
+                            if target
+                                || cfg.intercept_win_key
+                                || cfg.intercept_win_a
+                                || cfg.block_win_key_in_fullscreen
+                            {
                                 if win_key_hook.is_none() {
-                                    if let Some(hook) = WinKeyHook::start_with_options(
+                                    if let Some(hook) = WinKeyHook::start_with_all_options(
                                         dock_hwnd,
                                         cfg.intercept_win_key,
                                         target,
                                         cfg.intercept_win_a,
+                                        cfg.block_win_key_in_fullscreen,
+                                        suppressed_fullscreen,
                                     ) {
-                                        WinKeyHook::set_suppressed(suppressed_fullscreen);
                                         win_key_hook = Some(hook);
                                         cfg.intercept_win_r = target;
                                     } else {
@@ -6093,15 +6207,21 @@ fn main() {
                             sync_win_key_hook_options(&cfg, &mut win_key_hook);
                         }
                         SettingsAction::SetInterceptWinA(v) => {
-                            if v || cfg.intercept_win_key || cfg.intercept_win_r {
+                            prune_dead_win_key_hook(&mut win_key_hook);
+                            if v
+                                || cfg.intercept_win_key
+                                || cfg.intercept_win_r
+                                || cfg.block_win_key_in_fullscreen
+                            {
                                 if win_key_hook.is_none() {
-                                    if let Some(hook) = WinKeyHook::start_with_options(
+                                    if let Some(hook) = WinKeyHook::start_with_all_options(
                                         dock_hwnd,
                                         cfg.intercept_win_key,
                                         cfg.intercept_win_r,
                                         v,
+                                        cfg.block_win_key_in_fullscreen,
+                                        suppressed_fullscreen,
                                     ) {
-                                        WinKeyHook::set_suppressed(suppressed_fullscreen);
                                         win_key_hook = Some(hook);
                                         cfg.intercept_win_a = v;
                                     } else {
@@ -6258,6 +6378,14 @@ fn main() {
                             let had_custom_weather = cfg.weather_location.is_some();
                             cfg = AppConfig::default();
                             island_view.set_dnd_active(cfg.dnd_enabled);
+                            let _ = awake_ctrl.set_mode(AwakeMode::Off, Instant::now());
+                            island_view.set_awake_active(false);
+                            if let Some(av) = audio_pop.as_mut() {
+                                av.set_awake_badge(None);
+                                if av.visible {
+                                    audio_dirty = true;
+                                }
+                            }
                             pending_manual_update_toast = None;
                             dock_view.clear_stack_custom_icons();
                             stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
@@ -6280,21 +6408,22 @@ fn main() {
                             );
                             AiAccountStore::set_blur_enabled(true);
                             ai_blur_enabled = AiAccountStore::is_blur_enabled();
-                            if (cfg.intercept_win_key || cfg.intercept_win_r || cfg.intercept_win_a)
-                                && win_key_hook.is_none()
-                            {
-                                if let Some(hook) = WinKeyHook::start_with_options(
+                            prune_dead_win_key_hook(&mut win_key_hook);
+                            if should_keep_win_key_hook(&cfg) && win_key_hook.is_none() {
+                                if let Some(hook) = WinKeyHook::start_with_all_options(
                                     dock_hwnd,
                                     cfg.intercept_win_key,
                                     cfg.intercept_win_r,
                                     cfg.intercept_win_a,
+                                    cfg.block_win_key_in_fullscreen,
+                                    suppressed_fullscreen,
                                 ) {
-                                    WinKeyHook::set_suppressed(suppressed_fullscreen);
                                     win_key_hook = Some(hook);
                                 } else {
                                     cfg.intercept_win_key = false;
                                     cfg.intercept_win_r = false;
                                     cfg.intercept_win_a = false;
+                                    cfg.block_win_key_in_fullscreen = false;
                                     surface_settings_feedback(
                                         island_notifications_visible(&cfg, suppressed_fullscreen),
                                         &mut island_view,
@@ -7033,6 +7162,20 @@ fn main() {
                                 &mut audio_dirty,
                             );
                         }
+                        AudioPopupOutcome::CycleAwake => {
+                            cycle_awake(
+                                &mut awake_ctrl,
+                                &cfg,
+                                &mut island_view,
+                                &mut active_notif,
+                                &mut pending_notifs,
+                                &mut resume_pending_notif,
+                                &mut force_island_render,
+                                &mut audio_pop,
+                                &mut audio_dirty,
+                            );
+                            last_awake_badge_sync = Instant::now();
+                        }
                         AudioPopupOutcome::StartColorPicker => {
                             close_audio_popup(&mut audio_pop, audio_hwnd);
                             start_screen_tool(
@@ -7045,6 +7188,14 @@ fn main() {
                             close_audio_popup(&mut audio_pop, audio_hwnd);
                             start_screen_tool(
                                 ScreenToolMode::RegionSnip,
+                                true,
+                                &mut screen_tool_ctx!(),
+                            );
+                        }
+                        AudioPopupOutcome::StartTextExtract => {
+                            close_audio_popup(&mut audio_pop, audio_hwnd);
+                            start_screen_tool(
+                                ScreenToolMode::TextExtract,
                                 true,
                                 &mut screen_tool_ctx!(),
                             );
@@ -8096,6 +8247,19 @@ fn main() {
                     }
                 }
                 UiEvent::DeviceTopologyChanged => {
+                    if island_view.is_output_picker_open() {
+                        let outputs = audio.list_devices(false);
+                        island_view.set_audio_outputs(outputs);
+                        audio_state = audio.poll().0;
+                        force_dock_render = true;
+                        force_island_render = true;
+                    }
+                    if audio_pop.is_visible(|v| v.visible) {
+                        if let Some(av) = audio_pop.as_mut() {
+                            av.refresh(&mut audio);
+                        }
+                        audio_dirty = true;
+                    }
                     let ready = last_bt_device_refresh
                         .map(|t| t.elapsed() >= Duration::from_millis(1500))
                         .unwrap_or(true);
@@ -8200,6 +8364,9 @@ fn main() {
                             }
                             av.refresh(&mut audio);
                             av.reset_page();
+                            let now_awake = Instant::now();
+                            av.set_awake_badge(awake_ctrl.badge_label(now_awake));
+                            last_awake_badge_sync = now_awake;
                             brightness.request_refresh();
                             quick_controls.request_refresh();
                             audio_state = audio.poll().0;
@@ -8392,6 +8559,14 @@ fn main() {
                 UiEvent::HotkeyRegionSnip => {
                     start_screen_tool(
                         ScreenToolMode::RegionSnip,
+                        false,
+                        &mut screen_tool_ctx!(),
+                    );
+                    screen_tool_dirty = false;
+                }
+                UiEvent::HotkeyTextExtract => {
+                    start_screen_tool(
+                        ScreenToolMode::TextExtract,
                         false,
                         &mut screen_tool_ctx!(),
                     );
@@ -8778,6 +8953,37 @@ fn main() {
                     last_qc_version = qc_ver;
                     audio_dirty = true;
                 }
+                if awake_ctrl.is_active()
+                    && last_awake_badge_sync.elapsed() >= Duration::from_secs(30)
+                {
+                    let now_awake = Instant::now();
+                    last_awake_badge_sync = now_awake;
+                    av.set_awake_badge(awake_ctrl.badge_label(now_awake));
+                    audio_dirty = true;
+                }
+            }
+        }
+        if awake_ctrl.mode().is_active() && last_awake_poll.elapsed() >= Duration::from_secs(1) {
+            let now_awake = Instant::now();
+            last_awake_poll = now_awake;
+            if awake_ctrl.poll_expiry(now_awake) {
+                island_view.set_awake_active(false);
+                if let Some(av) = audio_pop.as_mut() {
+                    av.set_awake_badge(None);
+                    if av.visible {
+                        audio_dirty = true;
+                    }
+                }
+                if island_hud_allowed(&cfg) {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_awake_hud("Off", false);
+                }
+                force_island_render = true;
             }
         }
         if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
@@ -9280,9 +9486,8 @@ fn main() {
             }
         }
 
-        if !cfg.intercept_win_key
-            && !cfg.intercept_win_r
-            && !cfg.intercept_win_a
+        prune_dead_win_key_hook(&mut win_key_hook);
+        if !should_keep_win_key_hook(&cfg)
             && win_key_hook
                 .as_ref()
                 .is_some_and(|hook| !hook.has_active_capture())
@@ -9982,7 +10187,7 @@ fn main() {
     }
 }
 
-const GLOBAL_SHORTCUT_SPECS: [(i32, u32, &str); 7] = [
+const GLOBAL_SHORTCUT_SPECS: [(i32, u32, &str); 8] = [
     (HOTKEY_CONTROL_CENTER, VK_C.0 as u32, "Ctrl+Alt+C"),
     (HOTKEY_SYSTEM_MONITOR, VK_M.0 as u32, "Ctrl+Alt+M"),
     (HOTKEY_CLOCK_POPUP, VK_T.0 as u32, "Ctrl+Alt+T"),
@@ -9990,6 +10195,7 @@ const GLOBAL_SHORTCUT_SPECS: [(i32, u32, &str); 7] = [
     (HOTKEY_SETTINGS, VK_OEM_COMMA.0 as u32, "Ctrl+Alt+,"),
     (HOTKEY_COLOR_PICKER, VK_P.0 as u32, "Ctrl+Alt+P"),
     (HOTKEY_REGION_SNIP, VK_S.0 as u32, "Ctrl+Alt+S"),
+    (HOTKEY_TEXT_EXTRACT, VK_O.0 as u32, "Ctrl+Alt+O"),
 ];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -10051,12 +10257,25 @@ fn sync_global_shortcuts(
     )
 }
 
+fn prune_dead_win_key_hook(win_key_hook: &mut Option<WinKeyHook>) {
+    if win_key_hook.as_ref().is_some_and(|hook| !hook.is_alive()) {
+        *win_key_hook = None;
+    }
+}
+
+fn should_keep_win_key_hook(cfg: &AppConfig) -> bool {
+    cfg.intercept_win_key
+        || cfg.intercept_win_r
+        || cfg.intercept_win_a
+        || cfg.block_win_key_in_fullscreen
+}
+
 fn sync_win_key_hook_options(cfg: &AppConfig, win_key_hook: &mut Option<WinKeyHook>) {
+    prune_dead_win_key_hook(win_key_hook);
     WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
     WinKeyHook::set_win_a_enabled(cfg.intercept_win_a);
-    if !cfg.intercept_win_key
-        && !cfg.intercept_win_r
-        && !cfg.intercept_win_a
+    WinKeyHook::set_block_in_fullscreen(cfg.block_win_key_in_fullscreen);
+    if !should_keep_win_key_hook(cfg)
         && win_key_hook
             .as_ref()
             .is_some_and(|hook| !hook.has_active_capture())
@@ -10272,15 +10491,21 @@ fn toggle_spotlight(
 enum QuickToolAction {
     StartColorPicker,
     StartRegionSnip,
+    StartTextExtract,
     ToggleDnd,
+    CycleAwake,
 }
 
 struct ScreenToolCtx<'a> {
     gfx: &'a GfxContext,
     cfg: &'a mut AppConfig,
     hinst: windows::Win32::Foundation::HMODULE,
+    dock_hwnd: HWND,
     screen_tool_hwnd: &'a mut Option<HWND>,
     screen_tool_overlay: &'a mut Option<ScreenToolOverlay>,
+    ocr_tx: &'a mpsc::Sender<(u64, Result<String, String>)>,
+    ocr_gen: &'a mut u64,
+    awake_ctrl: &'a mut AwakeController,
     shelf_store: &'a mut ShelfStore,
     island_view: &'a mut DynamicIslandView,
     active_notif: &'a mut Option<SystemNotification>,
@@ -10349,6 +10574,9 @@ fn dispatch_quick_tool_action(
         QuickToolAction::StartRegionSnip => {
             start_screen_tool(ScreenToolMode::RegionSnip, just_hid_popup, ctx);
         }
+        QuickToolAction::StartTextExtract => {
+            start_screen_tool(ScreenToolMode::TextExtract, just_hid_popup, ctx);
+        }
         QuickToolAction::ToggleDnd => {
             toggle_dnd(
                 ctx.cfg,
@@ -10357,6 +10585,19 @@ fn dispatch_quick_tool_action(
                 ctx.pending_notifs,
                 ctx.resume_pending_notif,
                 ctx.pending_manual_update_toast,
+                ctx.force_island_render,
+                ctx.audio_pop,
+                ctx.audio_dirty,
+            );
+        }
+        QuickToolAction::CycleAwake => {
+            cycle_awake(
+                ctx.awake_ctrl,
+                ctx.cfg,
+                ctx.island_view,
+                ctx.active_notif,
+                ctx.pending_notifs,
+                ctx.resume_pending_notif,
                 ctx.force_island_render,
                 ctx.audio_pop,
                 ctx.audio_dirty,
@@ -10404,6 +10645,63 @@ fn toggle_dnd(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cycle_awake(
+    awake_ctrl: &mut AwakeController,
+    cfg: &AppConfig,
+    island_view: &mut DynamicIslandView,
+    active_notif: &mut Option<SystemNotification>,
+    pending_notifs: &mut VecDeque<SystemNotification>,
+    resume_pending_notif: &mut bool,
+    force_island_render: &mut bool,
+    audio_pop: &mut LazyPopup<AudioPopupView>,
+    audio_dirty: &mut bool,
+) {
+    let now = Instant::now();
+    match awake_ctrl.cycle(now) {
+        Ok(next) => {
+            island_view.set_awake_active(next.is_active());
+            if let Some(av) = audio_pop.as_mut() {
+                av.set_awake_badge(awake_ctrl.badge_label(now));
+                if av.visible {
+                    *audio_dirty = true;
+                }
+            }
+            if island_hud_allowed(cfg) {
+                requeue_interrupted_notification(
+                    island_view.has_notification_toast(),
+                    active_notif,
+                    pending_notifs,
+                    resume_pending_notif,
+                );
+                island_view.post_awake_hud(next.hud_label(), next.is_active());
+            }
+            *force_island_render = true;
+        }
+        Err(()) => {
+            if island_hud_allowed(cfg) {
+                requeue_interrupted_notification(
+                    island_view.has_notification_toast(),
+                    active_notif,
+                    pending_notifs,
+                    resume_pending_notif,
+                );
+                island_view.post_toast(
+                    "Keep Awake".into(),
+                    "Keep Awake unavailable".into(),
+                    2400,
+                );
+                *force_island_render = true;
+            }
+        }
+    }
+}
+
+fn next_ocr_generation(ocr_gen: &mut u64) -> u64 {
+    *ocr_gen = ocr_gen.wrapping_add(1);
+    *ocr_gen
+}
+
 fn finish_screen_tool(result: ScreenToolResult, ctx: &mut ScreenToolCtx<'_>) {
     SCREEN_TOOL_ACTIVE.store(false, Ordering::Release);
     SCREEN_TOOL_DRAGGING.store(false, Ordering::Release);
@@ -10420,6 +10718,7 @@ fn finish_screen_tool(result: ScreenToolResult, ctx: &mut ScreenToolCtx<'_>) {
     }
     match result {
         ScreenToolResult::PickedColor { r, g, b, hex } => {
+            let _ = next_ocr_generation(ctx.ocr_gen);
             ctx.shelf_store.push_text(&hex);
             let top_id = ctx.shelf_store.items().first().map(|i| i.id);
             let copied = top_id
@@ -10444,6 +10743,7 @@ fn finish_screen_tool(result: ScreenToolResult, ctx: &mut ScreenToolCtx<'_>) {
             thumb_w,
             thumb_h,
         } => {
+            let _ = next_ocr_generation(ctx.ocr_gen);
             ctx.shelf_store
                 .push_image(width, height, dib_bytes, thumb_bgra, thumb_w, thumb_h);
             let top_id = ctx.shelf_store.items().first().map(|i| i.id);
@@ -10461,11 +10761,53 @@ fn finish_screen_tool(result: ScreenToolResult, ctx: &mut ScreenToolCtx<'_>) {
             }
             *ctx.force_island_render = true;
         }
+        ScreenToolResult::CapturedOcrRegion {
+            width,
+            height,
+            bgra,
+        } => {
+            let gen_id = next_ocr_generation(ctx.ocr_gen);
+            let tx = ctx.ocr_tx.clone();
+            let dock_hwnd_raw = ctx.dock_hwnd.0 as isize;
+            if std::thread::Builder::new()
+                .name("ocr-worker".into())
+                .spawn(move || {
+                    let result = extract_text_from_bgra(width, height, &bgra);
+                    if tx.send((gen_id, result)).is_ok() {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(dock_hwnd_raw as *mut std::ffi::c_void),
+                                WM_NULL,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                })
+                .is_err()
+            {
+                if island_hud_allowed(ctx.cfg) {
+                    requeue_interrupted_notification(
+                        ctx.island_view.has_notification_toast(),
+                        ctx.active_notif,
+                        ctx.pending_notifs,
+                        ctx.resume_pending_notif,
+                    );
+                    ctx.island_view.post_toast(
+                        "Text Extractor".into(),
+                        "Could not start OCR worker".into(),
+                        2400,
+                    );
+                }
+                *ctx.force_island_render = true;
+            }
+        }
         ScreenToolResult::Cancelled => {}
     }
 }
 
 fn start_screen_tool(mode: ScreenToolMode, just_hid_popup: bool, ctx: &mut ScreenToolCtx<'_>) {
+    let _ = next_ocr_generation(ctx.ocr_gen);
     let mut any_popup_was_visible = just_hid_popup;
     if ctx.screen_tool_overlay.is_some() || ctx.screen_tool_hwnd.is_some() {
         any_popup_was_visible = true;
@@ -10644,8 +10986,12 @@ fn handle_start_action(
                 return Some(QuickToolAction::StartColorPicker);
             } else if target == "action:region_snip" {
                 return Some(QuickToolAction::StartRegionSnip);
+            } else if target == "action:text_extract" {
+                return Some(QuickToolAction::StartTextExtract);
             } else if target == "action:toggle_dnd" {
                 return Some(QuickToolAction::ToggleDnd);
+            } else if target == "action:cycle_awake" {
+                return Some(QuickToolAction::CycleAwake);
             } else {
                 catalog.record_launch(&name);
                 launch_catalog_target(&target);
@@ -10910,8 +11256,12 @@ fn handle_spotlight_action(
                 return Some(QuickToolAction::StartColorPicker);
             } else if target == "action:region_snip" {
                 return Some(QuickToolAction::StartRegionSnip);
+            } else if target == "action:text_extract" {
+                return Some(QuickToolAction::StartTextExtract);
             } else if target == "action:toggle_dnd" {
                 return Some(QuickToolAction::ToggleDnd);
+            } else if target == "action:cycle_awake" {
+                return Some(QuickToolAction::CycleAwake);
             } else {
                 catalog.record_launch(&name);
                 launch_catalog_target(&target);
@@ -12514,6 +12864,27 @@ mod tests {
             VK_S.0 as u32,
             "Ctrl+Alt+S"
         )));
+        assert!(GLOBAL_SHORTCUT_SPECS.contains(&(
+            HOTKEY_TEXT_EXTRACT,
+            VK_O.0 as u32,
+            "Ctrl+Alt+O"
+        )));
+    }
+
+    #[test]
+    fn ocr_generation_invalidates_pending_ocr_when_newer_tool_or_capture_runs() {
+        let mut ocr_gen = 0u64;
+        let ocr_job_1 = next_ocr_generation(&mut ocr_gen);
+        assert_eq!(ocr_job_1, 1);
+
+        // Starting ColorPicker/RegionSnip/TextExtract or finishing PickedColor/CapturedSnip bumps ocr_gen.
+        let after_new_tool = next_ocr_generation(&mut ocr_gen);
+        assert_ne!(after_new_tool, ocr_job_1);
+        assert_eq!(ocr_gen, 2);
+
+        let after_color_or_snip = next_ocr_generation(&mut ocr_gen);
+        assert_ne!(after_color_or_snip, ocr_job_1);
+        assert_eq!(ocr_gen, 3);
     }
 
     #[test]
