@@ -137,7 +137,7 @@ export function HeroDesktopStage() {
           transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.08, ease: EASE_OUT }}
           className="mx-auto mt-5 max-w-xl text-[15px] leading-relaxed text-[#9EA3B0] sm:text-[16px]"
         >
-          Pure Rust on Direct3D 11, Direct2D, and DirectComposition. Single 2.90 MiB executable
+          Pure Rust on Direct3D 11, Direct2D, and DirectComposition. Single 2.95 MiB executable
           with zero Chromium bloat.
         </motion.p>
 

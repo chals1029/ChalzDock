@@ -248,7 +248,7 @@ export function OptimizationCompare() {
                         {spec.label}
                       </h3>
                       <span className="font-mono-tabular text-[11px] text-zinc-400">
-                        v1.3.0 Spec
+                        v1.4.0 Spec
                       </span>
                     </div>
 
@@ -306,8 +306,8 @@ export function OptimizationCompare() {
               Bar values show measured Win11 <span className="font-mono-tabular text-zinc-300">v0.1.0</span>{' '}
               samples (<span className="font-mono-tabular text-zinc-300">35.9 MB</span> cold idle /{' '}
               <span className="font-mono-tabular text-zinc-300">51.6 MB</span> active popups); current{' '}
-              <span className="font-mono-tabular text-zinc-300">v1.3.0</span> with native D3D11 HLSL
-              Liquid Glass runs <span className="font-mono-tabular text-zinc-300">~64 MB</span> cold
+              <span className="font-mono-tabular text-zinc-300">v1.4.0</span> with native D3D11 HLSL
+              Liquid Glass runs <span className="font-mono-tabular text-zinc-300">~48–64 MB</span> cold
               idle and <span className="font-mono-tabular text-zinc-300">~2.1 MB</span>{' '}
               <span className="font-mono-tabular text-zinc-300">--watchdog</span>. Windows 11 Shell
               UI combines measured{' '}

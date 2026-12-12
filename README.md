@@ -14,7 +14,7 @@
 
 ## Overview
 
-ChalzDock replaces sluggish web-wrapped Windows docks with a single **2.95 MiB (`3,091,968` bytes)** native executable rendered directly on **Direct3D 11 HLSL**, **Direct2D**, **DirectComposition**, and **DirectWrite**.
+ChalzDock replaces sluggish web-wrapped Windows docks with a single **2.95 MiB (`3,093,504` bytes)** native executable rendered directly on **Direct3D 11 HLSL**, **Direct2D**, **DirectComposition**, and **DirectWrite**.
 
 It delivers **4-Edge Dock positioning** (`Bottom`, `Left`, `Right`, `Top`), **DockDoor-Style Live 60fps Window Preview Controls** (Always-on-Top Pin, flush Snap Left/Right, Minimize, Close), **Colorful Customizable Dock Stacks** (visual icon & color picker + custom `.ico`/`.png` icons), **Offline Screen Text Extractor / OCR (`Ctrl+Alt+O`)**, **Keep-Awake / Caffeine Mode (`30m` / `1h` / `∞`)**, **1-Click Audio Output Quick-Switcher** in the Dynamic Island Music tab, **Dedicated-Thread Win-Key Hook & Fullscreen/Gaming Solo-`Win` Blocker**, **Liquid Glass Color Picker (`Ctrl+Alt+P`)**, **Instant Region Snip → Dynamic Island Shelf (`Ctrl+Alt+S`)**, **Do Not Disturb / Focus Mode**, **Smart Windows Update button + pending-update badge** (`Update & Restart` / `Update & Shut Down`), **Global Shortcuts Suite** (`Win+A` & `Ctrl+Alt+C` Control Center, `Ctrl+Alt+M` Monitor, `Ctrl+Alt+T` Clock, `Ctrl+Alt+I` Island, `Ctrl+Alt+,` Settings), signature **Liquid Lift & Pulse** app-launch animations, **precompiled D3D11 HLSL Liquid Glass** across Control Center, System Monitor/Storage, and Settings, plus a **Glanceable Liquid Glass Dynamic Island** (floating Clock + Weather + Awake/DND idle pill, Alcove-style Brightness/Caps/Num Lock/Bluetooth/Charging/OCR/Awake HUDs, Media + Output Drawer, Notifications History + native toast suppression, Instant Web Search, Clipboard & Drag-Drop Shelf, Customizable City Weather, AI Quota, Focus Timer, and 1-click Settings gear) — all without Electron, Chromium, WebView2, or .NET.
 
@@ -36,7 +36,7 @@ Sampled on Windows 11 (`ChalzDock.exe`, release build; memory rows from historic
 | :--- | :--- | :--- | :--- | :--- |
 | **Private Memory (5s Cold Idle)** | **35.87 MB** (`PrivateMemorySize64`) | **1.81 MB** | Managed CLR heap (~60–90 MB typical) | Multi-process Chromium (~150–300+ MB typical) |
 | **Private Memory (Active Popups)** | **51.55 MB** (`PrivateMemorySize64`) | **1.71 MB** | Retained visual tree | Persistent Chromium renderer |
-| **Executable Binary** | **2.95 MiB (`3,091,968` B, 1 EXE)** | Built into `ChalzDock.exe` | App + external .NET desktop runtime | App + bundled Chromium + Node.js runtime |
+| **Executable Binary** | **2.95 MiB (`3,093,504` B, 1 EXE)** | Built into `ChalzDock.exe` | App + external .NET desktop runtime | App + bundled Chromium + Node.js runtime |
 | **Idle Event Pacing** | **150 ms `MsgWaitForMultipleObjects`** | **Kernel `INFINITE` process wait** | Framework dispatcher ticks | Blink / Node event loop |
 
 *Note: ChalzDock figures reflect a single-machine PowerShell `PrivateMemorySize64` sample (`working set` varies with Windows memory management); .NET/WPF and Electron entries describe typical architectural footprints rather than third-party benchmark runs.*

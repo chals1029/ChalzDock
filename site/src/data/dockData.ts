@@ -1,14 +1,14 @@
 export type IslandTabId = 'music' | 'shelf' | 'ai' | 'timer' | 'weather';
 
 export const WINDOWS_RELEASE = {
-  version: 'v1.3.0',
-  sizeLabel: '2.90 MiB',
-  sizeBytes: '3,044,352 B',
-  sha256: '25D80DABBF9C2605DB98F8A4EAEBD7A9CF3D4D647160C605C7F5BA0351F79C9D',
+  version: 'v1.4.0',
+  sizeLabel: '2.95 MiB',
+  sizeBytes: '3,093,504 B',
+  sha256: 'E68F03E5C727CC2BB1DFC221F180F28D4F48705647F09E916B27608770FE4E13',
   downloadUrl: '/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
-  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.3.0',
+  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.4.0',
   releasesUrl: 'https://github.com/chals1029/ChalzDock/releases',
 } as const;
 
@@ -81,7 +81,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '2.90 MiB single EXE (3,044,352 B)',
+    chalz: '2.95 MiB single EXE (3,093,504 B)',
     wpf: 'App + .NET runtime',
     electron: 'App + Chromium bundle',
   },
@@ -138,7 +138,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '2.90 MiB Single EXE',
+    badge: '2.95 MiB Single EXE',
     file: 'src/main.rs',
     role: 'Branches early into --watchdog or initializes the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',
@@ -210,9 +210,9 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'shelf',
     title: 'Screen Tools & Drag Shelf',
     shortLabel: 'Screen Tools & Shelf',
-    badge: 'Ctrl+Alt+S · Ctrl+Alt+P',
+    badge: 'Ctrl+Alt+S · P · O',
     file: 'src/sys/shelf.rs',
-    role: 'Instant Region Snip to Island Shelf, Liquid Glass Color Picker, clipboard history, and OLE drops.',
+    role: 'Offline WinRT OCR, Instant Region Snip to Island Shelf, Liquid Glass Color Picker, and OLE drops.',
     mascotSrc: '/brand/dock.png',
   },
   {
@@ -226,14 +226,27 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
   },
 ];
 
-export interface V130Highlight {
+export interface ReleaseHighlight {
   id: string;
   title: string;
   shortcut?: string;
   summary: string;
 }
 
-export const V130_HIGHLIGHTS: V130Highlight[] = [
+export const V140_HIGHLIGHTS: ReleaseHighlight[] = [
+  {
+    id: 'ocr-extract',
+    title: 'Offline Screen Text Extractor (OCR)',
+    shortcut: 'Ctrl+Alt+O',
+    summary:
+      'Drag across any screen region to copy text offline via native Windows WinRT OCR and save it to your Shelf.',
+  },
+  {
+    id: 'keep-awake',
+    title: 'Keep-Awake & Audio Quick-Switch',
+    summary:
+      'One-click Caffeine mode (30m / 1h / ∞) in Control Center plus a 1-click Audio Output drawer in Dynamic Island.',
+  },
   {
     id: 'preview-controls',
     title: 'Live Window Preview Controls',
@@ -242,35 +255,22 @@ export const V130_HIGHLIGHTS: V130Highlight[] = [
   },
   {
     id: 'color-picker',
-    title: 'Liquid Glass Color Picker',
-    shortcut: 'Ctrl+Alt+P',
+    title: 'Liquid Glass Color Picker & Snip',
+    shortcut: 'Ctrl+Alt+P · S',
     summary:
-      'Pixel-accurate desktop loupe with smoked-glass HUD and instant HEX or RGB clipboard copy.',
-  },
-  {
-    id: 'region-snip',
-    title: 'Instant Region Snip → Shelf',
-    shortcut: 'Ctrl+Alt+S',
-    summary:
-      'Capture any screen region and drop it directly onto the Dynamic Island Shelf for drag-and-drop.',
+      'Pixel-accurate desktop loupe for instant HEX/RGB copy and instant Region Snip straight to the Island Shelf.',
   },
   {
     id: 'pill-huds',
-    title: 'Glanceable Pill & System HUDs',
+    title: 'Glanceable Pill & Gaming Win-Key Guard',
     summary:
-      'Idle Liquid Glass status pill plus Alcove-style Brightness, Caps/Num Lock, Bluetooth, and Charging HUDs.',
+      'Floating Liquid Glass status pill, Alcove-style System HUDs, and dedicated-thread fullscreen solo-Win blocking.',
   },
   {
     id: 'focus-update',
     title: 'Focus / DND & Smart Windows Update',
     summary:
       'One-click Do Not Disturb silence plus pending-reboot badge for Update & Restart or Update & Shut Down.',
-  },
-  {
-    id: 'edges-stacks',
-    title: '4-Edge Dock & Customizable Stacks',
-    summary:
-      'Pin the dock to any screen edge with colorful customizable folder stacks and a global shortcuts suite.',
   },
 ];
 
