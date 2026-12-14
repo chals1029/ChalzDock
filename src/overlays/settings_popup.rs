@@ -1,6 +1,6 @@
 use crate::config::{
     AppConfig, DockPosition, DockStackConfig, SpotlightHotkey, StackColor, StackIcon, ThemePreset,
-    MAX_DOCK_STACKS,
+    WidgetPlacement, MAX_DOCK_STACKS,
 };
 use crate::dock::{draw_glossy_stack_squircle, draw_stack_glyph_preview};
 use crate::gfx::dcomp::{
@@ -26,8 +26,8 @@ const SIDEBAR_W: f32 = 188.0;
 const NAV_X: f32 = 12.0;
 const NAV_W: f32 = 164.0;
 const NAV_START_Y: f32 = 66.0;
-const NAV_ITEM_H: f32 = 40.0;
-const NAV_ITEM_GAP: f32 = 6.0;
+const NAV_ITEM_H: f32 = 36.0;
+const NAV_ITEM_GAP: f32 = 5.0;
 const SIDEBAR_FOOTER_Y: f32 = 426.0;
 const SIDEBAR_FOOTER_H: f32 = 32.0;
 const SIDEBAR_FOOTER_GAP: f32 = 6.0;
@@ -157,6 +157,11 @@ pub enum SettingsAction {
     SetIslandOpacity(f32),
     ToggleStartWithWindows,
     ToggleAiBlur,
+    ToggleAltTab3D,
+    ToggleAltTab3DReflections,
+    SetAltTab3DCardScale(f32),
+    SetAltTab3DTiltDeg(f32),
+    SetAltTab3DBackdropDim(f32),
     ToggleInterceptWinKey,
     ToggleInterceptWinR,
     SetInterceptWinA(bool),
@@ -175,6 +180,16 @@ pub enum SettingsAction {
         replace: bool,
     },
     UndoAutoScan,
+    SetWidgetMedia(WidgetPlacement),
+    SetWidgetWeather(WidgetPlacement),
+    SetWidgetAi(WidgetPlacement),
+    SetWidgetTimer(WidgetPlacement),
+    SetWidgetShelf(WidgetPlacement),
+    SetWidgetAwake(WidgetPlacement),
+    ToggleDockStats,
+    ToggleDockBattery,
+    ToggleDockQuickTools,
+    ToggleDockDnd,
     ResetDefaults,
     ExitChalzDock,
 }
@@ -183,6 +198,8 @@ pub enum SettingsAction {
 enum SettingsTab {
     Dock,
     Island,
+    Switcher,
+    Widgets,
     Themes,
     Surface,
     Scan,
@@ -190,9 +207,11 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Dock,
         Self::Island,
+        Self::Switcher,
+        Self::Widgets,
         Self::Themes,
         Self::Surface,
         Self::Scan,
@@ -203,6 +222,8 @@ impl SettingsTab {
         match self {
             Self::Dock => "Dock",
             Self::Island => "Island",
+            Self::Switcher => "Switcher",
+            Self::Widgets => "Widgets",
             Self::Themes => "Themes",
             Self::Surface => "Surface",
             Self::Scan => "Scan",
@@ -214,6 +235,8 @@ impl SettingsTab {
         match self {
             Self::Dock => "Dock",
             Self::Island => "Dynamic Island",
+            Self::Switcher => "3D Switcher",
+            Self::Widgets => "Widgets",
             Self::Themes => "Themes",
             Self::Surface => "Surface",
             Self::Scan => "Auto-Scan",
@@ -235,6 +258,9 @@ enum SliderKind {
     GlassDispersion,
     GlassFrost,
     GlassTint,
+    AltTabCardScale,
+    AltTabTiltDeg,
+    AltTabBackdropDim,
 }
 
 impl SliderKind {
@@ -251,6 +277,9 @@ impl SliderKind {
             Self::GlassDispersion => (0.0, 1.5),
             Self::GlassFrost => (0.0, 1.0),
             Self::GlassTint => (0.50, 1.35),
+            Self::AltTabCardScale => (0.75, 1.25),
+            Self::AltTabTiltDeg => (0.0, 60.0),
+            Self::AltTabBackdropDim => (0.0, 0.85),
         }
     }
 
@@ -266,7 +295,9 @@ impl SliderKind {
         let (min, max) = self.range();
         let raw = min + frac.clamp(0.0, 1.0) * (max - min);
         match self {
-            Self::DockHeight | Self::DockRadius | Self::DockBottomGap => raw.round(),
+            Self::DockHeight | Self::DockRadius | Self::DockBottomGap | Self::AltTabTiltDeg => {
+                raw.round()
+            }
             Self::DockOpacity
             | Self::IslandOpacity
             | Self::MagnificationScale
@@ -274,7 +305,9 @@ impl SliderKind {
             | Self::GlassRefraction
             | Self::GlassDispersion
             | Self::GlassFrost
-            | Self::GlassTint => (raw * 100.0).round() / 100.0,
+            | Self::GlassTint
+            | Self::AltTabCardScale
+            | Self::AltTabBackdropDim => (raw * 100.0).round() / 100.0,
         }
     }
 
@@ -291,6 +324,9 @@ impl SliderKind {
             Self::GlassDispersion => SettingsAction::SetGlassDispersion(value),
             Self::GlassFrost => SettingsAction::SetGlassFrost(value),
             Self::GlassTint => SettingsAction::SetGlassTint(value),
+            Self::AltTabCardScale => SettingsAction::SetAltTab3DCardScale(value),
+            Self::AltTabTiltDeg => SettingsAction::SetAltTab3DTiltDeg(value),
+            Self::AltTabBackdropDim => SettingsAction::SetAltTab3DBackdropDim(value),
         }
     }
 }
@@ -308,6 +344,12 @@ enum SegmentedKind {
     IslandPreset,
     SpotlightHotkey,
     ThemePreset,
+    WidgetMedia,
+    WidgetWeather,
+    WidgetAi,
+    WidgetTimer,
+    WidgetShelf,
+    WidgetAwake,
 }
 
 #[derive(Debug, Clone)]
@@ -363,6 +405,19 @@ enum RowIcon {
     Undo,
     Reset,
     Quit,
+    Switcher3D,
+    Reflections,
+    Tilt3D,
+    NowPlaying,
+    Weather,
+    AiSubs,
+    FocusTimer,
+    QuickShelf,
+    KeepAwake,
+    DockStats,
+    Battery,
+    QuickTools,
+    FocusDnd,
 }
 
 pub fn is_header_drag_point(lx: f32, ly: f32) -> bool {
@@ -431,6 +486,7 @@ pub struct SettingsWindowView {
     pub w: f32,
     pub h: f32,
     tab: SettingsTab,
+    widgets_scroll: f32,
     icon_dock: Option<ID2D1Bitmap1>,
     icon_island: Option<ID2D1Bitmap1>,
     icon_themes: Option<ID2D1Bitmap1>,
@@ -523,6 +579,7 @@ impl SettingsWindowView {
             w: SETTINGS_W as f32,
             h: SETTINGS_H as f32,
             tab: SettingsTab::Dock,
+            widgets_scroll: 0.0,
             icon_dock,
             icon_island,
             icon_themes,
@@ -708,6 +765,9 @@ impl SettingsWindowView {
         if let Some(target) = hit_target {
             match target {
                 HitTarget::Tab(tab) => {
+                    if self.tab != tab {
+                        self.widgets_scroll = 0.0;
+                    }
                     self.tab = tab;
                     return None;
                 }
@@ -774,6 +834,25 @@ impl SettingsWindowView {
         None
     }
 
+    pub fn handle_wheel(&mut self, delta: i32) -> bool {
+        if self.tab != SettingsTab::Widgets || delta == 0 {
+            return false;
+        }
+        let geom = widgets_tab_geometry();
+        let max_scroll = geom.max_scroll();
+        if max_scroll <= 0.0 {
+            return false;
+        }
+        let step = -(delta as f32 / 120.0) * 34.0;
+        let next = (self.widgets_scroll + step).clamp(0.0, max_scroll);
+        if (next - self.widgets_scroll).abs() > f32::EPSILON {
+            self.widgets_scroll = next;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn on_mouse_leave(&mut self) {
         self.mouse_pos = None;
         self.on_mouse_up();
@@ -821,6 +900,8 @@ impl SettingsWindowView {
         match self.tab {
             SettingsTab::Dock => self.draw_dock_tab(cfg),
             SettingsTab::Island => self.draw_island_tab(cfg),
+            SettingsTab::Switcher => self.draw_switcher_tab(cfg),
+            SettingsTab::Widgets => self.draw_widgets_tab(cfg),
             SettingsTab::Themes => self.draw_themes_tab(cfg),
             SettingsTab::Surface => self.draw_surface_tab(cfg),
             SettingsTab::Scan => self.draw_scan_tab(cfg, scan),
@@ -845,6 +926,7 @@ impl SettingsWindowView {
         match tab {
             SettingsTab::Dock => self.icon_dock.as_ref(),
             SettingsTab::Island => self.icon_island.as_ref(),
+            SettingsTab::Switcher | SettingsTab::Widgets => None,
             SettingsTab::Themes => self.icon_themes.as_ref(),
             SettingsTab::Surface => self.icon_surface.as_ref(),
             SettingsTab::Scan => self.icon_scan.as_ref(),
@@ -937,7 +1019,7 @@ impl SettingsWindowView {
             },
         );
 
-        // 6 navigation tabs (no one-sided accent bars; raised pill when active)
+        // 8 navigation tabs (no one-sided accent bars; raised pill when active)
         for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
             let y = NAV_START_Y + idx as f32 * (NAV_ITEM_H + NAV_ITEM_GAP);
             let r = rect_f(NAV_X, y, NAV_W, NAV_ITEM_H);
@@ -969,9 +1051,16 @@ impl SettingsWindowView {
             } else {
                 0.85
             };
+            let icon_size = 24.0;
+            let icon_x = 21.0;
+            let icon_y = y + (NAV_ITEM_H - icon_size) * 0.5;
             if let Some(bmp) = self.tab_icon(tab) {
                 self.surface
-                    .draw_bitmap(bmp, rect_f(20.0, y + 7.0, 26.0, 26.0), icon_opacity);
+                    .draw_bitmap(bmp, rect_f(icon_x, icon_y, icon_size, icon_size), icon_opacity);
+            } else if tab == SettingsTab::Widgets {
+                self.draw_widgets_tab_icon(cfg, icon_x, icon_y, icon_size, active, icon_opacity);
+            } else {
+                self.draw_switcher_tab_icon(cfg, icon_x, icon_y, icon_size, active, icon_opacity);
             }
 
             let (fg, fmt) = if active {
@@ -2280,6 +2369,1039 @@ impl SettingsWindowView {
         );
     }
 
+    fn draw_switcher_tab_icon(
+        &self,
+        cfg: &AppConfig,
+        x: f32,
+        y: f32,
+        size: f32,
+        active: bool,
+        opacity: f32,
+    ) {
+        let is_liquid = cfg.is_liquid_glass();
+        let squircle = rect_f(x + 1.0, y + 1.0, size - 2.0, size - 2.0);
+        let sq_fill = if is_liquid {
+            (0.08, 0.11, 0.18, 0.72 * opacity)
+        } else {
+            (0.10, 0.11, 0.14, 0.90 * opacity)
+        };
+        let sq_rim = if active {
+            (1.0, 1.0, 1.0, 0.28 * opacity)
+        } else {
+            (1.0, 1.0, 1.0, 0.14 * opacity)
+        };
+        self.surface.fill_rounded_rect(squircle, 6.5, sq_fill);
+        self.surface.stroke_rounded_rect(squircle, 6.5, 0.9, sq_rim);
+
+        let cx = x + size * 0.5;
+        let cy = y + size * 0.5;
+        let side_col = (0.76, 0.80, 0.88, 0.56 * opacity);
+        let side_fill = (0.86, 0.89, 0.96, 0.12 * opacity);
+
+        // Left & right tilted miniature cards
+        let left_card = rect_f(cx - 8.8, cy - 4.2, 4.4, 8.4);
+        let right_card = rect_f(cx + 4.4, cy - 4.2, 4.4, 8.4);
+        self.surface.fill_rounded_rect(left_card, 1.3, side_fill);
+        self.surface
+            .stroke_rounded_rect(left_card, 1.3, 0.9, side_col);
+        self.surface.fill_rounded_rect(right_card, 1.3, side_fill);
+        self.surface
+            .stroke_rounded_rect(right_card, 1.3, 0.9, side_col);
+
+        // Center hero card
+        let hero_card = rect_f(cx - 4.0, cy - 6.0, 8.0, 12.0);
+        self.surface
+            .fill_rounded_rect(hero_card, 1.8, (0.90, 0.92, 0.96, 0.28 * opacity));
+        self.surface
+            .stroke_rounded_rect(hero_card, 1.8, 1.1, (0.94, 0.95, 0.98, 0.94 * opacity));
+        self.surface.draw_line(
+            hero_card.left + 1.8,
+            hero_card.top + 3.0,
+            hero_card.right - 1.8,
+            hero_card.top + 3.0,
+            0.9,
+            (0.94, 0.95, 0.98, 0.72 * opacity),
+        );
+    }
+
+    fn draw_switcher_preview(&self, cfg: &AppConfig) {
+        let (stage, clipped) = self.draw_preview_stage_shell(PREVIEW_Y + PREVIEW_H * 0.5);
+        let is_liquid = cfg.is_liquid_glass();
+
+        // Backdrop dim layer reacting to cfg.alt_tab_3d_backdrop_dim
+        let dim_alpha = cfg.alt_tab_3d_backdrop_dim.clamp(0.0, 0.85);
+        let backdrop_col = if is_liquid {
+            (0.04, 0.06, 0.12, (dim_alpha * 0.65).clamp(0.06, 0.58))
+        } else {
+            (0.015, 0.018, 0.024, (dim_alpha * 0.88).clamp(0.08, 0.78))
+        };
+        self.surface.fill_rounded_rect(stage, 0.0, backdrop_col);
+
+        let cx = stage.left + CONTENT_W * 0.5;
+        let cy = stage.top + 31.0;
+
+        if cfg.alt_tab_3d_enabled {
+            let scale = cfg.alt_tab_3d_card_scale.clamp(0.75, 1.25);
+            let tilt_deg = cfg.alt_tab_3d_tilt_deg.clamp(0.0, 60.0);
+            let tilt_norm = tilt_deg / 60.0;
+
+            let w0 = (56.0 * scale).clamp(40.0, 72.0);
+            let h0 = (32.0 * scale).clamp(22.0, 40.0);
+            let step_x = 58.0 * scale * (1.0 - 0.22 * tilt_norm);
+
+            // Draw order: outer (-2, +2), inner (-1, +1), center (0)
+            let offsets: [i32; 5] = [-2, 2, -1, 1, 0];
+            for offset in offsets {
+                let abs_o = offset.abs();
+                let (cw, ch, alpha_mul) = match abs_o {
+                    0 => (w0, h0, 1.0_f32),
+                    1 => (
+                        w0 * (0.86 - 0.34 * tilt_norm),
+                        h0 * (0.84 - 0.08 * tilt_norm),
+                        0.76,
+                    ),
+                    _ => (
+                        w0 * (0.72 - 0.38 * tilt_norm),
+                        h0 * (0.68 - 0.10 * tilt_norm),
+                        0.46,
+                    ),
+                };
+                let card_cx = cx + offset as f32 * step_x;
+                let card_r = rect_f(card_cx - cw * 0.5, cy - ch * 0.5, cw, ch);
+                let radius = if abs_o == 0 { 5.5 } else { 4.2 };
+
+                // Subtle reflection below cards when reflections are enabled
+                if cfg.alt_tab_3d_reflections && abs_o <= 1 {
+                    let refl_h = (ch * 0.34).clamp(6.0, 12.0);
+                    let refl_r = rect_f(card_r.left, card_r.bottom + 2.5, cw, refl_h);
+                    let refl_alpha = if abs_o == 0 { 0.14 } else { 0.08 };
+                    self.surface.fill_rounded_rect(
+                        refl_r,
+                        3.0,
+                        (0.84, 0.88, 0.96, refl_alpha),
+                    );
+                }
+
+                // Soft shadow
+                self.surface.fill_rounded_rect(
+                    rect_f(card_r.left + 1.5, card_r.top + 2.5, cw, ch),
+                    radius,
+                    (0.0, 0.0, 0.0, 0.34 * alpha_mul),
+                );
+
+                // Card surface
+                let fill = if is_liquid {
+                    (0.16, 0.21, 0.32, (0.42 + 0.22 * (1.0 - abs_o as f32 * 0.3)) * alpha_mul)
+                } else {
+                    (0.11, 0.12, 0.15, (0.72 + 0.18 * (1.0 - abs_o as f32 * 0.3)) * alpha_mul)
+                };
+                let rim = if abs_o == 0 {
+                    (0.94, 0.96, 1.0, 0.62)
+                } else {
+                    (1.0, 1.0, 1.0, 0.26 * alpha_mul)
+                };
+                self.surface.fill_rounded_rect(card_r, radius, fill);
+                self.surface.stroke_rounded_rect(
+                    rect_f(card_r.left + 0.5, card_r.top + 0.5, cw - 1.0, ch - 1.0),
+                    (radius - 0.5).max(1.0),
+                    1.0,
+                    rim,
+                );
+
+                // Perspective inner edge highlight for tilted side cards
+                if abs_o > 0 && tilt_norm > 0.05 {
+                    let edge_x = if offset < 0 {
+                        card_r.right - 1.5
+                    } else {
+                        card_r.left + 1.5
+                    };
+                    self.surface.draw_line(
+                        edge_x,
+                        card_r.top + 3.0,
+                        edge_x,
+                        card_r.bottom - 3.0,
+                        1.2,
+                        (1.0, 1.0, 1.0, 0.28 * tilt_norm * alpha_mul),
+                    );
+                }
+
+                // Mini window header bar + UI skeleton inside center hero card
+                if abs_o == 0 {
+                    let bar_y = card_r.top + 5.5;
+                    self.surface.draw_line(
+                        card_r.left + 5.0,
+                        bar_y,
+                        card_r.right - 5.0,
+                        bar_y,
+                        1.0,
+                        (1.0, 1.0, 1.0, 0.24),
+                    );
+                    self.surface.fill_rounded_rect(
+                        rect_f(card_r.left + 6.0, bar_y + 4.5, cw * 0.48, 3.0),
+                        1.5,
+                        (0.88, 0.90, 0.95, 0.44),
+                    );
+                    self.surface.fill_rounded_rect(
+                        rect_f(card_r.left + 6.0, bar_y + 10.5, cw * 0.66, 2.5),
+                        1.25,
+                        (0.82, 0.85, 0.92, 0.24),
+                    );
+                }
+            }
+
+            let tilt_str = if tilt_deg < 1.0 {
+                "Flat".to_string()
+            } else {
+                format!("{:.0}°", tilt_deg.round())
+            };
+            let status_text = format!(
+                "{:.0}%  ·  {}  ·  Dim {:.0}%",
+                (scale * 100.0).round(),
+                tilt_str,
+                (dim_alpha * 100.0).round()
+            );
+            self.surface.draw_text(
+                &status_text,
+                &self.fmt_stage_tag,
+                rect_f(stage.left + 12.0, stage.bottom - 20.0, CONTENT_W - 24.0, 16.0),
+                TEXT_SECTION,
+            );
+        } else {
+            // Ghosted flat cards + disabled status badge
+            for offset in [-1_i32, 1, 0] {
+                let cw = if offset == 0 { 52.0 } else { 40.0 };
+                let ch = if offset == 0 { 28.0 } else { 22.0 };
+                let card_cx = cx + offset as f32 * 50.0;
+                let card_r = rect_f(card_cx - cw * 0.5, cy - ch * 0.5 - 3.0, cw, ch);
+                self.surface
+                    .fill_rounded_rect(card_r, 4.0, (1.0, 1.0, 1.0, 0.03));
+                self.surface.stroke_rounded_rect(
+                    card_r,
+                    4.0,
+                    0.9,
+                    (1.0, 1.0, 1.0, 0.12),
+                );
+            }
+            let badge_w = 244.0;
+            let badge_r = rect_f(
+                stage.left + (CONTENT_W - badge_w) * 0.5,
+                stage.bottom - 23.0,
+                badge_w,
+                18.0,
+            );
+            self.draw_stage_badge_at(badge_r, "Disabled — Windows default Alt+Tab active");
+        }
+
+        self.finish_preview_stage_shell(stage, clipped);
+    }
+
+    fn draw_switcher_tab(&mut self, cfg: &AppConfig) {
+        self.draw_switcher_preview(cfg);
+
+        let geom = switcher_tab_geometry();
+
+        // SWITCHER card (paired toggle row: 3D Alt-Tab | Reflections)
+        self.draw_section_label(cfg, "SWITCHER", geom.beh_label_y);
+        self.draw_card(
+            cfg,
+            rect_f(CONTENT_X, geom.beh_card_y, CONTENT_W, geom.row_h),
+        );
+        self.draw_paired_toggle_row(
+            cfg,
+            geom.beh_card_y,
+            geom.row_h,
+            (
+                RowIcon::Switcher3D,
+                "3D Alt-Tab",
+                cfg.alt_tab_3d_enabled,
+                SettingsAction::ToggleAltTab3D,
+            ),
+            (
+                RowIcon::Reflections,
+                "Reflections",
+                cfg.alt_tab_3d_reflections,
+                SettingsAction::ToggleAltTab3DReflections,
+            ),
+        );
+
+        // APPEARANCE card (3 sliders: Card Size, 3D Tilt, Backdrop Dim)
+        self.draw_section_label(cfg, "APPEARANCE", geom.app_label_y);
+        self.draw_card(
+            cfg,
+            rect_f(CONTENT_X, geom.app_card_y, CONTENT_W, 3.0 * geom.row_h),
+        );
+
+        let interactive = cfg.alt_tab_3d_enabled;
+        let dim = if interactive { 1.0 } else { 0.38 };
+
+        self.draw_slider_row(
+            cfg,
+            geom.app_card_y,
+            geom.row_h,
+            RowIcon::IslandSize,
+            "Card Size",
+            SliderKind::AltTabCardScale,
+            cfg.alt_tab_3d_card_scale,
+            &format!("{:.0}%", (cfg.alt_tab_3d_card_scale * 100.0).round()),
+            interactive,
+            dim,
+        );
+        self.draw_row_divider(cfg, geom.app_card_y + geom.row_h);
+
+        let tilt_label = if cfg.alt_tab_3d_tilt_deg < 1.0 {
+            "Flat".to_string()
+        } else {
+            format!("{:.0}°", cfg.alt_tab_3d_tilt_deg.round())
+        };
+        self.draw_slider_row(
+            cfg,
+            geom.app_card_y + geom.row_h,
+            geom.row_h,
+            RowIcon::Tilt3D,
+            "3D Tilt",
+            SliderKind::AltTabTiltDeg,
+            cfg.alt_tab_3d_tilt_deg,
+            &tilt_label,
+            interactive,
+            dim,
+        );
+        self.draw_row_divider(cfg, geom.app_card_y + 2.0 * geom.row_h);
+
+        self.draw_slider_row(
+            cfg,
+            geom.app_card_y + 2.0 * geom.row_h,
+            geom.row_h,
+            RowIcon::Opacity,
+            "Backdrop Dim",
+            SliderKind::AltTabBackdropDim,
+            cfg.alt_tab_3d_backdrop_dim,
+            &format!("{:.0}%", (cfg.alt_tab_3d_backdrop_dim * 100.0).round()),
+            interactive,
+            dim,
+        );
+    }
+
+    fn draw_widgets_tab_icon(
+        &self,
+        cfg: &AppConfig,
+        x: f32,
+        y: f32,
+        size: f32,
+        active: bool,
+        opacity: f32,
+    ) {
+        let is_liquid = cfg.is_liquid_glass();
+        let squircle = rect_f(x + 1.0, y + 1.0, size - 2.0, size - 2.0);
+        let sq_fill = if is_liquid {
+            (0.08, 0.11, 0.18, 0.72 * opacity)
+        } else {
+            (0.10, 0.11, 0.14, 0.90 * opacity)
+        };
+        let sq_rim = if active {
+            (1.0, 1.0, 1.0, 0.28 * opacity)
+        } else {
+            (1.0, 1.0, 1.0, 0.14 * opacity)
+        };
+        self.surface.fill_rounded_rect(squircle, 6.0, sq_fill);
+        self.surface.stroke_rounded_rect(squircle, 6.0, 0.9, sq_rim);
+
+        // 2x2 modular widget bento squares inside squircle
+        let cx = x + size * 0.5;
+        let cy = y + size * 0.5;
+        let cell = 5.0;
+        let gap = 2.0;
+        let half = cell + gap * 0.5;
+        let bright_fill = (0.94, 0.95, 0.98, 0.88 * opacity);
+        let soft_fill = (0.86, 0.89, 0.96, 0.16 * opacity);
+        let soft_rim = (0.90, 0.92, 0.96, 0.78 * opacity);
+
+        let cells = [
+            (cx - half, cy - half, true),
+            (cx + gap * 0.5, cy - half, false),
+            (cx - half, cy + gap * 0.5, false),
+            (cx + gap * 0.5, cy + gap * 0.5, false),
+        ];
+        for (bx, by, highlight) in cells {
+            let r = rect_f(bx, by, cell, cell);
+            if highlight {
+                self.surface.fill_rounded_rect(r, 1.4, bright_fill);
+            } else {
+                self.surface.fill_rounded_rect(r, 1.4, soft_fill);
+                self.surface.stroke_rounded_rect(r, 1.4, 0.95, soft_rim);
+            }
+        }
+    }
+
+    fn draw_widgets_preview(&self, cfg: &AppConfig) {
+        let (stage, clipped) = self.draw_preview_stage_shell(PREVIEW_Y + PREVIEW_H * 0.5);
+
+        // Subtle top bezel edge hint
+        self.surface.draw_line(
+            stage.left + 44.0,
+            stage.top + 1.5,
+            stage.right - 44.0,
+            stage.top + 1.5,
+            1.0,
+            (1.0, 1.0, 1.0, 0.08),
+        );
+
+        // 1. Miniature Dynamic Island pill (top of preview)
+        let island_h = 20.0;
+        let island_y = stage.top + 8.0;
+        let island_cy = island_y + island_h * 0.5;
+        let media_w = 32.0;
+        let weather_w = 28.0;
+        let ai_w = 24.0;
+        let timer_w = 28.0;
+        let shelf_w = 12.0;
+        let awake_w = 12.0;
+        let island_gap = 4.0;
+
+        let mut island_items_w = 0.0_f32;
+        let mut island_count = 0;
+        for (on, w) in [
+            (cfg.widget_media.on_island(), media_w),
+            (cfg.widget_weather.on_island(), weather_w),
+            (cfg.widget_ai.on_island(), ai_w),
+            (cfg.widget_timer.on_island(), timer_w),
+            (cfg.widget_shelf.on_island(), shelf_w),
+            (cfg.widget_awake.on_island(), awake_w),
+        ] {
+            if on {
+                if island_count > 0 {
+                    island_items_w += island_gap;
+                }
+                island_items_w += w;
+                island_count += 1;
+            }
+        }
+        let island_w = if island_count == 0 {
+            104.0
+        } else {
+            (20.0 + island_items_w + 18.0).max(104.0)
+        };
+        let island_x = stage.left + (CONTENT_W - island_w) * 0.5;
+        let island_r = rect_f(island_x, island_y, island_w, island_h);
+        let island_rad = island_h * 0.5;
+
+        self.surface.fill_rounded_rect(
+            rect_f(island_x + 2.0, island_y + 2.0, island_w - 4.0, island_h),
+            island_rad,
+            (0.0, 0.0, 0.0, 0.36),
+        );
+        self.surface
+            .fill_rounded_rect(island_r, island_rad, (0.04, 0.045, 0.055, 0.90));
+        self.surface.stroke_rounded_rect(
+            rect_f(island_x + 0.5, island_y + 0.5, island_w - 1.0, island_h - 1.0),
+            island_rad - 0.5,
+            1.0,
+            (1.0, 1.0, 1.0, 0.20),
+        );
+
+        let mut ix = island_x + 10.0;
+        if cfg.widget_media.on_island() {
+            self.surface
+                .fill_ellipse(ix + 3.8, island_cy, 3.6, 3.6, (0.45, 0.86, 0.62, 0.94));
+            let eq_heights = [4.5_f32, 8.5, 5.5, 9.0];
+            for (idx, eh) in eq_heights.into_iter().enumerate() {
+                let ex = ix + 11.0 + idx as f32 * 3.8;
+                self.surface.fill_rounded_rect(
+                    rect_f(ex, island_cy - eh * 0.5, 2.0, eh),
+                    1.0,
+                    (0.88, 0.91, 0.96, if idx % 2 == 1 { 0.92 } else { 0.58 }),
+                );
+            }
+            ix += media_w + island_gap;
+        }
+
+        if cfg.widget_ai.on_island() {
+            self.surface.fill_rounded_rect(
+                rect_f(ix, island_cy - 5.5, ai_w, 11.0),
+                4.0,
+                (1.0, 1.0, 1.0, 0.12),
+            );
+            self.surface.draw_text(
+                "84%",
+                &self.fmt_stage_tag,
+                rect_f(ix + 1.5, island_y + 2.0, ai_w - 2.0, 16.0),
+                TEXT_PRIMARY,
+            );
+            ix += ai_w + island_gap;
+        }
+
+        if cfg.widget_timer.on_island() {
+            self.surface.fill_rounded_rect(
+                rect_f(ix, island_cy - 5.5, timer_w, 11.0),
+                4.0,
+                (0.76, 0.84, 0.96, 0.16),
+            );
+            self.surface
+                .stroke_ellipse(ix + 5.5, island_cy, 2.5, 2.5, 1.0, (0.86, 0.91, 0.98, 0.90));
+            self.surface.draw_text(
+                "25m",
+                &self.fmt_stage_tag,
+                rect_f(ix + 9.0, island_y + 2.0, 20.0, 16.0),
+                TEXT_PRIMARY,
+            );
+            ix += timer_w + island_gap;
+        }
+
+        if cfg.widget_shelf.on_island() {
+            self.surface.fill_rounded_rect(
+                rect_f(ix + 1.0, island_cy - 4.0, 10.0, 8.0),
+                2.5,
+                (0.82, 0.86, 0.94, 0.24),
+            );
+            self.surface
+                .fill_ellipse(ix + 6.0, island_cy, 2.2, 2.2, (0.90, 0.92, 0.96, 0.92));
+            ix += shelf_w + island_gap;
+        }
+
+        if cfg.widget_awake.on_island() {
+            self.surface
+                .fill_ellipse(ix + 6.0, island_cy, 3.2, 3.2, (0.96, 0.78, 0.42, 0.94));
+            ix += awake_w + island_gap;
+        }
+
+        if cfg.widget_weather.on_island() {
+            let sun_x = ix + 3.0;
+            self.surface
+                .fill_ellipse(sun_x, island_cy, 2.8, 2.8, (0.96, 0.84, 0.45, 0.94));
+            self.surface.draw_text(
+                "21°",
+                &self.fmt_stage_tag,
+                rect_f(sun_x + 4.5, island_y + 2.0, 24.0, 16.0),
+                TEXT_PRIMARY,
+            );
+        }
+
+        if island_count == 0 {
+            self.surface.fill_ellipse(
+                stage.left + CONTENT_W * 0.5,
+                island_cy,
+                2.2,
+                2.2,
+                (0.70, 0.73, 0.80, 0.65),
+            );
+        }
+
+        // 2. Miniature Dock capsule (bottom of preview)
+        let dock_h = 21.0;
+        let dock_y = stage.bottom - dock_h - 8.0;
+        let dock_cy = dock_y + dock_h * 0.5;
+        let tile_sz = 11.0;
+        let tile_gap = 4.0;
+        let tiles_w = 4.0 * tile_sz + 3.0 * tile_gap;
+
+        let media_dock_w = 30.0;
+        let weather_dock_w = 26.0;
+        let ai_dock_w = 22.0;
+        let timer_dock_w = 22.0;
+        let shelf_dock_w = 11.0;
+        let awake_dock_w = 11.0;
+        let stats_dock_w = 14.0;
+        let battery_dock_w = 22.0;
+        let tools_dock_w = 14.0;
+        let dnd_dock_w = 12.0;
+        let mod_gap = 4.0;
+
+        let mut extra_w = 0.0;
+        for (on, w) in [
+            (cfg.widget_media.on_dock(), media_dock_w),
+            (cfg.widget_weather.on_dock(), weather_dock_w),
+            (cfg.widget_ai.on_dock(), ai_dock_w),
+            (cfg.widget_timer.on_dock(), timer_dock_w),
+            (cfg.widget_shelf.on_dock(), shelf_dock_w),
+            (cfg.widget_awake.on_dock(), awake_dock_w),
+            (cfg.dock_stats_enabled, stats_dock_w),
+            (cfg.dock_battery_enabled, battery_dock_w),
+            (cfg.dock_quick_tools_enabled, tools_dock_w),
+            (cfg.dock_dnd_enabled, dnd_dock_w),
+        ] {
+            if on {
+                extra_w += mod_gap + w;
+            }
+        }
+
+        let dock_w = 14.0 + tiles_w + extra_w;
+        let dock_x = stage.left + (CONTENT_W - dock_w) * 0.5;
+        let dock_r = rect_f(dock_x, dock_y, dock_w, dock_h);
+
+        self.surface.fill_rounded_rect(
+            rect_f(dock_x + 2.0, dock_y + 2.5, dock_w - 4.0, dock_h),
+            8.5,
+            (0.0, 0.0, 0.0, 0.34),
+        );
+        self.surface
+            .fill_rounded_rect(dock_r, 8.5, (0.11, 0.118, 0.140, 0.84));
+        self.surface.stroke_rounded_rect(
+            rect_f(dock_x + 0.5, dock_y + 0.5, dock_w - 1.0, dock_h - 1.0),
+            8.0,
+            1.0,
+            (1.0, 1.0, 1.0, 0.20),
+        );
+
+        let mut cursor_x = dock_x + 7.0;
+        let tones: [(f32, f32, f32, f32); 4] = [
+            (0.50, 0.52, 0.58, 0.92),
+            (0.88, 0.90, 0.94, 0.98),
+            (0.68, 0.70, 0.76, 0.94),
+            (0.50, 0.52, 0.58, 0.92),
+        ];
+        for (i, tone) in tones.into_iter().enumerate() {
+            let tx = cursor_x + i as f32 * (tile_sz + tile_gap);
+            let tr = rect_f(tx, dock_cy - tile_sz * 0.5, tile_sz, tile_sz);
+            if i == 1 && cfg.liquid_lens_enabled {
+                let lens_d = tile_sz + 5.0;
+                let lens_r = rect_f(
+                    tx + tile_sz * 0.5 - lens_d * 0.5,
+                    dock_cy - lens_d * 0.5,
+                    lens_d,
+                    lens_d,
+                );
+                self.surface.draw_liquid_droplet(
+                    cfg,
+                    LiquidDropletParams {
+                        rect: lens_r,
+                        radius: lens_d * 0.5,
+                        opacity: 0.92,
+                        accent_rgb: (0.94, 0.96, 1.0),
+                        accent_strength: 0.65,
+                        sheer_center: 1.0,
+                    },
+                );
+            }
+            self.surface.fill_rounded_rect(tr, 2.8, tone);
+        }
+        cursor_x += tiles_w;
+
+        if cfg.widget_media.on_dock() {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 6.5, media_dock_w, 13.0);
+            self.surface
+                .fill_rounded_rect(pill, 4.5, (1.0, 1.0, 1.0, 0.10));
+            self.surface.fill_ellipse(
+                cursor_x + 6.5,
+                dock_cy,
+                2.8,
+                2.8,
+                (0.45, 0.86, 0.62, 0.94),
+            );
+            self.surface.fill_rounded_rect(
+                rect_f(cursor_x + 12.0, dock_cy - 2.5, 2.0, 5.0),
+                0.8,
+                TEXT_PRIMARY,
+            );
+            self.surface.fill_rounded_rect(
+                rect_f(cursor_x + 15.5, dock_cy - 3.5, 2.0, 7.0),
+                0.8,
+                TEXT_PRIMARY,
+            );
+            self.surface.fill_rounded_rect(
+                rect_f(cursor_x + 19.0, dock_cy - 2.0, 2.0, 4.0),
+                0.8,
+                TEXT_MUTED,
+            );
+            cursor_x += media_dock_w;
+        }
+
+        if cfg.widget_weather.on_dock() {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 6.5, weather_dock_w, 13.0);
+            self.surface
+                .fill_rounded_rect(pill, 4.5, (1.0, 1.0, 1.0, 0.10));
+            self.surface.fill_ellipse(
+                cursor_x + 5.5,
+                dock_cy,
+                2.3,
+                2.3,
+                (0.96, 0.84, 0.45, 0.94),
+            );
+            self.surface.draw_text(
+                "21°",
+                &self.fmt_stage_tag,
+                rect_f(cursor_x + 9.0, dock_cy - 7.5, 18.0, 15.0),
+                TEXT_PRIMARY,
+            );
+            cursor_x += weather_dock_w;
+        }
+
+        if cfg.widget_ai.on_dock() {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 6.5, ai_dock_w, 13.0);
+            self.surface
+                .fill_rounded_rect(pill, 4.5, (1.0, 1.0, 1.0, 0.11));
+            self.surface.draw_text(
+                "84%",
+                &self.fmt_stage_tag,
+                rect_f(cursor_x + 1.5, dock_cy - 7.5, ai_dock_w - 2.0, 15.0),
+                TEXT_PRIMARY,
+            );
+            cursor_x += ai_dock_w;
+        }
+
+        if cfg.widget_timer.on_dock() {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 6.5, timer_dock_w, 13.0);
+            self.surface
+                .fill_rounded_rect(pill, 4.5, (0.76, 0.84, 0.96, 0.14));
+            self.surface.draw_text(
+                "25m",
+                &self.fmt_stage_tag,
+                rect_f(cursor_x + 1.5, dock_cy - 7.5, timer_dock_w - 2.0, 15.0),
+                TEXT_PRIMARY,
+            );
+            cursor_x += timer_dock_w;
+        }
+
+        if cfg.widget_shelf.on_dock() {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 5.5, shelf_dock_w, 11.0);
+            self.surface
+                .fill_rounded_rect(pill, 3.5, (1.0, 1.0, 1.0, 0.10));
+            self.surface.fill_ellipse(
+                cursor_x + shelf_dock_w * 0.5,
+                dock_cy,
+                2.2,
+                2.2,
+                (0.86, 0.89, 0.95, 0.90),
+            );
+            cursor_x += shelf_dock_w;
+        }
+
+        if cfg.widget_awake.on_dock() {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 5.5, awake_dock_w, 11.0);
+            self.surface
+                .fill_rounded_rect(pill, 3.5, (0.96, 0.78, 0.42, 0.16));
+            self.surface.fill_ellipse(
+                cursor_x + awake_dock_w * 0.5,
+                dock_cy,
+                2.4,
+                2.4,
+                (0.96, 0.78, 0.42, 0.94),
+            );
+            cursor_x += awake_dock_w;
+        }
+
+        if cfg.dock_stats_enabled {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 6.5, stats_dock_w, 13.0);
+            self.surface
+                .fill_rounded_rect(pill, 4.0, (1.0, 1.0, 1.0, 0.08));
+            self.surface.fill_rounded_rect(
+                rect_f(cursor_x + 3.5, dock_cy - 2.5, 2.5, 6.0),
+                0.9,
+                (0.84, 0.88, 0.95, 0.90),
+            );
+            self.surface.fill_rounded_rect(
+                rect_f(cursor_x + 8.0, dock_cy - 4.0, 2.5, 7.5),
+                0.9,
+                (0.68, 0.74, 0.84, 0.80),
+            );
+            cursor_x += stats_dock_w;
+        }
+
+        if cfg.dock_battery_enabled {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 6.5, battery_dock_w, 13.0);
+            self.surface
+                .fill_rounded_rect(pill, 4.0, (0.45, 0.86, 0.62, 0.14));
+            self.surface.draw_text(
+                "92%",
+                &self.fmt_stage_tag,
+                rect_f(cursor_x + 1.5, dock_cy - 7.5, battery_dock_w - 2.0, 15.0),
+                TEXT_PRIMARY,
+            );
+            cursor_x += battery_dock_w;
+        }
+
+        if cfg.dock_quick_tools_enabled {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 6.5, tools_dock_w, 13.0);
+            self.surface
+                .fill_rounded_rect(pill, 4.0, (1.0, 1.0, 1.0, 0.09));
+            for dy in [-2.2_f32, 2.2] {
+                for dx in [-2.2_f32, 2.2] {
+                    self.surface.fill_ellipse(
+                        cursor_x + tools_dock_w * 0.5 + dx,
+                        dock_cy + dy,
+                        1.1,
+                        1.1,
+                        (0.88, 0.90, 0.95, 0.90),
+                    );
+                }
+            }
+            cursor_x += tools_dock_w;
+        }
+
+        if cfg.dock_dnd_enabled {
+            cursor_x += mod_gap;
+            let pill = rect_f(cursor_x, dock_cy - 6.5, dnd_dock_w, 13.0);
+            self.surface
+                .fill_rounded_rect(pill, 4.0, (0.68, 0.72, 0.94, 0.16));
+            self.surface.draw_arc(
+                cursor_x + dnd_dock_w * 0.5 + 0.8,
+                dock_cy,
+                3.0,
+                125.0,
+                220.0,
+                1.3,
+                (0.84, 0.86, 0.98, 0.94),
+            );
+        }
+
+        self.finish_preview_stage_shell(stage, clipped);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_widget_placement_row(
+        &mut self,
+        cfg: &AppConfig,
+        y: f32,
+        h: f32,
+        icon: RowIcon,
+        label: &str,
+        kind: SegmentedKind,
+        current: WidgetPlacement,
+        make_action: fn(WidgetPlacement) -> SettingsAction,
+    ) {
+        let cy = y + h * 0.5;
+        let tokens = ThemeTokens::from_config(cfg);
+        self.draw_row_icon(
+            icon,
+            CONTENT_X + 14.0,
+            cy - 7.5,
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                ICON_GLYPH
+            },
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            label,
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, y, 120.0, h),
+            tokens.text_primary,
+        );
+
+        let trough = widget_placement_trough_rect(y, h);
+        let options: Vec<(&str, SettingsAction)> = WidgetPlacement::ALL
+            .into_iter()
+            .map(|p| (p.label(), make_action(p)))
+            .collect();
+        let selected_idx = WidgetPlacement::ALL.into_iter().position(|p| p == current);
+
+        self.draw_segmented_control(
+            cfg,
+            kind,
+            trough,
+            7.5,
+            2.5,
+            2.0,
+            &options,
+            selected_idx,
+            true,
+            1.0,
+        );
+    }
+
+    fn draw_widgets_tab(&mut self, cfg: &AppConfig) {
+        self.draw_widgets_preview(cfg);
+
+        let geom = widgets_tab_geometry();
+        let max_scroll = geom.max_scroll();
+        self.widgets_scroll = self.widgets_scroll.clamp(0.0, max_scroll);
+        let scroll = self.widgets_scroll;
+        let scroll_vp = geom.scroll_vp();
+        let tokens = ThemeTokens::from_config(cfg);
+
+        let saved_mouse = self.mouse_pos;
+        if let Some((mx, my)) = saved_mouse {
+            if !point_in_rect(mx, my, scroll_vp) {
+                self.mouse_pos = None;
+            }
+        }
+
+        let hits_start = self.hits.len();
+        let clipped = self.surface.push_rounded_clip(scroll_vp, 0.0);
+
+        // Section 1: LIVE WIDGETS (6 x 38px rows)
+        self.draw_section_label(cfg, "LIVE WIDGETS", geom.live_label_y - scroll);
+        let live_card_y = geom.live_card_y - scroll;
+        self.draw_card(
+            cfg,
+            rect_f(CONTENT_X, live_card_y, CONTENT_W, 6.0 * geom.live_row_h),
+        );
+        #[allow(clippy::type_complexity)]
+        let live_rows: [(
+            RowIcon,
+            &'static str,
+            SegmentedKind,
+            WidgetPlacement,
+            fn(WidgetPlacement) -> SettingsAction,
+        ); 6] = [
+            (
+                RowIcon::NowPlaying,
+                "Now Playing",
+                SegmentedKind::WidgetMedia,
+                cfg.widget_media,
+                SettingsAction::SetWidgetMedia,
+            ),
+            (
+                RowIcon::Weather,
+                "Weather",
+                SegmentedKind::WidgetWeather,
+                cfg.widget_weather,
+                SettingsAction::SetWidgetWeather,
+            ),
+            (
+                RowIcon::AiSubs,
+                "AI Subs",
+                SegmentedKind::WidgetAi,
+                cfg.widget_ai,
+                SettingsAction::SetWidgetAi,
+            ),
+            (
+                RowIcon::FocusTimer,
+                "Focus Timer",
+                SegmentedKind::WidgetTimer,
+                cfg.widget_timer,
+                SettingsAction::SetWidgetTimer,
+            ),
+            (
+                RowIcon::QuickShelf,
+                "Quick Shelf",
+                SegmentedKind::WidgetShelf,
+                cfg.widget_shelf,
+                SettingsAction::SetWidgetShelf,
+            ),
+            (
+                RowIcon::KeepAwake,
+                "Keep Awake",
+                SegmentedKind::WidgetAwake,
+                cfg.widget_awake,
+                SettingsAction::SetWidgetAwake,
+            ),
+        ];
+        for (idx, (icon, label, kind, current, make_action)) in live_rows.into_iter().enumerate() {
+            let ry = live_card_y + idx as f32 * geom.live_row_h;
+            if idx > 0 {
+                self.draw_row_divider(cfg, ry);
+            }
+            self.draw_widget_placement_row(
+                cfg,
+                ry,
+                geom.live_row_h,
+                icon,
+                label,
+                kind,
+                current,
+                make_action,
+            );
+        }
+
+        // Section 2: DOCK MODULES (3 x 36px rows: 2 paired + 1 full-width)
+        self.draw_section_label(cfg, "DOCK MODULES", geom.modules_label_y - scroll);
+        let modules_card_y = geom.modules_card_y - scroll;
+        self.draw_card(
+            cfg,
+            rect_f(CONTENT_X, modules_card_y, CONTENT_W, 3.0 * geom.modules_row_h),
+        );
+        self.draw_paired_toggle_row(
+            cfg,
+            modules_card_y,
+            geom.modules_row_h,
+            (
+                RowIcon::DockStats,
+                "System Stats",
+                cfg.dock_stats_enabled,
+                SettingsAction::ToggleDockStats,
+            ),
+            (
+                RowIcon::Battery,
+                "Battery",
+                cfg.dock_battery_enabled,
+                SettingsAction::ToggleDockBattery,
+            ),
+        );
+        self.draw_row_divider(cfg, modules_card_y + geom.modules_row_h);
+        self.draw_paired_toggle_row(
+            cfg,
+            modules_card_y + geom.modules_row_h,
+            geom.modules_row_h,
+            (
+                RowIcon::QuickTools,
+                "Quick Tools",
+                cfg.dock_quick_tools_enabled,
+                SettingsAction::ToggleDockQuickTools,
+            ),
+            (
+                RowIcon::FocusDnd,
+                "Focus / DND",
+                cfg.dock_dnd_enabled,
+                SettingsAction::ToggleDockDnd,
+            ),
+        );
+        self.draw_row_divider(cfg, modules_card_y + 2.0 * geom.modules_row_h);
+        self.draw_toggle_row(
+            cfg,
+            modules_card_y + 2.0 * geom.modules_row_h,
+            geom.modules_row_h,
+            RowIcon::LiquidLens,
+            "Glass Bubble Lens",
+            cfg.liquid_lens_enabled,
+            SettingsAction::ToggleLiquidLens,
+        );
+
+        // Helper caption
+        self.surface.draw_text_themed(
+            cfg,
+            "Enable as many as you like — narrow Docks auto-fit without clipping.",
+            &self.fmt_cat_tag,
+            rect_f(CONTENT_X + 2.0, geom.caption_y - scroll, CONTENT_W - 4.0, 18.0),
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                TEXT_STATUS_NOTE
+            },
+        );
+
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.mouse_pos = saved_mouse;
+
+        // Clamp/filter scrolled hits to scroll_vp so clipped items never register clicks
+        let mut idx = hits_start;
+        while idx < self.hits.len() {
+            let r = &mut self.hits[idx].0;
+            r.left = r.left.max(scroll_vp.left);
+            r.top = r.top.max(scroll_vp.top);
+            r.right = r.right.min(scroll_vp.right);
+            r.bottom = r.bottom.min(scroll_vp.bottom);
+            if r.left >= r.right || r.top >= r.bottom {
+                self.hits.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+
+        // Subtle 3px brushed-platinum scrollbar pill along the right edge of scroll_vp
+        if max_scroll > 0.5 {
+            let track_h = geom.scroll_h - 8.0;
+            let thumb_h = (track_h * (geom.scroll_h / geom.content_total_h)).clamp(28.0, track_h);
+            let thumb_y =
+                geom.scroll_top + 4.0 + (track_h - thumb_h) * (scroll / max_scroll);
+            self.surface.fill_rounded_rect(
+                rect_f(scroll_vp.right + 4.0, thumb_y, 3.0, thumb_h),
+                1.5,
+                (0.89, 0.90, 0.93, 0.38),
+            );
+        }
+    }
+
     fn draw_themes_tab(&mut self, cfg: &AppConfig) {
         self.draw_section_label(cfg, "THEME PRESETS", THEMES_SECTION_Y);
 
@@ -3442,20 +4564,28 @@ impl SettingsWindowView {
             ),
             (
                 RowIcon::Update,
-                "Auto Updates",
+                "Auto-Check",
                 auto_check_updates,
                 SettingsAction::ToggleAutoCheckUpdates,
             ),
         );
         self.draw_row_divider(cfg, geom.sys_card_y + GENERAL_ROW_H);
-        self.draw_toggle_row(
+        self.draw_paired_toggle_row(
             cfg,
             geom.sys_card_y + GENERAL_ROW_H,
             GENERAL_ROW_H,
-            RowIcon::AiBlur,
-            "Hide AI Email & Plan",
-            ai_blur_enabled,
-            SettingsAction::ToggleAiBlur,
+            (
+                RowIcon::AiBlur,
+                "Hide AI Plan",
+                ai_blur_enabled,
+                SettingsAction::ToggleAiBlur,
+            ),
+            (
+                RowIcon::Shortcut,
+                "3D Alt-Tab",
+                cfg.alt_tab_3d_enabled,
+                SettingsAction::ToggleAltTab3D,
+            ),
         );
 
         // SHORTCUTS card (y: 216..303, 3 x 29px)
@@ -4828,6 +5958,256 @@ impl SettingsWindowView {
                 self.surface
                     .draw_line(x + 7.5, y + 1.8, x + 7.5, y + 7.0, 1.45, col);
             }
+            RowIcon::Switcher3D => {
+                // 3 overlapping perspective window cards
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.2, y + 3.8, 4.2, 7.6),
+                    1.2,
+                    1.15,
+                    scale_alpha(col, 0.72),
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 9.6, y + 3.8, 4.2, 7.6),
+                    1.2,
+                    1.15,
+                    scale_alpha(col, 0.72),
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(x + 4.3, y + 2.4, 6.4, 10.2),
+                    1.5,
+                    scale_alpha(col, 0.20),
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 4.3, y + 2.4, 6.4, 10.2),
+                    1.5,
+                    1.3,
+                    col,
+                );
+            }
+            RowIcon::Reflections => {
+                // Upper card + mirror horizon + faint reflected card below
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 3.0, y + 2.0, 9.0, 5.2),
+                    1.5,
+                    1.25,
+                    col,
+                );
+                self.surface.draw_line(
+                    x + 1.5,
+                    y + 8.6,
+                    x + 13.5,
+                    y + 8.6,
+                    1.15,
+                    scale_alpha(col, 0.75),
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 3.6, y + 10.0, 7.8, 3.2),
+                    1.2,
+                    1.05,
+                    scale_alpha(col, 0.48),
+                );
+            }
+            RowIcon::Tilt3D => {
+                // Perspective tilted card + angle arc
+                self.surface
+                    .draw_line(x + 3.2, y + 3.4, x + 11.4, y + 2.0, 1.25, col);
+                self.surface
+                    .draw_line(x + 11.4, y + 2.0, x + 11.4, y + 12.6, 1.25, col);
+                self.surface
+                    .draw_line(x + 11.4, y + 12.6, x + 3.2, y + 11.0, 1.25, col);
+                self.surface
+                    .draw_line(x + 3.2, y + 11.0, x + 3.2, y + 3.4, 1.25, col);
+                self.surface.draw_arc(
+                    x + 3.5,
+                    y + 12.5,
+                    4.0,
+                    -60.0,
+                    0.0,
+                    1.1,
+                    scale_alpha(col, 0.7),
+                );
+            }
+            RowIcon::NowPlaying => {
+                // Crisp music note (two stems, top beam, two note heads)
+                self.surface.draw_line(x + 5.2, y + 3.2, x + 12.2, y + 2.0, 1.35, col);
+                self.surface.draw_line(x + 5.2, y + 3.2, x + 5.2, y + 11.2, 1.2, col);
+                self.surface.draw_line(x + 12.2, y + 2.0, x + 12.2, y + 10.0, 1.2, col);
+                self.surface.fill_ellipse(x + 3.8, y + 11.4, 2.0, 1.6, col);
+                self.surface.fill_ellipse(x + 10.8, y + 10.2, 2.0, 1.6, col);
+            }
+            RowIcon::Weather => {
+                // Sun core + 8 crisp radial rays
+                let cx = x + 7.5;
+                let cy = y + 7.5;
+                self.surface.stroke_ellipse(cx, cy, 3.0, 3.0, 1.25, col);
+                let rays = [
+                    (0.0_f32, -1.0_f32),
+                    (0.0, 1.0),
+                    (-1.0, 0.0),
+                    (1.0, 0.0),
+                    (0.707, -0.707),
+                    (-0.707, -0.707),
+                    (0.707, 0.707),
+                    (-0.707, 0.707),
+                ];
+                for (dx, dy) in rays {
+                    self.surface.draw_line(
+                        cx + dx * 4.6,
+                        cy + dy * 4.6,
+                        cx + dx * 6.3,
+                        cy + dy * 6.3,
+                        1.15,
+                        scale_alpha(col, 0.85),
+                    );
+                }
+            }
+            RowIcon::AiSubs => {
+                // 4-point AI spark + subtle corner glint
+                let cx = x + 7.5;
+                let cy = y + 7.5;
+                self.surface
+                    .draw_line(cx, y + 2.0, cx, y + 13.0, 1.35, col);
+                self.surface
+                    .draw_line(x + 2.0, cy, x + 13.0, cy, 1.35, col);
+                self.surface
+                    .draw_line(cx - 2.6, cy - 2.6, cx + 2.6, cy + 2.6, 1.1, scale_alpha(col, 0.65));
+                self.surface
+                    .draw_line(cx + 2.6, cy - 2.6, cx - 2.6, cy + 2.6, 1.1, scale_alpha(col, 0.65));
+                self.surface
+                    .fill_ellipse(x + 12.0, y + 3.0, 1.1, 1.1, scale_alpha(col, 0.85));
+            }
+            RowIcon::FocusTimer => {
+                // Stopwatch ring + crown + hands
+                let cx = x + 7.5;
+                let cy = y + 8.3;
+                self.surface.stroke_ellipse(cx, cy, 4.7, 4.7, 1.3, col);
+                self.surface
+                    .draw_line(cx - 1.8, y + 1.8, cx + 1.8, y + 1.8, 1.3, col);
+                self.surface
+                    .draw_line(cx, y + 1.8, cx, y + 3.6, 1.2, col);
+                self.surface
+                    .draw_line(cx, cy, cx, cy - 2.6, 1.25, col);
+                self.surface
+                    .draw_line(cx, cy, cx + 2.2, cy + 1.1, 1.25, col);
+            }
+            RowIcon::QuickShelf => {
+                // Crisp tray / shelf with top item line
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 2.2, y + 3.0, 10.6, 9.0),
+                    2.0,
+                    1.25,
+                    col,
+                );
+                self.surface.draw_line(
+                    x + 2.5,
+                    y + 8.5,
+                    x + 12.5,
+                    y + 8.5,
+                    1.2,
+                    scale_alpha(col, 0.75),
+                );
+                self.surface.draw_line(
+                    x + 5.5,
+                    y + 5.7,
+                    x + 9.5,
+                    y + 5.7,
+                    1.2,
+                    col,
+                );
+            }
+            RowIcon::KeepAwake => {
+                // Coffee cup + handle + steam wisps
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 2.5, y + 5.5, 8.2, 6.8),
+                    2.0,
+                    1.25,
+                    col,
+                );
+                self.surface.draw_arc(
+                    x + 10.8,
+                    y + 8.5,
+                    2.0,
+                    -90.0,
+                    180.0,
+                    1.2,
+                    col,
+                );
+                self.surface.draw_line(
+                    x + 5.2,
+                    y + 2.2,
+                    x + 5.2,
+                    y + 4.1,
+                    1.15,
+                    scale_alpha(col, 0.75),
+                );
+                self.surface.draw_line(
+                    x + 8.0,
+                    y + 2.2,
+                    x + 8.0,
+                    y + 4.1,
+                    1.15,
+                    scale_alpha(col, 0.75),
+                );
+            }
+            RowIcon::DockStats => {
+                // 3-bar telemetry meter + baseline
+                self.surface.draw_line(
+                    x + 2.0,
+                    y + 12.5,
+                    x + 13.0,
+                    y + 12.5,
+                    1.1,
+                    scale_alpha(col, 0.55),
+                );
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 3.0, y + 6.5, 2.2, 5.2), 0.8, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 6.4, y + 3.0, 2.2, 8.7), 0.8, col);
+                self.surface.fill_rounded_rect(
+                    rect_f(x + 9.8, y + 5.0, 2.2, 6.7),
+                    0.8,
+                    scale_alpha(col, 0.78),
+                );
+            }
+            RowIcon::Battery => {
+                // Battery outline + terminal + charge fill
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.8, y + 4.2, 10.2, 6.6),
+                    1.8,
+                    1.25,
+                    col,
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(x + 12.4, y + 6.1, 1.4, 2.8),
+                    0.6,
+                    col,
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(x + 3.4, y + 5.7, 5.8, 3.6),
+                    0.9,
+                    col,
+                );
+            }
+            RowIcon::QuickTools => {
+                // 2x2 grid of crisp rounded squares
+                for dy in [2.8_f32, 8.2] {
+                    for dx in [2.8_f32, 8.2] {
+                        self.surface.stroke_rounded_rect(
+                            rect_f(x + dx, y + dy, 4.0, 4.0),
+                            1.1,
+                            1.2,
+                            col,
+                        );
+                    }
+                }
+            }
+            RowIcon::FocusDnd => {
+                // Crescent moon
+                self.surface
+                    .draw_arc(x + 8.3, y + 7.5, 4.8, 120.0, 230.0, 1.35, col);
+                self.surface
+                    .draw_arc(x + 10.2, y + 6.7, 3.6, 130.0, 190.0, 1.15, scale_alpha(col, 0.7));
+            }
         }
     }
 
@@ -4907,6 +6287,96 @@ fn dock_paired_toggle_rects(y: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     let left_r = rect_f(CONTENT_X + 3.0, y + 2.5, half_w - 6.0, h - 5.0);
     let right_r = rect_f(CONTENT_X + half_w + 3.0, y + 2.5, half_w - 6.0, h - 5.0);
     (left_r, right_r)
+}
+
+struct SwitcherTabGeometry {
+    row_h: f32,
+    beh_label_y: f32,
+    beh_card_y: f32,
+    app_label_y: f32,
+    app_card_y: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    app_bottom: f32,
+}
+
+fn switcher_tab_geometry() -> SwitcherTabGeometry {
+    let row_h = 38.0;
+    let header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
+    let beh_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP;
+    let beh_card_y = beh_label_y + header_span;
+    let app_label_y = beh_card_y + row_h + GROUP_GAP;
+    let app_card_y = app_label_y + header_span;
+    let app_bottom = app_card_y + 3.0 * row_h;
+    SwitcherTabGeometry {
+        row_h,
+        beh_label_y,
+        beh_card_y,
+        app_label_y,
+        app_card_y,
+        app_bottom,
+    }
+}
+
+struct WidgetsTabGeometry {
+    scroll_top: f32,
+    scroll_h: f32,
+    live_label_y: f32,
+    live_card_y: f32,
+    live_row_h: f32,
+    modules_label_y: f32,
+    modules_card_y: f32,
+    modules_row_h: f32,
+    caption_y: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    caption_bottom: f32,
+    content_total_h: f32,
+}
+
+impl WidgetsTabGeometry {
+    fn scroll_vp(&self) -> D2D_RECT_F {
+        rect_f(CONTENT_X, self.scroll_top, CONTENT_W, self.scroll_h)
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.content_total_h - self.scroll_h).max(0.0)
+    }
+}
+
+fn widgets_tab_geometry() -> WidgetsTabGeometry {
+    let header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
+    let scroll_top = 148.0;
+    let scroll_bottom = 462.0;
+    let scroll_h = scroll_bottom - scroll_top;
+    let live_label_y = scroll_top;
+    let live_card_y = live_label_y + header_span;
+    let live_row_h = 38.0;
+    let modules_label_y = live_card_y + 6.0 * live_row_h + GROUP_GAP;
+    let modules_card_y = modules_label_y + header_span;
+    let modules_row_h = 36.0;
+    let caption_y = modules_card_y + 3.0 * modules_row_h + 10.0;
+    let caption_bottom = caption_y + 18.0;
+    let content_total_h = caption_bottom - scroll_top;
+    WidgetsTabGeometry {
+        scroll_top,
+        scroll_h,
+        live_label_y,
+        live_card_y,
+        live_row_h,
+        modules_label_y,
+        modules_card_y,
+        modules_row_h,
+        caption_y,
+        caption_bottom,
+        content_total_h,
+    }
+}
+
+fn widget_placement_trough_rect(y: f32, h: f32) -> D2D_RECT_F {
+    let trough_w = 248.0;
+    let trough_h = 24.0;
+    let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
+    let trough_y = y + h * 0.5 - trough_h * 0.5;
+    rect_f(trough_x, trough_y, trough_w, trough_h)
 }
 
 struct ShortcutLegendEntry {
@@ -5203,6 +6673,14 @@ fn general_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAc
     if point_in_rect(lx, ly, auto_upd_r) {
         return Some(SettingsAction::ToggleAutoCheckUpdates);
     }
+    let (ai_blur_r, alt_tab_3d_r) =
+        dock_paired_toggle_rects(geom.sys_card_y + GENERAL_ROW_H, GENERAL_ROW_H);
+    if point_in_rect(lx, ly, ai_blur_r) {
+        return Some(SettingsAction::ToggleAiBlur);
+    }
+    if point_in_rect(lx, ly, alt_tab_3d_r) {
+        return Some(SettingsAction::ToggleAltTab3D);
+    }
     let (win_r, win_run_r) = dock_paired_toggle_rects(geom.shortcuts_card_y, GENERAL_ROW_H);
     if point_in_rect(lx, ly, win_r) {
         return Some(SettingsAction::ToggleInterceptWinKey);
@@ -5415,6 +6893,22 @@ mod tests {
         assert_eq!(SliderKind::GlassTint.value_to_frac(1.80), 1.0);
         assert_eq!(SliderKind::GlassTint.frac_to_value(0.0), 0.50);
         assert_eq!(SliderKind::GlassTint.frac_to_value(1.0), 1.35);
+
+        // 3D Switcher Sliders
+        assert_eq!(SliderKind::AltTabCardScale.value_to_frac(0.50), 0.0);
+        assert_eq!(SliderKind::AltTabCardScale.value_to_frac(1.60), 1.0);
+        assert_eq!(SliderKind::AltTabCardScale.frac_to_value(0.0), 0.75);
+        assert_eq!(SliderKind::AltTabCardScale.frac_to_value(1.0), 1.25);
+
+        assert_eq!(SliderKind::AltTabTiltDeg.value_to_frac(-10.0), 0.0);
+        assert_eq!(SliderKind::AltTabTiltDeg.value_to_frac(90.0), 1.0);
+        assert_eq!(SliderKind::AltTabTiltDeg.frac_to_value(0.0), 0.0);
+        assert_eq!(SliderKind::AltTabTiltDeg.frac_to_value(1.0), 60.0);
+
+        assert_eq!(SliderKind::AltTabBackdropDim.value_to_frac(-0.2), 0.0);
+        assert_eq!(SliderKind::AltTabBackdropDim.value_to_frac(1.2), 1.0);
+        assert_eq!(SliderKind::AltTabBackdropDim.frac_to_value(0.0), 0.0);
+        assert_eq!(SliderKind::AltTabBackdropDim.frac_to_value(1.0), 0.85);
     }
 
     #[test]
@@ -5507,8 +7001,8 @@ mod tests {
         assert!(general_geom.maint_bottom <= max_bottom);
         assert!(SETTINGS_H as f32 - general_geom.maint_bottom >= 8.0);
 
-        // Left sidebar: 6 nav tabs + bottom footer buttons
-        assert_eq!(SettingsTab::ALL.len(), 6);
+        // Left sidebar: 8 nav tabs + bottom footer buttons
+        assert_eq!(SettingsTab::ALL.len(), 8);
         let nav_bottom = NAV_START_Y
             + (SettingsTab::ALL.len() as f32 - 1.0) * (NAV_ITEM_H + NAV_ITEM_GAP)
             + NAV_ITEM_H;
@@ -5516,6 +7010,32 @@ mod tests {
         assert!(nav_bottom <= SIDEBAR_FOOTER_Y - 12.0);
         assert!(footer_bottom <= 462.0);
         assert!(footer_bottom <= max_bottom);
+
+        // Widgets tab: Preview (60..136) + scrollable viewport (148..462, height 314)
+        let w_geom = widgets_tab_geometry();
+        assert_eq!(w_geom.scroll_top, 148.0);
+        assert_eq!(w_geom.scroll_h, 314.0);
+        assert!(w_geom.live_label_y > PREVIEW_Y + PREVIEW_H);
+        assert!(w_geom.live_card_y > w_geom.live_label_y);
+        assert!(w_geom.modules_label_y > w_geom.live_card_y + 6.0 * w_geom.live_row_h);
+        assert!(w_geom.modules_card_y > w_geom.modules_label_y);
+        assert!(w_geom.caption_y > w_geom.modules_card_y + 3.0 * w_geom.modules_row_h);
+        assert!(w_geom.max_scroll() > 0.0);
+        let scroll_bottom = w_geom.scroll_top + w_geom.scroll_h;
+        assert!(w_geom.caption_bottom - w_geom.max_scroll() <= 462.0);
+        assert!(scroll_bottom <= 462.0);
+        assert!(scroll_bottom <= max_bottom);
+        assert!(SETTINGS_H as f32 - scroll_bottom >= 8.0);
+
+        // Switcher tab: Preview (60..136) + SWITCHER (1x38) + APPEARANCE (3x38)
+        let sw_geom = switcher_tab_geometry();
+        assert!(sw_geom.beh_label_y > PREVIEW_Y + PREVIEW_H);
+        assert!(sw_geom.beh_card_y > sw_geom.beh_label_y);
+        assert!(sw_geom.app_label_y > sw_geom.beh_card_y + sw_geom.row_h);
+        assert!(sw_geom.app_card_y > sw_geom.app_label_y);
+        assert!(sw_geom.app_bottom <= 462.0);
+        assert!(sw_geom.app_bottom <= max_bottom);
+        assert!(SETTINGS_H as f32 - sw_geom.app_bottom >= 8.0);
 
         // Right content pane fits inside SETTINGS_W
         let content_right = CONTENT_X + CONTENT_W;
@@ -5833,5 +7353,347 @@ mod tests {
         assert!(sw.pos.is_settled());
         assert!(sw.morph.is_settled());
         assert_eq!(sw.morph.value, 0.0);
+    }
+
+    #[test]
+    fn general_tab_system_row2_paired_ai_blur_and_alt_tab_3d_hit_cleanly() {
+        let cfg = AppConfig::default();
+        let geom = general_tab_geometry();
+        assert!(geom.maint_bottom <= 462.0);
+
+        let (ai_blur_r, alt_tab_3d_r) =
+            dock_paired_toggle_rects(geom.sys_card_y + GENERAL_ROW_H, GENERAL_ROW_H);
+        assert!(ai_blur_r.right < alt_tab_3d_r.left);
+        assert!(alt_tab_3d_r.bottom <= geom.shortcuts_label_y);
+
+        assert_eq!(
+            general_tab_action_at(
+                &cfg,
+                (ai_blur_r.left + ai_blur_r.right) * 0.5,
+                (ai_blur_r.top + ai_blur_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::ToggleAiBlur)
+        );
+        assert_eq!(
+            general_tab_action_at(
+                &cfg,
+                (alt_tab_3d_r.left + alt_tab_3d_r.right) * 0.5,
+                (alt_tab_3d_r.top + alt_tab_3d_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::ToggleAltTab3D)
+        );
+    }
+
+    fn switcher_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAction> {
+        let geom = switcher_tab_geometry();
+        let (toggle_3d_r, toggle_refl_r) = dock_paired_toggle_rects(geom.beh_card_y, geom.row_h);
+        if point_in_rect(lx, ly, toggle_3d_r) {
+            return Some(SettingsAction::ToggleAltTab3D);
+        }
+        if point_in_rect(lx, ly, toggle_refl_r) {
+            return Some(SettingsAction::ToggleAltTab3DReflections);
+        }
+        if cfg.alt_tab_3d_enabled {
+            let sliders = [
+                (0, SliderKind::AltTabCardScale),
+                (1, SliderKind::AltTabTiltDeg),
+                (2, SliderKind::AltTabBackdropDim),
+            ];
+            for (idx, kind) in sliders {
+                let cy = geom.app_card_y + (idx as f32 + 0.5) * geom.row_h;
+                let track = rect_f(
+                    SLIDER_TRACK_X,
+                    cy - SLIDER_TRACK_H * 0.5,
+                    SLIDER_TRACK_W,
+                    SLIDER_TRACK_H,
+                );
+                let hit = rect_f(
+                    track.left - 8.0,
+                    cy - 14.0,
+                    SLIDER_TRACK_W + 16.0,
+                    28.0,
+                );
+                if point_in_rect(lx, ly, hit) {
+                    let frac = slider_x_to_frac(lx, track);
+                    return Some(kind.action(kind.frac_to_value(frac)));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn switcher_tab_hit_testing_and_bounds() {
+        let mut cfg = AppConfig::default();
+        let geom = switcher_tab_geometry();
+        assert!(geom.app_bottom <= 462.0);
+        assert_eq!(SettingsTab::Switcher.nav_label(), "Switcher");
+        assert_eq!(SettingsTab::Switcher.header_title(), "3D Switcher");
+
+        let (toggle_3d_r, toggle_refl_r) = dock_paired_toggle_rects(geom.beh_card_y, geom.row_h);
+        assert!(toggle_3d_r.right < toggle_refl_r.left);
+        assert!(toggle_refl_r.right <= CONTENT_X + CONTENT_W);
+
+        assert_eq!(
+            switcher_tab_action_at(
+                &cfg,
+                (toggle_3d_r.left + toggle_3d_r.right) * 0.5,
+                (toggle_3d_r.top + toggle_3d_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::ToggleAltTab3D)
+        );
+        assert_eq!(
+            switcher_tab_action_at(
+                &cfg,
+                (toggle_refl_r.left + toggle_refl_r.right) * 0.5,
+                (toggle_refl_r.top + toggle_refl_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::ToggleAltTab3DReflections)
+        );
+
+        let mid_x = SLIDER_TRACK_X + SLIDER_TRACK_W * 0.5;
+        let cy0 = geom.app_card_y + 0.5 * geom.row_h;
+        let cy1 = geom.app_card_y + 1.5 * geom.row_h;
+        let cy2 = geom.app_card_y + 2.5 * geom.row_h;
+
+        assert_eq!(
+            switcher_tab_action_at(&cfg, mid_x, cy0),
+            Some(SettingsAction::SetAltTab3DCardScale(1.0))
+        );
+        assert_eq!(
+            switcher_tab_action_at(&cfg, mid_x, cy1),
+            Some(SettingsAction::SetAltTab3DTiltDeg(30.0))
+        );
+        assert_eq!(
+            switcher_tab_action_at(&cfg, mid_x, cy2),
+            Some(SettingsAction::SetAltTab3DBackdropDim(0.43))
+        );
+
+        // Sliders are non-interactive when 3D Alt-Tab is disabled
+        cfg.alt_tab_3d_enabled = false;
+        assert_eq!(switcher_tab_action_at(&cfg, mid_x, cy0), None);
+        assert_eq!(switcher_tab_action_at(&cfg, mid_x, cy1), None);
+        assert_eq!(switcher_tab_action_at(&cfg, mid_x, cy2), None);
+    }
+
+    fn widget_segment_rects(y: f32, h: f32) -> [D2D_RECT_F; 4] {
+        let trough = widget_placement_trough_rect(y, h);
+        let pad = 2.5;
+        let seg_gap = 2.0;
+        let trough_w = trough.right - trough.left;
+        let trough_h = trough.bottom - trough.top;
+        let seg_w = (trough_w - pad * 2.0 - seg_gap * 3.0) / 4.0;
+        let seg_h = trough_h - pad * 2.0;
+        std::array::from_fn(|idx| {
+            rect_f(
+                trough.left + pad + idx as f32 * (seg_w + seg_gap),
+                trough.top + pad,
+                seg_w,
+                seg_h,
+            )
+        })
+    }
+
+    fn widgets_tab_action_at(lx: f32, ly: f32, scroll: f32) -> Option<SettingsAction> {
+        let geom = widgets_tab_geometry();
+        let scroll_vp = geom.scroll_vp();
+        if !point_in_rect(lx, ly, scroll_vp) {
+            return None;
+        }
+        let cy = ly + scroll.clamp(0.0, geom.max_scroll());
+
+        let live_makers: [fn(WidgetPlacement) -> SettingsAction; 6] = [
+            SettingsAction::SetWidgetMedia,
+            SettingsAction::SetWidgetWeather,
+            SettingsAction::SetWidgetAi,
+            SettingsAction::SetWidgetTimer,
+            SettingsAction::SetWidgetShelf,
+            SettingsAction::SetWidgetAwake,
+        ];
+        for (row_idx, make_action) in live_makers.into_iter().enumerate() {
+            let row_y = geom.live_card_y + row_idx as f32 * geom.live_row_h;
+            let segs = widget_segment_rects(row_y, geom.live_row_h);
+            for (idx, p) in WidgetPlacement::ALL.into_iter().enumerate() {
+                if point_in_rect(lx, cy, segs[idx]) {
+                    return Some(make_action(p));
+                }
+            }
+        }
+
+        let (stats_r, battery_r) =
+            dock_paired_toggle_rects(geom.modules_card_y, geom.modules_row_h);
+        if point_in_rect(lx, cy, stats_r) {
+            return Some(SettingsAction::ToggleDockStats);
+        }
+        if point_in_rect(lx, cy, battery_r) {
+            return Some(SettingsAction::ToggleDockBattery);
+        }
+
+        let (tools_r, dnd_r) = dock_paired_toggle_rects(
+            geom.modules_card_y + geom.modules_row_h,
+            geom.modules_row_h,
+        );
+        if point_in_rect(lx, cy, tools_r) {
+            return Some(SettingsAction::ToggleDockQuickTools);
+        }
+        if point_in_rect(lx, cy, dnd_r) {
+            return Some(SettingsAction::ToggleDockDnd);
+        }
+
+        let lens_r = rect_f(
+            CONTENT_X + 3.0,
+            geom.modules_card_y + 2.0 * geom.modules_row_h + 3.0,
+            CONTENT_W - 6.0,
+            geom.modules_row_h - 6.0,
+        );
+        if point_in_rect(lx, cy, lens_r) {
+            return Some(SettingsAction::ToggleLiquidLens);
+        }
+        None
+    }
+
+    #[test]
+    fn widgets_tab_hit_testing_and_bounds() {
+        let geom = widgets_tab_geometry();
+        let max_scroll = geom.max_scroll();
+        assert_eq!(geom.scroll_top, 148.0);
+        assert_eq!(geom.scroll_h, 314.0);
+        assert!(max_scroll > 0.0);
+        assert!(geom.caption_bottom - max_scroll <= 462.0);
+        assert_eq!(SettingsTab::Widgets.nav_label(), "Widgets");
+        assert_eq!(SettingsTab::Widgets.header_title(), "Widgets");
+        assert_eq!(SettingsTab::ALL[3], SettingsTab::Widgets);
+
+        let live_makers: [fn(WidgetPlacement) -> SettingsAction; 6] = [
+            SettingsAction::SetWidgetMedia,
+            SettingsAction::SetWidgetWeather,
+            SettingsAction::SetWidgetAi,
+            SettingsAction::SetWidgetTimer,
+            SettingsAction::SetWidgetShelf,
+            SettingsAction::SetWidgetAwake,
+        ];
+
+        // At scroll = 0.0, all 6 live widget rows hit cleanly
+        for (row_idx, make_action) in live_makers.into_iter().enumerate() {
+            let row_y = geom.live_card_y + row_idx as f32 * geom.live_row_h;
+            let segs = widget_segment_rects(row_y, geom.live_row_h);
+            for idx in 0..4 {
+                assert!(segs[idx].right <= CONTENT_X + CONTENT_W);
+                if idx + 1 < 4 {
+                    assert!(segs[idx].right < segs[idx + 1].left);
+                }
+                let p = WidgetPlacement::ALL[idx];
+                assert_eq!(
+                    widgets_tab_action_at(
+                        (segs[idx].left + segs[idx].right) * 0.5,
+                        (segs[idx].top + segs[idx].bottom) * 0.5,
+                        0.0,
+                    ),
+                    Some(make_action(p))
+                );
+            }
+        }
+
+        // Bottom dock module rows clipped below scroll_vp must NOT hit at scroll = 0.0
+        let (tools_r, dnd_r) = dock_paired_toggle_rects(
+            geom.modules_card_y + geom.modules_row_h,
+            geom.modules_row_h,
+        );
+        let lens_r = rect_f(
+            CONTENT_X + 3.0,
+            geom.modules_card_y + 2.0 * geom.modules_row_h + 3.0,
+            CONTENT_W - 6.0,
+            geom.modules_row_h - 6.0,
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (tools_r.left + tools_r.right) * 0.5,
+                (tools_r.top + tools_r.bottom) * 0.5,
+                0.0,
+            ),
+            None
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (lens_r.left + lens_r.right) * 0.5,
+                (lens_r.top + lens_r.bottom) * 0.5,
+                0.0,
+            ),
+            None
+        );
+
+        // At scroll = max_scroll, all DOCK MODULES rows hit cleanly at their scrolled positions
+        let (stats_r, battery_r) =
+            dock_paired_toggle_rects(geom.modules_card_y, geom.modules_row_h);
+        assert!(stats_r.right < battery_r.left);
+        assert!(battery_r.right <= CONTENT_X + CONTENT_W);
+        assert!(tools_r.right < dnd_r.left);
+        assert!(dnd_r.right <= CONTENT_X + CONTENT_W);
+
+        assert_eq!(
+            widgets_tab_action_at(
+                (stats_r.left + stats_r.right) * 0.5,
+                (stats_r.top + stats_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleDockStats)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (battery_r.left + battery_r.right) * 0.5,
+                (battery_r.top + battery_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleDockBattery)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (tools_r.left + tools_r.right) * 0.5,
+                (tools_r.top + tools_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleDockQuickTools)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (dnd_r.left + dnd_r.right) * 0.5,
+                (dnd_r.top + dnd_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleDockDnd)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (lens_r.left + lens_r.right) * 0.5,
+                (lens_r.top + lens_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleLiquidLens)
+        );
+
+        // Scrolled-out top live widget rows (Now Playing, Weather) must NOT hit when clipped above scroll_vp
+        let media_segs = widget_segment_rects(geom.live_card_y, geom.live_row_h);
+        assert_eq!(
+            widgets_tab_action_at(
+                (media_segs[0].left + media_segs[0].right) * 0.5,
+                (media_segs[0].top + media_segs[0].bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            None
+        );
+
+        // Still-visible live widget row (Keep Awake) hits cleanly at scrolled position
+        let awake_segs = widget_segment_rects(
+            geom.live_card_y + 5.0 * geom.live_row_h,
+            geom.live_row_h,
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (awake_segs[2].left + awake_segs[2].right) * 0.5,
+                (awake_segs[2].top + awake_segs[2].bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::SetWidgetAwake(WidgetPlacement::Both))
+        );
     }
 }

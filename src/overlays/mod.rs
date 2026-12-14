@@ -1,3 +1,4 @@
+pub mod alt_tab_3d;
 pub mod app_menu;
 pub mod audio_popup;
 pub mod catalog;

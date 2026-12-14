@@ -11,18 +11,21 @@ mod sys;
 
 use crate::ai::oauth::AuthToastEvent;
 use crate::ai::quota::AiQuotaManager;
-use crate::ai::store::{AiAccountStore, MAX_SLOTS_PER_PROVIDER};
+use crate::ai::store::{AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
 use crate::config::{
     AppConfig, DockPosition, DockStackConfig, SavedWeatherLocation, SpotlightHotkey, StackColor,
     StackIcon, MAX_DOCK_STACKS,
 };
-use crate::dock::{decode_custom_stack_icon, DockAction, DockView};
+use crate::dock::{decode_custom_stack_icon, DockAction, DockView, DockWidgetsData};
 use crate::gfx::dcomp::{
     apply_dwm_backdrop, backdrop_mode_for, set_window_capture_excluded, wide_null,
     CompositionSurface, GfxContext,
 };
 use crate::island::{
     DynamicIslandView, IslandAction, IslandPage, LockKeyKind, ISLAND_HOST_H, ISLAND_HOST_W,
+};
+use crate::overlays::alt_tab_3d::{
+    capture_window_bgra, AltTab3DView, AltTabWindowEntry, MAX_ALT_TAB_CARDS,
 };
 use crate::overlays::app_menu::{AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W};
 use crate::overlays::audio_popup::{AudioPopupOutcome, AudioPopupView, AUDIO_H, AUDIO_W};
@@ -41,7 +44,7 @@ use crate::overlays::stack_popup::{StackAction, StackPopup, MAX_STACK_HEIGHT, ST
 use crate::overlays::start_menu::{StartMenuAction, StartMenuView, START_H, START_W};
 use crate::overlays::stats_popup::{StatsAction, StatsPopupView, StatsTab, STATS_H, STATS_W};
 use crate::overlays::tray_popup::{TrayAction, TrayPopupView, TRAY_H, TRAY_W};
-use crate::shell::icons::{RawIcon, RECYCLE_BIN_SHELL};
+use crate::shell::icons::{extract_icon, RawIcon, RECYCLE_BIN_SHELL};
 use crate::shell::scanner::{
     merge_scanned_into_pinned, pinned_identity_keys, replace_pinned_with_scanned, AppScannerService,
     ScannedApp, MAX_SCAN_RESULTS,
@@ -51,14 +54,16 @@ use crate::shell::taskbar::{
 };
 use crate::shell::tray::{force_stop_tray_app, open_tray_app};
 use crate::shell::win_key::{
-    WinKeyHook, WM_CHALZDOCK_CONTROL_CENTER, WM_CHALZDOCK_RUN_DIALOG, WM_CHALZDOCK_WIN_KEY,
+    WinKeyHook, WM_CHALZDOCK_ALT_TAB_CANCEL, WM_CHALZDOCK_ALT_TAB_COMMIT,
+    WM_CHALZDOCK_ALT_TAB_STEP, WM_CHALZDOCK_CONTROL_CENTER, WM_CHALZDOCK_RUN_DIALOG,
+    WM_CHALZDOCK_WIN_KEY,
 };
 use crate::shell::windows::{
     activate_or_launch, close_app_windows, enumerate_running_windows, focus_window, launch_target,
     load_pinned_apps, merge_dock_items, pin_app_to_dock, reorder_pinned_in_memory, save_pinned_apps,
     try_save_pinned_apps, unpin_app_from_dock, DockAppItem,
 };
-use crate::sys::audio::AudioController;
+use crate::sys::audio::{AudioController, MicPrivacyMonitor};
 use crate::sys::awake::{AwakeController, AwakeMode};
 use crate::sys::brightness::{sleep_pc, BrightnessController};
 use crate::sys::ocr::{extract_text_from_bgra, ocr_preview_summary};
@@ -126,12 +131,13 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, RegisterHotKey,
+    EnableWindow, GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, IsWindowEnabled,
+    RegisterHotKey,
     ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, INPUT,
     INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     TME_LEAVE, TRACKMOUSEEVENT, VK_A, VK_B, VK_C, VK_CAPITAL, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE,
-    VK_I, VK_LWIN, VK_M, VK_NUMLOCK, VK_O, VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT,
-    VK_SPACE, VK_T, VK_TAB, VK_UP, VK_V,
+    VK_I, VK_LWIN, VK_M, VK_MENU, VK_NUMLOCK, VK_O, VK_OEM_COMMA, VK_P, VK_RETURN, VK_RIGHT, VK_S,
+    VK_SHIFT, VK_SPACE, VK_T, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
@@ -143,13 +149,14 @@ use windows::Win32::UI::Shell::{
     FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetLastActivePopup,
+    GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     LoadCursorW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW,
     SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
+    SwitchToThisWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
     DBT_DEVNODES_CHANGED, DEVICE_NOTIFY_WINDOW_HANDLE, GWL_EXSTYLE, GWL_STYLE, HTCAPTION, HTCLIENT,
     HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_CROSS, MA_ACTIVATE, MA_NOACTIVATE,
     MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, PBT_APMPOWERSTATUSCHANGE,
@@ -162,7 +169,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT,
     WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_THICKFRAME,
+    WS_THICKFRAME, ASFW_ANY,
 };
 
 const HOTKEY_SPOTLIGHT_ALT: i32 = 101;
@@ -187,6 +194,7 @@ static SCREEN_TOOL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SCREEN_TOOL_DRAGGING: AtomicBool = AtomicBool::new(false);
 static SCREEN_TOOL_RELEASING_CAPTURE: AtomicBool = AtomicBool::new(false);
 static SCREEN_TOOL_DPI: AtomicU32 = AtomicU32::new(0x3F80_0000);
+static ALT_TAB_DPI: AtomicU32 = AtomicU32::new(0x3F80_0000);
 const CF_UNICODETEXT: u32 = 13;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -290,6 +298,7 @@ enum UiEvent {
     SettingsMouseDown(f32, f32),
     SettingsMouseUp,
     SettingsRightClick(f32, f32),
+    SettingsWheel(i32),
     SettingsKey(u16),
     SettingsPaint,
     SettingsClose,
@@ -319,6 +328,12 @@ enum UiEvent {
     ScreenToolCancel,
     WinKeyPressed,
     WinRunPressed,
+    AltTabStep { reverse: bool },
+    AltTabCommit,
+    AltTabCancel,
+    AltTabMouseMove(f32, f32),
+    AltTabClick(f32, f32),
+    AltTabWheel(i32),
     Quit,
 }
 
@@ -695,6 +710,18 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         push_event(UiEvent::HotkeyControlCenter);
         return LRESULT(0);
     }
+    if msg == WM_CHALZDOCK_ALT_TAB_STEP {
+        push_event(UiEvent::AltTabStep { reverse: wp.0 != 0 });
+        return LRESULT(0);
+    }
+    if msg == WM_CHALZDOCK_ALT_TAB_COMMIT {
+        push_event(UiEvent::AltTabCommit);
+        return LRESULT(0);
+    }
+    if msg == WM_CHALZDOCK_ALT_TAB_CANCEL {
+        push_event(UiEvent::AltTabCancel);
+        return LRESULT(0);
+    }
 
     match msg {
         WM_NCHITTEST => {
@@ -980,6 +1007,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let (x, y) = unpack_xy_with_scale(lp, HIT_STATE.with(|h| h.borrow().settings_scale));
             UiEvent::SettingsRightClick(x, y)
         }
+        WM_MOUSEWHEEL => UiEvent::SettingsWheel(unpack_wheel(wp)),
         WM_CAPTURECHANGED => {
             if RELEASING_CAPTURE.with(|r| r.get()) {
                 return LRESULT(0);
@@ -1693,6 +1721,46 @@ unsafe extern "system" fn screen_tool_wnd_proc(
             if SCREEN_TOOL_ACTIVE.load(Ordering::Acquire) {
                 push_event(UiEvent::ScreenToolCancel);
             }
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+fn alt_tab_dpi() -> f32 {
+    f32::from_bits(ALT_TAB_DPI.load(Ordering::Relaxed)).max(0.5)
+}
+
+unsafe extern "system" fn alt_tab_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let (x, y) = unpack_xy_with_scale(lp, alt_tab_dpi());
+            push_event(UiEvent::AltTabMouseMove(x, y));
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = unpack_xy_with_scale(lp, alt_tab_dpi());
+            push_event(UiEvent::AltTabClick(x, y));
+            return LRESULT(0);
+        }
+        WM_RBUTTONDOWN => {
+            push_event(UiEvent::AltTabCancel);
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            push_event(UiEvent::AltTabWheel(unpack_wheel(wp)));
             return LRESULT(0);
         }
         WM_PAINT => {
@@ -2519,6 +2587,7 @@ fn sync_all_capture_affinities(
     dock_hwnd: HWND,
     island_hwnd: HWND,
     popup_hwnds: &[HWND],
+    extra_hwnd: Option<HWND>,
 ) -> bool {
     let exclude = cfg.is_liquid_glass() && cfg.glass_live_refraction;
     let mut all_ok = set_window_capture_excluded(dock_hwnd, exclude);
@@ -2526,11 +2595,17 @@ fn sync_all_capture_affinities(
     for &hwnd in popup_hwnds {
         all_ok &= set_window_capture_excluded(hwnd, exclude);
     }
+    if let Some(hwnd) = extra_hwnd {
+        all_ok &= set_window_capture_excluded(hwnd, exclude);
+    }
     if exclude && !all_ok {
         // Older Windows builds that reject WDA_EXCLUDEFROMCAPTURE must not loop-capture themselves
         let _ = set_window_capture_excluded(dock_hwnd, false);
         let _ = set_window_capture_excluded(island_hwnd, false);
         for &hwnd in popup_hwnds {
+            let _ = set_window_capture_excluded(hwnd, false);
+        }
+        if let Some(hwnd) = extra_hwnd {
             let _ = set_window_capture_excluded(hwnd, false);
         }
         return false;
@@ -2589,6 +2664,12 @@ impl<T> LazyPopup<T> {
             self.closed_at = Some(Instant::now());
         }
         hide_overlay(hwnd);
+    }
+
+    fn mark_closed(&mut self) {
+        if self.view.is_some() {
+            self.closed_at = Some(Instant::now());
+        }
     }
 
     fn reap_if_idle(&mut self, max_idle: Duration) -> bool {
@@ -4087,6 +4168,7 @@ fn main() {
         screen_tool_wnd_proc,
         Some(IDC_CROSS),
     );
+    register_class(w!("ChalzDockAltTab3D"), alt_tab_wnd_proc);
 
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let noact_ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
@@ -4353,19 +4435,23 @@ fn main() {
         stack_hwnd,
     ];
     let mut live_capture_ok =
-        sync_all_capture_affinities(&cfg, dock_hwnd, island_hwnd, &popup_hwnds);
+        sync_all_capture_affinities(&cfg, dock_hwnd, island_hwnd, &popup_hwnds, None);
     gfx.set_live_capture_allowed(live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction);
 
     let mut suppressed_fullscreen = is_any_true_fullscreen_on_primary();
     let mut win_key_hook = if should_keep_win_key_hook(&cfg) {
-        WinKeyHook::start_with_all_options(
+        let hook = WinKeyHook::start_with_all_options(
             dock_hwnd,
             cfg.intercept_win_key,
             cfg.intercept_win_r,
             cfg.intercept_win_a,
             cfg.block_win_key_in_fullscreen,
             suppressed_fullscreen,
-        )
+        );
+        if let Some(h) = hook.as_ref() {
+            h.set_alt_tab_enabled(cfg.alt_tab_3d_enabled);
+        }
+        hook
     } else {
         WinKeyHook::set_options(false, false);
         WinKeyHook::set_win_a_enabled(false);
@@ -4446,6 +4532,13 @@ fn main() {
     let mut preview_pop: LazyPopup<PreviewPopupHost> = LazyPopup::default();
     let mut preview_state = PreviewHoverState::default();
     let mut stack_pop: LazyPopup<StackPopupHost> = LazyPopup::default();
+    let mut alt_tab_pop: LazyPopup<AltTab3DView> = LazyPopup::default();
+    let mut alt_tab_hwnd: Option<HWND> = None;
+    let mut alt_tab_open = false;
+    let mut force_alt_tab_render = false;
+    let mut alt_tab_gen: u64 = 0;
+    let mut alt_tab_capture_cancel: Option<std::sync::Arc<AtomicBool>> = None;
+    let (alt_tab_cap_tx, alt_tab_cap_rx) = mpsc::channel::<(u64, usize, u32, u32, Vec<u8>)>();
     let mut screen_tool_hwnd: Option<HWND> = None;
     let mut screen_tool_overlay: Option<ScreenToolOverlay> = None;
     let mut folder_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>> = None;
@@ -4483,6 +4576,10 @@ fn main() {
     let mut icon_cache: HashMap<String, Option<RawIcon>> = HashMap::new();
     let mut audio = AudioController::new();
     let (mut audio_state, _) = audio.poll();
+    let mic_mon = MicPrivacyMonitor::start();
+    let mut mic_usage = mic_mon.snapshot();
+    let mut last_mic_version = mic_mon.version();
+    island_view.set_mic_usage(mic_usage.clone());
     let mut awake_ctrl = AwakeController::new();
     let mut last_awake_poll = Instant::now();
     let mut last_awake_badge_sync = Instant::now();
@@ -4548,6 +4645,8 @@ fn main() {
     let mut storage_snap = StorageSnapshot::default();
     let mut pending_storage_scans = 0_usize;
     let mut power_mon = PowerMonitor::new();
+    let mut last_dock_awake_sync = Instant::now();
+    let mut last_dock_battery_sync = Instant::now();
     let mut battery_health = power_mon.health();
     let mut last_power_poll = Instant::now();
     let mut last_dock_stats = (
@@ -4567,7 +4666,13 @@ fn main() {
     let mut last_media_version: u64 = u64::MAX;
     let ai_mgr = AiQuotaManager::start();
     let mut last_ai_version: u64 = 0;
-    let mut weather_started = cfg.dynamic_island_enabled && !cfg.dock_position.is_top();
+    let mut last_shelf_version: u64 = shelf_store.version();
+    let mut weather_started = should_start_weather_service(
+        cfg.dynamic_island_enabled,
+        cfg.dock_position.is_top(),
+        cfg.widget_weather,
+        false,
+    );
     let mut weather_svc = WeatherService::start_if_with_location(
         weather_started,
         saved_to_weather_loc(cfg.weather_location.as_ref()),
@@ -4809,6 +4914,13 @@ fn main() {
                     settings_pop: &mut settings_pop,
                     settings_hwnd,
                     settings_visible: &mut settings_visible,
+                    update_status: &mut update_status,
+                    update_tx: &update_tx,
+                    install_tx: &install_tx,
+                    manual_update_toast: &mut manual_update_toast,
+                    dock_view: &mut dock_view,
+                    settings_dirty: &mut settings_dirty,
+                    force_dock_render: &mut force_dock_render,
                 }
             };
         }
@@ -4958,6 +5070,8 @@ fn main() {
                                         av.reset_page();
                                         let now_awake = Instant::now();
                                         av.set_awake_badge(awake_ctrl.badge_label(now_awake));
+                                        av.set_mic_usage(mic_usage.clone());
+                                        mic_mon.request_refresh();
                                         last_awake_badge_sync = now_awake;
                                         brightness.request_refresh();
                                         quick_controls.request_refresh();
@@ -5162,6 +5276,152 @@ fn main() {
                                         tv.render(&gfx, &cfg);
                                     }
                                 }
+                            }
+                            DockAction::TriggerAppUpdate => {
+                                trigger_app_update(
+                                    &cfg,
+                                    &mut update_status,
+                                    &update_tx,
+                                    &install_tx,
+                                    &mut manual_update_toast,
+                                    &mut island_view,
+                                    &mut dock_view,
+                                    &mut settings_dirty,
+                                    &mut force_island_render,
+                                    &mut force_dock_render,
+                                    false,
+                                );
+                            }
+                            DockAction::MediaPrevious => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                media_svc.send(MediaCommand::Previous);
+                                force_dock_render = true;
+                            }
+                            DockAction::MediaTogglePlayPause => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                media_svc.send(MediaCommand::TogglePlayPause);
+                                force_dock_render = true;
+                            }
+                            DockAction::MediaNext => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                media_svc.send(MediaCommand::Next);
+                                force_dock_render = true;
+                            }
+                            DockAction::OpenMediaWidget => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                force_dock_render = true;
+                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
+                                    island_view.expand_to_media();
+                                    force_island_render = true;
+                                } else {
+                                    media_svc.send(MediaCommand::TogglePlayPause);
+                                }
+                            }
+                            DockAction::OpenWeatherWidget => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                force_dock_render = true;
+                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
+                                    island_view.expand_to_weather();
+                                    force_island_render = true;
+                                } else {
+                                    weather_svc.request_refresh();
+                                }
+                            }
+                            DockAction::OpenAiWidget => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                force_dock_render = true;
+                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
+                                    island_view.expand_to_ai();
+                                    force_island_render = true;
+                                } else {
+                                    for provider in AiProvider::ALL {
+                                        ai_mgr.request_refresh(provider);
+                                    }
+                                }
+                            }
+                            DockAction::OpenTimerWidget => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                force_dock_render = true;
+                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
+                                    island_view.expand_to_timer();
+                                    force_island_render = true;
+                                } else {
+                                    island_view.timer_toggle();
+                                }
+                            }
+                            DockAction::ToggleTimerWidget => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                island_view.timer_toggle();
+                                force_dock_render = true;
+                                force_island_render = true;
+                            }
+                            DockAction::OpenShelfWidget => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                force_dock_render = true;
+                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
+                                    island_view.expand_to_shelf();
+                                    force_island_render = true;
+                                } else if let Some(top_id) =
+                                    shelf_store.items().first().map(|item| item.id)
+                                {
+                                    let _ = shelf_store.copy_item_to_clipboard(top_id);
+                                }
+                            }
+                            DockAction::CycleAwakeWidget => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                cycle_awake(
+                                    &mut awake_ctrl,
+                                    &cfg,
+                                    &mut island_view,
+                                    &mut active_notif,
+                                    &mut pending_notifs,
+                                    &mut resume_pending_notif,
+                                    &mut force_island_render,
+                                    &mut audio_pop,
+                                    &mut audio_dirty,
+                                );
+                                last_awake_badge_sync = Instant::now();
+                                force_dock_render = true;
+                                force_island_render = true;
+                            }
+                            DockAction::ToggleDndWidget => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                toggle_dnd(
+                                    &mut cfg,
+                                    &mut island_view,
+                                    &mut active_notif,
+                                    &mut pending_notifs,
+                                    &mut resume_pending_notif,
+                                    &mut pending_manual_update_toast,
+                                    &mut force_island_render,
+                                    &audio_pop,
+                                    &mut audio_dirty,
+                                );
+                                force_dock_render = true;
+                            }
+                            DockAction::StartColorPicker => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                start_screen_tool(
+                                    ScreenToolMode::ColorPicker,
+                                    false,
+                                    &mut screen_tool_ctx!(),
+                                );
+                            }
+                            DockAction::StartRegionSnip => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                start_screen_tool(
+                                    ScreenToolMode::RegionSnip,
+                                    false,
+                                    &mut screen_tool_ctx!(),
+                                );
+                            }
+                            DockAction::StartTextExtract => {
+                                dock_view.trigger_droplet_pulse(&cfg);
+                                start_screen_tool(
+                                    ScreenToolMode::TextExtract,
+                                    false,
+                                    &mut screen_tool_ctx!(),
+                                );
                             }
                             DockAction::AdjustVolume(delta) => {
                                 audio.set_volume(audio_state.volume + delta as f32 / 100.0);
@@ -5372,6 +5632,30 @@ fn main() {
                                 audio_state = audio.poll().0;
                                 force_dock_render = true;
                             }
+                            IslandAction::ToggleMicMute => {
+                                let next_muted = audio.toggle_mic_mute_state();
+                                audio_state = audio.poll().0;
+                                mic_usage.muted = next_muted;
+                                island_view.set_mic_usage(mic_usage.clone());
+                                requeue_interrupted_notification(
+                                    island_view.has_notification_toast(),
+                                    &mut active_notif,
+                                    &mut pending_notifs,
+                                    &mut resume_pending_notif,
+                                );
+                                island_view.post_mic_hud(
+                                    mic_usage.app_name.as_deref(),
+                                    next_muted,
+                                    true,
+                                );
+                                mic_mon.request_refresh();
+                                if let Some(av) = audio_pop.as_mut() {
+                                    av.set_mic_usage(mic_usage.clone());
+                                    if av.visible {
+                                        audio_dirty = true;
+                                    }
+                                }
+                            }
                             IslandAction::SetVolume(v) => {
                                 audio.set_volume(v);
                                 audio_state = audio.poll().0;
@@ -5456,12 +5740,21 @@ fn main() {
                                     &mut pending_notifs,
                                     &mut resume_pending_notif,
                                 );
+                                if cfg.widget_timer.on_dock() {
+                                    force_dock_render = true;
+                                }
                             }
                             IslandAction::TimerReset => {
                                 island_view.timer_reset();
+                                if cfg.widget_timer.on_dock() {
+                                    force_dock_render = true;
+                                }
                             }
                             IslandAction::TimerSetPreset(mins) => {
                                 island_view.timer_set_preset(mins);
+                                if cfg.widget_timer.on_dock() {
+                                    force_dock_render = true;
+                                }
                             }
                             IslandAction::RefreshWeather => {
                                 weather_svc.request_refresh();
@@ -5546,6 +5839,21 @@ fn main() {
                                 island_view.expanded = false;
                                 island_view.dismiss_toast();
                                 active_notif = None;
+                            }
+                            IslandAction::TriggerAppUpdate => {
+                                trigger_app_update(
+                                    &cfg,
+                                    &mut update_status,
+                                    &update_tx,
+                                    &install_tx,
+                                    &mut manual_update_toast,
+                                    &mut island_view,
+                                    &mut dock_view,
+                                    &mut settings_dirty,
+                                    &mut force_island_render,
+                                    &mut force_dock_render,
+                                    false,
+                                );
                             }
                         }
                         force_island_render = true;
@@ -5737,6 +6045,16 @@ fn main() {
                     weather_svc.clear_search();
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
+                    close_alt_tab_overlay(
+                        &mut alt_tab_pop,
+                        alt_tab_hwnd,
+                        &mut alt_tab_open,
+                        &mut force_alt_tab_render,
+                        &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                        win_key_hook.as_ref(),
+                    );
+                    alt_tab_pop = LazyPopup::default();
                     force_island_render = true;
                     if settings_visible {
                         unsafe {
@@ -5831,6 +6149,15 @@ fn main() {
                         position_settings(settings_hwnd, rect);
                     }
                     settings_dirty = true;
+                }
+                UiEvent::SettingsWheel(delta) => {
+                    if settings_visible {
+                        if let Some(sv) = settings_pop.as_mut() {
+                            if sv.handle_wheel(delta) {
+                                settings_dirty = true;
+                            }
+                        }
+                    }
                 }
                 event @ (UiEvent::SettingsMouseMove(..)
                 | UiEvent::SettingsMouseLeave { .. }
@@ -6053,6 +6380,7 @@ fn main() {
                                 dock_hwnd,
                                 island_hwnd,
                                 &popup_hwnds,
+                                alt_tab_hwnd,
                             );
                             let want_live =
                                 live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
@@ -6068,6 +6396,7 @@ fn main() {
                                 dock_hwnd,
                                 island_hwnd,
                                 &popup_hwnds,
+                                alt_tab_hwnd,
                             );
                             let want_live =
                                 live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
@@ -6096,6 +6425,7 @@ fn main() {
                                 dock_hwnd,
                                 island_hwnd,
                                 &popup_hwnds,
+                                alt_tab_hwnd,
                             );
                             let want_live =
                                 live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
@@ -6135,6 +6465,7 @@ fn main() {
                                 || cfg.intercept_win_r
                                 || cfg.intercept_win_a
                                 || cfg.block_win_key_in_fullscreen
+                                || cfg.alt_tab_3d_enabled
                             {
                                 if win_key_hook.is_none() {
                                     if let Some(hook) = WinKeyHook::start_with_all_options(
@@ -6145,6 +6476,7 @@ fn main() {
                                         cfg.block_win_key_in_fullscreen,
                                         suppressed_fullscreen,
                                     ) {
+                                        hook.set_alt_tab_enabled(cfg.alt_tab_3d_enabled);
                                         win_key_hook = Some(hook);
                                         cfg.intercept_win_key = target;
                                     } else {
@@ -6174,6 +6506,7 @@ fn main() {
                                 || cfg.intercept_win_key
                                 || cfg.intercept_win_a
                                 || cfg.block_win_key_in_fullscreen
+                                || cfg.alt_tab_3d_enabled
                             {
                                 if win_key_hook.is_none() {
                                     if let Some(hook) = WinKeyHook::start_with_all_options(
@@ -6184,6 +6517,7 @@ fn main() {
                                         cfg.block_win_key_in_fullscreen,
                                         suppressed_fullscreen,
                                     ) {
+                                        hook.set_alt_tab_enabled(cfg.alt_tab_3d_enabled);
                                         win_key_hook = Some(hook);
                                         cfg.intercept_win_r = target;
                                     } else {
@@ -6212,6 +6546,7 @@ fn main() {
                                 || cfg.intercept_win_key
                                 || cfg.intercept_win_r
                                 || cfg.block_win_key_in_fullscreen
+                                || cfg.alt_tab_3d_enabled
                             {
                                 if win_key_hook.is_none() {
                                     if let Some(hook) = WinKeyHook::start_with_all_options(
@@ -6222,6 +6557,7 @@ fn main() {
                                         cfg.block_win_key_in_fullscreen,
                                         suppressed_fullscreen,
                                     ) {
+                                        hook.set_alt_tab_enabled(cfg.alt_tab_3d_enabled);
                                         win_key_hook = Some(hook);
                                         cfg.intercept_win_a = v;
                                     } else {
@@ -6243,6 +6579,130 @@ fn main() {
                                 cfg.intercept_win_a = false;
                             }
                             sync_win_key_hook_options(&cfg, &mut win_key_hook);
+                        }
+                        SettingsAction::ToggleAltTab3D => {
+                            let target = !cfg.alt_tab_3d_enabled;
+                            prune_dead_win_key_hook(&mut win_key_hook);
+                            if target
+                                || cfg.intercept_win_key
+                                || cfg.intercept_win_r
+                                || cfg.intercept_win_a
+                                || cfg.block_win_key_in_fullscreen
+                            {
+                                if win_key_hook.is_none() {
+                                    if let Some(hook) = WinKeyHook::start_with_all_options(
+                                        dock_hwnd,
+                                        cfg.intercept_win_key,
+                                        cfg.intercept_win_r,
+                                        cfg.intercept_win_a,
+                                        cfg.block_win_key_in_fullscreen,
+                                        suppressed_fullscreen,
+                                    ) {
+                                        hook.set_alt_tab_enabled(target);
+                                        win_key_hook = Some(hook);
+                                        cfg.alt_tab_3d_enabled = target;
+                                    } else {
+                                        cfg.alt_tab_3d_enabled = false;
+                                        surface_settings_feedback(
+                                            island_notifications_visible(&cfg, suppressed_fullscreen),
+                                            &mut island_view,
+                                            &gfx,
+                                            &mut pending_notifs,
+                                            resume_pending_notif,
+                                            "Windows Key Hook Failed",
+                                            "Could not install the low-level Windows key hook.",
+                                        );
+                                    }
+                                } else {
+                                    cfg.alt_tab_3d_enabled = target;
+                                }
+                            } else {
+                                cfg.alt_tab_3d_enabled = false;
+                            }
+                            if !cfg.alt_tab_3d_enabled && alt_tab_open {
+                                close_alt_tab_overlay(
+                                    &mut alt_tab_pop,
+                                    alt_tab_hwnd,
+                                    &mut alt_tab_open,
+                                    &mut force_alt_tab_render,
+                                    &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                                    win_key_hook.as_ref(),
+                                );
+                            }
+                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
+                            settings_dirty = true;
+                        }
+                        SettingsAction::ToggleAltTab3DReflections => {
+                            cfg.alt_tab_3d_reflections = !cfg.alt_tab_3d_reflections;
+                            if alt_tab_open {
+                                force_alt_tab_render = true;
+                            }
+                            settings_dirty = true;
+                        }
+                        SettingsAction::SetAltTab3DCardScale(v) => {
+                            cfg.alt_tab_3d_card_scale = v;
+                            if alt_tab_open {
+                                force_alt_tab_render = true;
+                            }
+                            settings_dirty = true;
+                        }
+                        SettingsAction::SetAltTab3DTiltDeg(v) => {
+                            cfg.alt_tab_3d_tilt_deg = v;
+                            if alt_tab_open {
+                                force_alt_tab_render = true;
+                            }
+                            settings_dirty = true;
+                        }
+                        SettingsAction::SetAltTab3DBackdropDim(v) => {
+                            cfg.alt_tab_3d_backdrop_dim = v;
+                            if alt_tab_open {
+                                force_alt_tab_render = true;
+                            }
+                            settings_dirty = true;
+                        }
+                        SettingsAction::SetWidgetMedia(placement) => {
+                            cfg.widget_media = placement;
+                            settings_dirty = true;
+                        }
+                        SettingsAction::SetWidgetWeather(placement) => {
+                            cfg.widget_weather = placement;
+                            settings_dirty = true;
+                        }
+                        SettingsAction::ToggleDockStats => {
+                            cfg.dock_stats_enabled = !cfg.dock_stats_enabled;
+                            settings_dirty = true;
+                        }
+                        SettingsAction::SetWidgetAi(placement) => {
+                            cfg.widget_ai = placement;
+                            settings_dirty = true;
+                        }
+                        SettingsAction::SetWidgetTimer(placement) => {
+                            cfg.widget_timer = placement;
+                            settings_dirty = true;
+                        }
+                        SettingsAction::SetWidgetShelf(placement) => {
+                            cfg.widget_shelf = placement;
+                            settings_dirty = true;
+                        }
+                        SettingsAction::SetWidgetAwake(placement) => {
+                            cfg.widget_awake = placement;
+                            settings_dirty = true;
+                        }
+                        SettingsAction::ToggleDockBattery => {
+                            cfg.dock_battery_enabled = !cfg.dock_battery_enabled;
+                            if cfg.dock_battery_enabled {
+                                battery_health = power_mon.health();
+                            }
+                            settings_dirty = true;
+                        }
+                        SettingsAction::ToggleDockQuickTools => {
+                            cfg.dock_quick_tools_enabled = !cfg.dock_quick_tools_enabled;
+                            settings_dirty = true;
+                        }
+                        SettingsAction::ToggleDockDnd => {
+                            cfg.dock_dnd_enabled = !cfg.dock_dnd_enabled;
+                            settings_dirty = true;
                         }
                         SettingsAction::SetGlobalShortcuts(v) => {
                             cfg.global_shortcuts_enabled = v;
@@ -6301,9 +6761,23 @@ fn main() {
                         SettingsAction::CheckForUpdates => {
                             if spawn_update_check(&update_tx, &mut update_status) {
                                 manual_update_toast = true;
+                                if sync_update_indicators(
+                                    &update_status,
+                                    &mut island_view,
+                                    &mut dock_view,
+                                ) {
+                                    force_dock_render = true;
+                                }
                                 settings_dirty = true;
                                 force_island_render = true;
                             } else if matches!(update_status, UpdateStatus::Error(_)) {
+                                if sync_update_indicators(
+                                    &update_status,
+                                    &mut island_view,
+                                    &mut dock_view,
+                                ) {
+                                    force_dock_render = true;
+                                }
                                 settings_dirty = true;
                                 force_island_render = true;
                             }
@@ -6314,6 +6788,13 @@ fn main() {
                                 if spawn_update_install(info, &install_tx, &mut update_status)
                                     || matches!(update_status, UpdateStatus::Error(_))
                                 {
+                                    if sync_update_indicators(
+                                        &update_status,
+                                        &mut island_view,
+                                        &mut dock_view,
+                                    ) {
+                                        force_dock_render = true;
+                                    }
                                     settings_dirty = true;
                                     force_island_render = true;
                                 }
@@ -6402,6 +6883,7 @@ fn main() {
                                 dock_hwnd,
                                 island_hwnd,
                                 &popup_hwnds,
+                                alt_tab_hwnd,
                             );
                             gfx.set_live_capture_allowed(
                                 live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction,
@@ -6424,6 +6906,7 @@ fn main() {
                                     cfg.intercept_win_r = false;
                                     cfg.intercept_win_a = false;
                                     cfg.block_win_key_in_fullscreen = false;
+                                    cfg.alt_tab_3d_enabled = false;
                                     surface_settings_feedback(
                                         island_notifications_visible(&cfg, suppressed_fullscreen),
                                         &mut island_view,
@@ -6643,6 +7126,7 @@ fn main() {
                     if should_start_weather_service(
                         cfg.dynamic_island_enabled,
                         cfg.dock_position.is_top(),
+                        cfg.widget_weather,
                         weather_started,
                     ) {
                         weather_svc = WeatherService::start_if_with_location(
@@ -6650,6 +7134,23 @@ fn main() {
                             saved_to_weather_loc(cfg.weather_location.as_ref()),
                         );
                         weather_started = true;
+                        weather_snap = weather_svc.snapshot();
+                        last_weather_version = weather_svc.version();
+                        if island_visible {
+                            force_island_render = true;
+                        }
+                    } else if weather_started
+                        && !weather_service_wanted(
+                            cfg.dynamic_island_enabled,
+                            cfg.dock_position.is_top(),
+                            cfg.widget_weather,
+                        )
+                    {
+                        weather_svc = WeatherService::start_if_with_location(
+                            false,
+                            saved_to_weather_loc(cfg.weather_location.as_ref()),
+                        );
+                        weather_started = false;
                         weather_snap = weather_svc.snapshot();
                         last_weather_version = weather_svc.version();
                         if island_visible {
@@ -7142,6 +7643,7 @@ fn main() {
                     };
                     let outcome = av.on_mouse_up(x, y, &mut audio, &quick_controls);
                     audio_state = audio.poll().0;
+                    mic_mon.request_refresh();
                     last_audio_brightness = brightness.percent();
                     force_dock_render = true;
                     match outcome {
@@ -7199,6 +7701,25 @@ fn main() {
                                 true,
                                 &mut screen_tool_ctx!(),
                             );
+                        }
+                        AudioPopupOutcome::MicMuteToggled(next_muted) => {
+                            mic_usage.muted = next_muted;
+                            island_view.set_mic_usage(mic_usage.clone());
+                            requeue_interrupted_notification(
+                                island_view.has_notification_toast(),
+                                &mut active_notif,
+                                &mut pending_notifs,
+                                &mut resume_pending_notif,
+                            );
+                            island_view.post_mic_hud(
+                                mic_usage.app_name.as_deref(),
+                                next_muted,
+                                false,
+                            );
+                            force_island_render = true;
+                            if audio_pop.is_visible(|v| v.visible) {
+                                audio_dirty = true;
+                            }
                         }
                         AudioPopupOutcome::None => {
                             if audio_pop.is_visible(|v| v.visible) {
@@ -8139,6 +8660,16 @@ fn main() {
                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
+                    close_alt_tab_overlay(
+                        &mut alt_tab_pop,
+                        alt_tab_hwnd,
+                        &mut alt_tab_open,
+                        &mut force_alt_tab_render,
+                        &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                        win_key_hook.as_ref(),
+                    );
+                    alt_tab_pop = LazyPopup::default();
                     start_pop.view = None;
                     spot_pop.view = None;
                     run_pop.view = None;
@@ -8304,6 +8835,16 @@ fn main() {
                 UiEvent::HotkeySpotlight => {
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
+                    close_alt_tab_overlay(
+                        &mut alt_tab_pop,
+                        alt_tab_hwnd,
+                        &mut alt_tab_open,
+                        &mut force_alt_tab_render,
+                        &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                        win_key_hook.as_ref(),
+                    );
+                    alt_tab_pop = LazyPopup::default();
                     close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                     close_audio_popup(&mut audio_pop, audio_hwnd);
                     clock_pop.close(clock_hwnd, |v| v.visible = false);
@@ -8366,6 +8907,8 @@ fn main() {
                             av.reset_page();
                             let now_awake = Instant::now();
                             av.set_awake_badge(awake_ctrl.badge_label(now_awake));
+                            av.set_mic_usage(mic_usage.clone());
+                            mic_mon.request_refresh();
                             last_awake_badge_sync = now_awake;
                             brightness.request_refresh();
                             quick_controls.request_refresh();
@@ -8625,6 +9168,16 @@ fn main() {
                 UiEvent::WinKeyPressed => {
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
+                    close_alt_tab_overlay(
+                        &mut alt_tab_pop,
+                        alt_tab_hwnd,
+                        &mut alt_tab_open,
+                        &mut force_alt_tab_render,
+                        &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                        win_key_hook.as_ref(),
+                    );
+                    alt_tab_pop = LazyPopup::default();
                     close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                     toggle_start_menu(
                         &mut start_pop,
@@ -8665,6 +9218,16 @@ fn main() {
                     }
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
+                    close_alt_tab_overlay(
+                        &mut alt_tab_pop,
+                        alt_tab_hwnd,
+                        &mut alt_tab_open,
+                        &mut force_alt_tab_render,
+                        &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                        win_key_hook.as_ref(),
+                    );
+                    alt_tab_pop = LazyPopup::default();
                     start_pop.close(start_hwnd, |v| v.visible = false);
                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                     tray_pop.close(tray_hwnd, |v| v.visible = false);
@@ -8700,6 +9263,283 @@ fn main() {
                         rv.render(&gfx, &cfg);
                     }
                 }
+                UiEvent::AltTabStep { reverse } => {
+                    if !cfg.alt_tab_3d_enabled || suppressed_fullscreen {
+                        if let Some(hook) = win_key_hook.as_ref() {
+                            hook.set_alt_tab_active(false);
+                        }
+                        continue;
+                    }
+                    if !alt_tab_open {
+                        let mut running_windows = enumerate_running_windows();
+                        if running_windows.is_empty() {
+                            if let Some(hook) = win_key_hook.as_ref() {
+                                hook.set_alt_tab_active(false);
+                            }
+                            continue;
+                        }
+                        move_active_window_to_front(&mut running_windows);
+
+                        close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_stack_popup(&mut stack_pop, stack_hwnd);
+                        start_pop.close(start_hwnd, |v| v.visible = false);
+                        spot_pop.close(spot_hwnd, |v| v.visible = false);
+                        close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                        close_audio_popup(&mut audio_pop, audio_hwnd);
+                        clock_pop.close(clock_hwnd, |v| v.visible = false);
+                        close_stats_popup(&mut stats_pop, stats_hwnd);
+                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+
+                        let entries: Vec<AltTabWindowEntry> = running_windows
+                            .into_iter()
+                            .map(|w| {
+                                let app_name = Path::new(&w.exe_path)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| w.title.clone());
+                                let icon = extract_icon(&w.exe_path, 48);
+                                let is_iconic = unsafe { IsIconic(w.hwnd).as_bool() };
+                                AltTabWindowEntry {
+                                    hwnd: w.hwnd,
+                                    title: w.title,
+                                    app_name,
+                                    exe_path: w.exe_path,
+                                    icon,
+                                    is_iconic,
+                                }
+                            })
+                            .collect();
+
+                        let (work, mon_dpi) = active_monitor_work_and_dpi();
+                        let mon_w = (work.right - work.left).max(1) as u32;
+                        let mon_h = (work.bottom - work.top).max(1) as u32;
+                        ALT_TAB_DPI.store(mon_dpi.to_bits(), Ordering::Relaxed);
+
+                        let hwnd = match alt_tab_hwnd {
+                            Some(h) if unsafe { IsWindow(h).as_bool() } => h,
+                            _ => {
+                                let Ok(h) = (unsafe {
+                                    CreateWindowExW(
+                                        WS_EX_TOPMOST
+                                            | WS_EX_TOOLWINDOW
+                                            | WS_EX_NOREDIRECTIONBITMAP,
+                                        w!("ChalzDockAltTab3D"),
+                                        w!("ChalzDock Alt-Tab"),
+                                        WS_POPUP,
+                                        work.left,
+                                        work.top,
+                                        mon_w as i32,
+                                        mon_h as i32,
+                                        None,
+                                        None,
+                                        hinst,
+                                        None,
+                                    )
+                                }) else {
+                                    if let Some(hook) = win_key_hook.as_ref() {
+                                        hook.set_alt_tab_active(false);
+                                    }
+                                    continue;
+                                };
+                                alt_tab_hwnd = Some(h);
+                                h
+                            }
+                        };
+
+                        let count = entries.len().min(MAX_ALT_TAB_CARDS);
+                        let initial_select = initial_alt_tab_selection(count, reverse);
+                        let mut capture_targets: Vec<(usize, isize)> = entries
+                            .iter()
+                            .take(MAX_ALT_TAB_CARDS)
+                            .enumerate()
+                            .filter(|(_, e)| {
+                                !e.is_iconic && !unsafe { IsHungAppWindow(e.hwnd).as_bool() }
+                            })
+                            .map(|(idx, e)| (idx, e.hwnd.0 as isize))
+                            .collect();
+                        capture_targets.sort_by_key(|(idx, _)| {
+                            let d = idx.abs_diff(initial_select);
+                            let wrap_d = count.saturating_sub(d);
+                            (d.min(wrap_d), *idx)
+                        });
+                        if let Some(view) = alt_tab_pop.get_or_init(|| {
+                            AltTab3DView::new(&gfx, hwnd, mon_w, mon_h, mon_dpi)
+                        }) {
+                            let _ = view.resize(&gfx, mon_w, mon_h, mon_dpi);
+                            view.open_session(&gfx, entries, initial_select, cfg.is_liquid_glass());
+                            if view.is_empty() {
+                                close_alt_tab_overlay(
+                                    &mut alt_tab_pop,
+                                    alt_tab_hwnd,
+                                    &mut alt_tab_open,
+                                    &mut force_alt_tab_render,
+                                    &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                                    win_key_hook.as_ref(),
+                                );
+                            } else {
+                                live_capture_ok = sync_all_capture_affinities(
+                                    &cfg,
+                                    dock_hwnd,
+                                    island_hwnd,
+                                    &popup_hwnds,
+                                    Some(hwnd),
+                                );
+                                gfx.set_live_capture_allowed(
+                                    live_capture_ok
+                                        && cfg.is_liquid_glass()
+                                        && cfg.glass_live_refraction,
+                                );
+                                unsafe {
+                                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                    let _ = SetWindowPos(
+                                        hwnd,
+                                        HWND_TOPMOST,
+                                        work.left,
+                                        work.top,
+                                        mon_w as i32,
+                                        mon_h as i32,
+                                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                    );
+                                }
+                                view.render(&gfx, &cfg);
+                                alt_tab_open = true;
+                                force_alt_tab_render = false;
+                                alt_tab_gen = alt_tab_gen.wrapping_add(1);
+                                if let Some(prev) = alt_tab_capture_cancel.take() {
+                                    prev.store(true, Ordering::Release);
+                                }
+                                if !capture_targets.is_empty() {
+                                    let cap_gen = alt_tab_gen;
+                                    let cap_tx = alt_tab_cap_tx.clone();
+                                    let dock_hwnd_raw = dock_hwnd.0 as isize;
+                                    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+                                    alt_tab_capture_cancel = Some(cancel.clone());
+                                    let _ = std::thread::Builder::new()
+                                        .name("alt-tab-capture".into())
+                                        .spawn(move || {
+                                            for (idx, hwnd_raw) in capture_targets {
+                                                if cancel.load(Ordering::Acquire) {
+                                                    break;
+                                                }
+                                                if let Some((w, h, bgra)) =
+                                                    capture_window_bgra(hwnd_raw, &cancel)
+                                                {
+                                                    if cancel.load(Ordering::Acquire) {
+                                                        break;
+                                                    }
+                                                    if cap_tx
+                                                        .send((cap_gen, idx, w, h, bgra))
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                    unsafe {
+                                                        let _ = PostMessageW(
+                                                            HWND(dock_hwnd_raw as *mut _),
+                                                            WM_NULL,
+                                                            WPARAM(0),
+                                                            LPARAM(0),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        });
+                                }
+                            }
+                        } else if let Some(hook) = win_key_hook.as_ref() {
+                            hook.set_alt_tab_active(false);
+                        }
+                    } else if let Some(view) = alt_tab_pop.as_mut() {
+                        view.step_selection(if reverse { -1 } else { 1 });
+                        view.render(&gfx, &cfg);
+                        force_alt_tab_render = false;
+                    }
+                }
+                UiEvent::AltTabMouseMove(x, y) => {
+                    if alt_tab_open {
+                        if let Some(view) = alt_tab_pop.as_mut() {
+                            if view.handle_mouse_move(x, y) {
+                                force_alt_tab_render = true;
+                            }
+                        }
+                    }
+                }
+                UiEvent::AltTabWheel(delta) => {
+                    if alt_tab_open && delta != 0 {
+                        if let Some(view) = alt_tab_pop.as_mut() {
+                            view.step_selection(if delta < 0 { 1 } else { -1 });
+                            force_alt_tab_render = true;
+                        }
+                    }
+                }
+                UiEvent::AltTabClick(x, y) => {
+                    if alt_tab_open {
+                        let hit = alt_tab_pop.as_mut().and_then(|v| v.hit_test(x, y));
+                        if let Some(idx) = hit {
+                            if let Some(view) = alt_tab_pop.as_mut() {
+                                view.select_index(idx);
+                            }
+                            commit_alt_tab_selection(
+                                &mut alt_tab_pop,
+                                alt_tab_hwnd,
+                                &mut alt_tab_open,
+                                &mut force_alt_tab_render,
+                                &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                                win_key_hook.as_ref(),
+                            );
+                        } else {
+                            close_alt_tab_overlay(
+                                &mut alt_tab_pop,
+                                alt_tab_hwnd,
+                                &mut alt_tab_open,
+                                &mut force_alt_tab_render,
+                                &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                                win_key_hook.as_ref(),
+                            );
+                        }
+                    }
+                }
+                UiEvent::AltTabCommit => {
+                    if alt_tab_open {
+                        commit_alt_tab_selection(
+                            &mut alt_tab_pop,
+                            alt_tab_hwnd,
+                            &mut alt_tab_open,
+                            &mut force_alt_tab_render,
+                            &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                            win_key_hook.as_ref(),
+                        );
+                    } else if let Some(hook) = win_key_hook.as_ref() {
+                        hook.set_alt_tab_active(false);
+                    }
+                }
+                UiEvent::AltTabCancel => {
+                    close_alt_tab_overlay(
+                        &mut alt_tab_pop,
+                        alt_tab_hwnd,
+                        &mut alt_tab_open,
+                        &mut force_alt_tab_render,
+                        &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                        win_key_hook.as_ref(),
+                    );
+                }
+            }
+        }
+        while let Ok((cap_gen, idx, w, h, bgra)) = alt_tab_cap_rx.try_recv() {
+            if alt_tab_open && cap_gen == alt_tab_gen {
+                if let Some(view) = alt_tab_pop.as_mut() {
+                    if view.upload_card_bgra(&gfx, idx, w, h, &bgra) {
+                        force_alt_tab_render = true;
+                    }
+                }
             }
         }
         if screen_tool_dirty {
@@ -8711,6 +9551,31 @@ fn main() {
             && (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000) != 0
         {
             finish_screen_tool(ScreenToolResult::Cancelled, &mut screen_tool_ctx!());
+        }
+        if alt_tab_open
+            && (unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) == 0
+        {
+            if unsafe { GetForegroundWindow().0.is_null() } {
+                close_alt_tab_overlay(
+                    &mut alt_tab_pop,
+                    alt_tab_hwnd,
+                    &mut alt_tab_open,
+                    &mut force_alt_tab_render,
+                    &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                    win_key_hook.as_ref(),
+                );
+            } else {
+                commit_alt_tab_selection(
+                    &mut alt_tab_pop,
+                    alt_tab_hwnd,
+                    &mut alt_tab_open,
+                    &mut force_alt_tab_render,
+                    &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+                    win_key_hook.as_ref(),
+                );
+            }
         }
 
         if !running {
@@ -8820,6 +9685,9 @@ fn main() {
             startup_update_pending = false;
             if cfg.auto_check_updates {
                 spawn_update_check(&update_tx, &mut update_status);
+                if sync_update_indicators(&update_status, &mut island_view, &mut dock_view) {
+                    force_dock_render = true;
+                }
                 settings_dirty = true;
             }
         }
@@ -8833,7 +9701,7 @@ fn main() {
                         id: -1001,
                         app_name: "ChalzDock".into(),
                         title: format!("Update {} available", info.tag),
-                        body: "Click the Update button to download".into(),
+                        body: "Click to download & install".into(),
                         avatar_bgra: None,
                         received_unix: now_unix_secs(),
                     };
@@ -8887,6 +9755,9 @@ fn main() {
                     }
                 }
             }
+            if sync_update_indicators(&update_status, &mut island_view, &mut dock_view) {
+                force_dock_render = true;
+            }
             settings_dirty = true;
             force_island_render = true;
         }
@@ -8895,6 +9766,11 @@ fn main() {
                 Ok(staged) => match spawn_apply_update_helper(&staged) {
                     Ok(()) => {
                         update_status = UpdateStatus::Installing(staged.tag);
+                        if sync_update_indicators(&update_status, &mut island_view, &mut dock_view) {
+                            force_dock_render = true;
+                        }
+                        settings_dirty = true;
+                        force_island_render = true;
                         running = false;
                         break;
                     }
@@ -8933,6 +9809,9 @@ fn main() {
                         }
                     }
                 }
+            }
+            if sync_update_indicators(&update_status, &mut island_view, &mut dock_view) {
+                force_dock_render = true;
             }
             settings_dirty = true;
             force_island_render = true;
@@ -8984,7 +9863,17 @@ fn main() {
                     island_view.post_awake_hud("Off", false);
                 }
                 force_island_render = true;
+                if cfg.widget_awake.on_dock() {
+                    force_dock_render = true;
+                }
             }
+        }
+        if awake_ctrl.is_active()
+            && cfg.widget_awake.on_dock()
+            && last_dock_awake_sync.elapsed() >= Duration::from_secs(30)
+        {
+            last_dock_awake_sync = Instant::now();
+            force_dock_render = true;
         }
         if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
             if last_start_update_poll.elapsed() >= Duration::from_secs(5) {
@@ -9100,6 +9989,39 @@ fn main() {
                 force_island_render = true;
             }
         }
+        let mic_ver = mic_mon.version();
+        if mic_ver != last_mic_version {
+            last_mic_version = mic_ver;
+            let next_mic = mic_mon.snapshot();
+            if next_mic != mic_usage {
+                let notify_island = next_mic.active
+                    && (!mic_usage.active
+                        || (next_mic.app_name.is_some()
+                            && next_mic.app_name != mic_usage.app_name));
+                mic_usage = next_mic;
+                island_view.set_mic_usage(mic_usage.clone());
+                if notify_island && !cfg.dnd_enabled {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_mic_hud(
+                        mic_usage.app_name.as_deref(),
+                        mic_usage.muted,
+                        false,
+                    );
+                }
+                if let Some(av) = audio_pop.as_mut() {
+                    av.set_mic_usage(mic_usage.clone());
+                    if av.visible {
+                        audio_dirty = true;
+                    }
+                }
+                force_island_render = true;
+            }
+        }
 
         while let Some(ev) = storage_svc.poll() {
             let freed_bytes = match &ev {
@@ -9207,6 +10129,7 @@ fn main() {
             }
             freed |= preview_pop.reap_if_idle(idle_limit);
             freed |= stack_pop.reap_if_idle(idle_limit);
+            freed |= alt_tab_pop.reap_if_idle(idle_limit);
             if freed {
                 gfx.trim_gpu_memory();
             }
@@ -9283,6 +10206,9 @@ fn main() {
             let ev = power_mon.poll();
             if stats_visible || ev.is_some() {
                 battery_health = power_mon.health();
+                if ev.is_some() && cfg.dock_battery_enabled {
+                    force_dock_render = true;
+                }
             }
             if let Some(ev) = ev {
                 if island_hud_allowed(&cfg) {
@@ -9295,6 +10221,15 @@ fn main() {
                     island_view.post_power_hud(ev);
                     force_island_render = true;
                 }
+            }
+        }
+
+        if cfg.dock_battery_enabled && last_dock_battery_sync.elapsed() >= Duration::from_secs(30) {
+            last_dock_battery_sync = Instant::now();
+            let refreshed = power_mon.health();
+            if refreshed != battery_health {
+                battery_health = refreshed;
+                force_dock_render = true;
             }
         }
 
@@ -9326,6 +10261,7 @@ fn main() {
 
         // Keep Dock & Dynamic Island cleanly above borderless maximized apps (Spotify, Chrome, Zeron)
         if screen_tool_overlay.is_none()
+            && !alt_tab_open
             && last_topmost_pulse.elapsed() >= Duration::from_millis(1800)
         {
             last_topmost_pulse = Instant::now();
@@ -9531,6 +10467,7 @@ fn main() {
             || popup_open
             || settings_visible
             || screen_tool_overlay.is_some()
+            || alt_tab_open
             || dock_view.is_hidden
             || dock_view.is_fully_hidden()
             || dock_view.is_dragging();
@@ -9699,12 +10636,25 @@ fn main() {
             if !island_view.is_fully_hidden() {
                 force_island_render = true;
             }
+            if cfg.widget_media.on_dock() {
+                force_dock_render = true;
+            }
         }
         let ai_ver = ai_mgr.version();
         if ai_ver != last_ai_version {
             last_ai_version = ai_ver;
             if !island_view.is_fully_hidden() {
                 force_island_render = true;
+            }
+            if cfg.widget_ai.on_dock() {
+                force_dock_render = true;
+            }
+        }
+        let shelf_ver = shelf_store.version();
+        if shelf_ver != last_shelf_version {
+            last_shelf_version = shelf_ver;
+            if cfg.widget_shelf.on_dock() {
+                force_dock_render = true;
             }
         }
         if should_poll_island_clock(
@@ -9729,6 +10679,9 @@ fn main() {
             weather_snap = weather_svc.snapshot();
             if !island_view.is_fully_hidden() {
                 force_island_render = true;
+            }
+            if cfg.widget_weather.on_dock() {
+                force_dock_render = true;
             }
         }
         if island_view.is_weather_search_open() {
@@ -9813,6 +10766,9 @@ fn main() {
             dock_view.is_hidden,
             cursor_at_top_center,
         );
+        if island_timer_tick && cfg.widget_timer.on_dock() {
+            force_dock_render = true;
+        }
         let kb_open_now = island_view.is_keyboard_input_active();
         if !was_island_kb_open && kb_open_now {
             set_island_keyboard_focus(island_hwnd, true, &mut weather_prev_fg);
@@ -9847,12 +10803,52 @@ fn main() {
         }
 
         if dock_anim || force_dock_render {
+            let (ai_provider, ai_label, ai_pct, ai_tooltip) = if cfg.widget_ai.on_dock() {
+                summarize_dock_ai_widget(&ai_mgr)
+            } else {
+                (None, "AI", None, String::new())
+            };
+            let (timer_running, timer_text, timer_progress) = if cfg.widget_timer.on_dock() {
+                island_view.timer_status_snapshot()
+            } else {
+                (false, String::new(), 0.0)
+            };
+            let (shelf_count, shelf_preview) = if cfg.widget_shelf.on_dock() {
+                summarize_dock_shelf_widget(&shelf_store)
+            } else {
+                (0, String::new())
+            };
+            let awake_badge = if cfg.widget_awake.on_dock() {
+                awake_ctrl.badge_label(Instant::now())
+            } else {
+                None
+            };
+            let dock_widgets_data = DockWidgetsData {
+                media: &media_snap,
+                weather: &weather_snap,
+                ai_provider,
+                ai_label,
+                ai_pct,
+                ai_tooltip: &ai_tooltip,
+                timer_running,
+                timer_text: &timer_text,
+                timer_progress,
+                shelf_count,
+                shelf_preview: &shelf_preview,
+                awake_badge: awake_badge.as_deref(),
+                battery_has_battery: battery_health.has_battery,
+                battery_pct: battery_health.percent,
+                battery_charging: battery_health.charging,
+                battery_ac_online: battery_health.ac_online,
+                dnd_enabled: cfg.dnd_enabled,
+            };
             dock_view.render(
                 &gfx,
                 &cfg,
                 &dock_items,
                 audio_state,
                 &stats_snap,
+                &dock_widgets_data,
                 popup_open || dock_dragging || preview_visible,
             );
             force_dock_render = false;
@@ -10101,6 +11097,20 @@ fn main() {
         } else {
             false
         };
+        let alt_tab_anim = if alt_tab_open {
+            if let Some(av) = alt_tab_pop.as_mut() {
+                let stepped = av.step_animations(dt);
+                if stepped || force_alt_tab_render {
+                    av.render(&gfx, &cfg);
+                    force_alt_tab_render = false;
+                }
+                stepped
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let preview_timer_pending =
             preview_state.pending_since.is_some() || preview_state.leave_since.is_some();
 
@@ -10120,6 +11130,8 @@ fn main() {
             || stats_anim
             || preview_anim
             || stack_anim
+            || alt_tab_anim
+            || force_alt_tab_render
         {
             unsafe {
                 let _ = DwmFlush();
@@ -10159,6 +11171,21 @@ fn main() {
     release_settings_capture(settings_hwnd);
     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
     close_stack_popup(&mut stack_pop, stack_hwnd);
+    close_alt_tab_overlay(
+        &mut alt_tab_pop,
+        alt_tab_hwnd,
+        &mut alt_tab_open,
+        &mut force_alt_tab_render,
+        &mut alt_tab_gen,
+                                    &mut alt_tab_capture_cancel,
+        win_key_hook.as_ref(),
+    );
+    drop(alt_tab_pop);
+    if let Some(hwnd) = alt_tab_hwnd.take() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
     drop(preview_pop);
     drop(stack_pop);
     drop(settings_pop);
@@ -10264,10 +11291,7 @@ fn prune_dead_win_key_hook(win_key_hook: &mut Option<WinKeyHook>) {
 }
 
 fn should_keep_win_key_hook(cfg: &AppConfig) -> bool {
-    cfg.intercept_win_key
-        || cfg.intercept_win_r
-        || cfg.intercept_win_a
-        || cfg.block_win_key_in_fullscreen
+    WinKeyHook::should_keep_win_key_hook_alive(cfg)
 }
 
 fn sync_win_key_hook_options(cfg: &AppConfig, win_key_hook: &mut Option<WinKeyHook>) {
@@ -10275,6 +11299,9 @@ fn sync_win_key_hook_options(cfg: &AppConfig, win_key_hook: &mut Option<WinKeyHo
     WinKeyHook::set_options(cfg.intercept_win_key, cfg.intercept_win_r);
     WinKeyHook::set_win_a_enabled(cfg.intercept_win_a);
     WinKeyHook::set_block_in_fullscreen(cfg.block_win_key_in_fullscreen);
+    if let Some(hook) = win_key_hook.as_ref() {
+        hook.set_alt_tab_enabled(cfg.alt_tab_3d_enabled);
+    }
     if !should_keep_win_key_hook(cfg)
         && win_key_hook
             .as_ref()
@@ -10282,6 +11309,156 @@ fn sync_win_key_hook_options(cfg: &AppConfig, win_key_hook: &mut Option<WinKeyHo
     {
         *win_key_hook = None;
     }
+}
+
+fn initial_alt_tab_selection(len: usize, reverse: bool) -> usize {
+    if len <= 1 {
+        0
+    } else if reverse {
+        len - 1
+    } else {
+        1
+    }
+}
+
+fn active_monitor_work_and_dpi() -> (RECT, f32) {
+    unsafe {
+        let mut pt = POINT::default();
+        let hmon = if GetCursorPos(&mut pt).is_ok() {
+            windows::Win32::Graphics::Gdi::MonitorFromPoint(
+                pt,
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+            )
+        } else {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() {
+                MonitorFromWindow(
+                    fg,
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                )
+            } else {
+                windows::Win32::Graphics::Gdi::MonitorFromPoint(
+                    POINT { x: 0, y: 0 },
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+                )
+            }
+        };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        };
+        let mut dx = 96u32;
+        let mut dy = 96u32;
+        let dpi = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0
+        {
+            (dx as f32 / 96.0).clamp(1.0, 3.0)
+        } else {
+            1.0
+        };
+        (work, dpi)
+    }
+}
+
+fn close_alt_tab_overlay(
+    alt_tab_pop: &mut LazyPopup<AltTab3DView>,
+    alt_tab_hwnd: Option<HWND>,
+    alt_tab_open: &mut bool,
+    force_alt_tab_render: &mut bool,
+    alt_tab_gen: &mut u64,
+    alt_tab_capture_cancel: &mut Option<std::sync::Arc<AtomicBool>>,
+    win_key_hook: Option<&WinKeyHook>,
+) {
+    *alt_tab_gen = alt_tab_gen.wrapping_add(1);
+    if let Some(prev) = alt_tab_capture_cancel.take() {
+        prev.store(true, Ordering::Release);
+    }
+    if let Some(view) = alt_tab_pop.as_mut() {
+        view.release_session();
+    }
+    alt_tab_pop.mark_closed();
+    if let Some(hwnd) = alt_tab_hwnd {
+        hide_overlay(hwnd);
+    }
+    *alt_tab_open = false;
+    *force_alt_tab_render = false;
+    if let Some(hook) = win_key_hook {
+        hook.set_alt_tab_active(false);
+    }
+}
+
+fn move_active_window_to_front(windows: &mut Vec<crate::shell::windows::RunningWindow>) {
+    if let Some(pos) = windows.iter().position(|w| w.is_active) {
+        if pos > 0 {
+            let active = windows.remove(pos);
+            windows.insert(0, active);
+        }
+    }
+}
+
+fn activate_alt_tab_target(target: HWND) {
+    unsafe {
+        if target.0.is_null() || !IsWindow(target).as_bool() || IsHungAppWindow(target).as_bool() {
+            return;
+        }
+        let mut activate_hwnd = target;
+        let popup = GetLastActivePopup(target);
+        if !popup.0.is_null()
+            && popup != target
+            && IsWindow(popup).as_bool()
+            && IsWindowVisible(popup).as_bool()
+            && IsWindowEnabled(popup).as_bool()
+            && !IsHungAppWindow(popup).as_bool()
+        {
+            activate_hwnd = popup;
+        }
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindowAsync(target, SW_RESTORE);
+        }
+
+        // Avoid AttachThreadInput to foreign threads (which can hang ChalzDock if a target
+        // app stops responding mid-switch). SwitchToThisWindow(fAltTab = true) + BringWindowToTop
+        // + SetForegroundWindow performs the native Alt-Tab handoff without coupling queues.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        SwitchToThisWindow(activate_hwnd, true);
+        let _ = BringWindowToTop(activate_hwnd);
+        let _ = SetForegroundWindow(activate_hwnd);
+    }
+}
+
+fn commit_alt_tab_selection(
+    alt_tab_pop: &mut LazyPopup<AltTab3DView>,
+    alt_tab_hwnd: Option<HWND>,
+    alt_tab_open: &mut bool,
+    force_alt_tab_render: &mut bool,
+    alt_tab_gen: &mut u64,
+    alt_tab_capture_cancel: &mut Option<std::sync::Arc<AtomicBool>>,
+    win_key_hook: Option<&WinKeyHook>,
+) {
+    let target = alt_tab_pop.as_mut().and_then(|v| v.selected_hwnd());
+    // Activate the chosen app BEFORE hiding alt_tab_hwnd so Windows hands foreground
+    // directly to the target instead of bouncing focus back to the previous window.
+    if let Some(target) = target {
+        activate_alt_tab_target(target);
+    }
+    close_alt_tab_overlay(
+        alt_tab_pop,
+        alt_tab_hwnd,
+        alt_tab_open,
+        force_alt_tab_render,
+        alt_tab_gen,
+        alt_tab_capture_cancel,
+        win_key_hook,
+    );
 }
 
 fn next_island_expanded_on_hotkey(
@@ -10494,6 +11671,7 @@ enum QuickToolAction {
     StartTextExtract,
     ToggleDnd,
     CycleAwake,
+    CheckUpdates,
 }
 
 struct ScreenToolCtx<'a> {
@@ -10539,6 +11717,13 @@ struct ScreenToolCtx<'a> {
     settings_pop: &'a mut LazyPopup<SettingsWindowView>,
     settings_hwnd: HWND,
     settings_visible: &'a mut bool,
+    update_status: &'a mut UpdateStatus,
+    update_tx: &'a std::sync::mpsc::Sender<Result<Option<UpdateInfo>, String>>,
+    install_tx: &'a std::sync::mpsc::Sender<Result<StagedUpdate, String>>,
+    manual_update_toast: &'a mut bool,
+    dock_view: &'a mut DockView,
+    settings_dirty: &'a mut bool,
+    force_dock_render: &'a mut bool,
 }
 
 fn audio_popup_dimensions(
@@ -10589,6 +11774,9 @@ fn dispatch_quick_tool_action(
                 ctx.audio_pop,
                 ctx.audio_dirty,
             );
+            if ctx.cfg.dock_dnd_enabled {
+                *ctx.force_dock_render = true;
+            }
         }
         QuickToolAction::CycleAwake => {
             cycle_awake(
@@ -10602,8 +11790,72 @@ fn dispatch_quick_tool_action(
                 ctx.audio_pop,
                 ctx.audio_dirty,
             );
+            if ctx.cfg.widget_awake.on_dock() {
+                *ctx.force_dock_render = true;
+            }
+        }
+        QuickToolAction::CheckUpdates => {
+            trigger_app_update(
+                ctx.cfg,
+                ctx.update_status,
+                ctx.update_tx,
+                ctx.install_tx,
+                ctx.manual_update_toast,
+                ctx.island_view,
+                ctx.dock_view,
+                ctx.settings_dirty,
+                ctx.force_island_render,
+                ctx.force_dock_render,
+                true,
+            );
         }
     }
+}
+
+fn summarize_dock_ai_widget(
+    ai_mgr: &AiQuotaManager,
+) -> (Option<AiProvider>, &'static str, Option<u8>, String) {
+    let mut best_provider: Option<AiProvider> = None;
+    let mut best_tag = "AI";
+    let mut best_pct: Option<u8> = None;
+    let mut tooltip_parts = Vec::new();
+
+    for provider in [AiProvider::Claude, AiProvider::Codex, AiProvider::Antigravity] {
+        let slot = AiAccountStore::get_active_slot(provider);
+        let state = ai_mgr.get_state(provider, &slot.id);
+        if state.windows.is_empty() || state.needs_sign_in {
+            continue;
+        }
+        let max_used = state.windows.iter().map(|w| w.used).fold(0.0f32, f32::max);
+        let rem_pct = ((1.0 - max_used).clamp(0.0, 1.0) * 100.0).round() as u8;
+        let (tag, name) = match provider {
+            AiProvider::Claude => ("CLD", "Claude"),
+            AiProvider::Codex => ("CDX", "Codex"),
+            AiProvider::Antigravity => ("AGY", "Antigravity"),
+        };
+        tooltip_parts.push(format!("{name} {rem_pct}%"));
+        if best_pct.is_none_or(|cur| rem_pct < cur) {
+            best_pct = Some(rem_pct);
+            best_tag = tag;
+            best_provider = Some(provider);
+        }
+    }
+
+    if tooltip_parts.is_empty() {
+        (None, "AI", None, "AI Quota".to_string())
+    } else {
+        (best_provider, best_tag, best_pct, tooltip_parts.join(" · "))
+    }
+}
+
+fn summarize_dock_shelf_widget(shelf_store: &ShelfStore) -> (usize, String) {
+    let count = shelf_store.items().len();
+    let summary = match count {
+        0 => "Quick Shelf · Empty".to_string(),
+        1 => "Quick Shelf · 1 item".to_string(),
+        n => format!("Quick Shelf · {n} items"),
+    };
+    (count, summary)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10992,6 +12244,8 @@ fn handle_start_action(
                 return Some(QuickToolAction::ToggleDnd);
             } else if target == "action:cycle_awake" {
                 return Some(QuickToolAction::CycleAwake);
+            } else if target == "action:check_updates" {
+                return Some(QuickToolAction::CheckUpdates);
             } else {
                 catalog.record_launch(&name);
                 launch_catalog_target(&target);
@@ -11059,6 +12313,89 @@ fn open_release_url(url: &str) {
             None,
             SW_SHOWNORMAL,
         );
+    }
+}
+
+fn sync_update_indicators(
+    update_status: &UpdateStatus,
+    island_view: &mut DynamicIslandView,
+    dock_view: &mut DockView,
+) -> bool {
+    let avail = matches!(update_status, UpdateStatus::Available(_));
+    let tag = match update_status {
+        UpdateStatus::Available(info) => Some(info.tag.clone()),
+        _ => None,
+    };
+    island_view.set_update_available(avail);
+    dock_view.set_update_available(tag)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateTriggerDecision {
+    StartInstall,
+    StartCheck,
+    InFlightNoOp,
+}
+
+fn decide_update_trigger(status: &UpdateStatus) -> UpdateTriggerDecision {
+    match status {
+        UpdateStatus::Available(_) => UpdateTriggerDecision::StartInstall,
+        UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
+            UpdateTriggerDecision::StartCheck
+        }
+        UpdateStatus::Checking | UpdateStatus::Downloading(_) | UpdateStatus::Installing(_) => {
+            UpdateTriggerDecision::InFlightNoOp
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trigger_app_update(
+    cfg: &AppConfig,
+    update_status: &mut UpdateStatus,
+    update_tx: &std::sync::mpsc::Sender<Result<Option<UpdateInfo>, String>>,
+    install_tx: &std::sync::mpsc::Sender<Result<StagedUpdate, String>>,
+    manual_update_toast: &mut bool,
+    island_view: &mut DynamicIslandView,
+    dock_view: &mut DockView,
+    settings_dirty: &mut bool,
+    force_island_render: &mut bool,
+    force_dock_render: &mut bool,
+    open_settings_if_island_hidden: bool,
+) {
+    match decide_update_trigger(update_status) {
+        UpdateTriggerDecision::StartInstall => {
+            if let UpdateStatus::Available(info) = update_status.clone() {
+                if spawn_update_install(info, install_tx, update_status)
+                    || matches!(update_status, UpdateStatus::Error(_))
+                {
+                    if sync_update_indicators(update_status, island_view, dock_view) {
+                        *force_dock_render = true;
+                    }
+                    *settings_dirty = true;
+                    *force_island_render = true;
+                }
+            }
+        }
+        UpdateTriggerDecision::StartCheck => {
+            *manual_update_toast = true;
+            let started = spawn_update_check(update_tx, update_status);
+            if started || matches!(update_status, UpdateStatus::Error(_)) {
+                if sync_update_indicators(update_status, island_view, dock_view) {
+                    *force_dock_render = true;
+                }
+                *settings_dirty = true;
+                *force_island_render = true;
+            }
+            if open_settings_if_island_hidden && !island_notifications_visible(cfg, false) {
+                push_event(UiEvent::OpenSettingsWindow);
+            }
+        }
+        UpdateTriggerDecision::InFlightNoOp => {
+            if open_settings_if_island_hidden && !island_notifications_visible(cfg, false) {
+                push_event(UiEvent::OpenSettingsWindow);
+            }
+        }
     }
 }
 
@@ -11186,12 +12523,22 @@ fn handle_run_action(
     }
 }
 
+fn weather_service_wanted(
+    dynamic_island_enabled: bool,
+    dock_is_top: bool,
+    widget_weather: config::WidgetPlacement,
+) -> bool {
+    (dynamic_island_enabled && !dock_is_top && widget_weather.on_island())
+        || widget_weather.on_dock()
+}
+
 fn should_start_weather_service(
     dynamic_island_enabled: bool,
     dock_is_top: bool,
+    widget_weather: config::WidgetPlacement,
     already_started: bool,
 ) -> bool {
-    dynamic_island_enabled && !dock_is_top && !already_started
+    weather_service_wanted(dynamic_island_enabled, dock_is_top, widget_weather) && !already_started
 }
 
 fn should_poll_island_clock(
@@ -11262,6 +12609,8 @@ fn handle_spotlight_action(
                 return Some(QuickToolAction::ToggleDnd);
             } else if target == "action:cycle_awake" {
                 return Some(QuickToolAction::CycleAwake);
+            } else if target == "action:check_updates" {
+                return Some(QuickToolAction::CheckUpdates);
             } else {
                 catalog.record_launch(&name);
                 launch_catalog_target(&target);
@@ -12805,11 +14154,51 @@ mod tests {
     #[test]
     fn weather_service_start_and_island_clock_polling_gates_behave_cleanly() {
         // Starts after ResetDefaults / SetDynamicIslandEnabled(true) when initially disabled
-        assert!(should_start_weather_service(true, false, false));
-        // Does not respawn if already started or if Dock is Top / Island disabled
-        assert!(!should_start_weather_service(true, false, true));
-        assert!(!should_start_weather_service(false, false, false));
-        assert!(!should_start_weather_service(true, true, false));
+        assert!(should_start_weather_service(
+            true,
+            false,
+            config::WidgetPlacement::Island,
+            false
+        ));
+        // Also starts when Weather widget is placed on Dock even if Island is disabled or Dock is Top
+        assert!(should_start_weather_service(
+            false,
+            false,
+            config::WidgetPlacement::Dock,
+            false
+        ));
+        assert!(should_start_weather_service(
+            true,
+            true,
+            config::WidgetPlacement::Dock,
+            false
+        ));
+        // Does NOT start when Weather widget is Off even with Island enabled
+        assert!(!should_start_weather_service(
+            true,
+            false,
+            config::WidgetPlacement::Off,
+            false
+        ));
+        // Does not respawn if already started or if neither Island nor Dock needs Weather
+        assert!(!should_start_weather_service(
+            true,
+            false,
+            config::WidgetPlacement::Island,
+            true
+        ));
+        assert!(!should_start_weather_service(
+            false,
+            false,
+            config::WidgetPlacement::Island,
+            false
+        ));
+        assert!(!should_start_weather_service(
+            true,
+            true,
+            config::WidgetPlacement::Island,
+            false
+        ));
 
         // Clock rollover polls only when visible and >= 1s has elapsed
         assert!(!should_poll_island_clock(
@@ -12944,5 +14333,90 @@ mod tests {
             assert!(ay + h_px <= work.bottom - 8);
             assert!(ay + h_px <= bounds.bottom - clearance);
         }
+    }
+
+    #[test]
+    fn update_trigger_decision_matches_update_status() {
+        let info = UpdateInfo {
+            version: "9.9.9".into(),
+            tag: "v9.9.9".into(),
+            url: "https://github.com/example/repo/releases/tag/v9.9.9".into(),
+            download_url: Some("https://github.com/example/repo/releases/download/v9.9.9/app.zip".into()),
+            expected_sha256: Some("0".repeat(64)),
+        };
+        assert_eq!(
+            decide_update_trigger(&UpdateStatus::Available(info)),
+            UpdateTriggerDecision::StartInstall
+        );
+        assert_eq!(
+            decide_update_trigger(&UpdateStatus::Idle),
+            UpdateTriggerDecision::StartCheck
+        );
+        assert_eq!(
+            decide_update_trigger(&UpdateStatus::UpToDate),
+            UpdateTriggerDecision::StartCheck
+        );
+        assert_eq!(
+            decide_update_trigger(&UpdateStatus::Error("network error".into())),
+            UpdateTriggerDecision::StartCheck
+        );
+        assert_eq!(
+            decide_update_trigger(&UpdateStatus::Checking),
+            UpdateTriggerDecision::InFlightNoOp
+        );
+        assert_eq!(
+            decide_update_trigger(&UpdateStatus::Downloading("v9.9.9".into())),
+            UpdateTriggerDecision::InFlightNoOp
+        );
+        assert_eq!(
+            decide_update_trigger(&UpdateStatus::Installing("v9.9.9".into())),
+            UpdateTriggerDecision::InFlightNoOp
+        );
+    }
+
+    #[test]
+    fn initial_alt_tab_selection_picks_mru_previous_and_wraps_reverse() {
+        assert_eq!(initial_alt_tab_selection(0, false), 0);
+        assert_eq!(initial_alt_tab_selection(0, true), 0);
+        assert_eq!(initial_alt_tab_selection(1, false), 0);
+        assert_eq!(initial_alt_tab_selection(1, true), 0);
+        assert_eq!(initial_alt_tab_selection(2, false), 1);
+        assert_eq!(initial_alt_tab_selection(2, true), 1);
+        assert_eq!(initial_alt_tab_selection(5, false), 1);
+        assert_eq!(initial_alt_tab_selection(5, true), 4);
+    }
+
+    #[test]
+    fn move_active_window_to_front_fixes_topmost_window_ordering() {
+        let mut wins = vec![
+            crate::shell::windows::RunningWindow {
+                hwnd: HWND(std::ptr::without_provenance_mut(1)),
+                title: "PiP Topmost".into(),
+                exe_path: "c:\\pip.exe".into(),
+                package_family: None,
+                aumid: None,
+                is_active: false,
+            },
+            crate::shell::windows::RunningWindow {
+                hwnd: HWND(std::ptr::without_provenance_mut(2)),
+                title: "Active App".into(),
+                exe_path: "c:\\active.exe".into(),
+                package_family: None,
+                aumid: None,
+                is_active: true,
+            },
+            crate::shell::windows::RunningWindow {
+                hwnd: HWND(std::ptr::without_provenance_mut(3)),
+                title: "Previous App".into(),
+                exe_path: "c:\\prev.exe".into(),
+                package_family: None,
+                aumid: None,
+                is_active: false,
+            },
+        ];
+        move_active_window_to_front(&mut wins);
+        assert_eq!(wins[0].title, "Active App");
+        assert_eq!(wins[1].title, "PiP Topmost");
+        assert_eq!(wins[2].title, "Previous App");
     }
 }

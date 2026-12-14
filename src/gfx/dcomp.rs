@@ -1652,12 +1652,38 @@ impl CompositionSurface {
         opacity: f32,
         draw_shadow: bool,
     ) {
-        self.draw_themed_glass_with_bulge(
+        self.draw_themed_glass_with_bulge_and_fade(
             cfg,
             role,
             rect,
             radius,
             opacity,
+            1.0,
+            draw_shadow,
+            0.0,
+            0.0,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_themed_glass_faded(
+        &self,
+        cfg: &AppConfig,
+        role: SurfaceRole,
+        rect: D2D_RECT_F,
+        radius: f32,
+        opacity: f32,
+        fade: f32,
+        draw_shadow: bool,
+    ) {
+        self.draw_themed_glass_with_bulge_and_fade(
+            cfg,
+            role,
+            rect,
+            radius,
+            opacity,
+            fade,
             draw_shadow,
             0.0,
             0.0,
@@ -1678,17 +1704,54 @@ impl CompositionSurface {
         bulge_strength: f32,
         bulge_vertical: bool,
     ) {
+        self.draw_themed_glass_with_bulge_and_fade(
+            cfg,
+            role,
+            rect,
+            radius,
+            opacity,
+            1.0,
+            draw_shadow,
+            bulge_axis,
+            bulge_strength,
+            bulge_vertical,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_themed_glass_with_bulge_and_fade(
+        &self,
+        cfg: &AppConfig,
+        role: SurfaceRole,
+        rect: D2D_RECT_F,
+        radius: f32,
+        opacity: f32,
+        fade: f32,
+        draw_shadow: bool,
+        bulge_axis: f32,
+        bulge_strength: f32,
+        bulge_vertical: bool,
+    ) {
+        let fade = fade.clamp(0.0, 1.0);
+        if fade <= 0.005 {
+            return;
+        }
         let bulge_strength = if role == SurfaceRole::DockCapsule {
             bulge_strength.clamp(0.0, 1.2)
         } else {
             0.0
         };
         if !cfg.is_liquid_glass() {
+            let smoked_alpha = if fade < 0.999 {
+                (opacity * cfg.glass_tint).clamp(0.0, 0.96)
+            } else {
+                (opacity * cfg.glass_tint).clamp(0.15, 0.96)
+            };
             self.draw_smoked_glass_with_bulge(
                 rect,
                 radius,
-                (opacity * cfg.glass_tint).clamp(0.15, 0.96),
-                draw_shadow,
+                smoked_alpha,
+                draw_shadow && fade > 0.25,
                 bulge_axis,
                 bulge_strength,
                 bulge_vertical,
@@ -1703,7 +1766,7 @@ impl CompositionSurface {
             SurfaceRole::DenseOverlay => (0.055, 3.0),
         };
         if draw_shadow {
-            self.draw_soft_shadow(rect, radius, shadow_alpha);
+            self.draw_soft_shadow(rect, radius, shadow_alpha * fade);
         }
 
         let bulge_amp = if bulge_strength > 0.005 {
@@ -1721,7 +1784,7 @@ impl CompositionSurface {
             32.0,
             bulge_amp,
             bulge_vertical,
-            1.0,
+            fade,
             [1.0, 1.0, 1.0],
             0.0,
             true,

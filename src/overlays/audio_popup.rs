@@ -4,7 +4,9 @@ use crate::gfx::dcomp::{
     GlassButtonStyle, LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
-use crate::sys::audio::{AppAudioSession, AudioController, AudioDeviceInfo, AudioState};
+use crate::sys::audio::{
+    AppAudioSession, AudioController, AudioDeviceInfo, AudioState, MicUsageState,
+};
 use crate::sys::brightness::BrightnessController;
 use crate::sys::quick_controls::{
     open_accessibility_settings, open_battery_settings, open_bluetooth_settings,
@@ -33,6 +35,10 @@ const FOOTER_BTN_H: f32 = 32.0;
 const FOOTER_GROUP_W: f32 = 96.0;
 const FOOTER_LEFT_GAP: f32 = 10.0;
 const FOOTER_SOUND_PILL_W: f32 = 118.0;
+
+// Live Mic-In-Use Privacy Banner (shown at top of Controls only when mic is active)
+const MIC_BANNER_H: f32 = 30.0;
+const MIC_BANNER_GAP: f32 = 8.0;
 
 // Quick toggles 2x3 GlassButtonGroup grid
 const TILE_GAP: f32 = 10.0;
@@ -87,6 +93,7 @@ pub enum AudioPopupOutcome {
     StartColorPicker,
     StartRegionSnip,
     StartTextExtract,
+    MicMuteToggled(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +456,7 @@ pub struct AudioPopupView {
     drag_moved: bool,
     live_captions_pulse_until: Option<Instant>,
     awake_badge: Option<String>,
+    mic_usage: MicUsageState,
     list_scroll_y: f32,
     max_list_scroll_y: f32,
     unfold_transform: UnfoldTransform,
@@ -524,6 +532,7 @@ impl AudioPopupView {
             drag_moved: false,
             live_captions_pulse_until: None,
             awake_badge: None,
+            mic_usage: MicUsageState::default(),
             list_scroll_y: 0.0,
             max_list_scroll_y: 0.0,
             unfold_transform: UnfoldTransform::identity(AUDIO_W as f32, AUDIO_H as f32),
@@ -615,6 +624,10 @@ impl AudioPopupView {
     #[allow(dead_code)]
     pub fn set_awake_badge(&mut self, badge: Option<String>) {
         self.awake_badge = badge;
+    }
+
+    pub fn set_mic_usage(&mut self, state: MicUsageState) {
+        self.mic_usage = state;
     }
 
     pub fn reset_page(&mut self) {
@@ -944,7 +957,11 @@ impl AudioPopupView {
             if should_toggle_slider_icon_mute(target, moved, start_pos, lx, ly, &self.sliders) {
                 match target {
                     DragTarget::Output => audio.toggle_mute(),
-                    DragTarget::Mic => audio.toggle_mic_mute(),
+                    DragTarget::Mic => {
+                        let next_muted = audio.toggle_mic_mute_state();
+                        self.mic_usage.muted = next_muted;
+                        return AudioPopupOutcome::MicMuteToggled(next_muted);
+                    }
                     _ => {}
                 }
             }
@@ -1067,7 +1084,11 @@ impl AudioPopupView {
                 qc.toggle_bluetooth_device(address, connected);
             }
             HitAction::ToggleOutputMute => audio.toggle_mute(),
-            HitAction::ToggleMicMute => audio.toggle_mic_mute(),
+            HitAction::ToggleMicMute => {
+                let next_muted = audio.toggle_mic_mute_state();
+                self.mic_usage.muted = next_muted;
+                return AudioPopupOutcome::MicMuteToggled(next_muted);
+            }
             HitAction::OpenBatterySettings => open_battery_settings(),
             HitAction::OpenWindowsUpdate => open_windows_update(),
             HitAction::OpenWindowsSettings => open_windows_settings(),
@@ -1507,6 +1528,112 @@ impl AudioPopupView {
         }
     }
 
+    fn draw_mic_privacy_banner(&mut self, cfg: &AppConfig, y: f32, content_w: f32) {
+        let banner_r = rect_f(SHELL_PAD_X, y, content_w, MIC_BANNER_H);
+        let cy = y + MIC_BANNER_H * 0.5;
+        let muted = self.mic_usage.muted;
+        let (r, g, b) = if muted {
+            (0.95, 0.36, 0.38)
+        } else {
+            (1.0, 0.48, 0.16)
+        };
+
+        // Translucent tinted glass pill
+        self.surface
+            .fill_rounded_rect(banner_r, 12.0, (0.06, 0.06, 0.08, 0.42));
+        self.surface
+            .fill_rounded_rect(banner_r, 12.0, (r, g, b, if muted { 0.15 } else { 0.17 }));
+        self.surface.stroke_rounded_rect(
+            banner_r,
+            12.0,
+            1.0,
+            (r, g, b, if muted { 0.42 } else { 0.48 }),
+        );
+
+        // Left glowing orange privacy dot + crisp mic vector icon
+        let dot_x = banner_r.left + 14.0;
+        if !muted {
+            self.surface
+                .fill_ellipse(dot_x, cy, 5.2, 5.2, (r, g, b, 0.32));
+        }
+        self.surface
+            .fill_ellipse(dot_x, cy, 2.8, 2.8, (r, g, b, if muted { 0.78 } else { 0.98 }));
+
+        let mcx = banner_r.left + 30.0;
+        let mic_col = if muted {
+            (1.0, 0.74, 0.76, 0.96)
+        } else {
+            (1.0, 0.88, 0.74, 0.98)
+        };
+        self.surface
+            .fill_rounded_rect(rect_f(mcx - 2.0, cy - 5.2, 4.0, 6.6), 2.0, mic_col);
+        self.surface
+            .draw_arc(mcx, cy - 0.8, 3.8, 10.0, 160.0, 1.25, mic_col);
+        self.surface
+            .draw_line(mcx, cy + 3.0, mcx, cy + 5.0, 1.25, mic_col);
+        self.surface
+            .draw_line(mcx - 2.3, cy + 5.0, mcx + 2.3, cy + 5.0, 1.25, mic_col);
+        if muted {
+            self.surface.draw_line(
+                mcx - 4.6,
+                cy + 4.6,
+                mcx + 4.6,
+                cy - 4.6,
+                1.45,
+                (1.0, 0.44, 0.46, 0.98),
+            );
+        }
+
+        // Right 1-click Mute / Unmute glass pill button
+        let btn_w = 58.0;
+        let btn_h = 22.0;
+        let btn_r = rect_f(
+            banner_r.right - btn_w - 5.0,
+            cy - btn_h * 0.5,
+            btn_w,
+            btn_h,
+        );
+        let btn_hov = self.is_hovered(btn_r);
+        self.surface.fill_rounded_rect(
+            btn_r,
+            11.0,
+            (r, g, b, if btn_hov { 0.34 } else { 0.22 }),
+        );
+        self.surface.stroke_rounded_rect(
+            btn_r,
+            11.0,
+            0.9,
+            (r, g, b, if btn_hov { 0.76 } else { 0.52 }),
+        );
+        self.surface.draw_text(
+            if muted { "Unmute" } else { "Mute" },
+            &self.fmt_cap,
+            rect_f(btn_r.left, btn_r.top + 4.0, btn_w, 14.0),
+            if muted {
+                (1.0, 0.84, 0.86, 0.98)
+            } else {
+                (1.0, 0.92, 0.82, 0.98)
+            },
+        );
+        self.hits.push((btn_r, HitAction::ToggleMicMute));
+
+        // Center live app status label
+        let label = mic_privacy_banner_label(&self.mic_usage);
+        let text_x = banner_r.left + 42.0;
+        let text_w = (btn_r.left - 8.0 - text_x).max(20.0);
+        self.surface.draw_text_themed(
+            cfg,
+            &label,
+            &self.fmt_name,
+            rect_f(text_x, y + 6.5, text_w, 17.0),
+            if muted {
+                (1.0, 0.80, 0.82, 0.96)
+            } else {
+                (1.0, 0.94, 0.86, 0.98)
+            },
+        );
+    }
+
     fn draw_controls_tab(
         &mut self,
         cfg: &AppConfig,
@@ -1519,6 +1646,12 @@ impl AudioPopupView {
         let content_w = self.w - SHELL_PAD_X * 2.0;
         let tile_w = (content_w - TILE_GAP * 2.0) / 3.0;
         let mut y = CONTENT_TOP_Y;
+
+        // 0. Live Mic-In-Use Privacy Banner (macOS Sequoia style — only when a mic is active)
+        if self.mic_usage.active {
+            self.draw_mic_privacy_banner(cfg, y, content_w);
+            y += MIC_BANNER_H + MIC_BANNER_GAP;
+        }
 
         // 1. Quick Toggles 2x3 Grid — GlassButtonGroup ("Press & Swell")
         let wifi_cap = if qc.wifi_on {
@@ -3836,6 +3969,16 @@ fn slider_x_to_frac(x: f32, track: D2D_RECT_F, inset: f32) -> f32 {
 
 /// Shared split-button divider X and `(left_rect, right_rect)` used identically for
 /// hairline painting, half-hover highlighting, and hit-testing.
+fn mic_privacy_banner_label(state: &MicUsageState) -> String {
+    let app = state.app_name.as_deref().map(str::trim).unwrap_or("");
+    match (state.muted, app.is_empty()) {
+        (false, false) => format!("{app} · Using Mic"),
+        (false, true) => "Microphone Active".to_string(),
+        (true, false) => format!("{app} · Mic Muted"),
+        (true, true) => "Microphone Muted".to_string(),
+    }
+}
+
 fn outcome_for_hit_action(action: &HitAction) -> AudioPopupOutcome {
     match action {
         HitAction::OpenSoundSettings => AudioPopupOutcome::OpenSoundSettings,
@@ -4594,5 +4737,43 @@ mod tests {
                 *expected_outcome
             );
         }
+    }
+
+    #[test]
+    fn mic_privacy_banner_formats_active_and_muted_labels_and_fits_controls_height() {
+        let active_app = MicUsageState {
+            active: true,
+            app_name: Some("Discord".to_string()),
+            muted: false,
+        };
+        assert_eq!(mic_privacy_banner_label(&active_app), "Discord · Using Mic");
+
+        let muted_app = MicUsageState {
+            active: true,
+            app_name: Some("Discord".to_string()),
+            muted: true,
+        };
+        assert_eq!(mic_privacy_banner_label(&muted_app), "Discord · Mic Muted");
+
+        let generic = MicUsageState {
+            active: true,
+            app_name: None,
+            muted: false,
+        };
+        assert_eq!(mic_privacy_banner_label(&generic), "Microphone Active");
+
+        // Verify Controls tab still leaves room for App Volume Mixer when mic banner is visible
+        let y_after_sliders = CONTENT_TOP_Y
+            + (MIC_BANNER_H + MIC_BANNER_GAP)
+            + TILE_ROW_STRIDE * 2.0
+            + (TOOL_PILL_H + TOOL_PILL_BOTTOM_GAP)
+            + (SLIDER_PLATE_PAD_Y * 2.0 + SLIDER_ROW_STRIDE * 2.0 + SLIDER_HEADER_H + SLIDER_TRACK_BAND_H)
+            + 10.0
+            + 19.0;
+        let max_bottom = (AUDIO_H as f32) - FOOTER_H - 8.0;
+        assert!(
+            max_bottom - y_after_sliders >= APP_PLATE_PAD_Y * 2.0 + APP_ROW_H,
+            "Control Center must still fit App Volume Mixer with mic banner visible"
+        );
     }
 }

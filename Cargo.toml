@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "chalz-dock"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Hardware-accelerated macOS-inspired Dock and Dynamic Island for Windows 10/11 in pure Rust"
@@ -34,6 +34,9 @@ features = [
     "Foundation_Collections",
     "Foundation_Numerics",
     "Globalization",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Graphics_Imaging",
     "Media_Control",
     "Media_Ocr",
@@ -63,6 +66,7 @@ features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
@@ -77,6 +81,8 @@ features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

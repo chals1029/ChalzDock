@@ -6,7 +6,7 @@
 
 **Hardware-accelerated macOS-inspired Dock & Dynamic Island for Windows 10 / 11 — written in pure Rust.**
 
-*v1.4.0 · Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
+*v1.5.0 · Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
 
 </div>
 
@@ -16,7 +16,7 @@
 
 ChalzDock replaces sluggish web-wrapped Windows docks with a single **2.95 MiB (`3,093,504` bytes)** native executable rendered directly on **Direct3D 11 HLSL**, **Direct2D**, **DirectComposition**, and **DirectWrite**.
 
-It delivers **4-Edge Dock positioning** (`Bottom`, `Left`, `Right`, `Top`), **DockDoor-Style Live 60fps Window Preview Controls** (Always-on-Top Pin, flush Snap Left/Right, Minimize, Close), **Colorful Customizable Dock Stacks** (visual icon & color picker + custom `.ico`/`.png` icons), **Offline Screen Text Extractor / OCR (`Ctrl+Alt+O`)**, **Keep-Awake / Caffeine Mode (`30m` / `1h` / `∞`)**, **1-Click Audio Output Quick-Switcher** in the Dynamic Island Music tab, **Dedicated-Thread Win-Key Hook & Fullscreen/Gaming Solo-`Win` Blocker**, **Liquid Glass Color Picker (`Ctrl+Alt+P`)**, **Instant Region Snip → Dynamic Island Shelf (`Ctrl+Alt+S`)**, **Do Not Disturb / Focus Mode**, **Smart Windows Update button + pending-update badge** (`Update & Restart` / `Update & Shut Down`), **Global Shortcuts Suite** (`Win+A` & `Ctrl+Alt+C` Control Center, `Ctrl+Alt+M` Monitor, `Ctrl+Alt+T` Clock, `Ctrl+Alt+I` Island, `Ctrl+Alt+,` Settings), signature **Liquid Lift & Pulse** app-launch animations, **precompiled D3D11 HLSL Liquid Glass** across Control Center, System Monitor/Storage, and Settings, plus a **Glanceable Liquid Glass Dynamic Island** (floating Clock + Weather + Awake/DND idle pill, Alcove-style Brightness/Caps/Num Lock/Bluetooth/Charging/OCR/Awake HUDs, Media + Output Drawer, Notifications History + native toast suppression, Instant Web Search, Clipboard & Drag-Drop Shelf, Customizable City Weather, AI Quota, Focus Timer, and 1-click Settings gear) — all without Electron, Chromium, WebView2, or .NET.
+It delivers **Liquid Glass Cinema Wall 3D Alt-Tab Switcher** (curved D3D11 HLSL 3D window carousel with live GPU capture, customizable Card Size / 3D Tilt / Backdrop Dim / Reflections in Settings → Switcher), **10-Widget Modular Dock & Island Suite** (scrollable Settings → Widgets catalog with `Island | Dock | Both | Off` placement for **Now Playing**, **3D Glossy Weather**, **AI Quota Rings** with Claude/Codex/Antigravity logos, **Focus Timer**, **Quick Shelf**, and **Keep Awake**, plus Dock module toggles for **System Stats**, **Battery**, **Quick Tools**, **Focus/DND**, and **Glass Bubble Lens**), **Live Microphone Privacy Alerts** (Dynamic Island live `"Mic Active"` toast + glowing orange idle dot + macOS-style Control Center top banner with 1-click mute across all active mics), **Windows 10 Native System Tray Support** (`ToolbarWindow32` + `IconStreams` fallback), **1-Click Dock & Island Self-Updater** (brushed-platinum Dock update button + clickable Island release banner), **4-Edge Dock positioning** (`Bottom`, `Left`, `Right`, `Top`), **DockDoor-Style Live 60fps Window Preview Controls**, **Colorful Customizable Dock Stacks**, **Offline Screen Text Extractor / OCR (`Ctrl+Alt+O`)**, **Keep-Awake / Caffeine Mode**, **1-Click Audio Output Quick-Switcher**, **Dedicated-Thread Win-Key & Alt-Tab Hook**, **Liquid Glass Color Picker (`Ctrl+Alt+P`)**, **Instant Region Snip (`Ctrl+Alt+S`)**, **Do Not Disturb / Focus Mode**, **Smart Windows Update button**, and a **Glanceable Liquid Glass Dynamic Island** — all without Electron, Chromium, WebView2, or .NET.
 
 <div align="center">
   <img src="assets/chalzdock-icon-dock.png" alt="Dock" width="64" />&nbsp;&nbsp;
@@ -96,3 +96,6 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 ChalzDock is free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)**.
 
 See [LICENSE](LICENSE) for the full text. You are free to use, study, modify, and redistribute ChalzDock, provided any distributed modifications are also released under GPL-3.0.
+
+### Third-Party Assets
+- **3D Weather Icons (`assets/weather_icons/*.png`):** Sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).

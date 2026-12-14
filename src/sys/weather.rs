@@ -47,7 +47,7 @@ pub struct WeatherSearchState {
     pub version: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WeatherKind {
     ClearDay,
     ClearNight,
@@ -60,6 +60,49 @@ pub enum WeatherKind {
     Showers,
     Snow,
     Thunderstorm,
+}
+
+impl WeatherKind {
+    pub const UNIQUE_ICONS: [Self; 9] = [
+        Self::ClearDay,
+        Self::ClearNight,
+        Self::PartlyCloudyDay,
+        Self::PartlyCloudyNight,
+        Self::Cloudy,
+        Self::Fog,
+        Self::Rain,
+        Self::Snow,
+        Self::Thunderstorm,
+    ];
+
+    pub fn icon_key(self) -> Self {
+        match self {
+            Self::Drizzle | Self::Showers => Self::Rain,
+            other => other,
+        }
+    }
+
+    /// Returns embedded 96x96 3D weather PNG bytes (sourced/derived from MIT-licensed
+    /// Microsoft Fluent Emoji 3D assets; see `assets/weather_icons/LICENSE-MIT.txt`).
+    pub fn icon_png_bytes(self) -> &'static [u8] {
+        match self.icon_key() {
+            Self::ClearDay => include_bytes!("../../assets/weather_icons/clear_day.png"),
+            Self::ClearNight => include_bytes!("../../assets/weather_icons/clear_night.png"),
+            Self::PartlyCloudyDay => {
+                include_bytes!("../../assets/weather_icons/partly_cloudy_day.png")
+            }
+            Self::PartlyCloudyNight => {
+                include_bytes!("../../assets/weather_icons/partly_cloudy_night.png")
+            }
+            Self::Cloudy => include_bytes!("../../assets/weather_icons/cloudy.png"),
+            Self::Fog => include_bytes!("../../assets/weather_icons/fog.png"),
+            Self::Drizzle | Self::Rain | Self::Showers => {
+                include_bytes!("../../assets/weather_icons/rain.png")
+            }
+            Self::Snow => include_bytes!("../../assets/weather_icons/snow.png"),
+            Self::Thunderstorm => include_bytes!("../../assets/weather_icons/thunderstorm.png"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,3 +1,4 @@
+use crate::ai::store::AiProvider;
 use crate::config::{
     AppConfig, DockPosition, DockStackConfig, StackIcon, MAX_DOCK_STACKS,
 };
@@ -10,7 +11,9 @@ use crate::shell::icons::{extract_icon, RawIcon, RECYCLE_BIN_SHELL};
 use crate::shell::taskbar::any_maximized_app_on_primary;
 use crate::shell::windows::DockAppItem;
 use crate::sys::audio::AudioState;
+use crate::sys::media::MediaSnapshot;
 use crate::sys::stats::SystemSnapshot;
+use crate::sys::weather::{WeatherKind, WeatherSnapshot};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
@@ -45,10 +48,59 @@ pub enum DockAction {
     ToggleStatsPopup,
     ToggleClockPopup,
     ToggleTrayPopup,
+    TriggerAppUpdate,
     AdjustVolume(i32),
     OpenRecycleBin,
     ActivateApp(usize),
     ToggleStack(usize),
+    MediaPrevious,
+    MediaTogglePlayPause,
+    MediaNext,
+    OpenWeatherWidget,
+    OpenMediaWidget,
+    OpenAiWidget,
+    OpenTimerWidget,
+    ToggleTimerWidget,
+    OpenShelfWidget,
+    CycleAwakeWidget,
+    ToggleDndWidget,
+    StartColorPicker,
+    StartRegionSnip,
+    StartTextExtract,
+}
+
+pub struct DockWidgetsData<'a> {
+    pub media: &'a MediaSnapshot,
+    pub weather: &'a WeatherSnapshot,
+    pub ai_provider: Option<AiProvider>,
+    pub ai_label: &'a str,            // e.g. "CLD" / "CDX" / "AGY" / "AI"
+    pub ai_pct: Option<u8>,           // 0..=100 remaining quota
+    pub ai_tooltip: &'a str,          // full multi-provider summary
+    pub timer_running: bool,
+    pub timer_text: &'a str,          // e.g. "24:59" or "25:00"
+    pub timer_progress: f32,          // 0.0..=1.0 remaining fraction
+    pub shelf_count: usize,
+    pub shelf_preview: &'a str,       // short top clip/file preview
+    pub awake_badge: Option<&'a str>, // e.g. Some("30m"), Some("1h"), Some("∞"), or None
+    pub battery_has_battery: bool,
+    pub battery_pct: u8,
+    pub battery_charging: bool,
+    pub battery_ac_online: bool,
+    pub dnd_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaTransportGlyph {
+    Previous,
+    PlayPause,
+    Next,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickToolGlyph {
+    ColorPicker,
+    RegionSnip,
+    TextExtract,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -284,6 +336,202 @@ fn stack_anchor_rect_from_hits(hits: &[HitZone], stack_idx: usize) -> Option<D2D
 const HORIZ_STACK_SLOT: f32 = 36.0;
 const VERT_STACK_SLOT: f32 = 34.0;
 const STACK_STRIP_GAP: f32 = 4.0;
+const HORIZ_UPDATE_SLOT: f32 = 32.0;
+const VERT_UPDATE_SLOT: f32 = 28.0;
+const HORIZ_STATS_W: f32 = 113.0;
+const HORIZ_MEDIA_WIDGET_W: f32 = 176.0;
+const HORIZ_MEDIA_WIDGET_SLOT: f32 = HORIZ_MEDIA_WIDGET_W + 8.0;
+const HORIZ_WEATHER_WIDGET_W: f32 = 74.0;
+const HORIZ_WEATHER_WIDGET_SLOT: f32 = HORIZ_WEATHER_WIDGET_W + 8.0;
+const HORIZ_AI_WIDGET_W: f32 = 86.0;
+const HORIZ_AI_WIDGET_SLOT: f32 = HORIZ_AI_WIDGET_W + 8.0;
+const HORIZ_TIMER_WIDGET_W: f32 = 84.0;
+const HORIZ_TIMER_WIDGET_SLOT: f32 = HORIZ_TIMER_WIDGET_W + 8.0;
+const HORIZ_SHELF_WIDGET_W: f32 = 68.0;
+const HORIZ_SHELF_WIDGET_SLOT: f32 = HORIZ_SHELF_WIDGET_W + 8.0;
+const HORIZ_AWAKE_WIDGET_W: f32 = 62.0;
+const HORIZ_AWAKE_WIDGET_SLOT: f32 = HORIZ_AWAKE_WIDGET_W + 8.0;
+const HORIZ_BATTERY_WIDGET_W: f32 = 66.0;
+const HORIZ_BATTERY_WIDGET_SLOT: f32 = HORIZ_BATTERY_WIDGET_W + 8.0;
+const HORIZ_TOOLS_WIDGET_W: f32 = 70.0;
+const HORIZ_TOOLS_WIDGET_SLOT: f32 = HORIZ_TOOLS_WIDGET_W + 8.0;
+const HORIZ_DND_WIDGET_W: f32 = 34.0;
+const HORIZ_DND_WIDGET_SLOT: f32 = HORIZ_DND_WIDGET_W + 8.0;
+
+const VERT_STATS_H: f32 = 48.0;
+const VERT_MEDIA_SLOT: f32 = 36.0;
+const VERT_WEATHER_SLOT: f32 = 36.0;
+const VERT_DND_SLOT: f32 = 30.0;
+const VERT_AWAKE_SLOT: f32 = 32.0;
+const VERT_BATTERY_SLOT: f32 = 32.0;
+const VERT_AI_SLOT: f32 = 32.0;
+const VERT_TIMER_SLOT: f32 = 32.0;
+const VERT_SHELF_SLOT: f32 = 32.0;
+const VERT_TOOLS_SLOT: f32 = 64.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DockWidgetFlags {
+    has_update: bool,
+    want_dnd: bool,
+    want_awake: bool,
+    want_battery: bool,
+    want_weather: bool,
+    want_ai: bool,
+    want_timer: bool,
+    want_shelf: bool,
+    want_tools: bool,
+    want_media: bool,
+}
+
+impl DockWidgetFlags {
+    fn from_cfg(cfg: &AppConfig, has_update: bool) -> Self {
+        Self {
+            has_update,
+            want_dnd: cfg.dock_dnd_enabled,
+            want_awake: cfg.widget_awake.on_dock(),
+            want_battery: cfg.dock_battery_enabled,
+            want_weather: cfg.widget_weather.on_dock(),
+            want_ai: cfg.widget_ai.on_dock(),
+            want_timer: cfg.widget_timer.on_dock(),
+            want_shelf: cfg.widget_shelf.on_dock(),
+            want_tools: cfg.dock_quick_tools_enabled,
+            want_media: cfg.widget_media.on_dock(),
+        }
+    }
+}
+
+fn compute_horizontal_fixed_w_with_stats(
+    stack_count: usize,
+    update_available: bool,
+    stats_enabled: bool,
+) -> f32 {
+    let left_controls_w = 88.0f32; // Start + Search + divider
+    let audio_w = 44.0f32;
+    let stats_w = if stats_enabled { HORIZ_STATS_W } else { 0.0 };
+    let clock_w = 96.0f32;
+    let right_controls_w = 78.0f32 + if update_available { HORIZ_UPDATE_SLOT } else { 0.0 };
+    let stacks_w = compute_stack_strip_len(stack_count, false);
+    let pad_x = 12.0f32;
+    pad_x * 2.0 + left_controls_w + 8.0 + audio_w + stats_w + clock_w + right_controls_w + stacks_w
+}
+
+#[allow(dead_code)]
+fn compute_horizontal_fixed_w(stack_count: usize, update_available: bool) -> f32 {
+    compute_horizontal_fixed_w_with_stats(stack_count, update_available, true)
+}
+
+#[allow(dead_code)]
+fn should_show_horizontal_update_button(
+    has_update: bool,
+    base_fixed_without_update: f32,
+    app_count: usize,
+    max_w: f32,
+) -> bool {
+    has_update && base_fixed_without_update + HORIZ_UPDATE_SLOT + (app_count as f32) * 22.0 <= max_w
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HorizontalDockWidgetsBudget {
+    show_stats: bool,
+    show_update_btn: bool,
+    show_dnd: bool,
+    show_awake: bool,
+    show_battery: bool,
+    show_weather: bool,
+    show_ai: bool,
+    show_timer: bool,
+    show_shelf: bool,
+    show_tools: bool,
+    show_media: bool,
+    fixed_w: f32,
+}
+
+fn compute_horizontal_dock_widgets_budget(
+    stack_count: usize,
+    app_count: usize,
+    max_dock_w: f32,
+    stats_enabled: bool,
+    flags: DockWidgetFlags,
+) -> HorizontalDockWidgetsBudget {
+    let mut fixed_w = compute_horizontal_fixed_w_with_stats(stack_count, false, false);
+    let min_apps_w = (app_count as f32) * 22.0;
+
+    let mut try_add = |want: bool, slot: f32| -> bool {
+        if want && fixed_w + slot + min_apps_w <= max_dock_w {
+            fixed_w += slot;
+            true
+        } else {
+            false
+        }
+    };
+
+    let show_stats = try_add(stats_enabled, HORIZ_STATS_W);
+    let show_update_btn = try_add(flags.has_update, HORIZ_UPDATE_SLOT);
+    let show_dnd = try_add(flags.want_dnd, HORIZ_DND_WIDGET_SLOT);
+    let show_awake = try_add(flags.want_awake, HORIZ_AWAKE_WIDGET_SLOT);
+    let show_battery = try_add(flags.want_battery, HORIZ_BATTERY_WIDGET_SLOT);
+    let show_weather = try_add(flags.want_weather, HORIZ_WEATHER_WIDGET_SLOT);
+    let show_ai = try_add(flags.want_ai, HORIZ_AI_WIDGET_SLOT);
+    let show_timer = try_add(flags.want_timer, HORIZ_TIMER_WIDGET_SLOT);
+    let show_shelf = try_add(flags.want_shelf, HORIZ_SHELF_WIDGET_SLOT);
+    let show_tools = try_add(flags.want_tools, HORIZ_TOOLS_WIDGET_SLOT);
+    let show_media = try_add(flags.want_media, HORIZ_MEDIA_WIDGET_SLOT);
+
+    HorizontalDockWidgetsBudget {
+        show_stats,
+        show_update_btn,
+        show_dnd,
+        show_awake,
+        show_battery,
+        show_weather,
+        show_ai,
+        show_timer,
+        show_shelf,
+        show_tools,
+        show_media,
+        fixed_w,
+    }
+}
+
+fn compute_vertical_fixed_non_item_h_with_options(
+    stats_enabled: bool,
+    selected: DockWidgetFlags,
+) -> f32 {
+    let pad_y = 10.0f32;
+    let top_controls_h = 78.0f32; // Start (34) + Search (34) + divider (10)
+    let audio_h = 36.0f32;
+    let stats_h = if stats_enabled { VERT_STATS_H } else { 0.0 };
+    let widgets_h = (if selected.want_media { VERT_MEDIA_SLOT } else { 0.0 })
+        + (if selected.want_weather { VERT_WEATHER_SLOT } else { 0.0 })
+        + (if selected.want_ai { VERT_AI_SLOT } else { 0.0 })
+        + (if selected.want_timer { VERT_TIMER_SLOT } else { 0.0 })
+        + (if selected.want_shelf { VERT_SHELF_SLOT } else { 0.0 })
+        + (if selected.want_awake { VERT_AWAKE_SLOT } else { 0.0 })
+        + (if selected.want_battery { VERT_BATTERY_SLOT } else { 0.0 })
+        + (if selected.want_tools { VERT_TOOLS_SLOT } else { 0.0 })
+        + (if selected.want_dnd { VERT_DND_SLOT } else { 0.0 });
+    let clock_h = 36.0f32; // compact 2-line Clock
+    let bottom_controls_h = 72.0f32 + if selected.has_update { VERT_UPDATE_SLOT } else { 0.0 };
+    pad_y * 2.0
+        + top_controls_h
+        + 6.0
+        + audio_h
+        + stats_h
+        + widgets_h
+        + clock_h
+        + bottom_controls_h
+}
+
+#[cfg(test)]
+fn compute_vertical_fixed_non_item_h(update_available: bool) -> f32 {
+    compute_vertical_fixed_non_item_h_with_options(
+        true,
+        DockWidgetFlags {
+            has_update: update_available,
+            ..Default::default()
+        },
+    )
+}
 
 fn compute_stack_strip_len(stack_count: usize, vertical: bool) -> f32 {
     let n = stack_count.min(MAX_DOCK_STACKS);
@@ -311,7 +559,7 @@ fn build_stack_hit_zones(
 ) -> Vec<HitZone> {
     let mut out = Vec::with_capacity(stacks.len().min(MAX_DOCK_STACKS));
     let mut cursor = strip_start;
-    let step = slot_step.max(12.0);
+    let step = slot_step.max(1.0);
     for (idx, stack) in stacks.iter().take(MAX_DOCK_STACKS).enumerate() {
         let tip = if stack.name.trim().is_empty() {
             "Folder".to_string()
@@ -322,7 +570,7 @@ fn build_stack_hit_zones(
         let accent = stack.color.accent_rgb(resolved_icon);
         if vertical {
             let w = util_max_cross.min(34.0);
-            let visual_h = (step - 2.0).max(12.0);
+            let visual_h = (step - 2.0).max(1.0).min(step);
             let visual_rect = rect_f(
                 cross_center - w * 0.5,
                 cursor + (step - visual_h) * 0.5,
@@ -340,7 +588,7 @@ fn build_stack_hit_zones(
             cursor += step;
         } else {
             let h = util_max_cross.min(34.0);
-            let visual_w = (step - 2.0).max(12.0);
+            let visual_w = (step - 2.0).max(1.0).min(step);
             let visual_rect = rect_f(
                 cursor + (step - visual_w) * 0.5,
                 cross_center - h * 0.5,
@@ -371,16 +619,27 @@ struct VerticalDockBudget {
     stack_icon_base: f32,
     stacks_total_h: f32,
     avail_apps_h: f32,
+    fixed_non_item_h: f32,
+    show_update_btn: bool,
+    show_dnd: bool,
+    show_awake: bool,
+    show_battery: bool,
+    show_weather: bool,
+    show_ai: bool,
+    show_timer: bool,
+    show_shelf: bool,
+    show_tools: bool,
+    show_media: bool,
 }
 
-/// Budgets vertical dock app slots and pinned folder stack slots proportionally together
-/// against the available vertical space (`max_dock_h - fixed_non_item_h`) so utility controls
-/// (Start, Search, Control Center, Stats, Clock, Tray, Recycle Bin) never clip on short/scaled displays.
-fn compute_vertical_dock_budget(
+#[allow(clippy::too_many_arguments)]
+fn compute_vertical_dock_budget_for_avail(
     item_count: usize,
     stack_count: usize,
     avail_items_h: f32,
     dock_w: f32,
+    fixed_non_item_h: f32,
+    selected: DockWidgetFlags,
 ) -> VerticalDockBudget {
     let n_apps = item_count as f32;
     let n_stacks = stack_count.min(MAX_DOCK_STACKS) as f32;
@@ -431,7 +690,128 @@ fn compute_vertical_dock_budget(
         stack_icon_base,
         stacks_total_h,
         avail_apps_h,
+        fixed_non_item_h,
+        show_update_btn: selected.has_update,
+        show_dnd: selected.want_dnd,
+        show_awake: selected.want_awake,
+        show_battery: selected.want_battery,
+        show_weather: selected.want_weather,
+        show_ai: selected.want_ai,
+        show_timer: selected.want_timer,
+        show_shelf: selected.want_shelf,
+        show_tools: selected.want_tools,
+        show_media: selected.want_media,
     }
+}
+
+fn vertical_budget_fits(
+    item_count: usize,
+    stack_count: usize,
+    max_dock_h: f32,
+    dock_w: f32,
+    stats_enabled: bool,
+    selected: DockWidgetFlags,
+) -> Option<VerticalDockBudget> {
+    let fixed = compute_vertical_fixed_non_item_h_with_options(stats_enabled, selected);
+    if max_dock_h < fixed {
+        return None;
+    }
+    let avail = (max_dock_h - fixed).max(0.0);
+    let b = compute_vertical_dock_budget_for_avail(
+        item_count,
+        stack_count,
+        avail,
+        dock_w,
+        fixed,
+        selected,
+    );
+    let stacks_ok = stack_count == 0 || b.stack_slot >= 12.0;
+    let total_h = fixed + b.stacks_total_h + (item_count as f32) * b.app_slot;
+    if stacks_ok && total_h <= max_dock_h + 0.5 {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+/// Budgets vertical dock app slots and pinned folder stack slots proportionally together
+/// against the available vertical space (`max_dock_h - fixed_non_item_h`) so utility controls
+/// (Start, Search, Control Center, Stats, Clock, Tray, Recycle Bin) never clip on short/scaled displays.
+/// Optional slots are included greedily in priority order only when `stack_slot >= 12.0`
+/// (if stacks exist) and total capsule height `<= max_dock_h`.
+fn compute_vertical_dock_budget_with_widgets(
+    item_count: usize,
+    stack_count: usize,
+    max_dock_h: f32,
+    dock_w: f32,
+    stats_enabled: bool,
+    want: DockWidgetFlags,
+) -> VerticalDockBudget {
+    let mut selected = DockWidgetFlags::default();
+
+    macro_rules! try_vert {
+        ($field:ident) => {
+            if want.$field {
+                let mut candidate = selected;
+                candidate.$field = true;
+                if vertical_budget_fits(
+                    item_count,
+                    stack_count,
+                    max_dock_h,
+                    dock_w,
+                    stats_enabled,
+                    candidate,
+                )
+                .is_some()
+                {
+                    selected.$field = true;
+                }
+            }
+        };
+    }
+
+    try_vert!(has_update);
+    try_vert!(want_dnd);
+    try_vert!(want_awake);
+    try_vert!(want_battery);
+    try_vert!(want_weather);
+    try_vert!(want_ai);
+    try_vert!(want_timer);
+    try_vert!(want_shelf);
+    try_vert!(want_tools);
+    try_vert!(want_media);
+
+    let fixed = compute_vertical_fixed_non_item_h_with_options(stats_enabled, selected);
+    let avail = (max_dock_h - fixed).max(0.0);
+    compute_vertical_dock_budget_for_avail(
+        item_count,
+        stack_count,
+        avail,
+        dock_w,
+        fixed,
+        selected,
+    )
+}
+
+#[allow(dead_code)]
+fn compute_vertical_dock_budget(
+    item_count: usize,
+    stack_count: usize,
+    max_dock_h: f32,
+    dock_w: f32,
+    has_update: bool,
+) -> VerticalDockBudget {
+    compute_vertical_dock_budget_with_widgets(
+        item_count,
+        stack_count,
+        max_dock_h,
+        dock_w,
+        true,
+        DockWidgetFlags {
+            has_update,
+            ..Default::default()
+        },
+    )
 }
 
 struct HitZone {
@@ -726,6 +1106,7 @@ pub struct DockView {
     pub host_height: f32,
     pub dock_rect: D2D_RECT_F,
     pub is_hidden: bool,
+    update_tag: Option<String>,
     hide_spring: Spring,
     last_overlap_check: Instant,
     has_overlap: bool,
@@ -744,6 +1125,10 @@ pub struct DockView {
     gpu_icons: HashMap<String, ID2D1Bitmap1>,
     icon_accents: HashMap<String, (f32, f32, f32)>,
     stack_custom_icons: CustomIconCache<ID2D1Bitmap1>,
+    ai_logos: HashMap<AiProvider, ID2D1Bitmap1>,
+    weather_icons: HashMap<WeatherKind, ID2D1Bitmap1>,
+    media_art_key: String,
+    media_art_bmp: Option<ID2D1Bitmap1>,
     recycle_bmp: Option<ID2D1Bitmap1>,
     recycle_accent: (f32, f32, f32),
     hits: Vec<HitZone>,
@@ -759,7 +1144,23 @@ pub struct DockView {
     fmt_side_stat: IDWriteTextFormat,
     fmt_side_clock_top: IDWriteTextFormat,
     fmt_side_clock_sub: IDWriteTextFormat,
+    fmt_media_title: IDWriteTextFormat,
+    fmt_media_artist: IDWriteTextFormat,
+    fmt_weather_temp: IDWriteTextFormat,
+    fmt_weather_hilo: IDWriteTextFormat,
+    fmt_side_weather_temp: IDWriteTextFormat,
+    fmt_widget_val: IDWriteTextFormat,
+    fmt_side_widget: IDWriteTextFormat,
     fmt_tip: IDWriteTextFormat,
+}
+
+fn apply_update_tag(state: &mut Option<String>, tag: Option<String>) -> bool {
+    if *state == tag {
+        false
+    } else {
+        *state = tag;
+        true
+    }
 }
 
 impl DockView {
@@ -780,6 +1181,18 @@ impl DockView {
             gfx.load_bitmap_from_bgra(&surface.dc, raw.width, raw.height, &raw.bgra)
                 .ok()
         });
+        let mut ai_logos = HashMap::new();
+        for prov in AiProvider::ALL {
+            if let Ok(bmp) = gfx.load_bitmap_from_bytes(&surface.dc, prov.icon_png_bytes()) {
+                ai_logos.insert(prov, bmp);
+            }
+        }
+        let mut weather_icons = HashMap::new();
+        for kind in WeatherKind::UNIQUE_ICONS {
+            if let Ok(bmp) = gfx.load_bitmap_from_bytes(&surface.dc, kind.icon_png_bytes()) {
+                weather_icons.insert(kind, bmp);
+            }
+        }
 
         Ok(Self {
             fmt_label: gfx.create_text_format(9.5, FontWeight::SemiBold, TextAlign::Left, false)?,
@@ -808,12 +1221,55 @@ impl DockView {
                 TextAlign::Center,
                 false,
             )?,
+            fmt_media_title: gfx.create_text_format(
+                10.5,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_media_artist: gfx.create_text_format(
+                9.0,
+                FontWeight::Normal,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_weather_temp: gfx.create_text_format(
+                11.5,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_weather_hilo: gfx.create_text_format(
+                8.5,
+                FontWeight::Normal,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_side_weather_temp: gfx.create_text_format(
+                9.5,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
+            fmt_widget_val: gfx.create_text_format(
+                11.0,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_side_widget: gfx.create_text_format(
+                8.5,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
             fmt_tip: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Center, false)?,
             surface,
             host_width: host_width as f32 / dpi_scale,
             host_height: host_height as f32 / dpi_scale,
             dock_rect: rect_f(0.0, 0.0, 0.0, 0.0),
             is_hidden: false,
+            update_tag: None,
             hide_spring: Spring::smooth(0.0),
             last_overlap_check: Instant::now(),
             has_overlap: false,
@@ -836,6 +1292,10 @@ impl DockView {
             gpu_icons: HashMap::new(),
             icon_accents: HashMap::new(),
             stack_custom_icons: CustomIconCache::default(),
+            ai_logos,
+            weather_icons,
+            media_art_key: String::new(),
+            media_art_bmp: None,
             recycle_bmp,
             recycle_accent,
             hits: Vec::new(),
@@ -855,6 +1315,10 @@ impl DockView {
             self.hover_leave_at = Some(Instant::now());
         }
         self.mouse_pos = pos;
+    }
+
+    pub fn set_update_available(&mut self, tag: Option<String>) -> bool {
+        apply_update_tag(&mut self.update_tag, tag)
     }
 
     /// Resets transient hover, drag, and droplet spring state when the Dock moves to a new edge
@@ -1258,6 +1722,7 @@ impl DockView {
         animating
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         gfx: &GfxContext,
@@ -1265,6 +1730,7 @@ impl DockView {
         items: &[DockAppItem],
         audio: AudioState,
         stats: &SystemSnapshot,
+        widgets: &DockWidgetsData<'_>,
         popup_open: bool,
     ) {
         for item in items {
@@ -1272,39 +1738,55 @@ impl DockView {
         }
         self.prune_stack_custom_icons(&cfg.dock_stacks);
 
+        if !cfg.widget_media.on_dock() || !widgets.media.has_session {
+            self.media_art_key.clear();
+            self.media_art_bmp = None;
+        } else if widgets.media.art_key != self.media_art_key {
+            self.media_art_key = widgets.media.art_key.clone();
+            self.media_art_bmp = widgets
+                .media
+                .art_bytes
+                .as_deref()
+                .map(|v| v.as_slice())
+                .and_then(|b| gfx.load_bitmap_from_bytes(&self.surface.dc, b).ok());
+        }
+
         if cfg.dock_position.is_vertical() {
-            self.render_vertical(cfg, items, audio, stats, popup_open);
+            self.render_vertical(cfg, items, audio, stats, widgets, popup_open);
         } else {
-            self.render_horizontal(cfg, items, audio, stats, popup_open);
+            self.render_horizontal(cfg, items, audio, stats, widgets, popup_open);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_horizontal(
         &mut self,
         cfg: &AppConfig,
         items: &[DockAppItem],
         audio: AudioState,
         stats: &SystemSnapshot,
+        widgets: &DockWidgetsData<'_>,
         popup_open: bool,
     ) {
+        let media = widgets.media;
+        let weather = widgets.weather;
         let pos = cfg.dock_position;
         let dock_h = cfg.dock_height;
-        let left_controls_w = 88.0f32; // Start + Search + divider
         let audio_w = 44.0f32;
-        let stats_w = 113.0f32;
+        let stats_w = HORIZ_STATS_W;
         let clock_w = 96.0f32;
-        let right_controls_w = 78.0f32; // divider + tray + recycle bin
-        let stacks_w = compute_stack_strip_len(cfg.dock_stacks.len(), false);
         let pad_x = 12.0f32;
-        let fixed_w = pad_x * 2.0
-            + left_controls_w
-            + 8.0
-            + audio_w
-            + stats_w
-            + clock_w
-            + right_controls_w
-            + stacks_w;
-        let avail_apps_w = (self.host_width - 16.0 - fixed_w).max(60.0);
+        let max_dock_w = (self.host_width - 16.0).max(0.0);
+        let budget = compute_horizontal_dock_widgets_budget(
+            cfg.dock_stacks.len(),
+            items.len(),
+            max_dock_w,
+            cfg.dock_stats_enabled,
+            DockWidgetFlags::from_cfg(cfg, self.update_tag.is_some()),
+        );
+        let show_update_btn = budget.show_update_btn;
+        let fixed_w = budget.fixed_w;
+        let avail_apps_w = (max_dock_w - fixed_w).max(0.0);
         let (base_slot, icon_base, mag_gain) =
             compute_app_slot_metrics(items.len(), avail_apps_w, dock_h, false);
         self.current_base_slot = base_slot;
@@ -1596,55 +2078,832 @@ impl DockView {
             cx += audio_w;
 
             // 5. System Stats (CPU / RAM / GPU)
-            let stats_rect = rect_f(cx - 6.0, y0 + 5.0, stats_w + 1.0, dock_h - 10.0);
-            let stats_hit = rect_f(cx - 6.0, hit_y_top, stats_w + 1.0, hit_y_h);
-            if self.is_hovered(stats_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, stats_rect, 9.0);
+            if budget.show_stats {
+                let stats_rect = rect_f(cx - 6.0, y0 + 5.0, stats_w + 1.0, dock_h - 10.0);
+                let stats_hit = rect_f(cx - 6.0, hit_y_top, stats_w + 1.0, hit_y_h);
+                if self.is_hovered(stats_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, stats_rect, 9.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        "System Monitor".into(),
+                        (stats_rect.left + stats_rect.right) * 0.5,
+                        mid_y,
+                        0.0,
+                    ));
                 }
-                self.hovered_tooltip = Some((
-                    "System Monitor".into(),
-                    (stats_rect.left + stats_rect.right) * 0.5,
+                let cols = [
+                    ("CPU", stats.cpu_pct),
+                    ("RAM", stats.ram_pct),
+                    ("GPU", stats.gpu_pct),
+                ];
+                let lbl_col = if is_liquid {
+                    tokens.text_secondary
+                } else {
+                    (0.65, 0.68, 0.73, 0.85)
+                };
+                for (lbl, pct) in cols {
+                    let val_col = stat_value_color(pct, is_liquid);
+                    self.surface.draw_text_themed(
+                        cfg,
+                        lbl,
+                        &self.fmt_label,
+                        rect_f(cx, y0 + 7.0, 36.0, 13.0),
+                        lbl_col,
+                    );
+                    self.surface.draw_text_themed(
+                        cfg,
+                        &format!("{pct}%"),
+                        &self.fmt_value,
+                        rect_f(cx, y0 + 21.0, 36.0, 18.0),
+                        val_col,
+                    );
+                    cx += 37.0;
+                }
+                self.hits.push(HitZone {
+                    rect: stats_hit,
+                    visual_rect: stats_rect,
+                    action: DockAction::ToggleStatsPopup,
+                    accent: (0.84, 0.90, 1.0),
+                    tooltip: Some("System Monitor".into()),
+                });
+                cx += 2.0;
+            }
+
+            // 5a. Inline Media Widget Pill
+            if budget.show_media {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let pill_rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_MEDIA_WIDGET_W, pill_h);
+                let media_tint = if media.has_session && media.is_playing {
+                    Some(media.accent_rgb)
+                } else {
+                    None
+                };
+                self.draw_inline_sub_pill_tinted(cfg, pill_rect, 10.0, media_tint, 0.12);
+
+                let art_rect = rect_f(pill_rect.left + 6.0, mid_y - 12.0, 24.0, 24.0);
+                let info_w = 117.0;
+                let info_rect = rect_f(pill_rect.left, pill_rect.top, info_w, pill_h);
+                let info_hit = rect_f(pill_rect.left, hit_y_top, info_w, hit_y_h);
+                let title = if media.has_session && !media.title.trim().is_empty() {
+                    media.title.as_str()
+                } else {
+                    "Not Playing"
+                };
+                let artist = if media.has_session && !media.artist.trim().is_empty() {
+                    media.artist.as_str()
+                } else {
+                    "Media"
+                };
+                let media_tip = if media.has_session && !media.title.trim().is_empty() {
+                    if media.artist.trim().is_empty() {
+                        media.title.clone()
+                    } else {
+                        format!("{} — {}", media.title, media.artist)
+                    }
+                } else {
+                    "Open Media".to_string()
+                };
+                if self.is_hovered(info_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, info_rect, 9.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        media_tip.clone(),
+                        info_rect.left + info_w * 0.5,
+                        mid_y,
+                        0.0,
+                    ));
+                }
+
+                if media.has_session {
+                    if let Some(bmp) = &self.media_art_bmp {
+                        self.surface.draw_bitmap_rounded(bmp, art_rect, 6.0, 1.0);
+                    } else {
+                        self.draw_music_note_squircle(art_rect, 6.0, is_liquid);
+                    }
+                } else {
+                    self.draw_music_note_squircle(art_rect, 6.0, is_liquid);
+                }
+
+                let text_x = art_rect.right + 7.0;
+                let text_w = 80.0;
+                let title_col = if is_liquid {
+                    (1.0, 1.0, 1.0, 0.98)
+                } else {
+                    (0.96, 0.97, 0.99, 0.98)
+                };
+                let artist_col = if is_liquid {
+                    tokens.text_secondary
+                } else {
+                    (0.62, 0.64, 0.69, 0.90)
+                };
+                self.surface.draw_text_themed(
+                    cfg,
+                    title,
+                    &self.fmt_media_title,
+                    rect_f(text_x, pill_rect.top + 3.0, text_w, (pill_h * 0.50).max(13.0)),
+                    title_col,
+                );
+                self.surface.draw_text_themed(
+                    cfg,
+                    artist,
+                    &self.fmt_media_artist,
+                    rect_f(
+                        text_x,
+                        pill_rect.top + pill_h * 0.48,
+                        text_w,
+                        (pill_h * 0.44).max(12.0),
+                    ),
+                    artist_col,
+                );
+
+                self.hits.push(HitZone {
+                    rect: info_hit,
+                    visual_rect: info_rect,
+                    action: DockAction::OpenMediaWidget,
+                    accent: if media.has_session {
+                        media.accent_rgb
+                    } else {
+                        DEFAULT_PLATINUM_ACCENT
+                    },
+                    tooltip: Some(media_tip),
+                });
+
+                // 3 x 18px icon-only transport buttons
+                let btn_base_x = pill_rect.left + 118.0;
+                let transport = [
+                    (
+                        0usize,
+                        MediaTransportGlyph::Previous,
+                        DockAction::MediaPrevious,
+                        "Previous Track",
+                    ),
+                    (
+                        1usize,
+                        MediaTransportGlyph::PlayPause,
+                        DockAction::MediaTogglePlayPause,
+                        if media.is_playing { "Pause" } else { "Play" },
+                    ),
+                    (
+                        2usize,
+                        MediaTransportGlyph::Next,
+                        DockAction::MediaNext,
+                        "Next Track",
+                    ),
+                ];
+                let btn_col = if is_liquid {
+                    (1.0, 1.0, 1.0, 0.96)
+                } else {
+                    (0.90, 0.91, 0.95, 0.94)
+                };
+                for (idx, kind, action, tip) in transport {
+                    let bx = btn_base_x + idx as f32 * 18.0;
+                    let brect = rect_f(bx, mid_y - 9.0, 18.0, 18.0);
+                    let bhit = rect_f(bx + 0.5, hit_y_top, 17.0, hit_y_h);
+                    let bcx = bx + 9.0;
+                    let is_play_pause = matches!(kind, MediaTransportGlyph::PlayPause);
+                    if is_play_pause && media.has_session && media.is_playing {
+                        self.surface.fill_ellipse(
+                            bcx,
+                            mid_y,
+                            8.5,
+                            8.5,
+                            (0.24, 0.86, 0.58, if self.is_hovered(bhit) { 0.34 } else { 0.22 }),
+                        );
+                    } else if self.is_hovered(bhit) {
+                        self.surface.fill_ellipse(
+                            bcx,
+                            mid_y,
+                            8.5,
+                            8.5,
+                            (1.0, 1.0, 1.0, if is_liquid { 0.22 } else { 0.14 }),
+                        );
+                    }
+                    if self.is_hovered(bhit) {
+                        self.hovered_tooltip = Some((tip.into(), bcx, mid_y, 0.0));
+                    }
+                    let glyph_col = if is_play_pause && media.has_session && media.is_playing {
+                        (0.42, 0.94, 0.68, 1.0)
+                    } else {
+                        btn_col
+                    };
+                    self.draw_media_transport_glyph(bcx, mid_y, kind, media.is_playing, glyph_col);
+                    self.hits.push(HitZone {
+                        rect: bhit,
+                        visual_rect: brect,
+                        action,
+                        accent: DEFAULT_PLATINUM_ACCENT,
+                        tooltip: Some(tip.into()),
+                    });
+                }
+
+                cx += HORIZ_MEDIA_WIDGET_SLOT;
+            }
+
+            // 5b. Inline Weather Widget Pill
+            if budget.show_weather {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let w_rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_WEATHER_WIDGET_W, pill_h);
+                let w_hit = rect_f(cx, hit_y_top, HORIZ_WEATHER_WIDGET_W, hit_y_h);
+                let loaded = weather.has_data && !weather.city.trim().is_empty();
+                let w_kind = if loaded {
+                    weather.kind
+                } else if weather.is_day {
+                    WeatherKind::PartlyCloudyDay
+                } else {
+                    WeatherKind::PartlyCloudyNight
+                };
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    w_rect,
+                    10.0,
+                    Some(weather_pill_tint(w_kind)),
+                    0.09,
+                );
+                let w_tip = if loaded {
+                    format!("{} · {}° · {}", weather.city, weather.temp_c, weather.condition)
+                } else {
+                    "Weather".to_string()
+                };
+                if self.is_hovered(w_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, w_rect, 10.0);
+                    }
+                    self.hovered_tooltip =
+                        Some((w_tip.clone(), w_rect.left + HORIZ_WEATHER_WIDGET_W * 0.5, mid_y, 0.0));
+                }
+
+                if let Some(bmp) = self.weather_icons.get(&w_kind.icon_key()) {
+                    self.surface
+                        .draw_bitmap(bmp, rect_f(w_rect.left + 5.0, mid_y - 11.0, 22.0, 22.0), 1.0);
+                } else {
+                    self.draw_weather_glyph(w_rect.left + 15.0, mid_y, 0.84, w_kind, 1.0);
+                }
+
+                let temp_str = if loaded {
+                    format!("{}°", weather.temp_c)
+                } else {
+                    "--°".to_string()
+                };
+                let hilo_str = if loaded {
+                    format!("{}°/{}°", weather.high_c, weather.low_c)
+                } else {
+                    "--/--".to_string()
+                };
+                let text_x = w_rect.left + 30.0;
+                let text_w = HORIZ_WEATHER_WIDGET_W - 33.0;
+                self.surface.draw_text_themed(
+                    cfg,
+                    &temp_str,
+                    &self.fmt_weather_temp,
+                    rect_f(text_x, w_rect.top + 3.0, text_w, (pill_h * 0.50).max(14.0)),
+                    if is_liquid {
+                        (1.0, 1.0, 1.0, 0.98)
+                    } else {
+                        (0.96, 0.97, 0.99, 0.98)
+                    },
+                );
+                self.surface.draw_text_themed(
+                    cfg,
+                    &hilo_str,
+                    &self.fmt_weather_hilo,
+                    rect_f(
+                        text_x,
+                        w_rect.top + pill_h * 0.48,
+                        text_w,
+                        (pill_h * 0.44).max(12.0),
+                    ),
+                    if is_liquid {
+                        tokens.text_secondary
+                    } else {
+                        (0.62, 0.64, 0.69, 0.90)
+                    },
+                );
+                self.hits.push(HitZone {
+                    rect: w_hit,
+                    visual_rect: w_rect,
+                    action: DockAction::OpenWeatherWidget,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some(w_tip),
+                });
+
+                cx += HORIZ_WEATHER_WIDGET_SLOT;
+            }
+
+            // 5c. Inline AI Subs / Quota Widget Pill
+            if budget.show_ai {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_AI_WIDGET_W, pill_h);
+                let hit = rect_f(cx, hit_y_top, HORIZ_AI_WIDGET_W, hit_y_h);
+                let pct_opt = widgets.ai_pct.map(|p| p.min(100));
+                let ring_col = ai_quota_ring_color(pct_opt);
+                let ai_tint = pct_opt.map(|_| (ring_col.0, ring_col.1, ring_col.2));
+                self.draw_inline_sub_pill_tinted(cfg, rect, 10.0, ai_tint, 0.08);
+                let tip = if widgets.ai_tooltip.trim().is_empty() {
+                    "AI Quota".to_string()
+                } else {
+                    widgets.ai_tooltip.to_string()
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 10.0);
+                    }
+                    self.hovered_tooltip =
+                        Some((tip.clone(), rect.left + HORIZ_AI_WIDGET_W * 0.5, mid_y, 0.0));
+                }
+
+                let ring_cx = rect.left + 17.0;
+                self.surface
+                    .stroke_ellipse(ring_cx, mid_y, 11.5, 11.5, 2.2, (1.0, 1.0, 1.0, 0.14));
+                let fill_ratio = pct_opt.unwrap_or(0) as f32 / 100.0;
+                if fill_ratio > 0.0 {
+                    self.surface.draw_arc(
+                        ring_cx,
+                        mid_y,
+                        11.5,
+                        -90.0,
+                        360.0 * fill_ratio,
+                        2.2,
+                        ring_col,
+                    );
+                }
+                if let Some(bmp) = widgets.ai_provider.and_then(|p| self.ai_logos.get(&p)) {
+                    self.surface
+                        .draw_bitmap(bmp, rect_f(ring_cx - 7.5, mid_y - 7.5, 15.0, 15.0), 1.0);
+                } else {
+                    self.draw_sparkle_glyph(ring_cx, mid_y, 5.2, ring_col);
+                }
+
+                let pct_str = match pct_opt {
+                    Some(p) => format!("{p}%"),
+                    None => "--%".to_string(),
+                };
+                let prov_name = ai_provider_short_label(widgets.ai_provider, widgets.ai_label);
+                let text_x = rect.left + 33.0;
+                let text_w = HORIZ_AI_WIDGET_W - 36.0;
+                let pct_col = if pct_opt.is_some() {
+                    (1.0, 1.0, 1.0, 0.98)
+                } else {
+                    (0.84, 0.87, 0.94, 0.86)
+                };
+                self.surface.draw_text_themed(
+                    cfg,
+                    &pct_str,
+                    &self.fmt_widget_val,
+                    rect_f(text_x, rect.top + 3.0, text_w, (pill_h * 0.50).max(14.0)),
+                    pct_col,
+                );
+                self.surface.draw_text_themed(
+                    cfg,
+                    prov_name,
+                    &self.fmt_weather_hilo,
+                    rect_f(
+                        text_x,
+                        rect.top + pill_h * 0.48,
+                        text_w,
+                        (pill_h * 0.44).max(12.0),
+                    ),
+                    if is_liquid {
+                        tokens.text_secondary
+                    } else {
+                        (0.68, 0.71, 0.78, 0.92)
+                    },
+                );
+
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::OpenAiWidget,
+                    accent: (ring_col.0, ring_col.1, ring_col.2),
+                    tooltip: Some(tip),
+                });
+                cx += HORIZ_AI_WIDGET_SLOT;
+            }
+
+            // 5d. Inline Focus Timer Widget Pill
+            if budget.show_timer {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_TIMER_WIDGET_W, pill_h);
+                let amber_rgb = (0.98, 0.72, 0.24);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    10.0,
+                    if widgets.timer_running {
+                        Some(amber_rgb)
+                    } else {
+                        None
+                    },
+                    if widgets.timer_running { 0.10 } else { 0.0 },
+                );
+                if widgets.timer_running {
+                    self.surface.stroke_rounded_rect(
+                        rect,
+                        10.0,
+                        1.0,
+                        (0.98, 0.72, 0.24, if is_liquid { 0.44 } else { 0.32 }),
+                    );
+                }
+
+                let info_w = HORIZ_TIMER_WIDGET_W - 22.0;
+                let info_rect = rect_f(rect.left, rect.top, info_w, pill_h);
+                let info_hit = rect_f(rect.left, hit_y_top, info_w, hit_y_h);
+                let timer_tip = if widgets.timer_running {
+                    format!("Focus Timer · {} (Running)", widgets.timer_text)
+                } else {
+                    format!("Focus Timer · {}", widgets.timer_text)
+                };
+                if self.is_hovered(info_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, info_rect, 9.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        timer_tip.clone(),
+                        info_rect.left + info_w * 0.5,
+                        mid_y,
+                        0.0,
+                    ));
+                }
+
+                let ring_cx = rect.left + 14.0;
+                let amber = (0.98, 0.72, 0.24, 0.98);
+                let prog = widgets.timer_progress.clamp(0.0, 1.0);
+                self.surface
+                    .stroke_ellipse(ring_cx, mid_y, 7.5, 7.5, 2.0, (1.0, 1.0, 1.0, 0.14));
+                if prog > 0.005 {
+                    self.surface
+                        .draw_arc(ring_cx, mid_y, 7.5, -90.0, 360.0 * prog, 2.0, amber);
+                }
+                self.surface.fill_ellipse(ring_cx, mid_y, 1.4, 1.4, amber);
+                self.surface
+                    .draw_line(ring_cx, mid_y, ring_cx, mid_y - 3.6, 1.2, amber);
+
+                let txt_col = if widgets.timer_running {
+                    (1.0, 0.94, 0.82, 1.0)
+                } else {
+                    (0.96, 0.97, 1.0, 0.94)
+                };
+                self.surface.draw_text_themed(
+                    cfg,
+                    widgets.timer_text,
+                    &self.fmt_widget_val,
+                    rect_f(rect.left + 25.0, rect.top, info_w - 25.0, pill_h),
+                    txt_col,
+                );
+                self.hits.push(HitZone {
+                    rect: info_hit,
+                    visual_rect: info_rect,
+                    action: DockAction::OpenTimerWidget,
+                    accent: amber_rgb,
+                    tooltip: Some(timer_tip),
+                });
+
+                // Right 18x18 play/pause micro-button
+                let bx = rect.right - 21.0;
+                let brect = rect_f(bx, mid_y - 9.0, 18.0, 18.0);
+                let bhit = rect_f(bx, hit_y_top, 20.0, hit_y_h);
+                let bcx = bx + 9.0;
+                let toggle_tip = if widgets.timer_running {
+                    "Pause Timer"
+                } else {
+                    "Start Timer"
+                };
+                let btn_hovered = self.is_hovered(bhit);
+                self.surface.fill_ellipse(
+                    bcx,
                     mid_y,
-                    0.0,
-                ));
+                    8.5,
+                    8.5,
+                    (0.98, 0.72, 0.24, if btn_hovered { 0.36 } else { 0.24 }),
+                );
+                if btn_hovered {
+                    self.hovered_tooltip = Some((toggle_tip.into(), bcx, mid_y, 0.0));
+                }
+                self.draw_media_transport_glyph(
+                    bcx,
+                    mid_y,
+                    MediaTransportGlyph::PlayPause,
+                    widgets.timer_running,
+                    (1.0, 0.78, 0.32, 0.98),
+                );
+                self.hits.push(HitZone {
+                    rect: bhit,
+                    visual_rect: brect,
+                    action: DockAction::ToggleTimerWidget,
+                    accent: amber_rgb,
+                    tooltip: Some(toggle_tip.into()),
+                });
+
+                cx += HORIZ_TIMER_WIDGET_SLOT;
             }
-            let cols = [
-                ("CPU", stats.cpu_pct),
-                ("RAM", stats.ram_pct),
-                ("GPU", stats.gpu_pct),
-            ];
-            let lbl_col = if is_liquid {
-                tokens.text_secondary
-            } else {
-                (0.65, 0.68, 0.73, 0.85)
-            };
-            for (lbl, pct) in cols {
-                let val_col = stat_value_color(pct, is_liquid);
+
+            // 5e. Inline Quick Shelf Widget Pill
+            if budget.show_shelf {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_SHELF_WIDGET_W, pill_h);
+                let hit = rect_f(cx, hit_y_top, HORIZ_SHELF_WIDGET_W, hit_y_h);
+                let sky_rgb = (0.38, 0.68, 1.0);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    10.0,
+                    if widgets.shelf_count > 0 {
+                        Some(sky_rgb)
+                    } else {
+                        None
+                    },
+                    if widgets.shelf_count > 0 { 0.08 } else { 0.0 },
+                );
+                let tip = if widgets.shelf_preview.trim().is_empty() {
+                    format!("Quick Shelf ({} items)", widgets.shelf_count)
+                } else {
+                    format!("Shelf ({}) · {}", widgets.shelf_count, widgets.shelf_preview)
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 10.0);
+                    }
+                    self.hovered_tooltip =
+                        Some((tip.clone(), rect.left + HORIZ_SHELF_WIDGET_W * 0.5, mid_y, 0.0));
+                }
+
+                let shelf_icon_col = (0.38, 0.68, 1.0, 0.98);
+                self.draw_shelf_glyph(rect.left + 13.5, mid_y, shelf_icon_col);
+                if widgets.shelf_count > 0 {
+                    let badge_r = rect_f(
+                        rect.left + 25.0,
+                        mid_y - 8.5,
+                        HORIZ_SHELF_WIDGET_W - 31.0,
+                        17.0,
+                    );
+                    self.surface
+                        .fill_rounded_rect(badge_r, 6.0, (0.30, 0.60, 0.98, 0.26));
+                    let count_label = widgets.shelf_count.to_string();
+                    self.surface.draw_text_themed(
+                        cfg,
+                        &count_label,
+                        &self.fmt_side_widget,
+                        badge_r,
+                        (0.92, 0.97, 1.0, 0.98),
+                    );
+                } else {
+                    self.surface.draw_text_themed(
+                        cfg,
+                        "Shelf",
+                        &self.fmt_widget_val,
+                        rect_f(rect.left + 25.0, rect.top, HORIZ_SHELF_WIDGET_W - 29.0, pill_h),
+                        (0.88, 0.93, 1.0, 0.90),
+                    );
+                }
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::OpenShelfWidget,
+                    accent: sky_rgb,
+                    tooltip: Some(tip),
+                });
+                cx += HORIZ_SHELF_WIDGET_SLOT;
+            }
+
+            // 5f. Inline Keep Awake Widget Pill
+            if budget.show_awake {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_AWAKE_WIDGET_W, pill_h);
+                let hit = rect_f(cx, hit_y_top, HORIZ_AWAKE_WIDGET_W, hit_y_h);
+                let active = widgets.awake_badge.is_some();
+                let awake_rgb = (0.98, 0.68, 0.20);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    10.0,
+                    Some(awake_rgb),
+                    if active { 0.15 } else { 0.05 },
+                );
+                if active {
+                    self.surface
+                        .stroke_rounded_rect(rect, 10.0, 1.0, (0.98, 0.74, 0.30, 0.44));
+                }
+                let label = widgets.awake_badge.unwrap_or("Off");
+                let tip = if let Some(b) = widgets.awake_badge {
+                    format!("Keep Awake · {b} (Click to cycle)")
+                } else {
+                    "Keep Awake · Off (Click to enable)".to_string()
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 10.0);
+                    }
+                    self.hovered_tooltip =
+                        Some((tip.clone(), rect.left + HORIZ_AWAKE_WIDGET_W * 0.5, mid_y, 0.0));
+                }
+
+                let cup_col = if active {
+                    (0.98, 0.68, 0.20, 1.0)
+                } else {
+                    (0.86, 0.58, 0.32, 0.92)
+                };
+                let txt_col = if active {
+                    (1.0, 0.93, 0.76, 1.0)
+                } else {
+                    (0.94, 0.86, 0.78, 0.88)
+                };
+                if active {
+                    self.surface.fill_ellipse(
+                        rect.left + 13.0,
+                        mid_y + 0.5,
+                        8.5,
+                        8.5,
+                        (0.98, 0.68, 0.20, 0.22),
+                    );
+                }
+                self.draw_coffee_glyph(rect.left + 13.0, mid_y + 0.5, cup_col);
                 self.surface.draw_text_themed(
                     cfg,
-                    lbl,
-                    &self.fmt_label,
-                    rect_f(cx, y0 + 7.0, 36.0, 13.0),
-                    lbl_col,
+                    label,
+                    &self.fmt_widget_val,
+                    rect_f(rect.left + 23.0, rect.top, HORIZ_AWAKE_WIDGET_W - 26.0, pill_h),
+                    txt_col,
                 );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::CycleAwakeWidget,
+                    accent: awake_rgb,
+                    tooltip: Some(tip),
+                });
+                cx += HORIZ_AWAKE_WIDGET_SLOT;
+            }
+
+            // 5g. Inline Battery / Power Widget Pill
+            if budget.show_battery {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_BATTERY_WIDGET_W, pill_h);
+                let hit = rect_f(cx, hit_y_top, HORIZ_BATTERY_WIDGET_W, hit_y_h);
+                let bat_col = battery_status_color(widgets.battery_has_battery, widgets.battery_pct);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    10.0,
+                    Some((bat_col.0, bat_col.1, bat_col.2)),
+                    0.07,
+                );
+                let tip = if !widgets.battery_has_battery {
+                    "AC Power".to_string()
+                } else if widgets.battery_charging {
+                    format!("Battery {}% (Charging)", widgets.battery_pct)
+                } else if widgets.battery_ac_online {
+                    format!("Battery {}% (Plugged in)", widgets.battery_pct)
+                } else {
+                    format!("Battery {}%", widgets.battery_pct)
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 10.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        tip.clone(),
+                        rect.left + HORIZ_BATTERY_WIDGET_W * 0.5,
+                        mid_y,
+                        0.0,
+                    ));
+                }
+
+                let shell_col = if widgets.battery_has_battery {
+                    (0.94, 0.97, 1.0, 0.94)
+                } else {
+                    bat_col
+                };
+                self.draw_battery_glyph(
+                    rect.left + 15.0,
+                    mid_y,
+                    widgets.battery_pct,
+                    widgets.battery_charging,
+                    widgets.battery_has_battery,
+                    shell_col,
+                );
+                let bat_txt = if widgets.battery_has_battery {
+                    format!("{}%", widgets.battery_pct)
+                } else {
+                    "AC".to_string()
+                };
                 self.surface.draw_text_themed(
                     cfg,
-                    &format!("{pct}%"),
-                    &self.fmt_value,
-                    rect_f(cx, y0 + 21.0, 36.0, 18.0),
-                    val_col,
+                    &bat_txt,
+                    &self.fmt_widget_val,
+                    rect_f(rect.left + 28.0, rect.top, HORIZ_BATTERY_WIDGET_W - 31.0, pill_h),
+                    bat_col,
                 );
-                cx += 37.0;
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::ToggleStatsPopup,
+                    accent: (bat_col.0, bat_col.1, bat_col.2),
+                    tooltip: Some(tip),
+                });
+                cx += HORIZ_BATTERY_WIDGET_SLOT;
             }
-            self.hits.push(HitZone {
-                rect: stats_hit,
-                visual_rect: stats_rect,
-                action: DockAction::ToggleStatsPopup,
-                accent: (0.84, 0.90, 1.0),
-                tooltip: Some("System Monitor".into()),
-            });
-            cx += 2.0;
+
+            // 5h. Inline Quick Tools Strip (3 x 20x20 icon-only micro-buttons)
+            if budget.show_tools {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_TOOLS_WIDGET_W, pill_h);
+                self.draw_inline_sub_pill(cfg, rect, 10.0);
+
+                let tools = [
+                    (
+                        0usize,
+                        QuickToolGlyph::ColorPicker,
+                        DockAction::StartColorPicker,
+                        "Color Picker (Ctrl+Alt+P)",
+                    ),
+                    (
+                        1usize,
+                        QuickToolGlyph::RegionSnip,
+                        DockAction::StartRegionSnip,
+                        "Screen Snip (Ctrl+Alt+S)",
+                    ),
+                    (
+                        2usize,
+                        QuickToolGlyph::TextExtract,
+                        DockAction::StartTextExtract,
+                        "Text OCR (Ctrl+Alt+O)",
+                    ),
+                ];
+                let start_bx = rect.left + 5.0;
+                for (idx, kind, action, tip) in tools {
+                    let bx = start_bx + idx as f32 * 20.0;
+                    let brect = rect_f(bx, mid_y - 10.0, 20.0, 20.0);
+                    let bhit = rect_f(bx, hit_y_top, 20.0, hit_y_h);
+                    let bcx = bx + 10.0;
+                    let tool_col = quick_tool_color(kind);
+                    let hovered = self.is_hovered(bhit);
+                    self.surface.fill_ellipse(
+                        bcx,
+                        mid_y,
+                        8.5,
+                        8.5,
+                        (tool_col.0, tool_col.1, tool_col.2, if hovered { 0.28 } else { 0.16 }),
+                    );
+                    if hovered {
+                        self.hovered_tooltip = Some((tip.into(), bcx, mid_y, 0.0));
+                    }
+                    self.draw_quick_tool_glyph(bcx, mid_y, kind, tool_col);
+                    self.hits.push(HitZone {
+                        rect: bhit,
+                        visual_rect: brect,
+                        action,
+                        accent: (tool_col.0, tool_col.1, tool_col.2),
+                        tooltip: Some(tip.into()),
+                    });
+                }
+                cx += HORIZ_TOOLS_WIDGET_SLOT;
+            }
+
+            // 5i. Inline Focus / DND Squircle Pill
+            if budget.show_dnd {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_DND_WIDGET_W, pill_h);
+                let hit = rect_f(cx, hit_y_top, HORIZ_DND_WIDGET_W, hit_y_h);
+                let dnd_rgb = (0.58, 0.56, 1.0);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    10.0,
+                    Some(dnd_rgb),
+                    if widgets.dnd_enabled { 0.20 } else { 0.05 },
+                );
+                if widgets.dnd_enabled {
+                    self.surface
+                        .stroke_rounded_rect(rect, 10.0, 1.0, (0.68, 0.66, 1.0, 0.48));
+                }
+                let tip = if widgets.dnd_enabled {
+                    "Focus / Do Not Disturb (On)"
+                } else {
+                    "Focus / Do Not Disturb (Off)"
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 10.0);
+                    }
+                    self.hovered_tooltip =
+                        Some((tip.into(), rect.left + HORIZ_DND_WIDGET_W * 0.5, mid_y, 0.0));
+                }
+                let moon_col = if widgets.dnd_enabled {
+                    (0.68, 0.66, 1.0, 1.0)
+                } else {
+                    (0.62, 0.66, 0.94, 0.92)
+                };
+                self.draw_moon_glyph(rect.left + HORIZ_DND_WIDGET_W * 0.5, mid_y, moon_col);
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::ToggleDndWidget,
+                    accent: dnd_rgb,
+                    tooltip: Some(tip.into()),
+                });
+                cx += HORIZ_DND_WIDGET_SLOT;
+            }
 
             // 6. Compact Clock
             let clock_rect = rect_f(cx, y0 + 5.0, clock_w - 4.0, dock_h - 10.0);
@@ -1716,6 +2975,28 @@ impl DockView {
                 tooltip: Some("System Tray".into()),
             });
             cx += 32.0;
+
+            // 7a. 1-click App Update button (visible only when an update is available and fits)
+            if show_update_btn {
+                if let Some(tag) = self.update_tag.clone() {
+                    let upd_rect = rect_f(cx + 2.0, mid_y - 13.0, 26.0, 26.0);
+                    let upd_hit = rect_f(cx, hit_y_top, 31.0, hit_y_h);
+                    let hovered = self.is_hovered(upd_hit);
+                    let tip = format!("Update {tag} ready");
+                    if hovered {
+                        self.hovered_tooltip = Some((tip.clone(), cx + 15.0, mid_y, 0.0));
+                    }
+                    self.draw_update_button(upd_rect, hovered);
+                    self.hits.push(HitZone {
+                        rect: upd_hit,
+                        visual_rect: upd_rect,
+                        action: DockAction::TriggerAppUpdate,
+                        accent: DEFAULT_PLATINUM_ACCENT,
+                        tooltip: Some(tip),
+                    });
+                    cx += HORIZ_UPDATE_SLOT;
+                }
+            }
 
             // 7b. Pinned Folder Stacks (stationary utility icons right before Recycle Bin)
             if !cfg.dock_stacks.is_empty() {
@@ -1802,37 +3083,37 @@ impl DockView {
         self.surface.end_draw();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_vertical(
         &mut self,
         cfg: &AppConfig,
         items: &[DockAppItem],
         audio: AudioState,
         stats: &SystemSnapshot,
+        widgets: &DockWidgetsData<'_>,
         popup_open: bool,
     ) {
+        let media = widgets.media;
+        let weather = widgets.weather;
         let pos = cfg.dock_position;
         let dock_w = cfg.dock_height;
         let pad_y = 10.0f32;
-        let top_controls_h = 78.0f32; // Start (34) + Search (34) + divider (10)
         let audio_h = 36.0f32;
-        let stats_h = 48.0f32; // compact stacked CPU / RAM / GPU
+        let stats_h = VERT_STATS_H; // compact stacked CPU / RAM / GPU
         let clock_h = 36.0f32; // compact 2-line Clock
-        let bottom_controls_h = 72.0f32; // divider (10) + tray (28) + recycle bin (34)
-        let fixed_non_item_h = pad_y * 2.0
-            + top_controls_h
-            + 6.0
-            + audio_h
-            + stats_h
-            + clock_h
-            + bottom_controls_h;
-        let max_dock_h = (self.host_height - 16.0).max(fixed_non_item_h);
-        let avail_items_h = (max_dock_h - fixed_non_item_h).max(0.0);
-        let budget = compute_vertical_dock_budget(
+        let max_dock_h = (self.host_height - 16.0).max(compute_vertical_fixed_non_item_h_with_options(
+            cfg.dock_stats_enabled,
+            DockWidgetFlags::default(),
+        ));
+        let budget = compute_vertical_dock_budget_with_widgets(
             items.len(),
             cfg.dock_stacks.len(),
-            avail_items_h,
+            max_dock_h,
             dock_w,
+            cfg.dock_stats_enabled,
+            DockWidgetFlags::from_cfg(cfg, self.update_tag.is_some()),
         );
+        let fixed_non_item_h = budget.fixed_non_item_h;
         let base_slot = budget.app_slot;
         let icon_base = budget.app_icon_base;
         let mag_gain = budget.mag_gain;
@@ -2126,43 +3407,552 @@ impl DockView {
             cy += audio_h;
 
             // 5. Compact stacked System Stats (C / R / G %)
-            let stats_rect = rect_f(x0 + 4.0, cy + 1.0, dock_w - 8.0, stats_h - 2.0);
-            let stats_hit = rect_f(hit_x_left, cy, hit_x_w, stats_h);
-            if self.is_hovered(stats_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, stats_rect, 9.0);
+            if cfg.dock_stats_enabled {
+                let stats_rect = rect_f(x0 + 4.0, cy + 1.0, dock_w - 8.0, stats_h - 2.0);
+                let stats_hit = rect_f(hit_x_left, cy, hit_x_w, stats_h);
+                if self.is_hovered(stats_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, stats_rect, 9.0);
+                    }
+                    let tip = format!(
+                        "CPU {}% · RAM {}% · GPU {}%",
+                        stats.cpu_pct, stats.ram_pct, stats.gpu_pct
+                    );
+                    self.hovered_tooltip = Some((tip, mid_x, cy + stats_h * 0.5, 0.0));
                 }
-                let tip = format!(
-                    "CPU {}% · RAM {}% · GPU {}%",
-                    stats.cpu_pct, stats.ram_pct, stats.gpu_pct
-                );
-                self.hovered_tooltip = Some((tip, mid_x, cy + stats_h * 0.5, 0.0));
+                let rows = [
+                    ("C", stats.cpu_pct),
+                    ("R", stats.ram_pct),
+                    ("G", stats.gpu_pct),
+                ];
+                let row_h = (stats_h - 6.0) / 3.0;
+                for (idx, (tag, pct)) in rows.into_iter().enumerate() {
+                    let val_col = stat_value_color(pct, is_liquid);
+                    let text = format!("{tag} {pct}%");
+                    self.surface.draw_text_themed(
+                        cfg,
+                        &text,
+                        &self.fmt_side_stat,
+                        rect_f(x0 + 2.0, cy + 3.0 + idx as f32 * row_h, dock_w - 4.0, row_h),
+                        val_col,
+                    );
+                }
+                self.hits.push(HitZone {
+                    rect: stats_hit,
+                    visual_rect: stats_rect,
+                    action: DockAction::ToggleStatsPopup,
+                    accent: (0.84, 0.90, 1.0),
+                    tooltip: Some("System Monitor".into()),
+                });
+                cy += stats_h;
             }
-            let rows = [
-                ("C", stats.cpu_pct),
-                ("R", stats.ram_pct),
-                ("G", stats.gpu_pct),
-            ];
-            let row_h = (stats_h - 6.0) / 3.0;
-            for (idx, (tag, pct)) in rows.into_iter().enumerate() {
-                let val_col = stat_value_color(pct, is_liquid);
-                let text = format!("{tag} {pct}%");
+
+            // 5a. Compact Vertical Media Tile (32x32 rounded album-art / play-pause)
+            if budget.show_media {
+                let tile_rect = rect_f(mid_x - 16.0, cy + 2.0, 32.0, 32.0);
+                let tile_hit = rect_f(hit_x_left, cy, hit_x_w, VERT_MEDIA_SLOT);
+                let media_tip = if media.has_session && !media.title.trim().is_empty() {
+                    let state_lbl = if media.is_playing { "Pause" } else { "Play" };
+                    if media.artist.trim().is_empty() {
+                        format!("{state_lbl} · {}", media.title)
+                    } else {
+                        format!("{state_lbl} · {} — {}", media.title, media.artist)
+                    }
+                } else {
+                    "Media · Play/Pause".to_string()
+                };
+                let hovered = self.is_hovered(tile_hit);
+                if hovered {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, tile_rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((media_tip.clone(), mid_x, cy + 18.0, 0.0));
+                }
+                let media_tint = if media.has_session && media.is_playing {
+                    Some(media.accent_rgb)
+                } else {
+                    None
+                };
+                self.draw_inline_sub_pill_tinted(cfg, tile_rect, 8.0, media_tint, 0.12);
+                if media.has_session {
+                    if let Some(bmp) = &self.media_art_bmp {
+                        self.surface.draw_bitmap_rounded(bmp, tile_rect, 8.0, 1.0);
+                    } else {
+                        self.draw_music_note_squircle(tile_rect, 8.0, is_liquid);
+                    }
+                } else {
+                    self.draw_music_note_squircle(tile_rect, 8.0, is_liquid);
+                }
+                // Subtle translucent play/pause badge on hover or when paused with active session
+                if hovered || (media.has_session && !media.is_playing) {
+                    self.surface.fill_rounded_rect(
+                        tile_rect,
+                        8.0,
+                        (0.05, 0.06, 0.08, if hovered { 0.45 } else { 0.30 }),
+                    );
+                    self.draw_media_transport_glyph(
+                        mid_x,
+                        cy + 18.0,
+                        MediaTransportGlyph::PlayPause,
+                        media.is_playing,
+                        (1.0, 1.0, 1.0, 0.96),
+                    );
+                }
+                self.hits.push(HitZone {
+                    rect: tile_hit,
+                    visual_rect: tile_rect,
+                    action: DockAction::MediaTogglePlayPause,
+                    accent: if media.has_session {
+                        media.accent_rgb
+                    } else {
+                        DEFAULT_PLATINUM_ACCENT
+                    },
+                    tooltip: Some(media_tip),
+                });
+                cy += VERT_MEDIA_SLOT;
+            }
+
+            // 5b. Compact Vertical Weather Tile (34x32 stacked icon + temp)
+            if budget.show_weather {
+                let w_rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 32.0);
+                let w_hit = rect_f(hit_x_left, cy, hit_x_w, VERT_WEATHER_SLOT);
+                let loaded = weather.has_data && !weather.city.trim().is_empty();
+                let w_tip = if loaded {
+                    format!("{} · {}° · {}", weather.city, weather.temp_c, weather.condition)
+                } else {
+                    "Weather".to_string()
+                };
+                if self.is_hovered(w_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, w_rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((w_tip.clone(), mid_x, cy + 18.0, 0.0));
+                }
+                let w_kind = if loaded {
+                    weather.kind
+                } else if weather.is_day {
+                    WeatherKind::PartlyCloudyDay
+                } else {
+                    WeatherKind::PartlyCloudyNight
+                };
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    w_rect,
+                    8.0,
+                    Some(weather_pill_tint(w_kind)),
+                    0.09,
+                );
+                if let Some(bmp) = self.weather_icons.get(&w_kind.icon_key()) {
+                    self.surface
+                        .draw_bitmap(bmp, rect_f(mid_x - 9.0, cy + 1.0, 18.0, 18.0), 1.0);
+                } else {
+                    self.draw_weather_glyph(mid_x, cy + 11.5, 0.62, w_kind, 1.0);
+                }
+                let temp_str = if loaded {
+                    format!("{}°", weather.temp_c)
+                } else {
+                    "--°".to_string()
+                };
                 self.surface.draw_text_themed(
                     cfg,
-                    &text,
-                    &self.fmt_side_stat,
-                    rect_f(x0 + 2.0, cy + 3.0 + idx as f32 * row_h, dock_w - 4.0, row_h),
-                    val_col,
+                    &temp_str,
+                    &self.fmt_side_weather_temp,
+                    rect_f(w_rect.left, cy + 19.0, 34.0, 14.0),
+                    if is_liquid {
+                        (1.0, 1.0, 1.0, 0.98)
+                    } else {
+                        (0.96, 0.97, 0.99, 0.98)
+                    },
                 );
+                self.hits.push(HitZone {
+                    rect: w_hit,
+                    visual_rect: w_rect,
+                    action: DockAction::OpenWeatherWidget,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some(w_tip),
+                });
+                cy += VERT_WEATHER_SLOT;
             }
-            self.hits.push(HitZone {
-                rect: stats_hit,
-                visual_rect: stats_rect,
-                action: DockAction::ToggleStatsPopup,
-                accent: (0.84, 0.90, 1.0),
-                tooltip: Some("System Monitor".into()),
-            });
-            cy += stats_h;
+
+            // 5c. Compact Vertical AI Tile
+            if budget.show_ai {
+                let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
+                let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_AI_SLOT);
+                let tip = if widgets.ai_tooltip.trim().is_empty() {
+                    "AI Quota".to_string()
+                } else {
+                    widgets.ai_tooltip.to_string()
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 16.0, 0.0));
+                }
+                let pct_opt = widgets.ai_pct.map(|p| p.min(100));
+                let ring_col = ai_quota_ring_color(pct_opt);
+                let ai_tint = pct_opt.map(|_| (ring_col.0, ring_col.1, ring_col.2));
+                self.draw_inline_sub_pill_tinted(cfg, rect, 8.0, ai_tint, 0.08);
+                let ring_cy = cy + 10.5;
+                if let Some(bmp) = widgets.ai_provider.and_then(|p| self.ai_logos.get(&p)) {
+                    self.surface
+                        .draw_bitmap(bmp, rect_f(mid_x - 5.0, ring_cy - 5.0, 10.0, 10.0), 1.0);
+                } else {
+                    self.draw_sparkle_glyph(mid_x, ring_cy, 3.6, ring_col);
+                }
+                self.surface
+                    .stroke_ellipse(mid_x, ring_cy, 8.2, 8.2, 1.6, (1.0, 1.0, 1.0, 0.14));
+                let fill_ratio = pct_opt.unwrap_or(0) as f32 / 100.0;
+                if fill_ratio > 0.0 {
+                    self.surface.draw_arc(
+                        mid_x,
+                        ring_cy,
+                        8.2,
+                        -90.0,
+                        360.0 * fill_ratio,
+                        1.6,
+                        ring_col,
+                    );
+                }
+                let pct_str = match pct_opt {
+                    Some(p) => format!("{p}%"),
+                    None => "--%".to_string(),
+                };
+                self.surface.draw_text_themed(
+                    cfg,
+                    &pct_str,
+                    &self.fmt_side_widget,
+                    rect_f(rect.left, cy + 18.0, 34.0, 12.0),
+                    (1.0, 1.0, 1.0, 0.96),
+                );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::OpenAiWidget,
+                    accent: (ring_col.0, ring_col.1, ring_col.2),
+                    tooltip: Some(tip),
+                });
+                cy += VERT_AI_SLOT;
+            }
+
+            // 5d. Compact Vertical Focus Timer Tile
+            if budget.show_timer {
+                let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
+                let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_TIMER_SLOT);
+                let tip = format!("Focus Timer · {}", widgets.timer_text);
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 16.0, 0.0));
+                }
+                let amber_rgb = (0.98, 0.72, 0.24);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    8.0,
+                    if widgets.timer_running {
+                        Some(amber_rgb)
+                    } else {
+                        None
+                    },
+                    if widgets.timer_running { 0.10 } else { 0.0 },
+                );
+                if widgets.timer_running {
+                    self.surface
+                        .stroke_rounded_rect(rect, 8.0, 1.0, (0.98, 0.72, 0.24, 0.42));
+                }
+                let ring_cy = cy + 10.5;
+                let amber = (0.98, 0.72, 0.24, 0.98);
+                let prog = widgets.timer_progress.clamp(0.0, 1.0);
+                self.surface
+                    .stroke_ellipse(mid_x, ring_cy, 6.0, 6.0, 1.7, (1.0, 1.0, 1.0, 0.14));
+                if prog > 0.005 {
+                    self.surface
+                        .draw_arc(mid_x, ring_cy, 6.0, -90.0, 360.0 * prog, 1.7, amber);
+                }
+                self.surface.fill_ellipse(mid_x, ring_cy, 1.2, 1.2, amber);
+                let txt_col = if widgets.timer_running {
+                    (1.0, 0.94, 0.82, 1.0)
+                } else {
+                    (0.95, 0.97, 1.0, 0.94)
+                };
+                self.surface.draw_text_themed(
+                    cfg,
+                    widgets.timer_text,
+                    &self.fmt_side_widget,
+                    rect_f(rect.left, cy + 17.5, 34.0, 12.0),
+                    txt_col,
+                );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::OpenTimerWidget,
+                    accent: amber_rgb,
+                    tooltip: Some(tip),
+                });
+                cy += VERT_TIMER_SLOT;
+            }
+
+            // 5e. Compact Vertical Quick Shelf Tile
+            if budget.show_shelf {
+                let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
+                let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_SHELF_SLOT);
+                let tip = if widgets.shelf_preview.trim().is_empty() {
+                    format!("Quick Shelf ({} items)", widgets.shelf_count)
+                } else {
+                    format!("Shelf ({}) · {}", widgets.shelf_count, widgets.shelf_preview)
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 16.0, 0.0));
+                }
+                let sky_rgb = (0.38, 0.68, 1.0);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    8.0,
+                    if widgets.shelf_count > 0 {
+                        Some(sky_rgb)
+                    } else {
+                        None
+                    },
+                    if widgets.shelf_count > 0 { 0.08 } else { 0.0 },
+                );
+                self.draw_shelf_glyph(mid_x, cy + 10.5, (0.38, 0.68, 1.0, 0.98));
+                let cnt = widgets.shelf_count.to_string();
+                let txt_col = if widgets.shelf_count > 0 {
+                    (0.92, 0.97, 1.0, 0.98)
+                } else {
+                    (0.84, 0.90, 0.98, 0.86)
+                };
+                self.surface.draw_text_themed(
+                    cfg,
+                    &cnt,
+                    &self.fmt_side_widget,
+                    rect_f(rect.left, cy + 16.0, 34.0, 13.0),
+                    txt_col,
+                );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::OpenShelfWidget,
+                    accent: sky_rgb,
+                    tooltip: Some(tip),
+                });
+                cy += VERT_SHELF_SLOT;
+            }
+
+            // 5f. Compact Vertical Keep Awake Tile
+            if budget.show_awake {
+                let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
+                let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_AWAKE_SLOT);
+                let active = widgets.awake_badge.is_some();
+                let label = widgets.awake_badge.unwrap_or("Off");
+                let tip = if let Some(b) = widgets.awake_badge {
+                    format!("Keep Awake · {b}")
+                } else {
+                    "Keep Awake · Off".to_string()
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 16.0, 0.0));
+                }
+                let awake_rgb = (0.98, 0.68, 0.20);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    8.0,
+                    Some(awake_rgb),
+                    if active { 0.15 } else { 0.05 },
+                );
+                if active {
+                    self.surface
+                        .stroke_rounded_rect(rect, 8.0, 1.0, (0.98, 0.74, 0.30, 0.44));
+                }
+                let cup_col = if active {
+                    (0.98, 0.68, 0.20, 1.0)
+                } else {
+                    (0.86, 0.58, 0.32, 0.92)
+                };
+                let txt_col = if active {
+                    (1.0, 0.93, 0.76, 1.0)
+                } else {
+                    (0.94, 0.86, 0.78, 0.88)
+                };
+                self.draw_coffee_glyph(mid_x, cy + 10.5, cup_col);
+                self.surface.draw_text_themed(
+                    cfg,
+                    label,
+                    &self.fmt_side_widget,
+                    rect_f(rect.left, cy + 16.0, 34.0, 13.0),
+                    txt_col,
+                );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::CycleAwakeWidget,
+                    accent: awake_rgb,
+                    tooltip: Some(tip),
+                });
+                cy += VERT_AWAKE_SLOT;
+            }
+
+            // 5g. Compact Vertical Battery Tile
+            if budget.show_battery {
+                let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
+                let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_BATTERY_SLOT);
+                let tip = if widgets.battery_has_battery {
+                    format!("Battery {}%", widgets.battery_pct)
+                } else {
+                    "AC Power".to_string()
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 16.0, 0.0));
+                }
+                let bat_col = battery_status_color(widgets.battery_has_battery, widgets.battery_pct);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    8.0,
+                    Some((bat_col.0, bat_col.1, bat_col.2)),
+                    0.07,
+                );
+                let shell_col = if widgets.battery_has_battery {
+                    (0.94, 0.97, 1.0, 0.94)
+                } else {
+                    bat_col
+                };
+                self.draw_battery_glyph(
+                    mid_x,
+                    cy + 10.5,
+                    widgets.battery_pct,
+                    widgets.battery_charging,
+                    widgets.battery_has_battery,
+                    shell_col,
+                );
+                let bat_txt = if widgets.battery_has_battery {
+                    format!("{}%", widgets.battery_pct)
+                } else {
+                    "AC".to_string()
+                };
+                self.surface.draw_text_themed(
+                    cfg,
+                    &bat_txt,
+                    &self.fmt_side_widget,
+                    rect_f(rect.left, cy + 16.0, 34.0, 13.0),
+                    bat_col,
+                );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::ToggleStatsPopup,
+                    accent: (bat_col.0, bat_col.1, bat_col.2),
+                    tooltip: Some(tip),
+                });
+                cy += VERT_BATTERY_SLOT;
+            }
+
+            // 5h. Compact Vertical Quick Tools Strip (Color, Snip, OCR)
+            if budget.show_tools {
+                let outer = rect_f(mid_x - 17.0, cy + 2.0, 34.0, VERT_TOOLS_SLOT - 4.0);
+                self.draw_inline_sub_pill(cfg, outer, 8.0);
+                let tools = [
+                    (
+                        QuickToolGlyph::ColorPicker,
+                        DockAction::StartColorPicker,
+                        "Color Picker (Ctrl+Alt+P)",
+                    ),
+                    (
+                        QuickToolGlyph::RegionSnip,
+                        DockAction::StartRegionSnip,
+                        "Screen Snip (Ctrl+Alt+S)",
+                    ),
+                    (
+                        QuickToolGlyph::TextExtract,
+                        DockAction::StartTextExtract,
+                        "Text OCR (Ctrl+Alt+O)",
+                    ),
+                ];
+                let btn_h = 18.0f32;
+                let start_y = outer.top + 3.0;
+                for (idx, (glyph, action, tip)) in tools.into_iter().enumerate() {
+                    let by = start_y + idx as f32 * btn_h;
+                    let btn_r = rect_f(mid_x - 14.0, by, 28.0, btn_h);
+                    let hit = rect_f(hit_x_left, by, hit_x_w, btn_h);
+                    let tool_col = quick_tool_color(glyph);
+                    let hovered = self.is_hovered(hit);
+                    self.surface.fill_ellipse(
+                        mid_x,
+                        by + btn_h * 0.5,
+                        7.5,
+                        7.5,
+                        (tool_col.0, tool_col.1, tool_col.2, if hovered { 0.28 } else { 0.16 }),
+                    );
+                    if hovered {
+                        self.hovered_tooltip = Some((tip.into(), mid_x, by + btn_h * 0.5, 0.0));
+                    }
+                    self.draw_quick_tool_glyph(mid_x, by + btn_h * 0.5, glyph, tool_col);
+                    self.hits.push(HitZone {
+                        rect: hit,
+                        visual_rect: btn_r,
+                        action,
+                        accent: (tool_col.0, tool_col.1, tool_col.2),
+                        tooltip: Some(tip.into()),
+                    });
+                }
+                cy += VERT_TOOLS_SLOT;
+            }
+
+            // 5i. Compact Vertical Focus / DND Tile
+            if budget.show_dnd {
+                let rect = rect_f(mid_x - 15.0, cy + 2.0, 30.0, 26.0);
+                let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_DND_SLOT);
+                let tip = if widgets.dnd_enabled {
+                    "Focus / Do Not Disturb (On)"
+                } else {
+                    "Focus / Do Not Disturb (Off)"
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((tip.into(), mid_x, cy + 15.0, 0.0));
+                }
+                let dnd_rgb = (0.58, 0.56, 1.0);
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    8.0,
+                    Some(dnd_rgb),
+                    if widgets.dnd_enabled { 0.20 } else { 0.05 },
+                );
+                if widgets.dnd_enabled {
+                    self.surface
+                        .stroke_rounded_rect(rect, 8.0, 1.0, (0.68, 0.66, 1.0, 0.48));
+                }
+                let col = if widgets.dnd_enabled {
+                    (0.68, 0.66, 1.0, 1.0)
+                } else {
+                    (0.62, 0.66, 0.94, 0.92)
+                };
+                self.draw_moon_glyph(mid_x, cy + 15.0, col);
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::ToggleDndWidget,
+                    accent: dnd_rgb,
+                    tooltip: Some(tip.into()),
+                });
+                cy += VERT_DND_SLOT;
+            }
 
             // 6. Compact 2-line Clock
             let clock_rect = rect_f(x0 + 4.0, cy + 1.0, dock_w - 8.0, clock_h - 2.0);
@@ -2245,6 +4035,28 @@ impl DockView {
                 tooltip: Some("System Tray".into()),
             });
             cy += 28.0;
+
+            // 7a. 1-click App Update button (visible only when an update is available and fits)
+            if budget.show_update_btn {
+                if let Some(tag) = self.update_tag.clone() {
+                    let upd_rect = rect_f(mid_x - 13.0, cy + 1.0, 26.0, 26.0);
+                    let upd_hit = rect_f(hit_x_left, cy, hit_x_w, VERT_UPDATE_SLOT);
+                    let hovered = self.is_hovered(upd_hit);
+                    let tip = format!("Update {tag} ready");
+                    if hovered {
+                        self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 14.0, 0.0));
+                    }
+                    self.draw_update_button(upd_rect, hovered);
+                    self.hits.push(HitZone {
+                        rect: upd_hit,
+                        visual_rect: upd_rect,
+                        action: DockAction::TriggerAppUpdate,
+                        accent: DEFAULT_PLATINUM_ACCENT,
+                        tooltip: Some(tip),
+                    });
+                    cy += VERT_UPDATE_SLOT;
+                }
+            }
 
             // 7b. Pinned Folder Stacks (stationary utility icons right before Recycle Bin)
             if !cfg.dock_stacks.is_empty() {
@@ -2341,13 +4153,13 @@ impl DockView {
         let max_cross = (dock_thickness - 4.0).max(28.0);
         let (base_w, base_h) = if vertical {
             (
-                self.droplet_w.value.clamp(28.0, max_cross),
-                self.droplet_h.value.clamp(28.0, 64.0),
+                self.droplet_w.value.clamp(18.0, max_cross),
+                self.droplet_h.value.clamp(18.0, 64.0),
             )
         } else {
             (
-                self.droplet_w.value.clamp(28.0, 150.0),
-                self.droplet_h.value.clamp(28.0, max_cross),
+                self.droplet_w.value.clamp(18.0, 150.0),
+                self.droplet_h.value.clamp(18.0, max_cross),
             )
         };
         let raw_vel = if vertical {
@@ -2361,7 +4173,13 @@ impl DockView {
             ((raw_vel - 8.0) / 1400.0).clamp(0.0, 0.22)
         };
         let primary_extent = if vertical { base_h } else { base_w };
-        let stretch_cap = if primary_extent <= 38.0 { 0.14 } else { 0.22 };
+        let stretch_cap = if primary_extent <= 22.0 {
+            0.0
+        } else if primary_extent <= 38.0 {
+            0.14
+        } else {
+            0.22
+        };
         let stretch = raw_stretch.min(stretch_cap);
         let bulge_strength = drop_alpha * (1.0 + stretch * 0.25).min(1.15);
         let bulge_axis = if vertical {
@@ -2456,6 +4274,34 @@ impl DockView {
             .fill_rounded_rect(rect_f(wx, wy + 9.6, 8.2, 8.2), 1.2, pane);
         self.surface
             .fill_rounded_rect(rect_f(wx + 9.6, wy + 9.6, 8.2, 8.2), 1.2, pane);
+    }
+
+    fn draw_update_button(&self, rect: D2D_RECT_F, hovered: bool) {
+        let fill_alpha = if hovered { 0.98 } else { 0.94 };
+        self.surface
+            .fill_rounded_rect(rect, 9.0, (0.89, 0.90, 0.92, fill_alpha));
+        self.surface
+            .stroke_rounded_rect(rect, 9.0, 1.0, (1.0, 1.0, 1.0, 0.45));
+
+        let bx = (rect.left + rect.right) * 0.5;
+        let by = (rect.top + rect.bottom) * 0.5;
+        let ink = (0.078, 0.086, 0.106, 0.96); // #14161B obsidian glyph
+
+        // Downward arrow shaft + chevron
+        self.surface
+            .draw_line(bx, by - 5.5, bx, by + 2.0, 1.8, ink);
+        self.surface
+            .draw_line(bx - 3.8, by - 1.2, bx, by + 2.4, 1.8, ink);
+        self.surface
+            .draw_line(bx + 3.8, by - 1.2, bx, by + 2.4, 1.8, ink);
+
+        // Horizontal base tray with subtle side ticks
+        self.surface
+            .draw_line(bx - 5.2, by + 3.2, bx - 5.2, by + 5.5, 1.7, ink);
+        self.surface
+            .draw_line(bx - 5.2, by + 5.5, bx + 5.2, by + 5.5, 1.7, ink);
+        self.surface
+            .draw_line(bx + 5.2, by + 5.5, bx + 5.2, by + 3.2, 1.7, ink);
     }
 
     fn draw_search_glyph(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
@@ -2797,6 +4643,485 @@ impl DockView {
         }
     }
 
+    fn draw_inline_sub_pill(&self, cfg: &AppConfig, rect: D2D_RECT_F, radius: f32) {
+        self.draw_inline_sub_pill_tinted(cfg, rect, radius, None, 0.0);
+    }
+
+    fn draw_inline_sub_pill_tinted(
+        &self,
+        cfg: &AppConfig,
+        rect: D2D_RECT_F,
+        radius: f32,
+        tint_rgb: Option<(f32, f32, f32)>,
+        tint_alpha: f32,
+    ) {
+        if cfg.is_liquid_glass() {
+            self.surface
+                .fill_rounded_rect(rect, radius, (0.05, 0.06, 0.09, 0.34));
+            if let Some((r, g, b)) = tint_rgb {
+                if tint_alpha > 0.0 {
+                    self.surface
+                        .fill_rounded_rect(rect, radius, (r, g, b, tint_alpha));
+                }
+            }
+            self.surface
+                .stroke_rounded_rect(rect, radius, 1.0, (1.0, 1.0, 1.0, 0.18));
+        } else {
+            self.surface
+                .fill_rounded_rect(rect, radius, (0.08, 0.09, 0.12, 0.56));
+            if let Some((r, g, b)) = tint_rgb {
+                if tint_alpha > 0.0 {
+                    self.surface
+                        .fill_rounded_rect(rect, radius, (r, g, b, tint_alpha));
+                }
+            }
+            self.surface
+                .stroke_rounded_rect(rect, radius, 1.0, (1.0, 1.0, 1.0, 0.10));
+        }
+    }
+
+    fn draw_sparkle_glyph(&self, cx: f32, cy: f32, r: f32, col: (f32, f32, f32, f32)) {
+        // 4-point star from two crossed thin diamonds + tiny secondary glint
+        let mid = r * 0.28;
+        self.surface
+            .fill_triangle((cx, cy - r), (cx + mid, cy), (cx - mid, cy), col);
+        self.surface
+            .fill_triangle((cx, cy + r), (cx - mid, cy), (cx + mid, cy), col);
+        self.surface
+            .fill_triangle((cx - r, cy), (cx, cy - mid), (cx, cy + mid), col);
+        self.surface
+            .fill_triangle((cx + r, cy), (cx, cy + mid), (cx, cy - mid), col);
+        self.surface
+            .fill_ellipse(cx + r * 0.72, cy - r * 0.72, 1.0, 1.0, col);
+    }
+
+    fn draw_shelf_glyph(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        // Open tray / stacked clipboard lines
+        let w = 11.0f32;
+        let h = 9.0f32;
+        let left = cx - w * 0.5;
+        let right = cx + w * 0.5;
+        let top = cy - h * 0.5;
+        let bot = cy + h * 0.5;
+        self.surface
+            .draw_line(left, top + 2.5, left, bot, 1.3, col);
+        self.surface
+            .draw_line(left, bot, right, bot, 1.3, col);
+        self.surface
+            .draw_line(right, bot, right, top + 2.5, 1.3, col);
+        self.surface
+            .draw_line(left + 2.2, cy - 0.5, right - 2.2, cy - 0.5, 1.2, col);
+        self.surface
+            .draw_line(left + 2.2, cy - 3.2, right - 2.2, cy - 3.2, 1.2, col);
+    }
+
+    fn draw_coffee_glyph(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        let cup = rect_f(cx - 4.8, cy - 2.2, 8.2, 7.2);
+        self.surface.stroke_rounded_rect(cup, 2.2, 1.3, col);
+        self.surface
+            .draw_arc(cup.right, cy + 1.0, 2.2, -90.0, 180.0, 1.2, col);
+        self.surface
+            .draw_line(cx - 2.2, cy - 4.2, cx - 1.6, cy - 6.2, 1.1, col);
+        self.surface
+            .draw_line(cx + 0.6, cy - 4.2, cx + 1.2, cy - 6.2, 1.1, col);
+    }
+
+    fn draw_battery_glyph(
+        &self,
+        cx: f32,
+        cy: f32,
+        pct: u8,
+        charging: bool,
+        has_battery: bool,
+        col: (f32, f32, f32, f32),
+    ) {
+        if !has_battery {
+            // Crisp AC plug icon
+            let body = rect_f(cx - 4.2, cy - 3.0, 8.4, 5.5);
+            self.surface.stroke_rounded_rect(body, 1.8, 1.25, col);
+            self.surface
+                .draw_line(cx - 2.0, cy - 5.5, cx - 2.0, cy - 3.0, 1.25, col);
+            self.surface
+                .draw_line(cx + 2.0, cy - 5.5, cx + 2.0, cy - 3.0, 1.25, col);
+            self.surface
+                .draw_line(cx, cy + 2.5, cx, cy + 5.5, 1.25, col);
+            return;
+        }
+        let shell = rect_f(cx - 8.0, cy - 4.5, 14.5, 9.0);
+        self.surface.stroke_rounded_rect(shell, 2.0, 1.2, col);
+        self.surface
+            .fill_rounded_rect(rect_f(shell.right + 0.8, cy - 2.0, 1.6, 4.0), 0.7, col);
+
+        let p = pct.min(100);
+        let fill_col = if p >= 40 {
+            (0.22, 0.86, 0.56, 0.98)
+        } else if p >= 15 {
+            (0.98, 0.74, 0.24, 0.98)
+        } else {
+            (0.96, 0.38, 0.42, 0.98)
+        };
+        let max_fill_w = 10.5f32;
+        let fill_w = (max_fill_w * (p as f32 / 100.0)).max(if p > 0 { 1.5 } else { 0.0 });
+        if fill_w > 0.0 {
+            self.surface.fill_rounded_rect(
+                rect_f(shell.left + 2.0, cy - 2.5, fill_w, 5.0),
+                1.0,
+                fill_col,
+            );
+        }
+        if charging {
+            let bolt_col = (1.0, 0.88, 0.28, 1.0);
+            self.surface
+                .draw_line(cx - 0.3, cy - 3.0, cx - 2.2, cy + 0.3, 1.35, bolt_col);
+            self.surface
+                .draw_line(cx - 2.2, cy + 0.3, cx + 0.6, cy + 0.3, 1.35, bolt_col);
+            self.surface
+                .draw_line(cx + 0.6, cy + 0.3, cx - 1.2, cy + 3.2, 1.35, bolt_col);
+        }
+    }
+
+    fn draw_quick_tool_glyph(
+        &self,
+        cx: f32,
+        cy: f32,
+        kind: QuickToolGlyph,
+        col: (f32, f32, f32, f32),
+    ) {
+        match kind {
+            QuickToolGlyph::ColorPicker => {
+                // Diagonal eyedropper
+                self.surface
+                    .draw_line(cx - 4.2, cy + 4.2, cx + 1.8, cy - 1.8, 1.5, col);
+                self.surface
+                    .draw_line(cx + 0.2, cy - 3.4, cx + 3.4, cy - 0.2, 1.3, col);
+                self.surface
+                    .fill_ellipse(cx + 3.0, cy - 3.0, 2.0, 2.0, col);
+            }
+            QuickToolGlyph::RegionSnip => {
+                // Crisp crop / snip frame corners
+                let r = 4.6f32;
+                let s = 2.8f32;
+                self.surface
+                    .draw_line(cx - r, cy - r, cx - r + s, cy - r, 1.3, col);
+                self.surface
+                    .draw_line(cx - r, cy - r, cx - r, cy - r + s, 1.3, col);
+                self.surface
+                    .draw_line(cx + r, cy - r, cx + r - s, cy - r, 1.3, col);
+                self.surface
+                    .draw_line(cx + r, cy - r, cx + r, cy - r + s, 1.3, col);
+                self.surface
+                    .draw_line(cx - r, cy + r, cx - r + s, cy + r, 1.3, col);
+                self.surface
+                    .draw_line(cx - r, cy + r, cx - r, cy + r - s, 1.3, col);
+                self.surface
+                    .draw_line(cx + r, cy + r, cx + r - s, cy + r, 1.3, col);
+                self.surface
+                    .draw_line(cx + r, cy + r, cx + r, cy + r - s, 1.3, col);
+            }
+            QuickToolGlyph::TextExtract => {
+                // Scan-Text OCR: brackets + 2 text lines
+                let r = 4.5f32;
+                self.surface
+                    .draw_line(cx - r, cy - r, cx - r, cy + r, 1.25, col);
+                self.surface
+                    .draw_line(cx - r, cy - r, cx - r + 2.2, cy - r, 1.25, col);
+                self.surface
+                    .draw_line(cx - r, cy + r, cx - r + 2.2, cy + r, 1.25, col);
+                self.surface
+                    .draw_line(cx + r, cy - r, cx + r, cy + r, 1.25, col);
+                self.surface
+                    .draw_line(cx + r, cy - r, cx + r - 2.2, cy - r, 1.25, col);
+                self.surface
+                    .draw_line(cx + r, cy + r, cx + r - 2.2, cy + r, 1.25, col);
+                self.surface
+                    .draw_line(cx - 2.2, cy - 1.4, cx + 2.2, cy - 1.4, 1.2, col);
+                self.surface
+                    .draw_line(cx - 2.2, cy + 1.4, cx + 1.4, cy + 1.4, 1.2, col);
+            }
+        }
+    }
+
+    fn draw_moon_glyph(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        // Crescent moon via two arcs + tiny star dot
+        self.surface.draw_arc(cx, cy, 5.2, 50.0, 235.0, 1.4, col);
+        self.surface
+            .draw_arc(cx + 2.3, cy - 1.6, 3.8, 72.0, 165.0, 1.2, col);
+        self.surface.fill_ellipse(cx + 3.2, cy - 3.6, 0.9, 0.9, col);
+    }
+
+    fn draw_music_note_squircle(&self, rect: D2D_RECT_F, radius: f32, is_liquid: bool) {
+        fill_rounded_rect_v_gradient(
+            &self.surface,
+            rect,
+            radius,
+            (0.42, 0.45, 0.96, 0.96),
+            (0.88, 0.34, 0.68, 0.96),
+        );
+        let rim = if is_liquid {
+            (1.0, 1.0, 1.0, 0.28)
+        } else {
+            (1.0, 1.0, 1.0, 0.16)
+        };
+        self.surface.stroke_rounded_rect(rect, radius, 0.8, rim);
+
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let note_col = (1.0, 1.0, 1.0, 0.98);
+        // Crisp eighth-note pair
+        self.surface.fill_ellipse(cx - 2.6, cy + 3.2, 2.2, 1.7, note_col);
+        self.surface.fill_ellipse(cx + 2.8, cy + 2.2, 2.2, 1.7, note_col);
+        self.surface
+            .draw_line(cx - 0.8, cy + 3.0, cx - 0.8, cy - 4.0, 1.4, note_col);
+        self.surface
+            .draw_line(cx + 4.6, cy + 2.0, cx + 4.6, cy - 5.0, 1.4, note_col);
+        self.surface
+            .draw_line(cx - 1.2, cy - 3.8, cx + 5.0, cy - 5.0, 1.9, note_col);
+    }
+
+    fn draw_media_transport_glyph(
+        &self,
+        cx: f32,
+        cy: f32,
+        kind: MediaTransportGlyph,
+        is_playing: bool,
+        col: (f32, f32, f32, f32),
+    ) {
+        match kind {
+            MediaTransportGlyph::Previous => {
+                self.surface
+                    .fill_rounded_rect(rect_f(cx - 4.4, cy - 4.0, 1.5, 8.0), 0.7, col);
+                self.surface.fill_triangle(
+                    (cx - 2.4, cy),
+                    (cx + 3.8, cy - 4.0),
+                    (cx + 3.8, cy + 4.0),
+                    col,
+                );
+            }
+            MediaTransportGlyph::PlayPause => {
+                if is_playing {
+                    self.surface
+                        .fill_rounded_rect(rect_f(cx - 3.4, cy - 4.2, 2.2, 8.4), 0.8, col);
+                    self.surface
+                        .fill_rounded_rect(rect_f(cx + 1.2, cy - 4.2, 2.2, 8.4), 0.8, col);
+                } else {
+                    self.surface.fill_triangle(
+                        (cx - 2.6, cy - 4.4),
+                        (cx + 4.4, cy),
+                        (cx - 2.6, cy + 4.4),
+                        col,
+                    );
+                }
+            }
+            MediaTransportGlyph::Next => {
+                self.surface.fill_triangle(
+                    (cx - 3.8, cy - 4.0),
+                    (cx + 2.4, cy),
+                    (cx - 3.8, cy + 4.0),
+                    col,
+                );
+                self.surface
+                    .fill_rounded_rect(rect_f(cx + 2.9, cy - 4.0, 1.5, 8.0), 0.7, col);
+            }
+        }
+    }
+
+    fn draw_cloud_shape(&self, cx: f32, cy: f32, scale: f32, rgba: (f32, f32, f32, f32)) {
+        let s = scale;
+        self.surface
+            .fill_ellipse(cx - 4.2 * s, cy + 0.8 * s, 4.4 * s, 3.8 * s, rgba);
+        self.surface
+            .fill_ellipse(cx + 0.6 * s, cy - 1.8 * s, 5.2 * s, 4.6 * s, rgba);
+        self.surface
+            .fill_ellipse(cx + 5.2 * s, cy + 1.0 * s, 3.8 * s, 3.4 * s, rgba);
+        self.surface.fill_rounded_rect(
+            rect_f(cx - 8.4 * s, cy + 0.2 * s, 17.2 * s, 4.6 * s),
+            2.3 * s,
+            rgba,
+        );
+    }
+
+    fn draw_weather_glyph(&self, cx: f32, cy: f32, scale: f32, kind: WeatherKind, alpha: f32) {
+        let s = scale;
+        let sun_gold = (1.0, 0.78, 0.20, alpha);
+        let moon_gold = (1.0, 0.84, 0.38, alpha);
+        let moon_halo = (0.36, 0.48, 0.95, 0.34 * alpha);
+        let cloud_light = (0.98, 0.99, 1.0, 0.98 * alpha);
+        let cloud_sky_shadow = (0.76, 0.87, 0.99, 0.95 * alpha);
+        let cloud_slate = (0.70, 0.80, 0.95, 0.95 * alpha);
+        let cloud_depth = (0.62, 0.74, 0.92, 0.90 * alpha);
+        let cloud_storm = (0.48, 0.56, 0.72, 0.94 * alpha);
+        let rain_blue = (0.28, 0.72, 1.0, 0.98 * alpha);
+
+        match kind {
+            WeatherKind::ClearDay => {
+                self.surface.fill_ellipse(
+                    cx,
+                    cy,
+                    10.2 * s,
+                    10.2 * s,
+                    (1.0, 0.74, 0.16, 0.32 * alpha),
+                );
+                self.surface.fill_ellipse(cx, cy, 5.4 * s, 5.4 * s, sun_gold);
+                self.surface.fill_ellipse(
+                    cx - 0.8 * s,
+                    cy - 0.8 * s,
+                    2.6 * s,
+                    2.6 * s,
+                    (1.0, 0.90, 0.48, 0.86 * alpha),
+                );
+                for i in 0..8 {
+                    let a = (i as f32 * 45.0).to_radians();
+                    let r0 = 7.0 * s;
+                    let r1 = 9.6 * s;
+                    self.surface.draw_line(
+                        cx + r0 * a.cos(),
+                        cy + r0 * a.sin(),
+                        cx + r1 * a.cos(),
+                        cy + r1 * a.sin(),
+                        (1.35 * s).max(1.0),
+                        (1.0, 0.82, 0.28, 0.96 * alpha),
+                    );
+                }
+            }
+            WeatherKind::ClearNight => {
+                self.surface
+                    .fill_ellipse(cx, cy, 9.2 * s, 9.2 * s, moon_halo);
+                self.surface.draw_arc(
+                    cx,
+                    cy,
+                    5.6 * s,
+                    32.0,
+                    224.0,
+                    (3.8 * s).max(2.0),
+                    (1.0, 0.82, 0.32, 0.26 * alpha),
+                );
+                self.surface
+                    .draw_arc(cx, cy, 5.6 * s, 36.0, 216.0, (2.3 * s).max(1.4), moon_gold);
+                self.surface.fill_ellipse(
+                    cx + 6.0 * s,
+                    cy - 4.8 * s,
+                    1.2 * s,
+                    1.2 * s,
+                    (1.0, 0.88, 0.45, 0.96 * alpha),
+                );
+                self.surface.fill_ellipse(
+                    cx - 5.6 * s,
+                    cy - 4.2 * s,
+                    0.8 * s,
+                    0.8 * s,
+                    (0.85, 0.92, 1.0, 0.78 * alpha),
+                );
+            }
+            WeatherKind::PartlyCloudyDay => {
+                let sx = cx + 4.0 * s;
+                let sy = cy - 3.4 * s;
+                self.surface.fill_ellipse(
+                    sx,
+                    sy,
+                    7.2 * s,
+                    7.2 * s,
+                    (1.0, 0.74, 0.16, 0.26 * alpha),
+                );
+                self.surface.fill_ellipse(sx, sy, 4.5 * s, 4.5 * s, sun_gold);
+                self.draw_cloud_shape(cx - 1.1 * s, cy + 2.4 * s, s * 0.92, cloud_sky_shadow);
+                self.draw_cloud_shape(cx - 1.2 * s, cy + 1.8 * s, s * 0.90, cloud_light);
+            }
+            WeatherKind::PartlyCloudyNight => {
+                let mx = cx + 3.8 * s;
+                let my = cy - 3.6 * s;
+                self.surface
+                    .fill_ellipse(mx, my, 6.4 * s, 6.4 * s, moon_halo);
+                self.surface.draw_arc(
+                    mx,
+                    my,
+                    4.0 * s,
+                    38.0,
+                    212.0,
+                    (1.9 * s).max(1.2),
+                    moon_gold,
+                );
+                self.surface.fill_ellipse(
+                    mx + 4.8 * s,
+                    my - 3.4 * s,
+                    0.9 * s,
+                    0.9 * s,
+                    (1.0, 0.88, 0.45, 0.92 * alpha),
+                );
+                self.draw_cloud_shape(cx - 1.2 * s, cy + 2.0 * s, s * 0.92, cloud_sky_shadow);
+            }
+            WeatherKind::Cloudy => {
+                self.draw_cloud_shape(cx + 2.2 * s, cy - 2.0 * s, s * 0.82, cloud_depth);
+                self.draw_cloud_shape(cx - 1.0 * s, cy + 1.4 * s, s * 0.94, cloud_light);
+            }
+            WeatherKind::Fog => {
+                self.draw_cloud_shape(cx, cy - 2.2 * s, s * 0.86, cloud_depth);
+                let mist = (0.76, 0.85, 0.98, 0.78 * alpha);
+                self.surface.fill_rounded_rect(
+                    rect_f(cx - 7.0 * s, cy + 4.0 * s, 13.5 * s, 1.5 * s),
+                    0.75 * s,
+                    mist,
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(cx - 5.0 * s, cy + 6.8 * s, 11.5 * s, 1.5 * s),
+                    0.75 * s,
+                    (0.76, 0.85, 0.98, 0.56 * alpha),
+                );
+            }
+            WeatherKind::Drizzle | WeatherKind::Rain | WeatherKind::Showers => {
+                self.draw_cloud_shape(cx, cy - 2.4 * s, s * 0.90, cloud_slate);
+                let drop_len = if matches!(kind, WeatherKind::Drizzle) {
+                    3.0 * s
+                } else {
+                    4.5 * s
+                };
+                let stroke = (1.4 * s).max(1.0);
+                for dx in [-4.2 * s, 0.2 * s, 4.4 * s] {
+                    self.surface.draw_line(
+                        cx + dx,
+                        cy + 3.6 * s,
+                        cx + dx - 1.3 * s,
+                        cy + 3.6 * s + drop_len,
+                        stroke,
+                        rain_blue,
+                    );
+                }
+            }
+            WeatherKind::Snow => {
+                self.draw_cloud_shape(cx, cy - 2.4 * s, s * 0.90, (0.80, 0.90, 1.0, 0.96 * alpha));
+                let snow = (0.52, 0.90, 1.0, 0.98 * alpha);
+                let r = (1.3 * s).max(1.0);
+                for (dx, dy) in [(-4.4, 5.0), (-0.6, 6.8), (3.0, 4.8)] {
+                    self.surface
+                        .fill_ellipse(cx + dx * s, cy + dy * s, r, r, snow);
+                }
+            }
+            WeatherKind::Thunderstorm => {
+                self.draw_cloud_shape(cx, cy - 2.8 * s, s * 0.90, cloud_storm);
+                let bolt = (1.0, 0.82, 0.22, alpha);
+                self.surface.fill_triangle(
+                    (cx + 0.8 * s, cy + 1.8 * s),
+                    (cx - 2.4 * s, cy + 6.0 * s),
+                    (cx + 0.6 * s, cy + 6.0 * s),
+                    bolt,
+                );
+                self.surface.fill_triangle(
+                    (cx - 0.4 * s, cy + 5.2 * s),
+                    (cx + 2.6 * s, cy + 5.2 * s),
+                    (cx - 1.0 * s, cy + 9.8 * s),
+                    bolt,
+                );
+                self.surface.draw_line(
+                    cx - 4.4 * s,
+                    cy + 3.8 * s,
+                    cx - 5.5 * s,
+                    cy + 7.2 * s,
+                    (1.25 * s).max(1.0),
+                    rain_blue,
+                );
+            }
+        }
+    }
+
     fn is_hovered(&self, r: D2D_RECT_F) -> bool {
         if self.is_dragging() {
             return false;
@@ -2816,6 +5141,63 @@ fn stat_value_color(pct: u32, is_liquid: bool) -> (f32, f32, f32, f32) {
         (1.0, 1.0, 1.0, 1.0)
     } else {
         (0.95, 0.96, 0.98, 0.96)
+    }
+}
+
+fn weather_pill_tint(kind: WeatherKind) -> (f32, f32, f32) {
+    match kind {
+        WeatherKind::ClearDay | WeatherKind::PartlyCloudyDay => (1.0, 0.78, 0.24),
+        WeatherKind::ClearNight | WeatherKind::PartlyCloudyNight => (0.36, 0.48, 0.95),
+        WeatherKind::Drizzle
+        | WeatherKind::Rain
+        | WeatherKind::Showers
+        | WeatherKind::Snow
+        | WeatherKind::Thunderstorm => (0.28, 0.70, 1.0),
+        WeatherKind::Cloudy | WeatherKind::Fog => (0.62, 0.76, 0.96),
+    }
+}
+
+fn ai_quota_ring_color(pct: Option<u8>) -> (f32, f32, f32, f32) {
+    match pct {
+        Some(p) if p >= 40 => (0.24, 0.86, 0.58, 0.98),
+        Some(p) if p >= 15 => (0.98, 0.72, 0.24, 0.98),
+        Some(_) => (0.96, 0.38, 0.42, 0.98),
+        None => (0.65, 0.72, 0.85, 0.48),
+    }
+}
+
+fn ai_provider_short_label(provider: Option<AiProvider>, fallback: &str) -> &str {
+    match provider {
+        Some(AiProvider::Claude) => "Claude",
+        Some(AiProvider::Codex) => "Codex",
+        Some(AiProvider::Antigravity) => "AGY",
+        None => {
+            if fallback.trim().is_empty() {
+                "AI"
+            } else {
+                fallback
+            }
+        }
+    }
+}
+
+fn battery_status_color(has_battery: bool, pct: u8) -> (f32, f32, f32, f32) {
+    if !has_battery {
+        (0.36, 0.76, 1.0, 0.98)
+    } else if pct >= 40 {
+        (0.22, 0.86, 0.56, 0.98)
+    } else if pct >= 15 {
+        (0.98, 0.74, 0.24, 0.98)
+    } else {
+        (0.96, 0.38, 0.42, 0.98)
+    }
+}
+
+fn quick_tool_color(kind: QuickToolGlyph) -> (f32, f32, f32, f32) {
+    match kind {
+        QuickToolGlyph::ColorPicker => (0.28, 0.76, 1.0, 0.98),
+        QuickToolGlyph::RegionSnip => (0.98, 0.58, 0.26, 0.98),
+        QuickToolGlyph::TextExtract => (0.24, 0.86, 0.60, 0.98),
     }
 }
 
@@ -3533,8 +5915,10 @@ fn droplet_target_for_zone(
         | DockAction::ToggleSpotlight
         | DockAction::ToggleAudioPopup
         | DockAction::ToggleTrayPopup
+        | DockAction::TriggerAppUpdate
         | DockAction::ToggleStack(_)
-        | DockAction::OpenRecycleBin => {
+        | DockAction::OpenRecycleBin
+        | DockAction::ToggleDndWidget => {
             if vertical {
                 let d = raw_w.min(raw_h).clamp(28.0, 36.0).min(max_cross);
                 (d, d)
@@ -3557,6 +5941,37 @@ fn droplet_target_for_zone(
             } else {
                 (raw_w.clamp(26.0, 150.0), raw_h.clamp(28.0, max_cross))
             }
+        }
+        DockAction::MediaPrevious
+        | DockAction::MediaTogglePlayPause
+        | DockAction::MediaNext => {
+            let d = raw_w.min(raw_h).clamp(18.0, 32.0).min(max_cross);
+            (d, d)
+        }
+        DockAction::ToggleTimerWidget
+        | DockAction::StartColorPicker
+        | DockAction::StartRegionSnip
+        | DockAction::StartTextExtract => {
+            let d = if vertical {
+                raw_w.min(raw_h).clamp(24.0, 32.0).min(max_cross)
+            } else {
+                raw_w.min(raw_h).clamp(18.0, 20.0).min(max_cross)
+            };
+            (d, d)
+        }
+        DockAction::OpenWeatherWidget
+        | DockAction::OpenAiWidget
+        | DockAction::OpenTimerWidget
+        | DockAction::OpenShelfWidget
+        | DockAction::CycleAwakeWidget => {
+            if vertical {
+                (raw_w.clamp(28.0, max_cross), raw_h.clamp(28.0, 36.0))
+            } else {
+                (raw_w.clamp(28.0, 96.0), raw_h.clamp(28.0, max_cross))
+            }
+        }
+        DockAction::OpenMediaWidget => {
+            (raw_w.clamp(28.0, 130.0), raw_h.clamp(28.0, max_cross))
         }
     };
     (cx, cy, w, h, z.accent)
@@ -4131,11 +6546,10 @@ mod tests {
         // 1080p @ 150% DPI = 720 logical px tall; 4 pinned stacks + 12 apps
         let host_h = 720.0_f32;
         let dock_w = 48.0_f32;
-        let fixed_non_item_h = 296.0_f32; // pad_y*2 + top(78) + 6 + audio(36) + stats(48) + clock(36) + bottom(72)
+        let fixed_non_item_h = compute_vertical_fixed_non_item_h(false);
         let max_dock_h = host_h - 16.0;
-        let avail_items_h = max_dock_h - fixed_non_item_h;
 
-        let budget = compute_vertical_dock_budget(12, 4, avail_items_h, dock_w);
+        let budget = compute_vertical_dock_budget(12, 4, max_dock_h, dock_w, false);
         assert!(budget.app_slot < 40.0);
         assert!(budget.stack_slot < VERT_STACK_SLOT);
         // App and stack slots scale proportionally together
@@ -4164,7 +6578,7 @@ mod tests {
         assert!(capsule.bottom <= host_h - 8.0 + 0.5);
 
         // Even heavier case (4 stacks + 16 apps on 720px height) still fits strictly inside work area
-        let dense = compute_vertical_dock_budget(16, 4, avail_items_h, dock_w);
+        let dense = compute_vertical_dock_budget(16, 4, max_dock_h, dock_w, false);
         let dense_total_h = fixed_non_item_h + dense.stacks_total_h + 16.0 * dense.app_slot;
         assert!(dense_total_h <= max_dock_h + 0.5);
     }
@@ -4511,5 +6925,337 @@ mod tests {
         assert_eq!(decoded.bgra[3], 255);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn set_update_available_reports_only_state_changes() {
+        let mut update_tag: Option<String> = None;
+
+        assert!(!apply_update_tag(&mut update_tag, None));
+        assert_eq!(update_tag, None);
+
+        assert!(apply_update_tag(&mut update_tag, Some("v1.4.1".into())));
+        assert_eq!(update_tag.as_deref(), Some("v1.4.1"));
+
+        assert!(!apply_update_tag(&mut update_tag, Some("v1.4.1".into())));
+        assert_eq!(update_tag.as_deref(), Some("v1.4.1"));
+
+        assert!(apply_update_tag(&mut update_tag, Some("v1.4.2".into())));
+        assert_eq!(update_tag.as_deref(), Some("v1.4.2"));
+
+        assert!(apply_update_tag(&mut update_tag, None));
+        assert_eq!(update_tag, None);
+    }
+
+    #[test]
+    fn update_button_expands_horizontal_and_vertical_dock_sizing_without_clipping() {
+        let base_horiz = compute_horizontal_fixed_w(2, false);
+        let update_horiz = compute_horizontal_fixed_w(2, true);
+        assert_eq!(update_horiz - base_horiz, HORIZ_UPDATE_SLOT);
+
+        let base_vert = compute_vertical_fixed_non_item_h(false);
+        let update_vert = compute_vertical_fixed_non_item_h(true);
+        assert_eq!(update_vert - base_vert, VERT_UPDATE_SLOT);
+
+        // Short scaled display (720 logical px tall) with 4 stacks + 12 apps + update button
+        let host_h = 720.0_f32;
+        let dock_w = 48.0_f32;
+        let max_dock_h = host_h - 16.0;
+        let budget = compute_vertical_dock_budget(12, 4, max_dock_h, dock_w, true);
+        assert!(budget.show_update_btn);
+        let total_h = budget.fixed_non_item_h + budget.stacks_total_h + 12.0 * budget.app_slot;
+        assert!(
+            total_h <= max_dock_h + 0.5,
+            "vertical dock with update button ({total_h}) must fit within {max_dock_h}"
+        );
+        let capsule = compute_dock_capsule_rect(
+            DockPosition::Left,
+            240.0,
+            host_h,
+            total_h,
+            dock_w,
+            8.0,
+            0.0,
+        );
+        assert!(capsule.top >= 8.0 - 0.5);
+        assert!(capsule.bottom <= host_h - 8.0 + 0.5);
+    }
+
+    #[test]
+    fn narrow_horizontal_viewport_omits_update_button_to_prevent_recycle_bin_clip() {
+        let base_fixed_w = compute_horizontal_fixed_w(4, false);
+
+        // 768px narrow viewport with 7 apps and 4 stacks: omits update slot so Dock fits <= 768.0
+        let max_w_narrow = 768.0 - 16.0;
+        let show_narrow = should_show_horizontal_update_button(true, base_fixed_w, 7, max_w_narrow);
+        assert!(!show_narrow);
+        let fixed_narrow = base_fixed_w + if show_narrow { HORIZ_UPDATE_SLOT } else { 0.0 };
+        let avail_narrow = (max_w_narrow - fixed_narrow).max(60.0);
+        let (slot_narrow, _, _) = compute_app_slot_metrics(7, avail_narrow, 48.0, false);
+        let total_narrow = fixed_narrow + 7.0 * slot_narrow;
+        assert!(
+            total_narrow <= 768.0,
+            "narrow horizontal dock ({total_narrow}) must stay <= 768.0 without clipping Recycle Bin"
+        );
+        let capsule_narrow = compute_dock_capsule_rect(
+            DockPosition::Bottom,
+            768.0,
+            136.0,
+            total_narrow,
+            48.0,
+            8.0,
+            0.0,
+        );
+        assert!(capsule_narrow.right <= 768.0);
+
+        // Normal 1920px viewport with 7 apps and 4 stacks: shows update button cleanly
+        let max_w_normal = 1920.0 - 16.0;
+        let show_normal = should_show_horizontal_update_button(true, base_fixed_w, 7, max_w_normal);
+        assert!(show_normal);
+        let fixed_normal = base_fixed_w + HORIZ_UPDATE_SLOT;
+        let avail_normal = (max_w_normal - fixed_normal).max(60.0);
+        let (slot_normal, _, _) = compute_app_slot_metrics(7, avail_normal, 48.0, false);
+        let total_normal = fixed_normal + 7.0 * slot_normal;
+        assert!(total_normal <= max_w_normal);
+    }
+
+    #[test]
+    fn short_vertical_viewport_omits_update_button_and_prevents_stack_recycle_bin_overlap() {
+        let host_h = 480.0_f32;
+        let dock_w = 48.0_f32;
+        let max_dock_h = host_h - 16.0;
+        let budget = compute_vertical_dock_budget(7, 4, max_dock_h, dock_w, true);
+        assert!(
+            !budget.show_update_btn,
+            "480px vertical viewport with 7 apps and 4 stacks should omit update button when stack_slot would drop below 12px"
+        );
+        assert!(budget.stack_slot >= 12.0);
+        let total_h = budget.fixed_non_item_h + budget.stacks_total_h + 7.0 * budget.app_slot;
+        assert!(
+            total_h <= max_dock_h + 0.5,
+            "short vertical dock ({total_h}) must stay <= {max_dock_h}"
+        );
+
+        // Verify stack hit zones never overlap Recycle Bin even when slot_step < 12.0
+        let stacks: Vec<DockStackConfig> = (0..4)
+            .map(|i| DockStackConfig {
+                id: format!("s{i}"),
+                name: format!("Stack {i}"),
+                path: format!("C:\\Stack{i}"),
+                icon: StackIcon::Auto,
+                color: crate::config::StackColor::Auto,
+                custom_icon_path: None,
+            })
+            .collect();
+        let strip_start = 300.0_f32;
+        let extreme_slot = 9.0_f32;
+        let zones = build_stack_hit_zones(&stacks, true, strip_start, 24.0, 34.0, 0.0, 48.0, extreme_slot);
+        let recycle_top = strip_start + 4.0 * extreme_slot;
+        for z in &zones {
+            assert!(
+                z.rect.bottom <= recycle_top + 0.01,
+                "stack hitbox bottom ({}) must not overlap Recycle Bin top ({recycle_top})",
+                z.rect.bottom
+            );
+            assert!(
+                z.visual_rect.bottom <= z.rect.bottom + 0.01,
+                "stack visual rect bottom ({}) must stay within its slot ({})",
+                z.visual_rect.bottom,
+                z.rect.bottom
+            );
+        }
+    }
+
+    #[test]
+    fn dock_stats_disabled_reclaims_horizontal_and_vertical_space() {
+        let with_stats_h = compute_horizontal_fixed_w_with_stats(2, false, true);
+        let without_stats_h = compute_horizontal_fixed_w_with_stats(2, false, false);
+        assert_eq!(with_stats_h - without_stats_h, HORIZ_STATS_W);
+
+        let with_stats_v =
+            compute_vertical_fixed_non_item_h_with_options(true, DockWidgetFlags::default());
+        let without_stats_v =
+            compute_vertical_fixed_non_item_h_with_options(false, DockWidgetFlags::default());
+        assert_eq!(with_stats_v - without_stats_v, VERT_STATS_H);
+
+        let budget_no_stats = compute_vertical_dock_budget_with_widgets(
+            10,
+            4,
+            600.0,
+            48.0,
+            false,
+            DockWidgetFlags::default(),
+        );
+        assert_eq!(budget_no_stats.fixed_non_item_h, without_stats_v);
+    }
+
+    #[test]
+    fn horizontal_media_and_weather_widgets_expand_budget_and_omit_before_clipping_recycle_bin() {
+        let flags = DockWidgetFlags {
+            has_update: true,
+            want_weather: true,
+            want_media: true,
+            ..Default::default()
+        };
+        // Wide 1920px viewport: Update + Weather + Media all fit without squeezing apps
+        let wide_max = 1920.0 - 16.0;
+        let wide = compute_horizontal_dock_widgets_budget(3, 8, wide_max, true, flags);
+        assert!(wide.show_update_btn);
+        assert!(wide.show_weather);
+        assert!(wide.show_media);
+        let base_only = compute_horizontal_fixed_w_with_stats(3, false, true);
+        assert_eq!(
+            wide.fixed_w - base_only,
+            HORIZ_UPDATE_SLOT + HORIZ_WEATHER_WIDGET_SLOT + HORIZ_MEDIA_WIDGET_SLOT
+        );
+        let avail_apps_wide = (wide_max - wide.fixed_w).max(60.0);
+        let (slot_wide, _, _) = compute_app_slot_metrics(8, avail_apps_wide, 48.0, false);
+        assert!(slot_wide >= 22.0);
+        assert!(wide.fixed_w + 8.0 * slot_wide <= wide_max + 0.5);
+
+        // Narrow 768px viewport with 8 apps & 3 stacks: drops Media first (and Weather/Update if needed)
+        // so Recycle Bin never clips and apps stay >= 22px
+        let narrow_max = 768.0 - 16.0;
+        let narrow = compute_horizontal_dock_widgets_budget(3, 8, narrow_max, true, flags);
+        assert!(!narrow.show_media);
+        let avail_apps_narrow = (narrow_max - narrow.fixed_w).max(60.0);
+        let (slot_narrow, _, _) = compute_app_slot_metrics(8, avail_apps_narrow, 48.0, false);
+        let total_narrow = narrow.fixed_w + 8.0 * slot_narrow;
+        assert!(
+            total_narrow <= narrow_max + 0.5,
+            "narrow horizontal dock ({total_narrow}) must stay <= {narrow_max} without clipping Recycle Bin"
+        );
+    }
+
+    #[test]
+    fn vertical_dock_budget_accounts_for_media_weather_and_stats_without_overlap() {
+        let flags = DockWidgetFlags {
+            has_update: true,
+            want_weather: true,
+            want_media: true,
+            ..Default::default()
+        };
+        // 1080px tall display: Stats + Update + Weather + Media all fit cleanly
+        let tall_max = 1080.0 - 16.0;
+        let tall = compute_vertical_dock_budget_with_widgets(10, 4, tall_max, 48.0, true, flags);
+        assert!(tall.show_update_btn);
+        assert!(tall.show_weather);
+        assert!(tall.show_media);
+        let tall_total = tall.fixed_non_item_h + tall.stacks_total_h + 10.0 * tall.app_slot;
+        assert!(tall_total <= tall_max + 0.5);
+
+        // Short 480px display with 7 apps & 4 stacks: omits optional widgets so stack_slot >= 12px & no overlap
+        let short_max = 480.0 - 16.0;
+        let short = compute_vertical_dock_budget_with_widgets(7, 4, short_max, 48.0, true, flags);
+        assert!(!short.show_media);
+        assert!(!short.show_weather);
+        assert!(short.stack_slot >= 12.0);
+        let short_total = short.fixed_non_item_h + short.stacks_total_h + 7.0 * short.app_slot;
+        assert!(
+            short_total <= short_max + 0.5,
+            "short vertical dock ({short_total}) must fit within {short_max}"
+        );
+    }
+
+    #[test]
+    fn horizontal_ten_widget_suite_fits_wide_and_gracefully_sheds_on_tight_viewports() {
+        let all_flags = DockWidgetFlags {
+            has_update: true,
+            want_dnd: true,
+            want_awake: true,
+            want_battery: true,
+            want_weather: true,
+            want_ai: true,
+            want_timer: true,
+            want_shelf: true,
+            want_tools: true,
+            want_media: true,
+        };
+
+        // 1920px wide viewport with 8 apps & 3 stacks: all 10 widgets fit cleanly
+        let wide_max = 1920.0 - 16.0;
+        let wide = compute_horizontal_dock_widgets_budget(3, 8, wide_max, true, all_flags);
+        assert!(wide.show_update_btn);
+        assert!(wide.show_dnd);
+        assert!(wide.show_awake);
+        assert!(wide.show_battery);
+        assert!(wide.show_weather);
+        assert!(wide.show_ai);
+        assert!(wide.show_timer);
+        assert!(wide.show_shelf);
+        assert!(wide.show_tools);
+        assert!(wide.show_media);
+        let min_apps_w = 8.0 * 22.0;
+        assert!(wide.fixed_w + min_apps_w <= wide_max + 0.5);
+
+        // Tight 900px and 768px viewports: sheds lowest-priority widgets first, never clips Recycle Bin
+        for viewport_w in [900.0_f32, 768.0_f32] {
+            let max_w = viewport_w - 16.0;
+            let b = compute_horizontal_dock_widgets_budget(3, 8, max_w, true, all_flags);
+            assert!(
+                !b.show_media,
+                "Media (lowest priority) should shed on {viewport_w}px viewport"
+            );
+            assert!(
+                b.fixed_w + min_apps_w <= max_w + 0.5,
+                "fixed_w ({}) + min_apps_w ({min_apps_w}) must stay <= {max_w} on {viewport_w}px",
+                b.fixed_w
+            );
+            let avail_apps = (max_w - b.fixed_w).max(60.0);
+            let (slot, _, _) = compute_app_slot_metrics(8, avail_apps, 48.0, false);
+            assert!(
+                b.fixed_w + 8.0 * slot <= max_w + 0.5,
+                "total horizontal dock width must not exceed {max_w} on {viewport_w}px"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_ten_widget_suite_never_clips_recycle_bin_or_overlaps_stacks() {
+        let all_flags = DockWidgetFlags {
+            has_update: true,
+            want_dnd: true,
+            want_awake: true,
+            want_battery: true,
+            want_weather: true,
+            want_ai: true,
+            want_timer: true,
+            want_shelf: true,
+            want_tools: true,
+            want_media: true,
+        };
+
+        for host_h in [1080.0_f32, 768.0_f32, 480.0_f32] {
+            let max_h = host_h - 16.0;
+            let b = compute_vertical_dock_budget_with_widgets(8, 4, max_h, 48.0, true, all_flags);
+            assert!(b.stack_slot >= 12.0, "stack_slot must stay >= 12px at {host_h}px");
+            let total_h = b.fixed_non_item_h + b.stacks_total_h + 8.0 * b.app_slot;
+            assert!(
+                total_h <= max_h + 0.5,
+                "vertical dock ({total_h}) must fit within {max_h} at {host_h}px"
+            );
+        }
+    }
+
+    #[test]
+    fn droplet_targets_for_new_widget_actions_respect_micro_button_bounds() {
+        let micro_actions = [
+            DockAction::ToggleTimerWidget,
+            DockAction::StartColorPicker,
+            DockAction::StartRegionSnip,
+            DockAction::StartTextExtract,
+        ];
+        for action in micro_actions {
+            let z = HitZone {
+                rect: rect_f(0.0, 0.0, 20.0, 48.0),
+                visual_rect: rect_f(0.0, 14.0, 20.0, 20.0),
+                action,
+                accent: DEFAULT_PLATINUM_ACCENT,
+                tooltip: None,
+            };
+            let (_, _, w, h, _) = droplet_target_for_zone(&z, 48.0, false);
+            assert!((18.0..=20.0).contains(&w));
+            assert!((18.0..=20.0).contains(&h));
+        }
     }
 }

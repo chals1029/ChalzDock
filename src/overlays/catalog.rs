@@ -420,6 +420,11 @@ fn builtin_entries() -> Vec<AppEntry> {
             "Prevent display and system sleep (30m / 1h / \u{221e})",
             "action:cycle_awake",
         ),
+        (
+            "Check for ChalzDock Updates",
+            "Check and install the latest ChalzDock update",
+            "action:check_updates",
+        ),
     ];
 
     specs
@@ -1145,6 +1150,16 @@ mod tests {
             ("text extractor", "Text Extractor (OCR)", "action:text_extract"),
             ("awake", "Keep Awake (Caffeine)", "action:cycle_awake"),
             ("caffeine", "Keep Awake (Caffeine)", "action:cycle_awake"),
+            (
+                "chalzdock update",
+                "Check for ChalzDock Updates",
+                "action:check_updates",
+            ),
+            (
+                "check for chalzdock updates",
+                "Check for ChalzDock Updates",
+                "action:check_updates",
+            ),
         ] {
             let results = catalog.search(query, 8);
             assert!(

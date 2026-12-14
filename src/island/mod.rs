@@ -1,14 +1,14 @@
 use crate::ai::oauth::{start_sign_in, AuthToastEvent};
 use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AccountSlot, AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, WidgetPlacement};
 use crate::gfx::dcomp::{
     point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, GlassButtonStyle,
     LiquidDropletParams, SurfaceRole, TextAlign,
 };
 use crate::gfx::spring::Spring;
 use crate::shell::windows::launch_target;
-use crate::sys::audio::{AudioDeviceInfo, AudioState};
+use crate::sys::audio::{AudioDeviceInfo, AudioState, MicUsageState};
 use crate::sys::media::MediaSnapshot;
 use crate::sys::notifications::SystemNotification;
 use crate::sys::power::PowerEvent;
@@ -100,7 +100,6 @@ impl IslandPage {
     pub const SHELF_INDEX: usize = 3;
 }
 
-#[cfg(test)]
 pub fn page_index_of(page: IslandPage) -> usize {
     IslandPage::ALL
         .iter()
@@ -127,6 +126,7 @@ pub enum HudKind {
     Dnd { on: bool },
     Ocr,
     Awake { active: bool },
+    Mic { muted: bool },
     Notification,
 }
 
@@ -138,6 +138,7 @@ pub struct IslandToast {
     pub muted_speaker: bool,
     pub hud_kind: HudKind,
     pub app_name: Option<String>,
+    pub is_update_notif: bool,
     pub accent: (f32, f32, f32),
     pub expires_at: Instant,
 }
@@ -177,6 +178,7 @@ fn build_volume_toast(audio: AudioState, now: Instant) -> IslandToast {
         muted_speaker: audio.muted || pct <= 0.005,
         hud_kind: HudKind::Volume,
         app_name: None,
+        is_update_notif: false,
         accent: if audio.muted {
             (0.94, 0.27, 0.27)
         } else {
@@ -195,6 +197,7 @@ fn build_brightness_toast(percent: u8, now: Instant) -> IslandToast {
         muted_speaker: false,
         hud_kind: HudKind::Brightness,
         app_name: None,
+        is_update_notif: false,
         accent: (0.99, 0.88, 0.48),
         expires_at: now + Duration::from_millis(1800),
     }
@@ -212,6 +215,7 @@ fn build_lock_key_toast(kind: LockKeyKind, on: bool, now: Instant) -> IslandToas
         muted_speaker: false,
         hud_kind: HudKind::LockKey { kind, on },
         app_name: None,
+        is_update_notif: false,
         accent: if on {
             (0.24, 0.86, 0.56)
         } else {
@@ -240,6 +244,7 @@ fn build_bluetooth_toast(device_name: &str, connected: bool, now: Instant) -> Is
         muted_speaker: false,
         hud_kind: HudKind::Bluetooth { connected },
         app_name: None,
+        is_update_notif: false,
         accent: if connected {
             (0.15, 0.52, 1.0)
         } else {
@@ -287,6 +292,7 @@ fn build_power_toast(ev: PowerEvent, now: Instant) -> IslandToast {
         muted_speaker: false,
         hud_kind: HudKind::Power { charging },
         app_name: None,
+        is_update_notif: false,
         accent,
         expires_at: now + Duration::from_millis(2800),
     }
@@ -300,6 +306,7 @@ fn build_generic_toast(title: String, subtitle: String, ms: u64, now: Instant) -
         muted_speaker: false,
         hud_kind: HudKind::Generic,
         app_name: None,
+        is_update_notif: false,
         accent: (0.94, 0.95, 0.98),
         expires_at: now + Duration::from_millis(ms),
     }
@@ -345,6 +352,7 @@ fn build_color_toast(
         muted_speaker: false,
         hud_kind: HudKind::ColorPick { r, g, b },
         app_name: None,
+        is_update_notif: false,
         accent: lift_color_accent(r, g, b),
         expires_at: now + Duration::from_millis(2200),
     }
@@ -362,6 +370,7 @@ fn build_snip_toast(width: u32, height: u32, copied: bool, now: Instant) -> Isla
         muted_speaker: false,
         hud_kind: HudKind::Snip,
         app_name: None,
+        is_update_notif: false,
         accent: (0.42, 0.76, 1.0),
         expires_at: now + Duration::from_millis(2200),
     }
@@ -380,6 +389,7 @@ fn build_dnd_toast(on: bool, now: Instant) -> IslandToast {
         muted_speaker: false,
         hud_kind: HudKind::Dnd { on },
         app_name: None,
+        is_update_notif: false,
         accent: if on {
             (0.64, 0.48, 1.0)
         } else {
@@ -398,6 +408,7 @@ fn build_ocr_toast(word_count: usize, preview: &str, copied: bool, now: Instant)
             muted_speaker: false,
             hud_kind: HudKind::Ocr,
             app_name: None,
+            is_update_notif: false,
             accent: (0.72, 0.76, 0.84),
             expires_at: now + Duration::from_millis(1800),
         };
@@ -422,6 +433,7 @@ fn build_ocr_toast(word_count: usize, preview: &str, copied: bool, now: Instant)
         muted_speaker: false,
         hud_kind: HudKind::Ocr,
         app_name: None,
+        is_update_notif: false,
         accent: (0.46, 0.80, 1.0),
         expires_at: now + Duration::from_millis(2400),
     }
@@ -444,12 +456,41 @@ fn build_awake_toast(label: &str, active: bool, now: Instant) -> IslandToast {
         muted_speaker: false,
         hud_kind: HudKind::Awake { active },
         app_name: None,
+        is_update_notif: false,
         accent: if active {
             (0.96, 0.68, 0.18)
         } else {
             (0.72, 0.76, 0.84)
         },
         expires_at: now + Duration::from_millis(1800),
+    }
+}
+
+fn build_mic_toast(app_name: Option<&str>, muted: bool, now: Instant) -> IslandToast {
+    let trimmed = app_name.map(str::trim).unwrap_or("");
+    IslandToast {
+        title: if muted { "Mic Muted" } else { "Mic Active" }.into(),
+        subtitle: match (muted, trimmed.is_empty()) {
+            (false, false) => format!("{trimmed} is using your mic"),
+            (false, true) => "Microphone in use".into(),
+            (true, false) => format!("{trimmed} · Input silenced"),
+            (true, true) => "Microphone silenced".into(),
+        },
+        progress: None,
+        muted_speaker: false,
+        hud_kind: HudKind::Mic { muted },
+        app_name: if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        },
+        is_update_notif: false,
+        accent: if muted {
+            (0.95, 0.36, 0.38)
+        } else {
+            (1.0, 0.48, 0.16)
+        },
+        expires_at: now + Duration::from_millis(3200),
     }
 }
 
@@ -498,6 +539,7 @@ pub enum IslandAction {
     MediaNext,
     MediaSeek(f64),
     ToggleMute,
+    ToggleMicMute,
     SetVolume(f32),
     RefreshAudioOutputs,
     SelectAudioOutput(String),
@@ -521,6 +563,7 @@ pub enum IslandAction {
     ShelfActivateItem(u64),
     ShelfRemoveItem(u64),
     ShelfClearAll,
+    TriggerAppUpdate,
     DismissToast,
 }
 
@@ -534,6 +577,7 @@ enum HitTarget {
     SubmitWebSearch,
     RunRecentWebSearch(String),
     ToggleAudioOutputPicker,
+    ToggleMicMute,
 }
 
 struct HitBox {
@@ -549,7 +593,14 @@ struct NotifHistoryEntry {
     body: String,
     received_unix: u64,
     unread: bool,
+    is_update_notif: bool,
     avatar: Option<ID2D1Bitmap1>,
+}
+
+fn is_update_notification(notif: &SystemNotification) -> bool {
+    notif.id == -1001
+        && notif.app_name.eq_ignore_ascii_case("ChalzDock")
+        && notif.title.starts_with("Update ")
 }
 
 struct NotifFeedState<'a> {
@@ -586,6 +637,7 @@ impl NotifFeedState<'_> {
             body: notif.body.clone(),
             received_unix,
             unread: !viewing_notifications,
+            is_update_notif: is_update_notification(notif),
             avatar,
         });
         self.notif_history.truncate(MAX_NOTIF_HISTORY);
@@ -616,6 +668,7 @@ impl NotifFeedState<'_> {
             } else {
                 Some(notif.app_name.clone())
             },
+            is_update_notif: is_update_notification(notif),
             accent: (0.90, 0.91, 0.94),
             expires_at: now + Duration::from_millis(4500),
         });
@@ -704,6 +757,15 @@ impl FocusTimerState {
         }
         (false, changed)
     }
+
+    fn remaining_at(&self, now: Instant) -> f64 {
+        if self.running {
+            if let Some(end) = self.end_at {
+                return end.saturating_duration_since(now).as_secs_f64();
+            }
+        }
+        self.remaining as f64
+    }
 }
 
 pub struct DynamicIslandView {
@@ -715,6 +777,14 @@ pub struct DynamicIslandView {
     pub is_hidden: bool,
     dnd_active: bool,
     awake_active: bool,
+    mic_usage: MicUsageState,
+    update_available: bool,
+    show_idle_media: bool,
+    show_idle_weather: bool,
+    show_idle_timer: bool,
+    show_idle_awake: bool,
+    show_idle_ai: bool,
+    show_idle_shelf: bool,
     audio_outputs: Vec<AudioDeviceInfo>,
     output_picker_open: bool,
     output_scroll: usize,
@@ -744,6 +814,7 @@ pub struct DynamicIslandView {
     hits_dirty: bool,
     render_dirty: bool,
     ai_logos: HashMap<AiProvider, ID2D1Bitmap1>,
+    weather_icons: HashMap<WeatherKind, ID2D1Bitmap1>,
     shelf_version: u64,
     shelf_bitmaps: HashMap<u64, ID2D1Bitmap1>,
     shelf_scroll: usize,
@@ -792,6 +863,13 @@ impl DynamicIslandView {
         for prov in AiProvider::ALL {
             if let Ok(bmp) = gfx.load_bitmap_from_bytes(&surface.dc, prov.icon_png_bytes()) {
                 ai_logos.insert(prov, bmp);
+            }
+        }
+
+        let mut weather_icons = HashMap::new();
+        for kind in WeatherKind::UNIQUE_ICONS {
+            if let Ok(bmp) = gfx.load_bitmap_from_bytes(&surface.dc, kind.icon_png_bytes()) {
+                weather_icons.insert(kind, bmp);
             }
         }
 
@@ -887,6 +965,14 @@ impl DynamicIslandView {
             is_hidden: false,
             dnd_active: false,
             awake_active: false,
+            mic_usage: MicUsageState::default(),
+            update_available: false,
+            show_idle_media: true,
+            show_idle_weather: true,
+            show_idle_timer: true,
+            show_idle_awake: true,
+            show_idle_ai: true,
+            show_idle_shelf: true,
             audio_outputs: Vec::new(),
             output_picker_open: false,
             output_scroll: 0,
@@ -916,6 +1002,7 @@ impl DynamicIslandView {
             hits_dirty: false,
             render_dirty: false,
             ai_logos,
+            weather_icons,
             shelf_version: u64::MAX,
             shelf_bitmaps: HashMap::new(),
             shelf_scroll: 0,
@@ -934,6 +1021,13 @@ impl DynamicIslandView {
             art_key: String::new(),
             art_bmp: None,
         })
+    }
+
+    pub fn set_update_available(&mut self, available: bool) {
+        if self.update_available != available {
+            self.update_available = available;
+            self.render_dirty = true;
+        }
     }
 
     pub fn current_page(&self) -> IslandPage {
@@ -1064,6 +1158,23 @@ impl DynamicIslandView {
             self.awake_active = active;
             self.render_dirty = true;
         }
+    }
+
+    pub fn set_mic_usage(&mut self, state: MicUsageState) -> bool {
+        if self.mic_usage != state {
+            self.mic_usage = state;
+            self.render_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn post_mic_hud(&mut self, app_name: Option<&str>, muted: bool, force: bool) {
+        if !force && self.expanded {
+            return;
+        }
+        self.post_hud_toast(build_mic_toast(app_name, muted, Instant::now()));
     }
 
     pub fn set_audio_outputs(&mut self, outputs: Vec<AudioDeviceInfo>) {
@@ -1448,6 +1559,52 @@ impl DynamicIslandView {
         self.select_page(IslandPage::SHELF_INDEX);
     }
 
+    /// Expands the Dynamic Island directly to the specified `IslandPage`.
+    #[allow(dead_code)]
+    pub fn open_to_page(&mut self, page: IslandPage) {
+        self.dismiss_toast();
+        self.is_hidden = false;
+        self.hide_spring.target = 0.0;
+        self.expanded = true;
+        self.auto_expanded_for_drag = false;
+        self.select_page(page_index_of(page));
+        self.hits.clear();
+        self.hits_dirty = true;
+        self.render_dirty = true;
+    }
+
+    /// Expands the Dynamic Island directly to the Media tab.
+    pub fn expand_to_media(&mut self) {
+        self.open_to_page(IslandPage::Media);
+    }
+
+    /// Expands the Dynamic Island directly to the Weather tab.
+    pub fn expand_to_weather(&mut self) {
+        self.open_to_page(IslandPage::Weather);
+    }
+
+    /// Expands the Dynamic Island directly to the AI tab.
+    pub fn expand_to_ai(&mut self) {
+        self.open_to_page(IslandPage::Ai);
+    }
+
+    /// Expands the Dynamic Island directly to the Shelf tab.
+    pub fn expand_to_shelf(&mut self) {
+        self.open_to_page(IslandPage::Shelf);
+    }
+
+    /// Expands the Dynamic Island directly to the Timer tab.
+    pub fn expand_to_timer(&mut self) {
+        self.open_to_page(IslandPage::Timer);
+    }
+
+    /// Returns `(running, formatted_mmss, remaining_fraction)` for the Focus Timer.
+    pub fn timer_status_snapshot(&self) -> (bool, String, f32) {
+        let rem = self.timer.remaining_at(Instant::now());
+        let frac = (rem as f32 / self.timer.total_secs.max(1) as f32).clamp(0.0, 1.0);
+        (self.timer.running, format_mmss(rem), frac)
+    }
+
     pub fn expand_to_shelf_for_drag(&mut self) {
         self.drag_in_progress = true;
         self.dismiss_toast();
@@ -1601,10 +1758,15 @@ impl DynamicIslandView {
                 &mut self.hits_dirty,
                 &mut self.render_dirty,
             ),
+            HitTarget::ToggleMicMute => Some(IslandAction::ToggleMicMute),
             HitTarget::External(action) => {
                 match action {
                     IslandAction::DismissToast => {
                         self.dismiss_toast();
+                    }
+                    IslandAction::TriggerAppUpdate => {
+                        self.dismiss_toast();
+                        self.render_dirty = true;
                     }
                     IslandAction::OpenAppSettings => {
                         self.expanded = false;
@@ -1708,11 +1870,13 @@ impl DynamicIslandView {
             return (188.0, 38.0, TOP_MARGIN);
         }
         if self.is_idle_pill(media) {
-            return idle_pill_target_size(
-                weather.has_data,
+            return idle_pill_target_size_full(
+                weather.has_data && self.show_idle_weather,
                 self.unread_notification_count() > 0,
                 self.dnd_active,
-                self.awake_active,
+                self.awake_active && self.show_idle_awake,
+                self.update_available,
+                self.mic_usage.active,
                 self.mouse_pos.is_some(),
                 use_24h,
             );
@@ -1721,17 +1885,40 @@ impl DynamicIslandView {
     }
 
     fn compact_mode_is_idle_pill(&self, media: &MediaSnapshot) -> bool {
-        self.toast.is_none()
-            && !self.timer.running
-            && self.current_page() == IslandPage::Media
-            && !media.has_session
+        let page = self.current_page();
+        let hidden_ai_or_shelf = self.toast.is_none()
+            && !(self.timer.running && self.show_idle_timer)
+            && ((page == IslandPage::Ai && !self.show_idle_ai)
+                || (page == IslandPage::Shelf && !self.show_idle_shelf));
+        hidden_ai_or_shelf
+            || compact_mode_shows_idle_pill(
+                self.toast.is_some(),
+                self.timer.running,
+                self.show_idle_timer,
+                page,
+                media.has_session,
+                self.show_idle_media,
+                self.show_idle_weather,
+            )
     }
 
     fn compact_mode_is_timer_pill(&self, media: &MediaSnapshot) -> bool {
-        self.toast.is_none()
+        let page = self.current_page();
+        let fallback_ai_or_shelf = self.toast.is_none()
+            && self.show_idle_timer
             && self.timer.running
-            && (self.current_page() == IslandPage::Timer
-                || (self.current_page() == IslandPage::Media && !media.has_session))
+            && ((page == IslandPage::Ai && !self.show_idle_ai)
+                || (page == IslandPage::Shelf && !self.show_idle_shelf));
+        fallback_ai_or_shelf
+            || compact_mode_shows_timer_pill(
+                self.toast.is_some(),
+                self.timer.running,
+                self.show_idle_timer,
+                page,
+                media.has_session,
+                self.show_idle_media,
+                self.show_idle_weather,
+            )
     }
 
     fn is_idle_pill(&self, media: &MediaSnapshot) -> bool {
@@ -1843,6 +2030,7 @@ impl DynamicIslandView {
         if self.hide_spring.value < 0.98
             && media.is_playing
             && self.current_page() == IslandPage::Media
+            && (self.expanded || self.show_idle_media)
             && self.toast.is_none()
         {
             self.wave_phase += dt * 7.2;
@@ -1885,8 +2073,30 @@ impl DynamicIslandView {
         ai: &AiQuotaManager,
         weather: &WeatherSnapshot,
         shelf: &ShelfStore,
-        _update_status: &UpdateStatus,
+        update_status: &UpdateStatus,
     ) {
+        self.update_available = matches!(update_status, UpdateStatus::Available(_));
+        let next_show_media = cfg.widget_media.on_island();
+        let next_show_weather = cfg.widget_weather.on_island();
+        let next_show_timer = cfg.widget_timer.on_island();
+        let next_show_awake = cfg.widget_awake.on_island();
+        let next_show_ai = cfg.widget_ai.on_island();
+        let next_show_shelf = cfg.widget_shelf.on_island();
+        if next_show_media != self.show_idle_media
+            || next_show_weather != self.show_idle_weather
+            || next_show_timer != self.show_idle_timer
+            || next_show_awake != self.show_idle_awake
+            || next_show_ai != self.show_idle_ai
+            || next_show_shelf != self.show_idle_shelf
+        {
+            self.show_idle_media = next_show_media;
+            self.show_idle_weather = next_show_weather;
+            self.show_idle_timer = next_show_timer;
+            self.show_idle_awake = next_show_awake;
+            self.show_idle_ai = next_show_ai;
+            self.show_idle_shelf = next_show_shelf;
+            self.render_dirty = true;
+        }
         self.sync_shelf_bitmaps(gfx, shelf);
         self.shelf_len = shelf.items().len();
         let (_, _, _) = shelf_visible_range(self.shelf_len, self.shelf_scroll, SHELF_VISIBLE_ROWS);
@@ -1946,7 +2156,7 @@ impl DynamicIslandView {
         let mut clipped = self.surface.push_rounded_clip(self.pill_rect, radius);
 
         if let Some(toast) = self.toast.clone() {
-            self.draw_toast(&toast, x0, y0, w, h);
+            self.draw_toast(cfg, &toast, x0, y0, w, h);
         } else {
             let page = self.current_page();
             let (compact_alpha, expanded_alpha) = crossfade_alphas(self.expand_alpha.value);
@@ -1993,7 +2203,15 @@ impl DynamicIslandView {
                         audio,
                     ),
                     IslandPage::Notifications => {
-                        self.draw_expanded_notifications(cfg, x0, content_y, w, h, expanded_alpha);
+                        self.draw_expanded_notifications(
+                            cfg,
+                            x0,
+                            content_y,
+                            w,
+                            h,
+                            expanded_alpha,
+                            update_status,
+                        );
                     }
                     IslandPage::Search => {
                         self.draw_expanded_search(gfx, cfg, x0, content_y, w, expanded_alpha);
@@ -2041,7 +2259,15 @@ impl DynamicIslandView {
                     self.surface.pop_rounded_clip();
                     clipped = false;
                 }
-                self.draw_upper_glass_tabs(cfg, x0, y0, w, expanded_alpha, weather);
+                self.draw_upper_glass_tabs(
+                    cfg,
+                    x0,
+                    y0,
+                    w,
+                    expanded_alpha,
+                    weather,
+                    self.update_available,
+                );
 
                 if !self.expanded || expanded_alpha < 0.25 {
                     self.hits.clear();
@@ -2541,6 +2767,55 @@ impl DynamicIslandView {
         self.draw_coffee_cup_glyph(cx + 0.4, cy, 1.04, cup_col, glow);
     }
 
+    fn draw_hud_mic_badge(&self, cx: f32, cy: f32, muted: bool, accent: (f32, f32, f32)) {
+        if !muted {
+            self.surface
+                .fill_ellipse(cx, cy, 15.5, 15.5, (accent.0, accent.1, accent.2, 0.18));
+        }
+        self.surface.fill_ellipse(
+            cx,
+            cy,
+            14.0,
+            14.0,
+            (accent.0, accent.1, accent.2, if muted { 0.20 } else { 0.26 }),
+        );
+        self.surface.stroke_ellipse(
+            cx,
+            cy,
+            13.5,
+            13.5,
+            1.0,
+            (accent.0, accent.1, accent.2, if muted { 0.48 } else { 0.68 }),
+        );
+        let mic_col = if muted {
+            (1.0, 0.72, 0.74, 0.96)
+        } else {
+            (1.0, 0.90, 0.78, 0.98)
+        };
+        // Microphone capsule + U cradle + stand
+        self.surface
+            .fill_rounded_rect(rect_f(cx - 2.3, cy - 6.0, 4.6, 7.6), 2.3, mic_col);
+        self.surface
+            .draw_arc(cx, cy - 1.0, 4.4, 10.0, 160.0, 1.35, mic_col);
+        self.surface
+            .draw_line(cx, cy + 3.4, cx, cy + 5.7, 1.35, mic_col);
+        self.surface
+            .draw_line(cx - 2.6, cy + 5.7, cx + 2.6, cy + 5.7, 1.35, mic_col);
+        if muted {
+            self.surface.draw_line(
+                cx - 5.2,
+                cy + 5.2,
+                cx + 5.2,
+                cy - 5.2,
+                1.6,
+                (1.0, 0.44, 0.46, 0.98),
+            );
+        } else {
+            self.surface
+                .fill_ellipse(cx + 6.4, cy - 5.6, 2.2, 2.2, (1.0, 0.56, 0.22, 0.98));
+        }
+    }
+
     fn draw_headphones_icon(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
         self.surface
             .draw_arc(cx, cy + 0.6, 5.2, 180.0, 180.0, 1.45, col);
@@ -2644,9 +2919,9 @@ impl DynamicIslandView {
         }
     }
 
-    fn draw_toast(&mut self, toast: &IslandToast, x0: f32, y0: f32, w: f32, h: f32) {
+    fn draw_toast(&mut self, cfg: &AppConfig, toast: &IslandToast, x0: f32, y0: f32, w: f32, h: f32) {
         if toast.is_notification() {
-            self.draw_notification_toast(toast, x0, y0, w, h);
+            self.draw_notification_toast(cfg, toast, x0, y0, w, h);
             return;
         }
         let mid_y = y0 + h * 0.5;
@@ -2718,6 +2993,9 @@ impl DynamicIslandView {
             HudKind::Awake { active } => {
                 self.draw_hud_awake_badge(bcx, bcy, active, toast.accent);
             }
+            HudKind::Mic { muted } => {
+                self.draw_hud_mic_badge(bcx, bcy, muted, toast.accent);
+            }
             HudKind::Generic => {
                 self.surface.fill_rounded_rect(
                     badge,
@@ -2737,6 +3015,7 @@ impl DynamicIslandView {
             HudKind::Brightness => 114.0,
             HudKind::Volume | HudKind::Power { .. } => 112.0,
             HudKind::LockKey { .. } | HudKind::Dnd { .. } | HudKind::Awake { .. } => 78.0,
+            HudKind::Mic { .. } => 82.0,
             HudKind::Bluetooth { .. } => 34.0,
             HudKind::ColorPick { .. }
             | HudKind::Snip
@@ -2752,6 +3031,8 @@ impl DynamicIslandView {
             HudKind::Ocr if toast.accent.2 > 0.90 => (0.76, 0.90, 1.0, 0.95),
             HudKind::Dnd { on: true } => (0.78, 0.68, 1.0, 0.95),
             HudKind::Awake { active: true } => (0.98, 0.82, 0.46, 0.95),
+            HudKind::Mic { muted: false } => (1.0, 0.72, 0.42, 0.96),
+            HudKind::Mic { muted: true } => (1.0, 0.62, 0.64, 0.95),
             _ => (0.68, 0.71, 0.76, 0.9),
         };
         self.surface.draw_text(
@@ -2815,6 +3096,49 @@ impl DynamicIslandView {
                     (1.0, 0.90, 0.66, 0.98),
                 );
             }
+            HudKind::Mic { muted } => {
+                let pill_w = 60.0;
+                let pill_r = rect_f(x0 + w - pill_w - 14.0, mid_y - 11.5, pill_w, 23.0);
+                let pill_hov = self
+                    .mouse_pos
+                    .map(|(mx, my)| point_in_rect(mx, my, pill_r))
+                    .unwrap_or(false);
+                self.surface.fill_rounded_rect(
+                    pill_r,
+                    11.5,
+                    (
+                        toast.accent.0,
+                        toast.accent.1,
+                        toast.accent.2,
+                        if pill_hov { 0.30 } else { 0.20 },
+                    ),
+                );
+                self.surface.stroke_rounded_rect(
+                    pill_r,
+                    11.5,
+                    0.9,
+                    (
+                        toast.accent.0,
+                        toast.accent.1,
+                        toast.accent.2,
+                        if pill_hov { 0.72 } else { 0.48 },
+                    ),
+                );
+                self.surface.draw_text(
+                    if muted { "Unmute" } else { "Mute" },
+                    &self.fmt_tiny_center,
+                    rect_f(pill_r.left, mid_y - 6.5, pill_w, 14.0),
+                    if muted {
+                        (1.0, 0.80, 0.82, 0.98)
+                    } else {
+                        (1.0, 0.90, 0.78, 0.98)
+                    },
+                );
+                self.hits.push(HitBox {
+                    rect: pill_r,
+                    target: HitTarget::ToggleMicMute,
+                });
+            }
             HudKind::Bluetooth { connected } => {
                 let dot_x = x0 + w - 24.0;
                 if connected {
@@ -2845,7 +3169,15 @@ impl DynamicIslandView {
         }
     }
 
-    fn draw_notification_toast(&self, toast: &IslandToast, x0: f32, y0: f32, w: f32, h: f32) {
+    fn draw_notification_toast(
+        &mut self,
+        cfg: &AppConfig,
+        toast: &IslandToast,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        h: f32,
+    ) {
         let alpha = ((w - 190.0) / 100.0).clamp(0.0, 1.0);
         if alpha <= 0.01 {
             return;
@@ -2855,6 +3187,13 @@ impl DynamicIslandView {
             .mouse_pos
             .map(|(mx, my)| point_in_rect(mx, my, self.pill_rect))
             .unwrap_or(false);
+
+        if toast.is_update_notif {
+            self.hits.push(HitBox {
+                rect: self.pill_rect,
+                target: HitTarget::External(IslandAction::TriggerAppUpdate),
+            });
+        }
 
         let avatar_y = y0 + (h - 34.0) * 0.5;
         let avatar_r = rect_f(x0 + 13.0, avatar_y, 34.0, 34.0);
@@ -2895,7 +3234,8 @@ impl DynamicIslandView {
         }
 
         let text_x = x0 + 57.0;
-        let text_w = (w - 75.0).max(0.0);
+        let action_reserve = if toast.is_update_notif { 36.0 } else { 0.0 };
+        let text_w = (w - 75.0 - action_reserve).max(0.0);
         let has_body = !toast.subtitle.trim().is_empty();
         let line1_y = if has_body {
             y0 + 11.0
@@ -2931,6 +3271,59 @@ impl DynamicIslandView {
                 (0.706, 0.725, 0.776, 0.94 * alpha),
             );
         }
+
+        if toast.is_update_notif && w > 240.0 {
+            let btn_sz = 28.0;
+            let btn_r = rect_f(
+                x0 + w - 13.0 - btn_sz,
+                y0 + (h - btn_sz) * 0.5,
+                btn_sz,
+                btn_sz,
+            );
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                btn_r,
+                btn_sz * 0.5,
+                GlassButtonStyle::LightGlass,
+                if hovered { 0.75 } else { 0.0 },
+                0.0,
+                alpha,
+            );
+            let bcx = (btn_r.left + btn_r.right) * 0.5;
+            let bcy = (btn_r.top + btn_r.bottom) * 0.5;
+            self.draw_download_arrow_icon(
+                bcx,
+                bcy,
+                0.95,
+                (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, 0.96 * alpha),
+            );
+        }
+    }
+
+    fn draw_download_arrow_icon(
+        &self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        col: (f32, f32, f32, f32),
+    ) {
+        let s = scale;
+        let sw = (1.5 * s).max(1.1);
+        // Vertical shaft
+        self.surface
+            .draw_line(cx, cy - 4.6 * s, cx, cy + 2.2 * s, sw, col);
+        // Chevron arrowhead
+        self.surface
+            .draw_line(cx - 3.1 * s, cy - 0.8 * s, cx, cy + 2.4 * s, sw, col);
+        self.surface
+            .draw_line(cx + 3.1 * s, cy - 0.8 * s, cx, cy + 2.4 * s, sw, col);
+        // Tray base with upturned ends
+        self.surface
+            .draw_line(cx - 4.3 * s, cy + 4.7 * s, cx + 4.3 * s, cy + 4.7 * s, sw, col);
+        self.surface
+            .draw_line(cx - 4.3 * s, cy + 3.2 * s, cx - 4.3 * s, cy + 4.7 * s, sw, col);
+        self.surface
+            .draw_line(cx + 4.3 * s, cy + 3.2 * s, cx + 4.3 * s, cy + 4.7 * s, sw, col);
     }
 
     fn draw_bell_icon_colored(
@@ -3083,9 +3476,40 @@ impl DynamicIslandView {
 
     /// Floating full-stadium Glanceable Liquid Glass Pill shown when idle with no active media.
     #[allow(clippy::too_many_arguments)]
+    fn draw_idle_mic_badge(&mut self, cx: f32, y0: f32, h: f32, a: f32) {
+        let mid_y = y0 + h * 0.5;
+        if self.mic_usage.muted {
+            self.surface
+                .fill_ellipse(cx, mid_y, 7.0, 7.0, (0.96, 0.40, 0.42, 0.20 * a));
+            self.surface
+                .fill_ellipse(cx, mid_y, 3.6, 3.6, (0.96, 0.40, 0.42, 0.28 * a));
+            self.surface
+                .stroke_ellipse(cx, mid_y, 3.6, 3.6, 1.2, (0.96, 0.40, 0.42, 0.95 * a));
+            self.surface.draw_line(
+                cx - 3.6,
+                mid_y + 3.6,
+                cx + 3.6,
+                mid_y - 3.6,
+                1.4,
+                (0.96, 0.40, 0.42, 0.95 * a),
+            );
+        } else {
+            self.surface
+                .fill_ellipse(cx, mid_y, 7.0, 7.0, (1.0, 0.45, 0.14, 0.26 * a));
+            self.surface
+                .fill_ellipse(cx, mid_y, 3.8, 3.8, (1.0, 0.48, 0.16, 0.98 * a));
+        }
+        let mic_hit = rect_f(cx - 9.0, y0 + 2.0, 18.0, (h - 4.0).max(16.0));
+        self.hits.push(HitBox {
+            rect: mic_hit,
+            target: HitTarget::ToggleMicMute,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_idle_pill(
-        &self,
-        _cfg: &AppConfig,
+        &mut self,
+        cfg: &AppConfig,
         weather: &WeatherSnapshot,
         x0: f32,
         y0: f32,
@@ -3127,15 +3551,20 @@ impl DynamicIslandView {
         let clock_str = format_idle_clock(st.wHour, st.wMinute, use_24h);
         let has_unread = self.unread_notification_count() > 0;
         let text_col = (0.97, 0.98, 1.0, 0.96 * a);
-        let (weather_reveal, hover_pad) = idle_pill_reveal_and_padding(
+        let show_weather_data = idle_pill_shows_weather(weather.has_data, cfg.widget_weather);
+        let show_awake = self.awake_active && self.show_idle_awake;
+        let mic_active = self.mic_usage.active;
+        let (weather_reveal, hover_pad) = idle_pill_reveal_and_padding_full(
             w,
-            weather.has_data,
+            show_weather_data,
             has_unread,
             self.dnd_active,
-            self.awake_active,
+            show_awake,
+            self.update_available,
+            mic_active,
             use_24h,
         );
-        let show_weather = weather.has_data && weather_reveal >= 0.15;
+        let show_weather = show_weather_data && weather_reveal >= 0.15;
 
         if show_weather {
             let wa = a * ((weather_reveal - 0.15) / 0.85).clamp(0.0, 1.0);
@@ -3161,7 +3590,15 @@ impl DynamicIslandView {
                     .fill_ellipse(dot_cx, mid_y, 2.5, 2.5, (1.0, 0.36, 0.36, 0.96 * a));
                 cursor_x += 10.0;
             }
-            if self.awake_active {
+            if self.update_available {
+                let dot_cx = cursor_x + 2.5;
+                self.surface
+                    .fill_ellipse(dot_cx, mid_y, 5.0, 5.0, (0.894, 0.894, 0.906, 0.28 * a));
+                self.surface
+                    .fill_ellipse(dot_cx, mid_y, 2.5, 2.5, (0.94, 0.95, 0.97, 0.98 * a));
+                cursor_x += if has_unread && !self.dnd_active { 9.0 } else { 10.0 };
+            }
+            if show_awake {
                 self.draw_coffee_cup_glyph(
                     cursor_x + 5.5,
                     mid_y,
@@ -3170,6 +3607,10 @@ impl DynamicIslandView {
                     Some((0.96, 0.68, 0.18, 0.20 * a)),
                 );
                 cursor_x += 16.0;
+            }
+            if mic_active {
+                self.draw_idle_mic_badge(cursor_x + 8.0, y0, h, a);
+                cursor_x += 20.0;
             }
             let clock_x = cursor_x;
 
@@ -3214,7 +3655,7 @@ impl DynamicIslandView {
                     temp_col,
                 );
             }
-        } else if self.dnd_active || has_unread || self.awake_active {
+        } else if self.dnd_active || has_unread || self.update_available || show_awake || mic_active {
             let mut badge_x = x0 + 12.0 + hover_pad;
             if self.dnd_active {
                 let moon_cx = badge_x + 5.0;
@@ -3235,7 +3676,15 @@ impl DynamicIslandView {
                     .fill_ellipse(dot_cx, mid_y, 2.5, 2.5, (1.0, 0.36, 0.36, 0.96 * a));
                 badge_x += 9.5;
             }
-            if self.awake_active {
+            if self.update_available {
+                let dot_cx = badge_x + 2.5;
+                self.surface
+                    .fill_ellipse(dot_cx, mid_y, 5.0, 5.0, (0.894, 0.894, 0.906, 0.28 * a));
+                self.surface
+                    .fill_ellipse(dot_cx, mid_y, 2.5, 2.5, (0.94, 0.95, 0.97, 0.98 * a));
+                badge_x += if has_unread && !self.dnd_active { 9.0 } else { 9.5 };
+            }
+            if show_awake {
                 self.draw_coffee_cup_glyph(
                     badge_x + 5.5,
                     mid_y,
@@ -3244,6 +3693,10 @@ impl DynamicIslandView {
                     Some((0.96, 0.68, 0.18, 0.20 * a)),
                 );
                 badge_x += 16.0;
+            }
+            if mic_active {
+                self.draw_idle_mic_badge(badge_x + 8.0, y0, h, a);
+                badge_x += 20.0;
             }
             let text_x = badge_x - 1.0;
             let text_w = ((x0 + w - (10.0 + hover_pad)) - text_x).max(0.0);
@@ -3532,6 +3985,7 @@ impl DynamicIslandView {
 
     /// Upper `GlassTabs` navigation bar (`y0 + 10.0 .. y0 + 42.0`, `32px` tall) with a live HLSL
     /// refractive traveling lens while gliding and a luminous `LightGlass` pill at rest.
+    #[allow(clippy::too_many_arguments)]
     fn draw_upper_glass_tabs(
         &mut self,
         cfg: &AppConfig,
@@ -3540,6 +3994,7 @@ impl DynamicIslandView {
         w: f32,
         alpha: f32,
         weather: &WeatherSnapshot,
+        update_available: bool,
     ) {
         let a = alpha.clamp(0.0, 1.0);
         let track_r = upper_tabs_track_rect(x0, y0, w);
@@ -3689,6 +4144,14 @@ impl DynamicIslandView {
             (0.90, 0.91, 0.94, 0.88 * a)
         };
         self.draw_settings_gear_icon(gcx, gcy, gear_col);
+        if update_available {
+            let dot_x = gear_r.right - 5.5;
+            let dot_y = gear_r.top + 5.5;
+            self.surface
+                .fill_ellipse(dot_x, dot_y, 4.6, 4.6, (0.04, 0.05, 0.08, 0.72 * a));
+            self.surface
+                .fill_ellipse(dot_x, dot_y, 3.0, 3.0, (0.92, 0.93, 0.96, 0.98 * a));
+        }
         self.hits.push(HitBox {
             rect: gear_r,
             target: HitTarget::External(IslandAction::OpenAppSettings),
@@ -4374,6 +4837,7 @@ impl DynamicIslandView {
     }
 
     /// Tab 1: Dedicated Notifications History Tab.
+    #[allow(clippy::too_many_arguments)]
     fn draw_expanded_notifications(
         &mut self,
         cfg: &AppConfig,
@@ -4382,6 +4846,7 @@ impl DynamicIslandView {
         w: f32,
         _h: f32,
         alpha: f32,
+        update_status: &UpdateStatus,
     ) {
         let a = alpha.clamp(0.0, 1.0);
         let pad = 16.0;
@@ -4430,7 +4895,116 @@ impl DynamicIslandView {
             });
         }
 
-        let vp_r = rect_f(x0 + pad, content_y + 34.0, inner_w, 250.0);
+        let update_banner_copy: Option<(String, &str, bool)> = match update_status {
+            UpdateStatus::Available(info) => Some((
+                format!("ChalzDock {} ready", info.tag),
+                "Click to install update",
+                true,
+            )),
+            UpdateStatus::Downloading(tag) => Some((
+                format!("Downloading {tag}…"),
+                "Installing automatically…",
+                false,
+            )),
+            UpdateStatus::Installing(tag) => Some((
+                format!("Restarting to {tag}…"),
+                "Installing automatically…",
+                false,
+            )),
+            _ => None,
+        };
+
+        let (banner_rect_opt, vp_r) =
+            notifications_tab_layout(x0, content_y, w, update_banner_copy.is_some());
+
+        if let (Some(banner_r), Some((banner_title, banner_sub, clickable))) =
+            (banner_rect_opt, update_banner_copy)
+        {
+            let banner_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, banner_r));
+            self.draw_glass_plate(
+                banner_r,
+                14.0,
+                a,
+                if clickable && banner_hov { 0.34 } else { 0.24 },
+            );
+            self.surface.stroke_rounded_rect(
+                banner_r,
+                14.0,
+                1.0,
+                (
+                    0.894,
+                    0.894,
+                    0.906,
+                    if clickable && banner_hov { 0.32 } else { 0.18 } * a,
+                ),
+            );
+
+            let lcx = banner_r.left + 27.0;
+            let lcy = (banner_r.top + banner_r.bottom) * 0.5;
+            self.surface
+                .fill_ellipse(lcx, lcy, 15.0, 15.0, (0.894, 0.894, 0.906, 0.12 * a));
+            self.surface.stroke_ellipse(
+                lcx,
+                lcy,
+                14.5,
+                14.5,
+                1.0,
+                (0.894, 0.894, 0.906, 0.24 * a),
+            );
+            self.draw_download_arrow_icon(lcx, lcy, 1.0, (0.894, 0.894, 0.906, 0.96 * a));
+
+            let b_text_x = banner_r.left + 52.0;
+            let b_text_right = if clickable {
+                banner_r.right - 48.0
+            } else {
+                banner_r.right - 14.0
+            };
+            let b_text_w = (b_text_right - b_text_x).max(40.0);
+            self.surface.draw_text(
+                &banner_title,
+                &self.fmt_title,
+                rect_f(b_text_x, banner_r.top + 10.0, b_text_w, 17.0),
+                (0.96, 0.97, 0.99, 0.98 * a),
+            );
+            self.surface.draw_text(
+                banner_sub,
+                &self.fmt_sub,
+                rect_f(b_text_x, banner_r.top + 28.0, b_text_w, 16.0),
+                (0.70, 0.74, 0.80, 0.90 * a),
+            );
+
+            if clickable {
+                let btn_sz = 28.0;
+                let btn_r = rect_f(
+                    banner_r.right - 12.0 - btn_sz,
+                    banner_r.top + ((banner_r.bottom - banner_r.top) - btn_sz) * 0.5,
+                    btn_sz,
+                    btn_sz,
+                );
+                self.surface.draw_glass_button_capsule(
+                    cfg,
+                    btn_r,
+                    btn_sz * 0.5,
+                    GlassButtonStyle::LightGlass,
+                    if banner_hov { 0.75 } else { 0.0 },
+                    0.0,
+                    a,
+                );
+                self.draw_download_arrow_icon(
+                    (btn_r.left + btn_r.right) * 0.5,
+                    (btn_r.top + btn_r.bottom) * 0.5,
+                    0.95,
+                    (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, 0.96 * a),
+                );
+                self.hits.push(HitBox {
+                    rect: banner_r,
+                    target: HitTarget::External(IslandAction::TriggerAppUpdate),
+                });
+            }
+        }
+
         if self.notif_history.is_empty() {
             self.notif_max_scroll = 0.0;
             self.draw_glass_plate(vp_r, 16.0, a, 0.20);
@@ -4591,6 +5165,12 @@ impl DynamicIslandView {
                     3.0,
                     (0.94, 0.96, 0.99, if dismiss_hov { 1.0 } else { 0.80 } * a),
                 );
+            }
+            if is_clickable_update_history_card(entry, update_status) {
+                self.hits.push(HitBox {
+                    rect: card_r,
+                    target: HitTarget::External(IslandAction::TriggerAppUpdate),
+                });
             }
             self.hits.push(HitBox {
                 rect: dismiss_r,
@@ -5975,6 +6555,16 @@ impl DynamicIslandView {
     }
 
     fn draw_weather_icon(&self, cx: f32, cy: f32, scale: f32, kind: WeatherKind, alpha: f32) {
+        if let Some(bmp) = self.weather_icons.get(&kind.icon_key()) {
+            let size = 21.0 * scale;
+            let half = size * 0.5;
+            self.surface.draw_bitmap(
+                bmp,
+                rect_f(cx - half, cy - half, size, size),
+                alpha.clamp(0.0, 1.0),
+            );
+            return;
+        }
         let s = scale;
         let sun_gold = (1.0, 0.80, 0.26, alpha);
         let moon_silver = (0.88, 0.93, 1.0, alpha);
@@ -7179,7 +7769,7 @@ fn visible_account_window(slots: &[AccountSlot], active_id: &str, max_w: f32) ->
 fn resolve_island_click(
     x: f32,
     y: f32,
-    expanded: bool,
+    _expanded: bool,
     has_toast: bool,
     hits_dirty: bool,
     pill_rect: D2D_RECT_F,
@@ -7188,11 +7778,9 @@ fn resolve_island_click(
     if hits_dirty {
         return None;
     }
-    if expanded && !has_toast {
-        for h in hits.iter().rev() {
-            if point_in_rect(x, y, h.rect) {
-                return Some(h.target.clone());
-            }
+    for h in hits.iter().rev() {
+        if point_in_rect(x, y, h.rect) {
+            return Some(h.target.clone());
         }
     }
     if point_in_rect(x, y, pill_rect) {
@@ -7252,11 +7840,118 @@ fn format_idle_clock(hour: u16, minute: u16, use_24h: bool) -> String {
     }
 }
 
+fn notifications_tab_layout(
+    x0: f32,
+    content_y: f32,
+    w: f32,
+    show_update_banner: bool,
+) -> (Option<D2D_RECT_F>, D2D_RECT_F) {
+    let pad = 16.0;
+    let inner_w = w - pad * 2.0;
+    let base_top = content_y + 34.0;
+    let base_bottom = base_top + 250.0;
+    if show_update_banner {
+        const BANNER_H: f32 = 54.0;
+        const BANNER_GAP: f32 = 8.0;
+        let banner_r = rect_f(x0 + pad, base_top, inner_w, BANNER_H);
+        let vp_top = base_top + BANNER_H + BANNER_GAP;
+        let vp_r = rect_f(x0 + pad, vp_top, inner_w, (base_bottom - vp_top).max(0.0));
+        (Some(banner_r), vp_r)
+    } else {
+        (None, rect_f(x0 + pad, base_top, inner_w, 250.0))
+    }
+}
+
+#[cfg(test)]
+fn idle_pill_shows_media(media_has_session: bool, widget_media: WidgetPlacement) -> bool {
+    media_has_session && widget_media.on_island()
+}
+
+fn idle_pill_shows_weather(weather_has_data: bool, widget_weather: WidgetPlacement) -> bool {
+    weather_has_data && widget_weather.on_island()
+}
+
+fn compact_mode_shows_idle_pill(
+    has_toast: bool,
+    timer_running: bool,
+    show_idle_timer: bool,
+    page: IslandPage,
+    media_has_session: bool,
+    show_idle_media: bool,
+    show_idle_weather: bool,
+) -> bool {
+    !has_toast
+        && !(timer_running && show_idle_timer)
+        && ((page == IslandPage::Media && !(media_has_session && show_idle_media))
+            || (page == IslandPage::Weather && !show_idle_weather)
+            || (page == IslandPage::Timer && !show_idle_timer))
+}
+
+fn compact_mode_shows_timer_pill(
+    has_toast: bool,
+    timer_running: bool,
+    show_idle_timer: bool,
+    page: IslandPage,
+    media_has_session: bool,
+    show_idle_media: bool,
+    show_idle_weather: bool,
+) -> bool {
+    !has_toast
+        && show_idle_timer
+        && timer_running
+        && (page == IslandPage::Timer
+            || (page == IslandPage::Media && !(media_has_session && show_idle_media))
+            || (page == IslandPage::Weather && !show_idle_weather))
+}
+
 fn idle_pill_target_size(
     has_weather: bool,
     has_unread: bool,
     dnd_active: bool,
     awake_active: bool,
+    hovered: bool,
+    use_24h: bool,
+) -> (f32, f32, f32) {
+    idle_pill_target_size_with_update(
+        has_weather,
+        has_unread,
+        dnd_active,
+        awake_active,
+        false,
+        hovered,
+        use_24h,
+    )
+}
+
+fn idle_pill_target_size_with_update(
+    has_weather: bool,
+    has_unread: bool,
+    dnd_active: bool,
+    awake_active: bool,
+    update_available: bool,
+    hovered: bool,
+    use_24h: bool,
+) -> (f32, f32, f32) {
+    idle_pill_target_size_full(
+        has_weather,
+        has_unread,
+        dnd_active,
+        awake_active,
+        update_available,
+        false,
+        hovered,
+        use_24h,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn idle_pill_target_size_full(
+    has_weather: bool,
+    has_unread: bool,
+    dnd_active: bool,
+    awake_active: bool,
+    update_available: bool,
+    mic_active: bool,
     hovered: bool,
     use_24h: bool,
 ) -> (f32, f32, f32) {
@@ -7271,8 +7966,14 @@ fn idle_pill_target_size(
     } else if has_unread {
         w += 10.0;
     }
+    if update_available {
+        w += if has_unread && !dnd_active { 9.0 } else { 10.0 };
+    }
     if awake_active {
         w += 16.0;
+    }
+    if mic_active {
+        w += 20.0;
     }
     let h = if hovered {
         w += 10.0;
@@ -7283,6 +7984,7 @@ fn idle_pill_target_size(
     (w, h, IDLE_PILL_TOP_Y)
 }
 
+#[cfg(test)]
 fn idle_pill_reveal_and_padding(
     w: f32,
     has_weather: bool,
@@ -7291,10 +7993,70 @@ fn idle_pill_reveal_and_padding(
     awake_active: bool,
     use_24h: bool,
 ) -> (f32, f32) {
-    let (clock_only_w, _, _) =
-        idle_pill_target_size(false, has_unread, dnd_active, awake_active, false, use_24h);
-    let (full_w, _, _) =
-        idle_pill_target_size(true, has_unread, dnd_active, awake_active, false, use_24h);
+    idle_pill_reveal_and_padding_with_update(
+        w,
+        has_weather,
+        has_unread,
+        dnd_active,
+        awake_active,
+        false,
+        use_24h,
+    )
+}
+
+#[cfg(test)]
+fn idle_pill_reveal_and_padding_with_update(
+    w: f32,
+    has_weather: bool,
+    has_unread: bool,
+    dnd_active: bool,
+    awake_active: bool,
+    update_available: bool,
+    use_24h: bool,
+) -> (f32, f32) {
+    idle_pill_reveal_and_padding_full(
+        w,
+        has_weather,
+        has_unread,
+        dnd_active,
+        awake_active,
+        update_available,
+        false,
+        use_24h,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn idle_pill_reveal_and_padding_full(
+    w: f32,
+    has_weather: bool,
+    has_unread: bool,
+    dnd_active: bool,
+    awake_active: bool,
+    update_available: bool,
+    mic_active: bool,
+    use_24h: bool,
+) -> (f32, f32) {
+    let (clock_only_w, _, _) = idle_pill_target_size_full(
+        false,
+        has_unread,
+        dnd_active,
+        awake_active,
+        update_available,
+        mic_active,
+        false,
+        use_24h,
+    );
+    let (full_w, _, _) = idle_pill_target_size_full(
+        true,
+        has_unread,
+        dnd_active,
+        awake_active,
+        update_available,
+        mic_active,
+        false,
+        use_24h,
+    );
     let weather_reveal = if has_weather {
         ((w - clock_only_w) / (full_w - clock_only_w).max(1.0)).clamp(0.0, 1.0)
     } else {
@@ -7639,6 +8401,17 @@ fn weather_search_on_key_down(
     }
 }
 
+fn is_clickable_update_history_card(
+    entry: &NotifHistoryEntry,
+    update_status: &UpdateStatus,
+) -> bool {
+    entry.is_update_notif
+        && matches!(
+            update_status,
+            UpdateStatus::Available(info) if entry.title.contains(&info.tag)
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7673,6 +8446,7 @@ mod tests {
             body: notif.body.clone(),
             received_unix: notif.received_unix,
             unread: !viewing_notifications,
+            is_update_notif: is_update_notification(notif),
             avatar: None,
         });
         history.truncate(MAX_NOTIF_HISTORY);
@@ -8093,6 +8867,7 @@ mod tests {
             muted_speaker: false,
             hud_kind: HudKind::Notification,
             app_name: Some("Discord".into()),
+            is_update_notif: false,
             accent: (0.90, 0.91, 0.94),
             expires_at: now + Duration::from_millis(4500),
         };
@@ -9027,5 +9802,331 @@ mod tests {
             idle_pill_reveal_and_padding(164.0, true, true, true, true, false);
         assert!((rev_mid - 0.5).abs() < 1e-4);
         assert_eq!(pad_mid, 0.0);
+    }
+
+    #[test]
+    fn update_notification_classifier_matches_only_chalzdock_update_alerts() {
+        let update_notif = SystemNotification {
+            id: -1001,
+            app_name: "ChalzDock".into(),
+            title: "Update v1.4.1 ready".into(),
+            body: "Click to install".into(),
+            received_unix: 100,
+            avatar_bgra: None,
+        };
+        assert!(is_update_notification(&update_notif));
+
+        let case_insensitive = SystemNotification {
+            app_name: "chalzdock".into(),
+            ..update_notif.clone()
+        };
+        assert!(is_update_notification(&case_insensitive));
+
+        let wrong_id = SystemNotification {
+            id: 42,
+            ..update_notif.clone()
+        };
+        assert!(!is_update_notification(&wrong_id));
+
+        let wrong_app = SystemNotification {
+            app_name: "Discord".into(),
+            ..update_notif.clone()
+        };
+        assert!(!is_update_notification(&wrong_app));
+
+        let wrong_title = SystemNotification {
+            title: "Settings saved".into(),
+            ..update_notif
+        };
+        assert!(!is_update_notification(&wrong_title));
+    }
+
+    #[test]
+    fn clicking_update_toast_emits_trigger_app_update_and_dismisses_toast() {
+        let now = Instant::now();
+        let mut history = VecDeque::new();
+        let mut next_seq = 1u64;
+        let mut scroll_spring = Spring::smooth(0.0);
+        let mut max_scroll = 0.0f32;
+        let mut toast = None;
+        let mut hover_anchor = None;
+
+        let update_notif = SystemNotification {
+            id: -1001,
+            app_name: "ChalzDock".into(),
+            title: "Update v1.4.1 ready".into(),
+            body: "Click to install".into(),
+            received_unix: 100,
+            avatar_bgra: None,
+        };
+        let regular_notif = SystemNotification {
+            id: 77,
+            app_name: "Discord".into(),
+            title: "Alex".into(),
+            body: "Ping".into(),
+            received_unix: 101,
+            avatar_bgra: None,
+        };
+
+        let mut feed = NotifFeedState {
+            notif_history: &mut history,
+            next_notif_seq: &mut next_seq,
+            notif_scroll_spring: &mut scroll_spring,
+            notif_max_scroll: &mut max_scroll,
+            toast: &mut toast,
+            notif_hover_anchor: &mut hover_anchor,
+        };
+        assert!(feed.record_notification(&update_notif, false, None));
+        assert!(feed.record_notification(&regular_notif, false, None));
+        feed.post_notification(&update_notif, false, now);
+
+        assert!(feed.notif_history[1].is_update_notif);
+        assert!(!feed.notif_history[0].is_update_notif);
+        assert!(feed.toast.as_ref().is_some_and(|t| t.is_update_notif));
+
+        let pill = rect_f(200.0, 8.0, TOAST_NOTIF_W, TOAST_NOTIF_H);
+        let hits = vec![HitBox {
+            rect: pill,
+            target: HitTarget::External(IslandAction::TriggerAppUpdate),
+        }];
+        let hit = resolve_island_click(260.0, 24.0, false, true, false, pill, &hits);
+        assert!(matches!(
+            hit,
+            Some(HitTarget::External(IslandAction::TriggerAppUpdate))
+        ));
+
+        // Clicking a non-update toast without an update hitbox falls back to DismissToast
+        let fallback_hit = resolve_island_click(260.0, 24.0, false, true, false, pill, &[]);
+        assert!(matches!(
+            fallback_hit,
+            Some(HitTarget::External(IslandAction::DismissToast))
+        ));
+    }
+
+    #[test]
+    fn notifications_tab_update_banner_bounds_never_overlap_history_viewport() {
+        let x0 = 100.0;
+        let content_y = 58.0;
+        let w = EXPANDED_W;
+
+        let (no_banner, vp_no_banner) = notifications_tab_layout(x0, content_y, w, false);
+        assert!(no_banner.is_none());
+        assert_eq!(vp_no_banner.top, content_y + 34.0);
+
+        let (banner_opt, vp_with_banner) = notifications_tab_layout(x0, content_y, w, true);
+        let banner = banner_opt.expect("update banner rect should be present");
+        assert!(banner.bottom < vp_with_banner.top);
+        assert!((vp_with_banner.top - banner.bottom - 8.0).abs() < 0.01);
+        assert_eq!(vp_with_banner.bottom, vp_no_banner.bottom);
+        assert!(vp_with_banner.bottom > vp_with_banner.top);
+    }
+
+    #[test]
+    fn stale_update_history_card_is_only_clickable_for_matching_available_release() {
+        let entry = NotifHistoryEntry {
+            seq_id: 1,
+            notif_id: -1001,
+            app_name: "ChalzDock".into(),
+            title: "Update v1.4.1 available".into(),
+            body: "Click to download & install".into(),
+            received_unix: 100,
+            unread: true,
+            is_update_notif: true,
+            avatar: None,
+        };
+        let matching = UpdateStatus::Available(crate::sys::updater::UpdateInfo {
+            version: "1.4.1".into(),
+            tag: "v1.4.1".into(),
+            url: "https://github.com/example/repo/releases/tag/v1.4.1".into(),
+            download_url: None,
+            expected_sha256: None,
+        });
+        let mismatched = UpdateStatus::Available(crate::sys::updater::UpdateInfo {
+            version: "1.4.2".into(),
+            tag: "v1.4.2".into(),
+            url: "https://github.com/example/repo/releases/tag/v1.4.2".into(),
+            download_url: None,
+            expected_sha256: None,
+        });
+
+        assert!(is_clickable_update_history_card(&entry, &matching));
+        assert!(!is_clickable_update_history_card(&entry, &mismatched));
+        assert!(!is_clickable_update_history_card(&entry, &UpdateStatus::UpToDate));
+        assert!(!is_clickable_update_history_card(&entry, &UpdateStatus::Idle));
+    }
+
+    #[test]
+    fn idle_pill_respects_widget_placement_for_media_and_weather() {
+        let mut cfg = AppConfig::default();
+        let (no_weather_w, _, _) = idle_pill_target_size(false, false, false, false, false, false);
+        let (with_weather_w, _, _) = idle_pill_target_size(true, false, false, false, false, false);
+        assert!(with_weather_w > no_weather_w);
+
+        for placement in [WidgetPlacement::Island, WidgetPlacement::Both] {
+            cfg.widget_weather = placement;
+            cfg.widget_media = placement;
+            let show_weather = idle_pill_shows_weather(true, cfg.widget_weather);
+            let (w, _, _) = idle_pill_target_size(show_weather, false, false, false, false, false);
+            assert!(show_weather);
+            assert_eq!(w, with_weather_w);
+            assert!(idle_pill_shows_media(true, cfg.widget_media));
+        }
+
+        for placement in [WidgetPlacement::Dock, WidgetPlacement::Off] {
+            cfg.widget_weather = placement;
+            cfg.widget_media = placement;
+            let show_weather = idle_pill_shows_weather(true, cfg.widget_weather);
+            let (w, _, _) = idle_pill_target_size(show_weather, false, false, false, false, false);
+            assert!(!show_weather);
+            assert_eq!(w, no_weather_w);
+            assert!(!idle_pill_shows_media(true, cfg.widget_media));
+        }
+    }
+
+    #[test]
+    fn idle_pill_respects_widget_placement_for_timer_and_awake() {
+        let mut cfg = AppConfig::default();
+        let (no_awake_w, _, _) = idle_pill_target_size(false, false, false, false, false, false);
+        let (with_awake_w, _, _) = idle_pill_target_size(false, false, false, true, false, false);
+        assert!(with_awake_w > no_awake_w);
+
+        for placement in [WidgetPlacement::Island, WidgetPlacement::Both] {
+            cfg.widget_timer = placement;
+            cfg.widget_awake = placement;
+            let show_timer = cfg.widget_timer.on_island();
+            let show_awake = cfg.widget_awake.on_island();
+            assert!(show_timer);
+            assert!(show_awake);
+
+            let (w, _, _) = idle_pill_target_size(false, false, false, show_awake, false, false);
+            assert_eq!(w, with_awake_w);
+
+            assert!(compact_mode_shows_timer_pill(
+                false,
+                true,
+                show_timer,
+                IslandPage::Timer,
+                false,
+                true,
+                true,
+            ));
+            assert!(!compact_mode_shows_idle_pill(
+                false,
+                true,
+                show_timer,
+                IslandPage::Timer,
+                false,
+                true,
+                true,
+            ));
+        }
+
+        for placement in [WidgetPlacement::Dock, WidgetPlacement::Off] {
+            cfg.widget_timer = placement;
+            cfg.widget_awake = placement;
+            let show_timer = cfg.widget_timer.on_island();
+            let show_awake = cfg.widget_awake.on_island();
+            assert!(!show_timer);
+            assert!(!show_awake);
+
+            let (w, _, _) = idle_pill_target_size(false, false, false, show_awake, false, false);
+            assert_eq!(w, no_awake_w);
+
+            // Timer running with widget_timer = Dock/Off suppresses timer pill and falls back to idle pill.
+            assert!(!compact_mode_shows_timer_pill(
+                false,
+                true,
+                show_timer,
+                IslandPage::Timer,
+                false,
+                true,
+                true,
+            ));
+            assert!(compact_mode_shows_idle_pill(
+                false,
+                true,
+                show_timer,
+                IslandPage::Timer,
+                false,
+                true,
+                true,
+            ));
+            assert!(compact_mode_shows_idle_pill(
+                false,
+                true,
+                show_timer,
+                IslandPage::Media,
+                false,
+                true,
+                true,
+            ));
+            // Collapsing from Timer page when paused also returns to idle pill if widget_timer = Dock/Off.
+            assert!(compact_mode_shows_idle_pill(
+                false,
+                false,
+                show_timer,
+                IslandPage::Timer,
+                false,
+                true,
+                true,
+            ));
+        }
+    }
+
+    #[test]
+    fn idle_pill_target_size_reserves_and_reclaims_mic_badge_width() {
+        let (base_w, base_h, base_y) =
+            idle_pill_target_size_full(false, false, false, false, false, false, false, false);
+        let (mic_w, mic_h, mic_y) =
+            idle_pill_target_size_full(false, false, false, false, false, true, false, false);
+        assert_eq!(mic_w, base_w + 20.0);
+        assert_eq!(mic_h, base_h);
+        assert_eq!(mic_y, base_y);
+
+        let (weather_base_w, _, _) =
+            idle_pill_target_size_full(true, true, true, true, true, false, true, true);
+        let (weather_mic_w, _, _) =
+            idle_pill_target_size_full(true, true, true, true, true, true, true, true);
+        assert_eq!(weather_mic_w, weather_base_w + 20.0);
+
+        let (reclaimed_w, _, _) =
+            idle_pill_target_size_full(false, false, false, false, false, false, false, false);
+        assert_eq!(reclaimed_w, base_w);
+    }
+
+    #[test]
+    fn idle_pill_mic_badge_hit_triggers_toggle_mic_mute_and_rest_expands() {
+        let pill = rect_f(172.0, 8.0, 116.0, 30.0);
+        let mic_hit = rect_f(183.0, 10.0, 18.0, 26.0);
+        let hits = vec![HitBox {
+            rect: mic_hit,
+            target: HitTarget::ToggleMicMute,
+        }];
+
+        assert!(matches!(
+            resolve_island_click(192.0, 23.0, false, false, false, pill, &hits),
+            Some(HitTarget::ToggleMicMute)
+        ));
+        assert!(matches!(
+            resolve_island_click(250.0, 23.0, false, false, false, pill, &hits),
+            Some(HitTarget::External(IslandAction::ToggleExpand))
+        ));
+    }
+
+    #[test]
+    fn mic_hud_toast_builds_active_and_muted_privacy_banners() {
+        let now = Instant::now();
+        let active = build_mic_toast(Some("Discord"), false, now);
+        assert_eq!(active.title, "Mic Active");
+        assert_eq!(active.subtitle, "Discord is using your mic");
+        assert_eq!(active.hud_kind, HudKind::Mic { muted: false });
+
+        let muted = build_mic_toast(Some("Discord"), true, now);
+        assert_eq!(muted.title, "Mic Muted");
+        assert_eq!(muted.subtitle, "Discord · Input silenced");
+        assert_eq!(muted.hud_kind, HudKind::Mic { muted: true });
+
+        let generic = build_mic_toast(None, false, now);
+        assert_eq!(generic.subtitle, "Microphone in use");
     }
 }

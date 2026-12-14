@@ -10,8 +10,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
-    VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_LMENU,
+    VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT,
+    VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
@@ -23,6 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WM_CHALZDOCK_WIN_KEY: u32 = WM_APP + 41;
 pub const WM_CHALZDOCK_RUN_DIALOG: u32 = WM_APP + 42;
 pub const WM_CHALZDOCK_CONTROL_CENTER: u32 = WM_APP + 43;
+pub const WM_CHALZDOCK_ALT_TAB_STEP: u32 = WM_APP + 44;
+pub const WM_CHALZDOCK_ALT_TAB_COMMIT: u32 = WM_APP + 45;
+pub const WM_CHALZDOCK_ALT_TAB_CANCEL: u32 = WM_APP + 46;
 
 const MENU_MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 const RUN_KEY: u32 = 0x52;
@@ -30,7 +34,7 @@ const A_KEY: u32 = 0x41;
 static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_GENERATION: AtomicU64 = AtomicU64::new(0);
 static HOOK_STATE: AtomicWinKeyState =
-    AtomicWinKeyState(AtomicU32::new(LEGACY_OPTIONS | BLOCK_WIN_FULLSCREEN));
+    AtomicWinKeyState(AtomicU32::new(LEGACY_OPTIONS | BLOCK_WIN_FULLSCREEN | INTERCEPT_ALT_TAB));
 
 const LEFT_WIN_HELD: u32 = 1 << 0;
 const RIGHT_WIN_HELD: u32 = 1 << 1;
@@ -47,8 +51,14 @@ const A_KEY_CAPTURED: u32 = 1 << 10;
 const A_KEY_DOWN: u32 = 1 << 11;
 const BLOCK_WIN_FULLSCREEN: u32 = 1 << 12;
 const FS_SOLO_CANDIDATE: u32 = 1 << 13;
+const INTERCEPT_ALT_TAB: u32 = 1 << 14;
+const ALT_TAB_ACTIVE: u32 = 1 << 15;
+const LEFT_ALT_HELD: u32 = 1 << 16;
+const RIGHT_ALT_HELD: u32 = 1 << 17;
+const ALT_HELD: u32 = LEFT_ALT_HELD | RIGHT_ALT_HELD;
 const LEGACY_OPTIONS: u32 = INTERCEPT_WIN_KEY | INTERCEPT_WIN_R;
-const OPTIONS: u32 = LEGACY_OPTIONS | INTERCEPT_WIN_A | BLOCK_WIN_FULLSCREEN;
+const OPTIONS: u32 =
+    LEGACY_OPTIONS | INTERCEPT_WIN_A | BLOCK_WIN_FULLSCREEN | INTERCEPT_ALT_TAB;
 
 struct WinKeyState(u32);
 
@@ -60,6 +70,11 @@ enum WinKeyAction {
     TriggerRunDialog,
     TriggerControlCenter,
     Swallow,
+    AltTabStep { reverse: bool },
+    AltTabCommitPassThrough,
+    AltTabCommitSwallow,
+    AltTabCancel,
+    AltTabCancelPassThrough,
 }
 
 fn win_bit(vk: u32) -> u32 {
@@ -70,7 +85,16 @@ fn win_bit(vk: u32) -> u32 {
     }
 }
 
+fn alt_bit(vk: u32) -> u32 {
+    match vk as u16 {
+        vk if vk == VK_LMENU.0 || vk == VK_MENU.0 => LEFT_ALT_HELD,
+        vk if vk == VK_RMENU.0 => RIGHT_ALT_HELD,
+        _ => 0,
+    }
+}
+
 impl WinKeyState {
+    #[cfg(test)]
     fn on_key(
         &mut self,
         vk: u32,
@@ -78,8 +102,94 @@ impl WinKeyState {
         flags: KBDLLHOOKSTRUCT_FLAGS,
         chord_blocked: bool,
     ) -> WinKeyAction {
+        self.on_key_with_mods(vk, down, flags, chord_blocked, false, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_key_with_mods(
+        &mut self,
+        vk: u32,
+        down: bool,
+        flags: KBDLLHOOKSTRUCT_FLAGS,
+        chord_blocked: bool,
+        physical_alt_down: bool,
+        shift_down: bool,
+        ctrl_down: bool,
+    ) -> WinKeyAction {
         if flags.contains(LLKHF_INJECTED) {
             return WinKeyAction::PassThrough;
+        }
+
+        let alt = alt_bit(vk);
+        if alt != 0 {
+            if down {
+                self.0 |= alt;
+            } else {
+                self.0 &= !alt;
+                if (self.0 & ALT_TAB_ACTIVE) != 0 && (self.0 & ALT_HELD) == 0 {
+                    self.0 &= !ALT_TAB_ACTIVE;
+                    return WinKeyAction::AltTabCommitPassThrough;
+                }
+            }
+        } else if down
+            && !physical_alt_down
+            && (self.0 & ALT_HELD) != 0
+            && (self.0 & ALT_TAB_ACTIVE) == 0
+        {
+            self.0 &= !ALT_HELD;
+        }
+
+        if (self.0 & ALT_TAB_ACTIVE) != 0 {
+            if vk == u32::from(VK_TAB.0) {
+                if down {
+                    if (self.0 & INTERCEPT_ALT_TAB) != 0
+                        && (self.0 & SUPPRESSED) == 0
+                        && !ctrl_down
+                        && (self.0 & WIN_HELD) == 0
+                    {
+                        return WinKeyAction::AltTabStep {
+                            reverse: shift_down,
+                        };
+                    }
+                    if ctrl_down || (self.0 & WIN_HELD) != 0 {
+                        self.0 &= !ALT_TAB_ACTIVE;
+                        return WinKeyAction::AltTabCancelPassThrough;
+                    }
+                } else {
+                    return WinKeyAction::Swallow;
+                }
+            } else if down {
+                match vk as u16 {
+                    code if code == VK_RIGHT.0 || code == VK_DOWN.0 => {
+                        return WinKeyAction::AltTabStep { reverse: false };
+                    }
+                    code if code == VK_LEFT.0 || code == VK_UP.0 => {
+                        return WinKeyAction::AltTabStep { reverse: true };
+                    }
+                    code if code == VK_ESCAPE.0 => {
+                        self.0 &= !ALT_TAB_ACTIVE;
+                        return WinKeyAction::AltTabCancel;
+                    }
+                    code if code == VK_RETURN.0 => {
+                        self.0 &= !ALT_TAB_ACTIVE;
+                        return WinKeyAction::AltTabCommitSwallow;
+                    }
+                    _ => {}
+                }
+            }
+        } else if vk == u32::from(VK_TAB.0) && down {
+            let alt_is_down = (self.0 & ALT_HELD) != 0 || physical_alt_down;
+            if (self.0 & INTERCEPT_ALT_TAB) != 0
+                && (self.0 & SUPPRESSED) == 0
+                && alt_is_down
+                && !ctrl_down
+                && (self.0 & WIN_HELD) == 0
+            {
+                self.0 |= ALT_TAB_ACTIVE;
+                return WinKeyAction::AltTabStep {
+                    reverse: shift_down,
+                };
+            }
         }
 
         let shortcut = match vk {
@@ -182,14 +292,17 @@ impl AtomicWinKeyState {
         }
     }
 
-    fn set_suppressed(&self, suppressed: bool) {
+    fn set_suppressed(&self, suppressed: bool) -> bool {
+        let mut canceled_alt_tab = false;
         self.update(|bits| {
             if suppressed {
-                (bits | SUPPRESSED) & !SOLO_CANDIDATE
+                canceled_alt_tab = (bits & ALT_TAB_ACTIVE) != 0;
+                (bits | SUPPRESSED) & !(SOLO_CANDIDATE | ALT_TAB_ACTIVE)
             } else {
                 bits & !(SUPPRESSED | FS_SOLO_CANDIDATE)
             }
         });
+        canceled_alt_tab
     }
 
     fn set_options(&self, intercept_win_key: bool, intercept_win_r: bool) {
@@ -225,8 +338,36 @@ impl AtomicWinKeyState {
         });
     }
 
+    fn set_alt_tab_enabled(&self, enabled: bool) -> bool {
+        let mut canceled_alt_tab = false;
+        self.update(|bits| {
+            if enabled {
+                bits | INTERCEPT_ALT_TAB
+            } else {
+                canceled_alt_tab = (bits & ALT_TAB_ACTIVE) != 0;
+                bits & !(INTERCEPT_ALT_TAB | ALT_TAB_ACTIVE)
+            }
+        });
+        canceled_alt_tab
+    }
+
+    fn set_alt_tab_active(&self, active: bool) {
+        if active {
+            self.0.fetch_or(ALT_TAB_ACTIVE, Ordering::Relaxed);
+        } else {
+            self.0.fetch_and(!ALT_TAB_ACTIVE, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_alt_tab_active(&self) -> bool {
+        (self.0.load(Ordering::Relaxed) & ALT_TAB_ACTIVE) != 0
+    }
+
     fn has_active_capture(&self) -> bool {
-        (self.0.load(Ordering::Relaxed) & (RUN_KEY_CAPTURED | A_KEY_CAPTURED | WIN_HELD)) != 0
+        (self.0.load(Ordering::Relaxed)
+            & (RUN_KEY_CAPTURED | A_KEY_CAPTURED | WIN_HELD | ALT_TAB_ACTIVE))
+            != 0
     }
 
     fn clear_stale_win_held(&self) {
@@ -236,6 +377,7 @@ impl AtomicWinKeyState {
         );
     }
 
+    #[cfg(test)]
     fn on_key(
         &self,
         vk: u32,
@@ -243,10 +385,32 @@ impl AtomicWinKeyState {
         flags: KBDLLHOOKSTRUCT_FLAGS,
         chord_blocked: bool,
     ) -> WinKeyAction {
+        self.on_key_with_mods(vk, down, flags, chord_blocked, false, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_key_with_mods(
+        &self,
+        vk: u32,
+        down: bool,
+        flags: KBDLLHOOKSTRUCT_FLAGS,
+        chord_blocked: bool,
+        physical_alt_down: bool,
+        shift_down: bool,
+        ctrl_down: bool,
+    ) -> WinKeyAction {
         let mut action = WinKeyAction::PassThrough;
         self.update(|bits| {
             let mut state = WinKeyState(bits);
-            action = state.on_key(vk, down, flags, chord_blocked);
+            action = state.on_key_with_mods(
+                vk,
+                down,
+                flags,
+                chord_blocked,
+                physical_alt_down,
+                shift_down,
+                ctrl_down,
+            );
             state.0
         });
         action
@@ -350,6 +514,11 @@ impl WinKeyHook {
                 if held != 0 {
                     held |= CHORD_USED;
                 }
+                for key in [VK_LMENU, VK_RMENU] {
+                    if key_is_down(key) {
+                        held |= alt_bit(u32::from(key.0));
+                    }
+                }
                 if key_is_down(VIRTUAL_KEY(RUN_KEY as u16)) {
                     held |= RUN_KEY_DOWN;
                 }
@@ -438,7 +607,7 @@ impl WinKeyHook {
     }
 
     pub fn set_suppressed(suppressed: bool) {
-        HOOK_STATE.set_suppressed(suppressed);
+        post_alt_tab_cancel_if_needed(HOOK_STATE.set_suppressed(suppressed));
     }
 
     pub fn set_options(intercept_win_key: bool, intercept_win_r: bool) {
@@ -451,6 +620,22 @@ impl WinKeyHook {
 
     pub fn set_block_in_fullscreen(enabled: bool) {
         HOOK_STATE.set_block_in_fullscreen(enabled);
+    }
+
+    pub fn set_alt_tab_enabled(&self, enabled: bool) {
+        post_alt_tab_cancel_if_needed(HOOK_STATE.set_alt_tab_enabled(enabled));
+    }
+
+    pub fn set_alt_tab_active(&self, active: bool) {
+        HOOK_STATE.set_alt_tab_active(active);
+    }
+
+    pub fn should_keep_win_key_hook_alive(cfg: &crate::config::AppConfig) -> bool {
+        cfg.intercept_win_key
+            || cfg.intercept_win_r
+            || cfg.intercept_win_a
+            || cfg.block_win_key_in_fullscreen
+            || cfg.alt_tab_3d_enabled
     }
 
     pub fn has_active_capture(&self) -> bool {
@@ -498,6 +683,22 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
+fn post_alt_tab_cancel_if_needed(was_active: bool) {
+    if was_active {
+        let target = HOOK_TARGET_HWND.load(Ordering::Acquire);
+        if target != 0 {
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(target as *mut _),
+                    WM_CHALZDOCK_ALT_TAB_CANCEL,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
+}
+
 fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     let target = HOOK_TARGET_HWND.load(Ordering::Acquire);
     if target == 0 || key.flags.contains(LLKHF_INJECTED) {
@@ -510,13 +711,88 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         HOOK_STATE.clear_stale_win_held();
         win_held = false;
     }
+    let physical_alt_down = key_is_down(VK_MENU) || key_is_down(VK_LMENU) || key_is_down(VK_RMENU);
+    let shift_down = key_is_down(VK_SHIFT);
+    let ctrl_down = key_is_down(VK_CONTROL);
     let shortcut_candidate = win_held && matches!(key.vkCode, RUN_KEY | A_KEY);
     let chord_blocked = down
         && (shortcut_candidate || (!win_held && win_bit(key.vkCode) != 0))
-        && ([VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(key_is_down)
+        && (ctrl_down
+            || physical_alt_down
+            || shift_down
             || (key.vkCode == RUN_KEY && mouse_button_held()));
-    let action = HOOK_STATE.on_key(key.vkCode, down, key.flags, chord_blocked);
+    let was_alt_tab_active = HOOK_STATE.0.load(Ordering::Relaxed) & ALT_TAB_ACTIVE != 0;
+    let action = HOOK_STATE.on_key_with_mods(
+        key.vkCode,
+        down,
+        key.flags,
+        chord_blocked,
+        physical_alt_down,
+        shift_down,
+        ctrl_down,
+    );
     let (message, capture_bit) = match action {
+        WinKeyAction::AltTabStep { reverse } => {
+            if !was_alt_tab_active {
+                // Inject harmless 0xE8 menu mask while Alt is held so releasing Alt never
+                // activates the previous app's menu bar and steals foreground focus back.
+                let _ = send_menu_mask();
+            }
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(target as *mut _),
+                    WM_CHALZDOCK_ALT_TAB_STEP,
+                    WPARAM(usize::from(reverse)),
+                    LPARAM(0),
+                )
+            };
+            return true;
+        }
+        WinKeyAction::AltTabCommitPassThrough => {
+            let masked = send_masked_win_release(VIRTUAL_KEY(key.vkCode as u16));
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(target as *mut _),
+                    WM_CHALZDOCK_ALT_TAB_COMMIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            return masked;
+        }
+        WinKeyAction::AltTabCommitSwallow => {
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(target as *mut _),
+                    WM_CHALZDOCK_ALT_TAB_COMMIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            return true;
+        }
+        WinKeyAction::AltTabCancel => {
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(target as *mut _),
+                    WM_CHALZDOCK_ALT_TAB_CANCEL,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            return true;
+        }
+        WinKeyAction::AltTabCancelPassThrough => {
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(target as *mut _),
+                    WM_CHALZDOCK_ALT_TAB_CANCEL,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            return false;
+        }
         WinKeyAction::TriggerStartMenu if !mouse_button_held() => {
             let win_vk = VIRTUAL_KEY(key.vkCode as u16);
             if !send_masked_win_release(win_vk) {
@@ -621,8 +897,9 @@ mod tests {
         VK_A, VK_D, VK_E, VK_G, VK_L, VK_LSHIFT, VK_R, VK_S, VK_TAB,
     };
     use WinKeyAction::{
-        BlockStartMenu, PassThrough, Swallow, TriggerControlCenter, TriggerRunDialog,
-        TriggerStartMenu,
+        AltTabCancel, AltTabCancelPassThrough, AltTabCommitPassThrough, AltTabCommitSwallow,
+        AltTabStep, BlockStartMenu,
+        PassThrough, Swallow, TriggerControlCenter, TriggerRunDialog, TriggerStartMenu,
     };
 
     impl Default for WinKeyState {
@@ -1101,6 +1378,7 @@ mod tests {
         let second = WinKeyHook::start_with_all_options(fake_hwnd, false, false, false, true, false)
             .expect("win-key-hook thread should reinstall");
         assert!(second.is_alive());
+        second.set_alt_tab_enabled(false);
         assert_eq!(
             HOOK_STATE.0.load(Ordering::Relaxed) & (OPTIONS | SUPPRESSED),
             BLOCK_WIN_FULLSCREEN
@@ -1147,5 +1425,226 @@ mod tests {
         assert_eq!(press(VK_R, false), PassThrough);
         assert_eq!(press(VK_A, true), PassThrough);
         assert_eq!(press(VK_A, false), PassThrough);
+    }
+
+    #[test]
+    fn alt_tab_and_shift_tab_step_and_alt_release_commits_with_passthrough() {
+        for alt in [VK_LMENU, VK_RMENU] {
+            let mut state = WinKeyState::default();
+            assert_eq!(key(&mut state, alt, true), PassThrough);
+            assert_eq!(
+                state.on_key_with_mods(
+                    VK_TAB.0.into(),
+                    true,
+                    Default::default(),
+                    false,
+                    true,
+                    false,
+                    false
+                ),
+                AltTabStep { reverse: false }
+            );
+            assert_ne!(state.0 & ALT_TAB_ACTIVE, 0);
+            assert_eq!(key(&mut state, VK_TAB, false), Swallow);
+
+            assert_eq!(
+                state.on_key_with_mods(
+                    VK_TAB.0.into(),
+                    true,
+                    Default::default(),
+                    false,
+                    true,
+                    true,
+                    false
+                ),
+                AltTabStep { reverse: true }
+            );
+            assert_eq!(key(&mut state, VK_TAB, false), Swallow);
+
+            // Releasing Alt commits and MUST pass through so Windows never sticks Alt.
+            assert_eq!(key(&mut state, alt, false), AltTabCommitPassThrough);
+            assert_eq!(state.0 & ALT_TAB_ACTIVE, 0);
+            assert_eq!(state.0 & ALT_HELD, 0);
+            assert_eq!(key(&mut state, alt, false), PassThrough);
+        }
+    }
+
+    #[test]
+    fn alt_tab_arrows_escape_and_enter_behave_cleanly() {
+        let mut state = WinKeyState::default();
+        assert_eq!(key(&mut state, VK_LMENU, true), PassThrough);
+        assert_eq!(
+            state.on_key_with_mods(
+                VK_TAB.0.into(),
+                true,
+                Default::default(),
+                false,
+                true,
+                false,
+                false
+            ),
+            AltTabStep { reverse: false }
+        );
+        assert_eq!(key(&mut state, VK_TAB, false), Swallow);
+
+        assert_eq!(key(&mut state, VK_RIGHT, true), AltTabStep { reverse: false });
+        assert_eq!(key(&mut state, VK_DOWN, true), AltTabStep { reverse: false });
+        assert_eq!(key(&mut state, VK_LEFT, true), AltTabStep { reverse: true });
+        assert_eq!(key(&mut state, VK_UP, true), AltTabStep { reverse: true });
+
+        assert_eq!(key(&mut state, VK_ESCAPE, true), AltTabCancel);
+        assert_eq!(state.0 & ALT_TAB_ACTIVE, 0);
+        // Releasing Alt after Escape should not double-commit.
+        assert_eq!(key(&mut state, VK_LMENU, false), PassThrough);
+
+        // Start a fresh Alt+Tab session and confirm with Enter.
+        assert_eq!(key(&mut state, VK_LMENU, true), PassThrough);
+        assert_eq!(
+            state.on_key_with_mods(
+                VK_TAB.0.into(),
+                true,
+                Default::default(),
+                false,
+                true,
+                false,
+                false
+            ),
+            AltTabStep { reverse: false }
+        );
+        assert_eq!(key(&mut state, VK_RETURN, true), AltTabCommitSwallow);
+        assert_eq!(state.0 & ALT_TAB_ACTIVE, 0);
+        assert_eq!(key(&mut state, VK_LMENU, false), PassThrough);
+    }
+
+    #[test]
+    fn ctrl_alt_tab_during_active_session_cancels_and_passes_through_both_down_and_up() {
+        let mut state = WinKeyState(INTERCEPT_ALT_TAB);
+        assert_eq!(key(&mut state, VK_LMENU, true), PassThrough);
+        assert_eq!(
+            state.on_key_with_mods(
+                VK_TAB.0.into(),
+                true,
+                Default::default(),
+                false,
+                true,
+                false,
+                false
+            ),
+            AltTabStep { reverse: false }
+        );
+        assert_eq!(key(&mut state, VK_TAB, false), Swallow);
+        assert_ne!(state.0 & ALT_TAB_ACTIVE, 0);
+
+        // Pressing Ctrl+Alt+Tab while active cancels CoverFlow and passes Tab down & up through.
+        assert_eq!(
+            state.on_key_with_mods(
+                VK_TAB.0.into(),
+                true,
+                Default::default(),
+                false,
+                true,
+                false,
+                true
+            ),
+            AltTabCancelPassThrough
+        );
+        assert_eq!(state.0 & ALT_TAB_ACTIVE, 0);
+        assert_eq!(
+            state.on_key_with_mods(
+                VK_TAB.0.into(),
+                false,
+                Default::default(),
+                false,
+                true,
+                false,
+                true
+            ),
+            PassThrough
+        );
+        // Releasing Alt afterwards must not commit.
+        assert_eq!(key(&mut state, VK_LMENU, false), PassThrough);
+    }
+
+    #[test]
+    fn alt_tab_passes_through_in_fullscreen_and_for_ctrl_alt_tab_and_when_disabled() {
+        // Fullscreen suppression passes Alt+Tab through and cancels any active session.
+        let state = AtomicWinKeyState(AtomicU32::new(OPTIONS));
+        assert_eq!(state.on_key(VK_LMENU.0.into(), true, Default::default(), false), PassThrough);
+        assert_eq!(
+            state.on_key_with_mods(
+                VK_TAB.0.into(),
+                true,
+                Default::default(),
+                false,
+                true,
+                false,
+                false
+            ),
+            AltTabStep { reverse: false }
+        );
+        assert!(state.is_alt_tab_active());
+        assert!(state.set_suppressed(true));
+        assert!(!state.is_alt_tab_active());
+        assert_eq!(
+            state.on_key_with_mods(
+                VK_TAB.0.into(),
+                true,
+                Default::default(),
+                false,
+                true,
+                false,
+                false
+            ),
+            PassThrough
+        );
+        assert_eq!(state.on_key(VK_LMENU.0.into(), false, Default::default(), false), PassThrough);
+
+        // Ctrl+Alt+Tab passes through.
+        let mut plain = WinKeyState::default();
+        assert_eq!(key(&mut plain, VK_LMENU, true), PassThrough);
+        assert_eq!(
+            plain.on_key_with_mods(
+                VK_TAB.0.into(),
+                true,
+                Default::default(),
+                false,
+                true,
+                false,
+                true
+            ),
+            PassThrough
+        );
+        assert_eq!(key(&mut plain, VK_TAB, false), PassThrough);
+        assert_eq!(key(&mut plain, VK_LMENU, false), PassThrough);
+
+        // Disabled option passes through and cancels active session.
+        let disabled = AtomicWinKeyState(AtomicU32::new(OPTIONS));
+        assert_eq!(
+            disabled.on_key_with_mods(
+                VK_TAB.0.into(),
+                true,
+                Default::default(),
+                false,
+                true,
+                false,
+                false
+            ),
+            AltTabStep { reverse: false }
+        );
+        assert!(disabled.is_alt_tab_active());
+        assert!(disabled.set_alt_tab_enabled(false));
+        assert!(!disabled.is_alt_tab_active());
+        assert_eq!(
+            disabled.on_key_with_mods(
+                VK_TAB.0.into(),
+                true,
+                Default::default(),
+                false,
+                true,
+                false,
+                false
+            ),
+            PassThrough
+        );
     }
 }

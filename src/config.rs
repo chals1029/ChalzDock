@@ -20,6 +20,37 @@ pub enum ThemePreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum WidgetPlacement {
+    #[default]
+    Island,
+    Dock,
+    Both,
+    Off,
+}
+
+impl WidgetPlacement {
+    pub const ALL: [Self; 4] = [Self::Island, Self::Dock, Self::Both, Self::Off];
+
+    pub fn on_island(self) -> bool {
+        matches!(self, Self::Island | Self::Both)
+    }
+
+    pub fn on_dock(self) -> bool {
+        matches!(self, Self::Dock | Self::Both)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Island => "Island",
+            Self::Dock => "Dock",
+            Self::Both => "Both",
+            Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum DockPosition {
     #[default]
     Bottom,
@@ -313,6 +344,18 @@ fn default_liquid_lens_enabled() -> bool {
     true
 }
 
+fn default_alt_tab_3d_card_scale() -> f32 {
+    1.0
+}
+
+fn default_alt_tab_3d_tilt_deg() -> f32 {
+    24.0
+}
+
+fn default_alt_tab_3d_backdrop_dim() -> f32 {
+    0.45
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -343,6 +386,36 @@ pub struct AppConfig {
     pub intercept_win_a: bool,
     #[serde(default = "default_true")]
     pub block_win_key_in_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub alt_tab_3d_enabled: bool,
+    #[serde(default = "default_alt_tab_3d_card_scale")]
+    pub alt_tab_3d_card_scale: f32,
+    #[serde(default = "default_alt_tab_3d_tilt_deg")]
+    pub alt_tab_3d_tilt_deg: f32,
+    #[serde(default = "default_alt_tab_3d_backdrop_dim")]
+    pub alt_tab_3d_backdrop_dim: f32,
+    #[serde(default = "default_true")]
+    pub alt_tab_3d_reflections: bool,
+    #[serde(default)]
+    pub widget_media: WidgetPlacement,
+    #[serde(default)]
+    pub widget_weather: WidgetPlacement,
+    #[serde(default)]
+    pub widget_ai: WidgetPlacement,
+    #[serde(default)]
+    pub widget_timer: WidgetPlacement,
+    #[serde(default)]
+    pub widget_shelf: WidgetPlacement,
+    #[serde(default)]
+    pub widget_awake: WidgetPlacement,
+    #[serde(default = "default_true")]
+    pub dock_stats_enabled: bool,
+    #[serde(default)]
+    pub dock_battery_enabled: bool,
+    #[serde(default)]
+    pub dock_quick_tools_enabled: bool,
+    #[serde(default)]
+    pub dock_dnd_enabled: bool,
     #[serde(default = "default_true")]
     pub global_shortcuts_enabled: bool,
     pub spotlight_hotkey: SpotlightHotkey,
@@ -393,6 +466,21 @@ impl Default for AppConfig {
             intercept_win_r: true,
             intercept_win_a: true,
             block_win_key_in_fullscreen: true,
+            alt_tab_3d_enabled: true,
+            alt_tab_3d_card_scale: default_alt_tab_3d_card_scale(),
+            alt_tab_3d_tilt_deg: default_alt_tab_3d_tilt_deg(),
+            alt_tab_3d_backdrop_dim: default_alt_tab_3d_backdrop_dim(),
+            alt_tab_3d_reflections: true,
+            widget_media: WidgetPlacement::Island,
+            widget_weather: WidgetPlacement::Island,
+            widget_ai: WidgetPlacement::Island,
+            widget_timer: WidgetPlacement::Island,
+            widget_shelf: WidgetPlacement::Island,
+            widget_awake: WidgetPlacement::Island,
+            dock_stats_enabled: true,
+            dock_battery_enabled: false,
+            dock_quick_tools_enabled: false,
+            dock_dnd_enabled: false,
             global_shortcuts_enabled: true,
             spotlight_hotkey: SpotlightHotkey::AltSpace,
             theme: ThemePreset::SmokedObsidian,
@@ -474,6 +562,24 @@ impl AppConfig {
         self.glass_dispersion =
             clamp_finite(self.glass_dispersion, defaults.glass_dispersion, 0.0, 1.5);
         self.glass_frost = clamp_finite(self.glass_frost, defaults.glass_frost, 0.0, 1.0);
+        self.alt_tab_3d_card_scale = clamp_finite(
+            self.alt_tab_3d_card_scale,
+            defaults.alt_tab_3d_card_scale,
+            0.75,
+            1.25,
+        );
+        self.alt_tab_3d_tilt_deg = clamp_finite(
+            self.alt_tab_3d_tilt_deg,
+            defaults.alt_tab_3d_tilt_deg,
+            0.0,
+            60.0,
+        );
+        self.alt_tab_3d_backdrop_dim = clamp_finite(
+            self.alt_tab_3d_backdrop_dim,
+            defaults.alt_tab_3d_backdrop_dim,
+            0.0,
+            0.85,
+        );
         if let Some(loc) = &self.weather_location {
             if !loc.lat.is_finite() || !loc.lon.is_finite() {
                 self.weather_location = None;
@@ -564,6 +670,7 @@ mod tests {
         assert!(config.intercept_win_r);
         assert!(config.intercept_win_a);
         assert!(config.block_win_key_in_fullscreen);
+        assert!(config.alt_tab_3d_enabled);
         assert!(config.global_shortcuts_enabled);
         assert_eq!(config.spotlight_hotkey, SpotlightHotkey::AltSpace);
         assert_eq!(config.dock_height, 52.0);
@@ -576,6 +683,7 @@ mod tests {
             intercept_win_r: false,
             intercept_win_a: false,
             block_win_key_in_fullscreen: false,
+            alt_tab_3d_enabled: false,
             global_shortcuts_enabled: false,
             spotlight_hotkey: SpotlightHotkey::CtrlSpace,
             ..AppConfig::default()
@@ -584,14 +692,110 @@ mod tests {
         let json = serde_json::to_value(config).unwrap();
         assert_eq!(json["spotlight_hotkey"], "ctrl_space");
         assert_eq!(json["block_win_key_in_fullscreen"], false);
+        assert_eq!(json["alt_tab_3d_enabled"], false);
         let restored: AppConfig = serde_json::from_value(json).unwrap();
 
         assert!(!restored.intercept_win_key);
         assert!(!restored.intercept_win_r);
         assert!(!restored.intercept_win_a);
         assert!(!restored.block_win_key_in_fullscreen);
+        assert!(!restored.alt_tab_3d_enabled);
         assert!(!restored.global_shortcuts_enabled);
         assert_eq!(restored.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
+    }
+
+    #[test]
+    fn alt_tab_3d_customization_defaults_round_trip_and_clamps() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":50}"#).unwrap();
+        assert_eq!(legacy.alt_tab_3d_card_scale, 1.0);
+        assert_eq!(legacy.alt_tab_3d_tilt_deg, 24.0);
+        assert_eq!(legacy.alt_tab_3d_backdrop_dim, 0.45);
+        assert!(legacy.alt_tab_3d_reflections);
+
+        let custom = AppConfig {
+            alt_tab_3d_card_scale: 1.18,
+            alt_tab_3d_tilt_deg: 24.0,
+            alt_tab_3d_backdrop_dim: 0.25,
+            alt_tab_3d_reflections: false,
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_value(&custom).unwrap();
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert!((restored.alt_tab_3d_card_scale - 1.18).abs() < 1e-5);
+        assert!((restored.alt_tab_3d_tilt_deg - 24.0).abs() < 1e-5);
+        assert!((restored.alt_tab_3d_backdrop_dim - 0.25).abs() < 1e-5);
+        assert!(!restored.alt_tab_3d_reflections);
+
+        let extreme = AppConfig {
+            alt_tab_3d_card_scale: 5.0,
+            alt_tab_3d_tilt_deg: -15.0,
+            alt_tab_3d_backdrop_dim: f32::NAN,
+            ..AppConfig::default()
+        }
+        .clamped();
+        assert_eq!(extreme.alt_tab_3d_card_scale, 1.25);
+        assert_eq!(extreme.alt_tab_3d_tilt_deg, 0.0);
+        assert_eq!(extreme.alt_tab_3d_backdrop_dim, 0.45);
+    }
+
+    #[test]
+    fn widget_placement_defaults_round_trip_and_helpers() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":48}"#).unwrap();
+        assert_eq!(legacy.widget_media, WidgetPlacement::Island);
+        assert_eq!(legacy.widget_weather, WidgetPlacement::Island);
+        assert_eq!(legacy.widget_ai, WidgetPlacement::Island);
+        assert_eq!(legacy.widget_timer, WidgetPlacement::Island);
+        assert_eq!(legacy.widget_shelf, WidgetPlacement::Island);
+        assert_eq!(legacy.widget_awake, WidgetPlacement::Island);
+        assert!(legacy.dock_stats_enabled);
+        assert!(!legacy.dock_battery_enabled);
+        assert!(!legacy.dock_quick_tools_enabled);
+        assert!(!legacy.dock_dnd_enabled);
+
+        assert!(WidgetPlacement::Island.on_island());
+        assert!(!WidgetPlacement::Island.on_dock());
+        assert!(!WidgetPlacement::Dock.on_island());
+        assert!(WidgetPlacement::Dock.on_dock());
+        assert!(WidgetPlacement::Both.on_island());
+        assert!(WidgetPlacement::Both.on_dock());
+        assert!(!WidgetPlacement::Off.on_island());
+        assert!(!WidgetPlacement::Off.on_dock());
+
+        let custom = AppConfig {
+            widget_media: WidgetPlacement::Both,
+            widget_weather: WidgetPlacement::Dock,
+            widget_ai: WidgetPlacement::Both,
+            widget_timer: WidgetPlacement::Dock,
+            widget_shelf: WidgetPlacement::Both,
+            widget_awake: WidgetPlacement::Dock,
+            dock_stats_enabled: false,
+            dock_battery_enabled: true,
+            dock_quick_tools_enabled: true,
+            dock_dnd_enabled: true,
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_value(&custom).unwrap();
+        assert_eq!(json["widget_media"], "both");
+        assert_eq!(json["widget_weather"], "dock");
+        assert_eq!(json["widget_ai"], "both");
+        assert_eq!(json["widget_timer"], "dock");
+        assert_eq!(json["widget_shelf"], "both");
+        assert_eq!(json["widget_awake"], "dock");
+        assert_eq!(json["dock_stats_enabled"], false);
+        assert_eq!(json["dock_battery_enabled"], true);
+        assert_eq!(json["dock_quick_tools_enabled"], true);
+        assert_eq!(json["dock_dnd_enabled"], true);
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.widget_media, WidgetPlacement::Both);
+        assert_eq!(restored.widget_weather, WidgetPlacement::Dock);
+        assert_eq!(restored.widget_ai, WidgetPlacement::Both);
+        assert_eq!(restored.widget_timer, WidgetPlacement::Dock);
+        assert_eq!(restored.widget_shelf, WidgetPlacement::Both);
+        assert_eq!(restored.widget_awake, WidgetPlacement::Dock);
+        assert!(!restored.dock_stats_enabled);
+        assert!(restored.dock_battery_enabled);
+        assert!(restored.dock_quick_tools_enabled);
+        assert!(restored.dock_dnd_enabled);
     }
 
     #[test]
