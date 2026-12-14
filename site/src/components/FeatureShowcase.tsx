@@ -2,20 +2,20 @@ import { useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Activity,
-  BellOff,
+  AppWindow,
   Calendar,
-  Coffee,
+  Download,
   HardDrive,
   Layers,
   LayoutGrid,
+  Mic,
   Monitor,
-  Pipette,
   ScanText,
   Sliders,
   Sparkles,
   type LucideIcon,
 } from 'lucide-react';
-import { V140_HIGHLIGHTS } from '../data/dockData';
+import { V150_HIGHLIGHTS } from '../data/dockData';
 import { EASE_OUT_STRONG, REDUCED_INSTANT } from '../lib/motionTokens';
 
 type PanelId = 'stats' | 'island' | 'tray' | 'settings';
@@ -38,12 +38,12 @@ interface ShowcasePanel {
 }
 
 const HIGHLIGHT_ICONS: Record<string, LucideIcon> = {
+  'alt-tab-3d': AppWindow,
+  'modular-widgets': LayoutGrid,
+  'mic-privacy': Mic,
+  'win10-tray-update': Download,
   'ocr-extract': ScanText,
-  'keep-awake': Coffee,
   'preview-controls': Monitor,
-  'color-picker': Pipette,
-  'pill-huds': Sparkles,
-  'focus-update': BellOff,
 };
 
 const SHOWCASE_PANELS: ShowcasePanel[] = [
@@ -171,7 +171,7 @@ export function FeatureShowcase() {
               Every daily tool built into one bar.
             </h2>
             <p className="mt-1.5 text-sm text-zinc-400">
-              Real Direct2D captures from ChalzDock&apos;s core modules and v1.4.0 desktop tools.
+              Real Direct2D captures from ChalzDock&apos;s core modules and v1.5.0 desktop tools.
             </p>
           </div>
         </div>
@@ -261,19 +261,19 @@ export function FeatureShowcase() {
           })}
         </div>
 
-        {/* v1.4.0 Capabilities Grid (Hairline Grid, Zero Nested Cards) */}
+        {/* v1.5.0 Capabilities Grid (Hairline Grid, Zero Nested Cards) */}
         <div className="mt-16">
           <div className="mb-5 flex flex-wrap items-baseline justify-between gap-2">
             <h3 className="text-lg font-semibold tracking-[-0.02em] text-zinc-100">
-              Windows v1.4.0 Capabilities
+              Windows v1.5.0 Capabilities
             </h3>
             <span className="font-mono-tabular text-[11px] text-zinc-400">
-              D3D11 HLSL Liquid Glass · 398/398 Tests
+              D3D11 HLSL Liquid Glass · 450/450 Tests
             </span>
           </div>
 
           <div className="grid grid-cols-1 border-y border-white/[0.08] sm:grid-cols-2 lg:grid-cols-3">
-            {V140_HIGHLIGHTS.map((item, idx) => {
+            {V150_HIGHLIGHTS.map((item, idx) => {
               const Icon = HIGHLIGHT_ICONS[item.id] ?? Sparkles;
               const isLastRowDesktop = idx >= 3;
               const isRightColDesktop = idx % 3 === 2;

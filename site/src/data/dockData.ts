@@ -1,14 +1,14 @@
 export type IslandTabId = 'music' | 'shelf' | 'ai' | 'timer' | 'weather';
 
 export const WINDOWS_RELEASE = {
-  version: 'v1.4.0',
-  sizeLabel: '2.95 MiB',
-  sizeBytes: '3,093,504 B',
-  sha256: 'E68F03E5C727CC2BB1DFC221F180F28D4F48705647F09E916B27608770FE4E13',
+  version: 'v1.5.0',
+  sizeLabel: '3.21 MiB',
+  sizeBytes: '3,360,768 B',
+  sha256: '97FE3B6FE48489BAD347CE3A43F1FEB41BF2836B647E8A6A3BEA00A31C42C324',
   downloadUrl: '/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
-  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.4.0',
+  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.5.0',
   releasesUrl: 'https://github.com/chals1029/ChalzDock/releases',
 } as const;
 
@@ -81,7 +81,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '2.95 MiB single EXE (3,093,504 B)',
+    chalz: '3.21 MiB single EXE (3,360,768 B)',
     wpf: 'App + .NET runtime',
     electron: 'App + Chromium bundle',
   },
@@ -98,7 +98,7 @@ export const ARCH_SPEC_ROWS_ACTIVE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '~2.1 MB --watchdog guard',
+    chalz: '~2.3 MB --watchdog guard',
     wpf: 'External helper process',
     electron: 'Multi-process renderer tree',
   },
@@ -138,7 +138,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '2.95 MiB Single EXE',
+    badge: '3.21 MiB Single EXE',
     file: 'src/main.rs',
     role: 'Branches early into --watchdog or initializes the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',
@@ -233,44 +233,44 @@ export interface ReleaseHighlight {
   summary: string;
 }
 
-export const V140_HIGHLIGHTS: ReleaseHighlight[] = [
+export const V150_HIGHLIGHTS: ReleaseHighlight[] = [
   {
-    id: 'ocr-extract',
-    title: 'Offline Screen Text Extractor (OCR)',
-    shortcut: 'Ctrl+Alt+O',
+    id: 'alt-tab-3d',
+    title: 'Liquid Glass 3D Cinema Alt-Tab',
+    shortcut: 'Alt+Tab',
     summary:
-      'Drag across any screen region to copy text offline via native Windows WinRT OCR and save it to your Shelf.',
+      'Hardware-accelerated curved D3D11 3D window carousel with live GPU previews and custom tilt, scale, dim, and reflections.',
   },
   {
-    id: 'keep-awake',
-    title: 'Keep-Awake & Audio Quick-Switch',
+    id: 'modular-widgets',
+    title: '10-Widget Modular Dock & Island Suite',
     summary:
-      'One-click Caffeine mode (30m / 1h / ∞) in Control Center plus a 1-click Audio Output drawer in Dynamic Island.',
+      'Place Now Playing, 3D Weather, AI Quota rings, Focus Timer, Shelf, Awake, Battery, Quick Tools, and DND on Island or Dock.',
+  },
+  {
+    id: 'mic-privacy',
+    title: 'Live Mic Privacy Alerts & 1-Click Mute',
+    summary:
+      'Dynamic Island live mic toast, iPhone-style orange idle dot, and macOS-style Control Center banner muting all active mics.',
+  },
+  {
+    id: 'win10-tray-update',
+    title: 'Win10 System Tray & 1-Click Updater',
+    summary:
+      'Native Windows 10 ToolbarWindow32 tray icon support plus a brushed-platinum Dock update button and clickable Island banner.',
+  },
+  {
+    id: 'ocr-extract',
+    title: 'Offline Screen OCR, Color Picker & Snip',
+    shortcut: 'Ctrl+Alt+O · P · S',
+    summary:
+      'Copy on-screen text offline via native Windows WinRT OCR, pick HEX/RGB colors, or snip regions straight to your Shelf.',
   },
   {
     id: 'preview-controls',
-    title: 'Live Window Preview Controls',
+    title: 'Live Window Previews & Audio Switcher',
     summary:
-      'DockDoor-style live thumbnails with Always-on-Top Pin, flush Snap Left/Right, Minimize, and Close.',
-  },
-  {
-    id: 'color-picker',
-    title: 'Liquid Glass Color Picker & Snip',
-    shortcut: 'Ctrl+Alt+P · S',
-    summary:
-      'Pixel-accurate desktop loupe for instant HEX/RGB copy and instant Region Snip straight to the Island Shelf.',
-  },
-  {
-    id: 'pill-huds',
-    title: 'Glanceable Pill & Gaming Win-Key Guard',
-    summary:
-      'Floating Liquid Glass status pill, Alcove-style System HUDs, and dedicated-thread fullscreen solo-Win blocking.',
-  },
-  {
-    id: 'focus-update',
-    title: 'Focus / DND & Smart Windows Update',
-    summary:
-      'One-click Do Not Disturb silence plus pending-reboot badge for Update & Restart or Update & Shut Down.',
+      'DockDoor-style live thumbnails with Always-on-Top Pin, flush Snap Left/Right, Minimize, Close, and Island audio output.',
   },
 ];
 
