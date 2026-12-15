@@ -151,7 +151,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetLastActivePopup,
-    GetWindowLongPtrW, GetWindowRect,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     LoadCursorW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW,
@@ -161,6 +161,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_CROSS, MA_ACTIVATE, MA_NOACTIVATE,
     MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, PBT_APMPOWERSTATUSCHANGE,
     PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, RI_KEY_BREAK, SMTO_ABORTIFHUNG,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SPI_SETDESKWALLPAPER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
@@ -1015,6 +1016,9 @@ unsafe extern "system" fn settings_wnd_proc(
             UiEvent::SettingsMouseUp
         }
         WM_DPICHANGED => {
+            if !hwnd.0.is_null() && !IsWindowVisible(hwnd).as_bool() {
+                return LRESULT(0);
+            }
             let new_dpi = (wp.0 & 0xFFFF) as u32;
             let new_dpi_scale = (new_dpi as f32 / 96.0).max(0.5);
             let suggested = *(lp.0 as *const RECT);
@@ -2617,9 +2621,74 @@ fn should_close_clock_on_deactivate(elapsed_since_open: Duration, clock_is_foreg
     elapsed_since_open >= Duration::from_millis(260) && !clock_is_foreground
 }
 
+fn hidden_overlay_parking_pos(
+    virtual_left: i32,
+    virtual_top: i32,
+    win_w: i32,
+    win_h: i32,
+) -> (i32, i32) {
+    let pad_x = win_w.max(4096).saturating_add(1024);
+    let pad_y = win_h.max(4096).saturating_add(1024);
+    (
+        virtual_left.saturating_sub(pad_x),
+        virtual_top.saturating_sub(pad_y),
+    )
+}
+
+fn current_hidden_overlay_pos(win_w: i32, win_h: i32) -> (i32, i32) {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        hidden_overlay_parking_pos(vx, vy, win_w, win_h)
+    }
+}
+
 fn hide_overlay(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
+        let mut r = RECT::default();
+        let (w, h) = if GetWindowRect(hwnd, &mut r).is_ok() {
+            ((r.right - r.left).max(0), (r.bottom - r.top).max(0))
+        } else {
+            (0, 0)
+        };
+        let (park_x, park_y) = current_hidden_overlay_pos(w, h);
+        // Windows 11 24H2 DWM / WinUI 3 (`DesktopChildSiteBridge`) quirk:
+        // a hidden `WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP` popup that has had
+        // `SetWindowDisplayAffinity` applied still swallows WinUI 3 pointer input over
+        // its last on-screen rect (e.g. File Explorer's header bar). Parking hidden
+        // overlays outside the entire virtual desktop guarantees zero ghost hit-blocking.
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            park_x,
+            park_y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn set_island_window_visible(island_hwnd: HWND, visible: bool, island_x: i32, island_y: i32) {
+    if visible {
+        unsafe {
+            let _ = SetWindowPos(
+                island_hwnd,
+                HWND_TOPMOST,
+                island_x,
+                island_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(island_hwnd, SW_SHOWNOACTIVATE);
+        }
+    } else {
+        hide_overlay(island_hwnd);
     }
 }
 
@@ -4222,14 +4291,15 @@ fn main() {
         eprintln!("Could not register the Shelf clipboard listener: {err}");
     }
 
+    let (hidden_x, hidden_y) = current_hidden_overlay_pos(settings_w_px, settings_h_px);
     let settings_hwnd = unsafe {
         CreateWindowExW(
             overlay_ex,
             w!("ChalzDock_Settings"),
             w!("ChalzDock Settings"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             settings_w_px,
             settings_h_px,
             None,
@@ -4246,8 +4316,8 @@ fn main() {
             w!("ChalzDock_Start"),
             w!("ChalzDock Start"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             start_w_px,
             start_h_px,
             None,
@@ -4264,8 +4334,8 @@ fn main() {
             w!("ChalzDock_Spotlight"),
             w!("ChalzDock Spotlight"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             spot_w_px,
             spot_h_px,
             None,
@@ -4282,8 +4352,8 @@ fn main() {
             w!("ChalzDock_Run"),
             w!("ChalzDock Run"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             run_w_px,
             run_h_px,
             None,
@@ -4300,8 +4370,8 @@ fn main() {
             w!("ChalzDock_Tray"),
             w!("ChalzDock Tray"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             tray_w_px,
             (TRAY_H as f32 * dpi_scale).round() as i32,
             None,
@@ -4318,8 +4388,8 @@ fn main() {
             w!("ChalzDock_Audio"),
             w!("ChalzDock Audio"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             audio_w_px,
             audio_h_px,
             None,
@@ -4336,8 +4406,8 @@ fn main() {
             w!("ChalzDock_Clock"),
             w!("ChalzDock Clock"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             clock_w_px,
             clock_h_px,
             None,
@@ -4354,8 +4424,8 @@ fn main() {
             w!("ChalzDock_Stats"),
             w!("ChalzDock Stats"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             stats_w_px,
             stats_h_px,
             None,
@@ -4372,8 +4442,8 @@ fn main() {
             w!("ChalzDock_AppMenu"),
             w!("ChalzDock App Menu"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             app_menu_w_px,
             app_menu_h_px,
             None,
@@ -4390,8 +4460,8 @@ fn main() {
             w!("ChalzDock_Preview"),
             w!("ChalzDock Preview"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             (240.0 * dpi_scale).round() as i32,
             (172.0 * dpi_scale).round() as i32,
             None,
@@ -4408,8 +4478,8 @@ fn main() {
             w!("ChalzDock_Stack"),
             w!("ChalzDock Stack"),
             WS_POPUP,
-            0,
-            0,
+            hidden_x,
+            hidden_y,
             (STACK_WIDTH as f32 * dpi_scale).round() as i32,
             (MAX_STACK_HEIGHT as f32 * dpi_scale).round() as i32,
             None,
@@ -4466,9 +4536,14 @@ fn main() {
     };
     unsafe {
         let _ = ShowWindow(dock_hwnd, SW_SHOWNOACTIVATE);
-        if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
-            let _ = ShowWindow(island_hwnd, SW_SHOWNOACTIVATE);
-        }
+    }
+    set_island_window_visible(
+        island_hwnd,
+        dynamic_island_effectively_visible(&cfg, suppressed_fullscreen),
+        island_x,
+        mon.bounds.top,
+    );
+    unsafe {
         let _ = RegisterHotKey(
             dock_hwnd,
             HOTKEY_REVEAL_DOCK,
@@ -7108,16 +7183,7 @@ fn main() {
                     let island_visible =
                         dynamic_island_effectively_visible(&cfg, suppressed_fullscreen);
                     if island_visible != old_island_visible {
-                        unsafe {
-                            let _ = ShowWindow(
-                                island_hwnd,
-                                if island_visible {
-                                    SW_SHOWNOACTIVATE
-                                } else {
-                                    SW_HIDE
-                                },
-                            );
-                        }
+                        set_island_window_visible(island_hwnd, island_visible, island_x, mon.bounds.top);
                         last_island_rgn = None;
                         if island_visible {
                             force_island_render = true;
@@ -9600,12 +9666,18 @@ fn main() {
             island_h_px = (ISLAND_HOST_H as f32 * island_scale).round() as u32;
             island_x =
                 mon.bounds.left + (mon.bounds.right - mon.bounds.left - island_w_px as i32) / 2;
+            let (target_ix, target_iy) =
+                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
+                    (island_x, mon.bounds.top)
+                } else {
+                    current_hidden_overlay_pos(island_w_px as i32, island_h_px as i32)
+                };
             unsafe {
                 let _ = SetWindowPos(
                     island_hwnd,
                     HWND_TOPMOST,
-                    island_x,
-                    mon.bounds.top,
+                    target_ix,
+                    target_iy,
                     island_w_px as i32,
                     island_h_px as i32,
                     SWP_NOACTIVATE,
@@ -10240,16 +10312,12 @@ fn main() {
             if fs_now != suppressed_fullscreen {
                 suppressed_fullscreen = fs_now;
                 WinKeyHook::set_suppressed(suppressed_fullscreen);
-                unsafe {
-                    let _ = ShowWindow(
-                        island_hwnd,
-                        if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
-                            SW_SHOWNOACTIVATE
-                        } else {
-                            SW_HIDE
-                        },
-                    );
-                }
+                set_island_window_visible(
+                    island_hwnd,
+                    dynamic_island_effectively_visible(&cfg, suppressed_fullscreen),
+                    island_x,
+                    mon.bounds.top,
+                );
                 last_island_rgn = None;
                 force_dock_render = true;
             }
@@ -12941,6 +13009,16 @@ mod tests {
             [UiEvent::SettingsDpiChanged(1.5, rect)] if *rect == fitted
         ));
         HIT_STATE.with(|h| assert_eq!(h.borrow().settings_scale, scale));
+    }
+
+    #[test]
+    fn hidden_overlay_parking_pos_stays_strictly_outside_large_negative_virtual_desktop() {
+        let (px, py) = hidden_overlay_parking_pos(-32000, -16000, 3840, 2160);
+        assert!(px + 3840 < -32000);
+        assert!(py + 2160 < -16000);
+        let (px2, py2) = hidden_overlay_parking_pos(0, 0, 660, 476);
+        assert!(px2 + 660 < 0);
+        assert!(py2 + 476 < 0);
     }
 
     #[test]

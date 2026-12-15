@@ -4,8 +4,9 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-    MONITOR_DEFAULTTONEAREST,
+    CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, GetRgnBox, GetWindowRgn,
+    MonitorFromPoint, MonitorFromWindow, SetWindowRgn, HRGN, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, NULLREGION, RGN_COPY, RGN_ERROR,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenEventW, OpenProcess, ResetEvent, SetEvent, WaitForSingleObject,
@@ -113,6 +114,7 @@ pub struct NativeTaskbarGuard {
     active: bool,
     watchdog_armed: bool,
     original_appbar_state: Option<usize>,
+    saved_tray_rgn: Option<HRGN>,
     changed_appbar_state: bool,
     appbar_dirty_ev: Option<HANDLE>,
     clean_exit_ev: Option<HANDLE>,
@@ -122,12 +124,14 @@ pub struct NativeTaskbarGuard {
 impl NativeTaskbarGuard {
     pub fn acquire(smart_auto_hide: bool) -> Self {
         let original_appbar_state = query_original_appbar_state();
+        let saved_tray_rgn = capture_original_primary_tray_region();
         let (watchdog_armed, appbar_dirty_ev, clean_exit_ev) =
             spawn_watchdog(original_appbar_state);
         let mut guard = Self {
             active: true,
             watchdog_armed,
             original_appbar_state,
+            saved_tray_rgn,
             changed_appbar_state: false,
             appbar_dirty_ev,
             clean_exit_ev,
@@ -177,16 +181,15 @@ impl NativeTaskbarGuard {
                             let _ = ResetEvent(ev);
                         }
                     }
-                    let _ = ShowWindow(tray, SW_HIDE);
-                    let _ = EnableWindow(tray, false);
+                    hide_taskbar_window(tray);
                 }
             }
             let _ = EnumWindows(Some(hide_secondary_proc), LPARAM(1));
         }
     }
 
-    /// Re-hides and disables Explorer's taskbar if Windows resurrected it (e.g. notifications,
-    /// bottom-edge hover, or display changes), unless temporarily paused for `Win+B` tray overflow.
+    /// Re-applies the empty window region to Explorer's taskbar if Windows resurrected or reset it
+    /// (e.g. display changes or explorer restart), unless temporarily paused for `Win+B` tray overflow.
     pub fn keep_hidden(&mut self) {
         if !self.active || !self.watchdog_armed {
             return;
@@ -201,18 +204,15 @@ impl NativeTaskbarGuard {
         }
         unsafe {
             if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-                if !tray.0.is_null()
-                    && (IsWindowVisible(tray).as_bool() || IsWindowEnabled(tray).as_bool())
-                {
-                    let _ = ShowWindow(tray, SW_HIDE);
-                    let _ = EnableWindow(tray, false);
+                if !tray.0.is_null() {
+                    ensure_taskbar_window_hidden(tray);
                 }
             }
             let _ = EnumWindows(Some(keep_hidden_secondary_proc), LPARAM(1));
         }
     }
 
-    /// Temporarily re-enables and reveals `Shell_TrayWnd` so native `Win+B` tray overflow can open,
+    /// Temporarily restores `Shell_TrayWnd` so native `Win+B` tray overflow can open,
     /// automatically resuming suppression once `duration` elapses.
     pub fn pause_hide_for(&mut self, duration: Duration) {
         if !self.watchdog_armed {
@@ -222,8 +222,7 @@ impl NativeTaskbarGuard {
         unsafe {
             if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
                 if !tray.0.is_null() {
-                    let _ = EnableWindow(tray, true);
-                    let _ = ShowWindow(tray, SW_SHOW);
+                    restore_taskbar_window(tray, self.saved_tray_rgn);
                 }
             }
         }
@@ -241,7 +240,6 @@ impl NativeTaskbarGuard {
         unsafe {
             if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
                 if !tray.0.is_null() {
-                    let _ = EnableWindow(tray, true);
                     if self.changed_appbar_state {
                         if let Some(orig) = self.original_appbar_state {
                             let mut abd = APPBARDATA {
@@ -257,7 +255,7 @@ impl NativeTaskbarGuard {
                             let _ = ResetEvent(ev);
                         }
                     }
-                    let _ = ShowWindow(tray, SW_SHOW);
+                    restore_taskbar_window(tray, self.saved_tray_rgn);
                 }
             }
             let _ = EnumWindows(Some(show_secondary_proc), LPARAM(0));
@@ -278,7 +276,35 @@ impl Drop for NativeTaskbarGuard {
             if let Some(ev) = self.clean_exit_ev.take() {
                 let _ = CloseHandle(ev);
             }
+            if let Some(rgn) = self.saved_tray_rgn.take() {
+                let _ = DeleteObject(rgn);
+            }
         }
+    }
+}
+
+fn capture_original_primary_tray_region() -> Option<HRGN> {
+    unsafe {
+        let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        if tray.0.is_null() {
+            return None;
+        }
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        if rgn.0.is_null() {
+            return None;
+        }
+        let kind = GetWindowRgn(tray, rgn);
+        if kind == RGN_ERROR || kind == NULLREGION {
+            let _ = DeleteObject(rgn);
+            return None;
+        }
+        let mut r = RECT::default();
+        let box_kind = GetRgnBox(rgn, &mut r);
+        if box_kind == NULLREGION || r.right <= r.left || r.bottom <= r.top {
+            let _ = DeleteObject(rgn);
+            return None;
+        }
+        Some(rgn)
     }
 }
 
@@ -310,31 +336,88 @@ unsafe fn is_taskbar_owned_tooltip(hwnd: HWND, cls: &str) -> bool {
     owner_cls == "Shell_TrayWnd" || owner_cls == "Shell_SecondaryTrayWnd"
 }
 
-unsafe extern "system" fn hide_secondary_proc(hwnd: HWND, armed_lparam: LPARAM) -> BOOL {
+/// Checks whether `hwnd` already has an empty window region (`NULLREGION` or zero-area box).
+unsafe fn is_window_region_empty(hwnd: HWND) -> bool {
+    let probe = CreateRectRgn(0, 0, 0, 0);
+    if probe.0.is_null() {
+        return false;
+    }
+    let kind = GetWindowRgn(hwnd, probe);
+    let empty = if kind == NULLREGION {
+        true
+    } else if kind != RGN_ERROR {
+        let mut r = RECT::default();
+        let box_kind = GetRgnBox(probe, &mut r);
+        box_kind == NULLREGION || r.right <= r.left || r.bottom <= r.top
+    } else {
+        false
+    };
+    let _ = DeleteObject(probe);
+    empty
+}
+
+/// Hides a native Windows taskbar window visually & from mouse hit-testing via an empty
+/// `0×0` window region while keeping `WS_VISIBLE` and `IsWindowEnabled` true.
+/// On Windows 11 24H2, calling `ShowWindow(Shell_TrayWnd, SW_HIDE)` breaks mouse input on
+/// File Explorer's WinUI 3 XAML header (`Microsoft.UI.Content.DesktopChildSiteBridge`).
+unsafe fn hide_taskbar_window(hwnd: HWND) {
+    if !IsWindowEnabled(hwnd).as_bool() {
+        let _ = EnableWindow(hwnd, true);
+    }
+    if !IsWindowVisible(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    let empty = CreateRectRgn(0, 0, 0, 0);
+    if !empty.0.is_null() && SetWindowRgn(hwnd, empty, true) == 0 {
+        let _ = DeleteObject(empty);
+    }
+}
+
+unsafe fn ensure_taskbar_window_hidden(hwnd: HWND) {
+    let need_enable = !IsWindowEnabled(hwnd).as_bool();
+    let need_show = !IsWindowVisible(hwnd).as_bool();
+    let need_rgn = !is_window_region_empty(hwnd);
+    if need_enable || need_show || need_rgn {
+        hide_taskbar_window(hwnd);
+    }
+}
+
+unsafe fn restore_taskbar_window(hwnd: HWND, saved_rgn: Option<HRGN>) {
+    if let Some(orig) = saved_rgn {
+        let copy = CreateRectRgn(0, 0, 0, 0);
+        if !copy.0.is_null() {
+            if CombineRgn(copy, orig, HRGN::default(), RGN_COPY) != RGN_ERROR
+                && SetWindowRgn(hwnd, copy, true) != 0
+            {
+                // Ownership of `copy` transferred to Windows.
+            } else {
+                let _ = DeleteObject(copy);
+                if is_window_region_empty(hwnd) {
+                    let _ = SetWindowRgn(hwnd, HRGN::default(), true);
+                }
+            }
+        }
+    } else if is_window_region_empty(hwnd) {
+        let _ = SetWindowRgn(hwnd, HRGN::default(), true);
+    }
+    let _ = EnableWindow(hwnd, true);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+}
+
+unsafe extern "system" fn hide_secondary_proc(hwnd: HWND, _armed_lparam: LPARAM) -> BOOL {
     let cls = window_class_name(hwnd);
     if cls == "Shell_SecondaryTrayWnd" {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        if armed_lparam.0 != 0 {
-            let _ = EnableWindow(hwnd, false);
-        }
+        hide_taskbar_window(hwnd);
     } else if is_taskbar_owned_tooltip(hwnd, &cls) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     BOOL(1)
 }
 
-unsafe extern "system" fn keep_hidden_secondary_proc(hwnd: HWND, armed_lparam: LPARAM) -> BOOL {
+unsafe extern "system" fn keep_hidden_secondary_proc(hwnd: HWND, _armed_lparam: LPARAM) -> BOOL {
     let cls = window_class_name(hwnd);
-    let armed = armed_lparam.0 != 0;
     if cls == "Shell_SecondaryTrayWnd" {
-        let visible = IsWindowVisible(hwnd).as_bool();
-        let need_disable = armed && IsWindowEnabled(hwnd).as_bool();
-        if visible || need_disable {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            if armed {
-                let _ = EnableWindow(hwnd, false);
-            }
-        }
+        ensure_taskbar_window_hidden(hwnd);
     } else if is_taskbar_owned_tooltip(hwnd, &cls) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
@@ -343,8 +426,7 @@ unsafe extern "system" fn keep_hidden_secondary_proc(hwnd: HWND, armed_lparam: L
 
 unsafe extern "system" fn show_secondary_proc(hwnd: HWND, _: LPARAM) -> BOOL {
     if window_class_name(hwnd) == "Shell_SecondaryTrayWnd" {
-        let _ = EnableWindow(hwnd, true);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        restore_taskbar_window(hwnd, None);
     }
     BOOL(1)
 }
@@ -468,7 +550,6 @@ fn restore_native_taskbar_on_crash(restore_appbar_state: Option<usize>) {
     unsafe {
         if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
             if !tray.0.is_null() {
-                let _ = EnableWindow(tray, true);
                 if let Some(orig_state) = restore_appbar_state {
                     let mut abd = APPBARDATA {
                         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -478,7 +559,7 @@ fn restore_native_taskbar_on_crash(restore_appbar_state: Option<usize>) {
                     };
                     SHAppBarMessage(ABM_SETSTATE, &mut abd);
                 }
-                let _ = ShowWindow(tray, SW_SHOW);
+                restore_taskbar_window(tray, None);
             }
         }
         let _ = EnumWindows(Some(show_secondary_proc), LPARAM(0));
