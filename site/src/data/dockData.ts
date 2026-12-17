@@ -1,14 +1,14 @@
 export type IslandTabId = 'music' | 'shelf' | 'ai' | 'timer' | 'weather';
 
 export const WINDOWS_RELEASE = {
-  version: 'v1.5.1',
+  version: 'v1.5.2',
   sizeLabel: '3.21 MiB',
-  sizeBytes: '3,361,792 B',
-  sha256: 'E11487F7C47E308AB41C522081FC808B058CFAAA4C24277176F6685844AC7E8F',
+  sizeBytes: '3,365,888 B',
+  sha256: '9F7402DAD778140ED12F124BEE88E732F10AEC4384F950D5044A8DCA9B1B37D2',
   downloadUrl: '/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
-  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.5.1',
+  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.5.2',
   releasesUrl: 'https://github.com/chals1029/ChalzDock/releases',
 } as const;
 
