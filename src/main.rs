@@ -535,6 +535,31 @@ fn cursor_at_dock_edge(pt: POINT, bounds: RECT, pos: DockPosition) -> bool {
     }
 }
 
+fn cursor_at_island_top_edge(
+    pt: POINT,
+    bounds: RECT,
+    dock_pos: DockPosition,
+    island_x: i32,
+    island_w_px: u32,
+    dpi_scale: f32,
+) -> bool {
+    if dock_pos.is_top() {
+        return false;
+    }
+    let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let top_edge_px = ((4.0 * scale).round() as i32).max(4);
+    let edge_inset_px =
+        ((40.0 * scale).round() as i32).clamp(20, (island_w_px as i32 / 4).max(20));
+    pt.y >= bounds.top
+        && pt.y <= bounds.top + top_edge_px
+        && pt.x >= island_x + edge_inset_px
+        && pt.x <= island_x + island_w_px as i32 - edge_inset_px
+}
+
 fn reposition_dock_for_edge(
     dock_hwnd: HWND,
     dock_view: &mut DockView,
@@ -4567,6 +4592,7 @@ fn main() {
         Err(_) => return,
     };
     island_view.set_dnd_active(cfg.dnd_enabled);
+    island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
     let power_brightness_notify = PowerSettingNotifyGuard(unsafe {
         RegisterPowerSettingNotification(
             HANDLE(dock_hwnd.0),
@@ -6523,6 +6549,11 @@ fn main() {
                         }
                         SettingsAction::SetIslandScale(v) => cfg.dynamic_island_scale = v,
                         SettingsAction::SetIslandOpacity(v) => cfg.dynamic_island_opacity = v,
+                        SettingsAction::SetIslandHoverHideDelayMs(ms) => {
+                            cfg.island_hover_hide_delay_ms = ms.min(1500);
+                            island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
+                            settings_dirty = true;
+                        }
                         SettingsAction::ToggleStartWithWindows => {
                             if set_start_with_windows(!startup_enabled) {
                                 startup_enabled = !startup_enabled;
@@ -6934,6 +6965,7 @@ fn main() {
                             let had_custom_weather = cfg.weather_location.is_some();
                             cfg = AppConfig::default();
                             island_view.set_dnd_active(cfg.dnd_enabled);
+                            island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
                             let _ = awake_ctrl.set_mode(AwakeMode::Off, Instant::now());
                             island_view.set_awake_active(false);
                             if let Some(av) = audio_pop.as_mut() {
@@ -10364,10 +10396,26 @@ fn main() {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
                 cursor_at_edge = cursor_at_dock_edge(pt, mon.bounds, cfg.dock_position);
-                cursor_at_top_center = !cfg.dock_position.is_top()
-                    && pt.y <= mon.bounds.top + 4
-                    && pt.x >= island_x + 40
-                    && pt.x <= island_x + island_w_px as i32 - 40;
+                cursor_at_top_center = island_effectively_visible
+                    && cursor_at_island_top_edge(
+                        pt,
+                        mon.bounds,
+                        cfg.dock_position,
+                        island_x,
+                        island_w_px,
+                        dpi_scale,
+                    );
+                let cursor_dip = if island_effectively_visible && island_scale > 0.0 {
+                    Some((
+                        (pt.x - island_x) as f32 / island_scale,
+                        (pt.y - mon.bounds.top) as f32 / island_scale,
+                    ))
+                } else {
+                    None
+                };
+                if island_view.reconcile_live_cursor(cursor_dip) {
+                    force_island_render = true;
+                }
             }
         }
 
@@ -10827,6 +10875,7 @@ fn main() {
                 }
             }
         }
+        island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
         let (island_spring, island_wave, island_timer_tick) = island_view.tick(
             dt,
             &media_snap,
@@ -11208,7 +11257,10 @@ fn main() {
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, false, 15, QS_ALLINPUT);
             }
-        } else if live_glass_active || preview_timer_pending {
+        } else if live_glass_active
+            || preview_timer_pending
+            || island_view.has_pending_hide_grace()
+        {
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
             }
@@ -13225,6 +13277,53 @@ mod tests {
         assert!(cursor_at_dock_edge(POINT { x: 1, y: 540 }, bounds, DockPosition::Left));
         assert!(!cursor_at_dock_edge(POINT { x: 1919, y: 540 }, bounds, DockPosition::Left));
         assert!(cursor_at_dock_edge(POINT { x: 1919, y: 540 }, bounds, DockPosition::Right));
+    }
+
+    #[test]
+    fn cursor_at_island_top_edge_is_dpi_aware_and_ignores_upper_monitor() {
+        let bounds_4k = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        // At 200% DPI (scale = 2.0), top_edge_px = 8px, island_w_px = 1280, edge_inset_px = 80
+        let island_x = 1280;
+        let island_w_px = 1280;
+        assert!(cursor_at_island_top_edge(
+            POINT { x: 1920, y: 8 },
+            bounds_4k,
+            DockPosition::Bottom,
+            island_x,
+            island_w_px,
+            2.0,
+        ));
+        assert!(!cursor_at_island_top_edge(
+            POINT { x: 1920, y: 9 },
+            bounds_4k,
+            DockPosition::Bottom,
+            island_x,
+            island_w_px,
+            2.0,
+        ));
+        // Cursor on upper stacked monitor (y < bounds.top) must not trigger
+        assert!(!cursor_at_island_top_edge(
+            POINT { x: 1920, y: -1 },
+            bounds_4k,
+            DockPosition::Bottom,
+            island_x,
+            island_w_px,
+            2.0,
+        ));
+        // Top dock disables island top-edge trigger
+        assert!(!cursor_at_island_top_edge(
+            POINT { x: 1920, y: 2 },
+            bounds_4k,
+            DockPosition::Top,
+            island_x,
+            island_w_px,
+            2.0,
+        ));
     }
 
     #[test]

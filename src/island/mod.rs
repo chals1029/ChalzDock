@@ -529,6 +529,68 @@ fn tick_toast_expiry(
     expired
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_island_auto_hide(
+    dock_hidden: bool,
+    expanded: bool,
+    has_toast: bool,
+    hovering_or_edge: bool,
+    delay_ms: u32,
+    now: Instant,
+    was_hovering_or_edge: &mut bool,
+    grace_until: &mut Option<Instant>,
+) -> bool {
+    if !dock_hidden {
+        *was_hovering_or_edge = false;
+        *grace_until = None;
+        return false;
+    }
+    if hovering_or_edge {
+        *was_hovering_or_edge = true;
+        *grace_until = None;
+        return false;
+    }
+    if expanded || has_toast {
+        *was_hovering_or_edge = false;
+        *grace_until = None;
+        return false;
+    }
+    if *was_hovering_or_edge {
+        *was_hovering_or_edge = false;
+        if delay_ms > 0 {
+            *grace_until = Some(now + Duration::from_millis(delay_ms as u64));
+            return false;
+        }
+        *grace_until = None;
+        return true;
+    }
+    if let Some(deadline) = *grace_until {
+        if delay_ms > 0 && now < deadline {
+            return false;
+        }
+        *grace_until = None;
+    }
+    true
+}
+
+fn reconcile_cursor_pos(
+    mouse_pos: &mut Option<(f32, f32)>,
+    drag_active: bool,
+    pill_rect: D2D_RECT_F,
+    cursor_dip: Option<(f32, f32)>,
+) -> bool {
+    if mouse_pos.is_some() && !drag_active {
+        let inside_pill = cursor_dip
+            .map(|(x, y)| point_in_rect(x, y, pill_rect))
+            .unwrap_or(false);
+        if !inside_pill {
+            *mouse_pos = None;
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub enum IslandAction {
     ToggleExpand,
@@ -775,6 +837,9 @@ pub struct DynamicIslandView {
     pub page_index: usize,
     pub expanded: bool,
     pub is_hidden: bool,
+    hover_hide_delay_ms: u32,
+    was_hovering_or_edge: bool,
+    hide_grace_until: Option<Instant>,
     dnd_active: bool,
     awake_active: bool,
     mic_usage: MicUsageState,
@@ -998,6 +1063,9 @@ impl DynamicIslandView {
             ai_provider_index: 0,
             wave_phase: 0.0,
             mouse_pos: None,
+            hover_hide_delay_ms: 450,
+            was_hovering_or_edge: false,
+            hide_grace_until: None,
             hits: Vec::new(),
             hits_dirty: false,
             render_dirty: false,
@@ -1028,6 +1096,28 @@ impl DynamicIslandView {
             self.update_available = available;
             self.render_dirty = true;
         }
+    }
+
+    pub fn set_hover_hide_delay_ms(&mut self, ms: u32) {
+        let clamped = ms.min(1500);
+        self.hover_hide_delay_ms = clamped;
+        if clamped == 0 {
+            self.hide_grace_until = None;
+        } else if let Some(deadline) = self.hide_grace_until {
+            let max_deadline = Instant::now() + Duration::from_millis(clamped as u64);
+            if deadline > max_deadline {
+                self.hide_grace_until = Some(max_deadline);
+            }
+        }
+    }
+
+    pub fn has_pending_hide_grace(&self) -> bool {
+        self.hide_grace_until.is_some()
+    }
+
+    pub fn reconcile_live_cursor(&mut self, cursor_dip: Option<(f32, f32)>) -> bool {
+        let drag_active = self.is_drag_active();
+        reconcile_cursor_pos(&mut self.mouse_pos, drag_active, self.pill_rect, cursor_dip)
     }
 
     pub fn current_page(&self) -> IslandPage {
@@ -1967,12 +2057,18 @@ impl DynamicIslandView {
             animating = true;
         }
 
-        // Sync Smart Auto-Hide with the bottom Dock
-        let want_hide = dock_hidden
-            && !self.expanded
-            && self.mouse_pos.is_none()
-            && !cursor_at_top_edge
-            && self.toast.is_none();
+        // Sync Smart Auto-Hide with the bottom Dock (with configurable hover-leave grace delay)
+        let hovering_or_edge = self.mouse_pos.is_some() || cursor_at_top_edge;
+        let want_hide = resolve_island_auto_hide(
+            dock_hidden,
+            self.expanded,
+            self.toast.is_some(),
+            hovering_or_edge,
+            self.hover_hide_delay_ms,
+            now,
+            &mut self.was_hovering_or_edge,
+            &mut self.hide_grace_until,
+        );
         self.is_hidden = want_hide;
         self.hide_spring.target = if want_hide { 1.0 } else { 0.0 };
         if self.hide_spring.step(dt) {
@@ -2075,6 +2171,7 @@ impl DynamicIslandView {
         shelf: &ShelfStore,
         update_status: &UpdateStatus,
     ) {
+        self.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
         self.update_available = matches!(update_status, UpdateStatus::Available(_));
         let next_show_media = cfg.widget_media.on_island();
         let next_show_weather = cfg.widget_weather.on_island();
@@ -10128,5 +10225,288 @@ mod tests {
 
         let generic = build_mic_toast(None, false, now);
         assert_eq!(generic.subtitle, "Microphone in use");
+    }
+
+    #[test]
+    fn auto_hide_grace_keeps_island_open_until_deadline_then_hides() {
+        let t0 = Instant::now();
+        let mut was_hover = false;
+        let mut grace = None;
+
+        // Cursor at top edge keeps grace_until None during continuous hover
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            true,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(was_hover);
+        assert!(grace.is_none());
+
+        // Leaving edge starts the 450ms grace countdown
+        let t_exit = t0 + Duration::from_millis(100);
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            450,
+            t_exit,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(!was_hover);
+        assert!(grace.is_some());
+
+        // Still visible at +200ms and +449ms after exit
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            450,
+            t_exit + Duration::from_millis(200),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_some());
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            450,
+            t_exit + Duration::from_millis(449),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_some());
+
+        // At +450ms after exit, grace expires and clears
+        assert!(resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            450,
+            t_exit + Duration::from_millis(450),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+    }
+
+    #[test]
+    fn auto_hide_grace_refreshes_on_hover_and_restarts_on_leave() {
+        let t0 = Instant::now();
+        let mut was_hover = false;
+        let mut grace = None;
+
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            true,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+
+        // Leave -> arms grace; re-enter Island at +300ms -> clears grace during continuous hover
+        let t_leave1 = t0 + Duration::from_millis(10);
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            450,
+            t_leave1,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_some());
+
+        let t_hover = t_leave1 + Duration::from_millis(300);
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            true,
+            450,
+            t_hover,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+
+        // Stay hovered past original deadline -> still open with grace_until == None
+        let t_still_hover = t_leave1 + Duration::from_millis(600);
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            true,
+            450,
+            t_still_hover,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+
+        // Leave -> fresh 450ms countdown (+400ms still open, +450ms hides)
+        let t_leave2 = t_still_hover + Duration::from_millis(10);
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            450,
+            t_leave2,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_some());
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            450,
+            t_leave2 + Duration::from_millis(400),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            450,
+            t_leave2 + Duration::from_millis(450),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+    }
+
+    #[test]
+    fn auto_hide_zero_delay_hides_immediately_with_no_grace() {
+        let t0 = Instant::now();
+        let mut was_hover = false;
+        let mut grace = None;
+
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            true,
+            0,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+        assert!(resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            0,
+            t0 + Duration::from_millis(1),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+    }
+
+    #[test]
+    fn auto_hide_toast_and_expanded_clear_grace_and_hide_immediately_after() {
+        let t0 = Instant::now();
+        let mut was_hover = false;
+        let mut grace = Some(t0 + Duration::from_millis(450));
+
+        // Toast active clears any stale grace and keeps grace_until None
+        assert!(!resolve_island_auto_hide(
+            true,
+            false,
+            true,
+            false,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+
+        // Expanded clears any stale grace and keeps grace_until None
+        grace = Some(t0 + Duration::from_millis(450));
+        assert!(!resolve_island_auto_hide(
+            true,
+            true,
+            false,
+            false,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+
+        // Once toast/expanded ends without hover, hides immediately
+        assert!(resolve_island_auto_hide(
+            true,
+            false,
+            false,
+            false,
+            450,
+            t0 + Duration::from_millis(10),
+            &mut was_hover,
+            &mut grace,
+        ));
+    }
+
+    #[test]
+    fn auto_hide_dock_shown_clears_stale_grace() {
+        let t0 = Instant::now();
+        let mut was_hover = true;
+        let mut grace = Some(t0 + Duration::from_millis(450));
+
+        assert!(!resolve_island_auto_hide(
+            false,
+            false,
+            false,
+            false,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(!was_hover);
+        assert!(grace.is_none());
+    }
+
+    #[test]
+    fn reconcile_live_cursor_clears_stale_mouse_pos_unless_inside_or_dragging() {
+        let pill = rect_f(100.0, 8.0, 120.0, 30.0);
+
+        // Inside pill -> keeps mouse_pos
+        let mut pos = Some((150.0, 20.0));
+        assert!(!reconcile_cursor_pos(&mut pos, false, pill, Some((155.0, 22.0))));
+        assert_eq!(pos, Some((150.0, 20.0)));
+
+        // Outside pill and not dragging -> clears stale mouse_pos
+        assert!(reconcile_cursor_pos(&mut pos, false, pill, Some((50.0, 80.0))));
+        assert!(pos.is_none());
+
+        // Outside pill while dragging -> preserves mouse_pos
+        let mut drag_pos = Some((150.0, 20.0));
+        assert!(!reconcile_cursor_pos(&mut drag_pos, true, pill, Some((50.0, 80.0))));
+        assert_eq!(drag_pos, Some((150.0, 20.0)));
     }
 }

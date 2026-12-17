@@ -6,7 +6,7 @@
 
 **Hardware-accelerated macOS-inspired Dock & Dynamic Island for Windows 10 / 11 — written in pure Rust.**
 
-*v1.5.1 · Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
+*v1.5.2 · Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
 
 </div>
 
@@ -30,7 +30,7 @@ It delivers **Liquid Glass Cinema Wall 3D Alt-Tab Switcher** (curved D3D11 HLSL 
 
 ## Measured Footprint & Architecture Comparison
 
-Sampled on Windows 11 (`ChalzDock.exe`, release build; memory rows from historical `0.1.0` `Get-Process PrivateMemorySize64` sample — current `v1.5.1` with native HLSL Liquid Glass runs ~52–64 MB cold idle / ~2.3 MB watchdog — binary size & idle pacing reflect `v1.5.1`):
+Sampled on Windows 11 (`ChalzDock.exe`, release build; memory rows from historical `0.1.0` `Get-Process PrivateMemorySize64` sample — current `v1.5.2` with native HLSL Liquid Glass runs ~52–64 MB cold idle / ~2.3 MB watchdog — binary size & idle pacing reflect `v1.5.2`):
 
 | Area | `ChalzDock.exe` (Local Windows 11 Sample) | `--watchdog` Child Process | .NET / WPF Architecture (Illustrative) | Electron / JS Architecture (Illustrative) |
 | :--- | :--- | :--- | :--- | :--- |

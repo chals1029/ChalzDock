@@ -155,6 +155,7 @@ pub enum SettingsAction {
     ToggleSuppressNativeToasts,
     SetIslandScale(f32),
     SetIslandOpacity(f32),
+    SetIslandHoverHideDelayMs(u32),
     ToggleStartWithWindows,
     ToggleAiBlur,
     ToggleAltTab3D,
@@ -254,6 +255,7 @@ enum SliderKind {
     MagnificationScale,
     IslandScale,
     IslandOpacity,
+    IslandHideDelay,
     GlassRefraction,
     GlassDispersion,
     GlassFrost,
@@ -273,6 +275,7 @@ impl SliderKind {
             Self::MagnificationScale => (1.10, 1.80),
             Self::IslandScale => (0.80, 1.25),
             Self::IslandOpacity => (0.45, 0.95),
+            Self::IslandHideDelay => (0.0, 1500.0),
             Self::GlassRefraction => (0.0, 2.0),
             Self::GlassDispersion => (0.0, 1.5),
             Self::GlassFrost => (0.0, 1.0),
@@ -298,6 +301,7 @@ impl SliderKind {
             Self::DockHeight | Self::DockRadius | Self::DockBottomGap | Self::AltTabTiltDeg => {
                 raw.round()
             }
+            Self::IslandHideDelay => ((raw / 50.0).round() * 50.0).clamp(0.0, 1500.0),
             Self::DockOpacity
             | Self::IslandOpacity
             | Self::MagnificationScale
@@ -320,6 +324,9 @@ impl SliderKind {
             Self::MagnificationScale => SettingsAction::SetMagnificationScale(value),
             Self::IslandScale => SettingsAction::SetIslandScale(value),
             Self::IslandOpacity => SettingsAction::SetIslandOpacity(value),
+            Self::IslandHideDelay => {
+                SettingsAction::SetIslandHoverHideDelayMs(value.round().clamp(0.0, 1500.0) as u32)
+            }
             Self::GlassRefraction => SettingsAction::SetGlassRefraction(value),
             Self::GlassDispersion => SettingsAction::SetGlassDispersion(value),
             Self::GlassFrost => SettingsAction::SetGlassFrost(value),
@@ -1956,6 +1963,24 @@ impl SettingsWindowView {
         left: (RowIcon, &'static str, bool, SettingsAction),
         right: (RowIcon, &'static str, bool, SettingsAction),
     ) {
+        self.draw_paired_toggle_row_state(
+            cfg,
+            y,
+            h,
+            (left.0, left.1, left.2, true, left.3),
+            (right.0, right.1, right.2, true, right.3),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_paired_toggle_row_state(
+        &mut self,
+        cfg: &AppConfig,
+        y: f32,
+        h: f32,
+        left: (RowIcon, &'static str, bool, bool, SettingsAction),
+        right: (RowIcon, &'static str, bool, bool, SettingsAction),
+    ) {
         let tokens = ThemeTokens::from_config(cfg);
         let (left_r, right_r) = dock_paired_toggle_rects(y, h);
         let mid_x = CONTENT_X + CONTENT_W * 0.5;
@@ -1981,8 +2006,10 @@ impl SettingsWindowView {
             ICON_GLYPH
         };
 
-        for (cell_r, (icon, label, on, action)) in [(left_r, left), (right_r, right)] {
-            if self.is_hovered(cell_r) {
+        for (cell_r, (icon, label, on, interactive, action)) in [(left_r, left), (right_r, right)]
+        {
+            let dim = if interactive { 1.0 } else { 0.38 };
+            if interactive && self.is_hovered(cell_r) {
                 self.surface.fill_rounded_rect(
                     cell_r,
                     7.5,
@@ -1991,7 +2018,7 @@ impl SettingsWindowView {
             }
             let x0 = cell_r.left;
             let cell_w = cell_r.right - cell_r.left;
-            self.draw_row_icon(icon, x0 + 9.0, cy - 7.5, icon_col);
+            self.draw_row_icon(icon, x0 + 9.0, cy - 7.5, scale_alpha(icon_col, dim));
             let switch_x = cell_r.right - 9.0 - 36.0;
             let label_w = (switch_x - (x0 + 29.0) - 4.0).max(40.0).min(cell_w);
             self.surface.draw_text_themed(
@@ -1999,10 +2026,13 @@ impl SettingsWindowView {
                 label,
                 &self.fmt_meta,
                 rect_f(x0 + 29.0, y, label_w, h),
-                tokens.text_primary,
+                scale_alpha(tokens.text_primary, dim),
             );
-            self.draw_pill_switch(cfg, label, switch_x, cy - 10.0, on, 1.0);
-            self.hits.push((cell_r, HitTarget::Toggle { key: label, action }));
+            self.draw_pill_switch(cfg, label, switch_x, cy - 10.0, on, dim);
+            if interactive {
+                self.hits
+                    .push((cell_r, HitTarget::Toggle { key: label, action }));
+            }
         }
     }
 
@@ -2227,7 +2257,7 @@ impl SettingsWindowView {
         let island_row_h = 38.0;
         let preset_row_h = 42.0;
 
-        // BEHAVIOR card (y: 170..322, 4 x 38px)
+        // BEHAVIOR card (y: 170..284, 3 x 38px)
         let behavior_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
         self.draw_section_label(cfg, "BEHAVIOR", behavior_label_y);
         let behavior_card_y = behavior_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
@@ -2237,57 +2267,75 @@ impl SettingsWindowView {
                 CONTENT_X,
                 behavior_card_y,
                 CONTENT_W,
-                4.0 * island_row_h,
+                3.0 * island_row_h,
             ),
         );
 
-        self.draw_toggle_row(
+        self.draw_paired_toggle_row(
             cfg,
             behavior_card_y,
             island_row_h,
-            RowIcon::ShowIsland,
-            "Show Island",
-            cfg.dynamic_island_enabled,
-            SettingsAction::ToggleIslandEnabled,
+            (
+                RowIcon::ShowIsland,
+                "Show Island",
+                cfg.dynamic_island_enabled,
+                SettingsAction::ToggleIslandEnabled,
+            ),
+            (
+                RowIcon::HideFullscreen,
+                "Hide Fullscreen",
+                cfg.dynamic_island_hide_in_fullscreen,
+                SettingsAction::ToggleIslandHideFullscreen,
+            ),
         );
         self.draw_row_divider(cfg, behavior_card_y + island_row_h);
-        self.draw_toggle_row(
+        let suppress_interactive =
+            cfg.dynamic_island_enabled && cfg.island_notifications_enabled;
+        self.draw_paired_toggle_row_state(
             cfg,
             behavior_card_y + island_row_h,
             island_row_h,
-            RowIcon::HideFullscreen,
-            "Hide Fullscreen",
-            cfg.dynamic_island_hide_in_fullscreen,
-            SettingsAction::ToggleIslandHideFullscreen,
+            (
+                RowIcon::Notifications,
+                "Notifications",
+                cfg.island_notifications_enabled,
+                true,
+                SettingsAction::ToggleIslandNotifications,
+            ),
+            (
+                RowIcon::SuppressToasts,
+                "Hide Win Toasts",
+                cfg.island_suppress_native_toasts,
+                suppress_interactive,
+                SettingsAction::ToggleSuppressNativeToasts,
+            ),
         );
         self.draw_row_divider(cfg, behavior_card_y + 2.0 * island_row_h);
-        self.draw_toggle_row(
+
+        let interactive = cfg.dynamic_island_enabled;
+        let dim = if interactive { 1.0 } else { 0.38 };
+        let hide_delay_label = if cfg.island_hover_hide_delay_ms == 0 {
+            "Off".to_string()
+        } else {
+            format!("{} ms", cfg.island_hover_hide_delay_ms)
+        };
+        self.draw_slider_row(
             cfg,
             behavior_card_y + 2.0 * island_row_h,
             island_row_h,
-            RowIcon::Notifications,
-            "Notifications",
-            cfg.island_notifications_enabled,
-            SettingsAction::ToggleIslandNotifications,
-        );
-        self.draw_row_divider(cfg, behavior_card_y + 3.0 * island_row_h);
-        let suppress_interactive =
-            cfg.dynamic_island_enabled && cfg.island_notifications_enabled;
-        self.draw_toggle_row_state(
-            cfg,
-            behavior_card_y + 3.0 * island_row_h,
-            island_row_h,
-            RowIcon::SuppressToasts,
-            "Hide Win Toasts",
-            cfg.island_suppress_native_toasts,
-            suppress_interactive,
-            SettingsAction::ToggleSuppressNativeToasts,
+            RowIcon::FocusTimer,
+            "Hide Delay",
+            SliderKind::IslandHideDelay,
+            cfg.island_hover_hide_delay_ms as f32,
+            &hide_delay_label,
+            interactive,
+            dim,
         );
 
-        // SIZE card (y: 356..436, Size slider 38px + Presets segmented row 42px)
-        let size_label_y = behavior_card_y + 4.0 * island_row_h + GROUP_GAP; // 336.0
+        // SIZE card (y: 318..398, Size slider 38px + Presets segmented row 42px)
+        let size_label_y = behavior_card_y + 3.0 * island_row_h + GROUP_GAP; // 298.0
         self.draw_section_label(cfg, "SIZE", size_label_y);
-        let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 356.0
+        let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 318.0
         self.draw_card(
             cfg,
             rect_f(
@@ -2297,9 +2345,6 @@ impl SettingsWindowView {
                 island_row_h + preset_row_h,
             ),
         );
-
-        let interactive = cfg.dynamic_island_enabled;
-        let dim = if interactive { 1.0 } else { 0.38 };
 
         self.draw_slider_row(
             cfg,
@@ -6854,6 +6899,13 @@ mod tests {
         assert_eq!(SliderKind::IslandScale.frac_to_value(0.0), 0.80);
         assert_eq!(SliderKind::IslandScale.frac_to_value(1.0), 1.25);
 
+        // Island Hide Delay (0..=1500 ms, snapped to 50 ms)
+        assert_eq!(SliderKind::IslandHideDelay.value_to_frac(-50.0), 0.0);
+        assert_eq!(SliderKind::IslandHideDelay.value_to_frac(2000.0), 1.0);
+        assert_eq!(SliderKind::IslandHideDelay.frac_to_value(0.0), 0.0);
+        assert_eq!(SliderKind::IslandHideDelay.frac_to_value(0.3), 450.0);
+        assert_eq!(SliderKind::IslandHideDelay.frac_to_value(1.0), 1500.0);
+
         // Dock Opacity (0.35..=0.95)
         assert_eq!(SliderKind::DockOpacity.value_to_frac(0.10), 0.0);
         assert_eq!(SliderKind::DockOpacity.value_to_frac(1.00), 1.0);
@@ -6941,10 +6993,10 @@ mod tests {
         assert!(dock_geom.stacks_bottom <= max_bottom);
         assert!(SETTINGS_H as f32 - dock_geom.stacks_bottom >= 8.0);
 
-        // Island tab: Preview (60..136) + BEHAVIOR (4x38) + SIZE (38 + 42)
+        // Island tab: Preview (60..136) + BEHAVIOR (3x38) + SIZE (38 + 42)
         let island_row_h = 38.0;
         let island_card1_bottom =
-            PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 4.0 * island_row_h;
+            PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 3.0 * island_row_h;
         let island_card2_bottom =
             island_card1_bottom + GROUP_GAP + group_header_span + island_row_h + 42.0;
         assert!(island_card2_bottom <= 462.0);

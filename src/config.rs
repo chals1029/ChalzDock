@@ -356,6 +356,10 @@ fn default_alt_tab_3d_backdrop_dim() -> f32 {
     0.45
 }
 
+const fn default_island_hover_hide_delay_ms() -> u32 {
+    450
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -376,6 +380,8 @@ pub struct AppConfig {
     pub dynamic_island_hide_in_fullscreen: bool,
     pub dynamic_island_opacity: f32,
     pub dynamic_island_scale: f32,
+    #[serde(default = "default_island_hover_hide_delay_ms")]
+    pub island_hover_hide_delay_ms: u32,
     pub island_notifications_enabled: bool,
     pub island_suppress_native_toasts: bool,
     #[serde(default)]
@@ -459,6 +465,7 @@ impl Default for AppConfig {
             dynamic_island_hide_in_fullscreen: true,
             dynamic_island_opacity: 0.84,
             dynamic_island_scale: 1.0,
+            island_hover_hide_delay_ms: 450,
             island_notifications_enabled: true,
             island_suppress_native_toasts: true,
             dnd_enabled: false,
@@ -556,6 +563,7 @@ impl AppConfig {
             0.80,
             1.25,
         );
+        self.island_hover_hide_delay_ms = self.island_hover_hide_delay_ms.clamp(0, 1500);
         self.glass_tint = clamp_finite(self.glass_tint, defaults.glass_tint, 0.50, 1.35);
         self.glass_refraction =
             clamp_finite(self.glass_refraction, defaults.glass_refraction, 0.0, 2.0);
@@ -824,6 +832,32 @@ mod tests {
 
         assert_eq!(config.dynamic_island_scale, 1.0);
         assert_eq!(config.dock_height, 52.0);
+    }
+
+    #[test]
+    fn island_hover_hide_delay_defaults_round_trips_and_clamps() {
+        assert_eq!(AppConfig::default().island_hover_hide_delay_ms, 450);
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert_eq!(legacy.island_hover_hide_delay_ms, 450);
+
+        for val in [0_u32, 650, 1500] {
+            let cfg = AppConfig {
+                island_hover_hide_delay_ms: val,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["island_hover_hide_delay_ms"], val);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.island_hover_hide_delay_ms, val);
+            assert_eq!(restored.clamped().island_hover_hide_delay_ms, val);
+        }
+
+        let over = AppConfig {
+            island_hover_hide_delay_ms: 5000,
+            ..AppConfig::default()
+        };
+        assert_eq!(over.clamped().island_hover_hide_delay_ms, 1500);
     }
 
     #[test]
