@@ -4,6 +4,7 @@ pub mod awake;
 #[allow(dead_code)]
 pub mod brightness;
 pub mod media;
+pub mod monitors;
 pub mod notifications;
 pub mod ocr;
 pub mod power;

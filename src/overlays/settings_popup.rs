@@ -1,6 +1,6 @@
 use crate::config::{
-    AppConfig, DockPosition, DockStackConfig, SpotlightHotkey, StackColor, StackIcon, ThemePreset,
-    WidgetPlacement, MAX_DOCK_STACKS,
+    AppConfig, DockPosition, DockStackConfig, IslandVisibilityMode, SpotlightHotkey, StackColor,
+    StackIcon, ThemePreset, WidgetPlacement, MAX_DOCK_STACKS,
 };
 use crate::dock::{draw_glossy_stack_squircle, draw_stack_glyph_preview};
 use crate::gfx::dcomp::{
@@ -43,10 +43,10 @@ const DOCK_LABEL_TO_CARD_GAP: f32 = 4.0;
 const DOCK_ROW_H: f32 = 30.0;
 const DOCK_STACKS_H: f32 = 32.0;
 const GENERAL_BRAND_H: f32 = 46.0;
-const GENERAL_GROUP_GAP: f32 = 7.0;
+const GENERAL_GROUP_GAP: f32 = 6.0;
 const GENERAL_LABEL_TO_CARD_GAP: f32 = 4.0;
 const GENERAL_ROW_H: f32 = 28.0;
-const GENERAL_LEGEND_H: f32 = 96.0;
+const GENERAL_LEGEND_H: f32 = 100.0;
 const GENERAL_MAINT_H: f32 = 34.0;
 const SECTION_LABEL_H: f32 = 14.0;
 const LABEL_TO_CARD_GAP: f32 = 6.0;
@@ -135,6 +135,8 @@ pub enum SettingsAction {
     ToggleMagnification,
     SetMagnificationScale(f32),
     ToggleSmartAutoHide,
+    ToggleDockFollowCursor,
+    ToggleDockBadges,
     ToggleLiquidLens,
     SetLaunchAnimation(bool),
     SetWindowPreview(bool),
@@ -155,6 +157,7 @@ pub enum SettingsAction {
     ToggleSuppressNativeToasts,
     SetIslandScale(f32),
     SetIslandOpacity(f32),
+    SetIslandVisibilityMode(IslandVisibilityMode),
     SetIslandHoverHideDelayMs(u32),
     ToggleStartWithWindows,
     ToggleAiBlur,
@@ -348,6 +351,7 @@ struct SliderHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SegmentedKind {
     DockPosition,
+    IslandVisibility,
     IslandPreset,
     SpotlightHotkey,
     ThemePreset,
@@ -385,6 +389,8 @@ enum RowIcon {
     Magnify,
     Zoom,
     AutoHide,
+    FollowDisplay,
+    AppBadges,
     LiquidLens,
     LaunchAnim,
     WindowPreview,
@@ -1918,16 +1924,24 @@ impl SettingsWindowView {
             cfg.magnification_enabled,
             zoom_alpha,
         );
-        // Row 2: Liquid Glass Lens
+        // Row 2: Follow Display | App Badges
         self.draw_row_divider(cfg, geom.beh_card_y + 2.0 * DOCK_ROW_H);
-        self.draw_toggle_row(
+        self.draw_paired_toggle_row(
             cfg,
             geom.beh_card_y + 2.0 * DOCK_ROW_H,
             DOCK_ROW_H,
-            RowIcon::LiquidLens,
-            "Liquid Glass Lens",
-            cfg.liquid_lens_enabled,
-            SettingsAction::ToggleLiquidLens,
+            (
+                RowIcon::FollowDisplay,
+                "Follow Display",
+                cfg.dock_follow_cursor,
+                SettingsAction::ToggleDockFollowCursor,
+            ),
+            (
+                RowIcon::AppBadges,
+                "App Badges",
+                cfg.dock_badges_enabled,
+                SettingsAction::ToggleDockBadges,
+            ),
         );
         // Row 3: Launch Animation | Window Preview
         self.draw_row_divider(cfg, geom.beh_card_y + 3.0 * DOCK_ROW_H);
@@ -2254,26 +2268,25 @@ impl SettingsWindowView {
     fn draw_island_tab(&mut self, cfg: &AppConfig) {
         self.draw_island_preview(cfg);
 
-        let island_row_h = 38.0;
-        let preset_row_h = 42.0;
+        let geom = island_tab_geometry();
+        let island_row_h = geom.row_h;
+        let preset_row_h = geom.preset_row_h;
 
-        // BEHAVIOR card (y: 170..284, 3 x 38px)
-        let behavior_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
-        self.draw_section_label(cfg, "BEHAVIOR", behavior_label_y);
-        let behavior_card_y = behavior_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
+        // BEHAVIOR card (y: 170..322, 4 x 38px)
+        self.draw_section_label(cfg, "BEHAVIOR", geom.behavior_label_y);
         self.draw_card(
             cfg,
             rect_f(
                 CONTENT_X,
-                behavior_card_y,
+                geom.behavior_card_y,
                 CONTENT_W,
-                3.0 * island_row_h,
+                geom.behavior_card_h,
             ),
         );
 
         self.draw_paired_toggle_row(
             cfg,
-            behavior_card_y,
+            geom.behavior_card_y,
             island_row_h,
             (
                 RowIcon::ShowIsland,
@@ -2288,12 +2301,12 @@ impl SettingsWindowView {
                 SettingsAction::ToggleIslandHideFullscreen,
             ),
         );
-        self.draw_row_divider(cfg, behavior_card_y + island_row_h);
+        self.draw_row_divider(cfg, geom.behavior_card_y + island_row_h);
         let suppress_interactive =
             cfg.dynamic_island_enabled && cfg.island_notifications_enabled;
         self.draw_paired_toggle_row_state(
             cfg,
-            behavior_card_y + island_row_h,
+            geom.behavior_card_y + island_row_h,
             island_row_h,
             (
                 RowIcon::Notifications,
@@ -2310,10 +2323,59 @@ impl SettingsWindowView {
                 SettingsAction::ToggleSuppressNativeToasts,
             ),
         );
-        self.draw_row_divider(cfg, behavior_card_y + 2.0 * island_row_h);
+        self.draw_row_divider(cfg, geom.visibility_row_y);
 
         let interactive = cfg.dynamic_island_enabled;
         let dim = if interactive { 1.0 } else { 0.38 };
+        let tokens = ThemeTokens::from_config(cfg);
+
+        // Row 3: Visibility 4-way segmented control
+        let vis_cy = geom.visibility_row_y + island_row_h * 0.5;
+        self.draw_row_icon(
+            RowIcon::AutoHide,
+            CONTENT_X + 14.0,
+            vis_cy - 7.5,
+            scale_alpha(
+                if tokens.is_liquid {
+                    tokens.text_secondary
+                } else {
+                    ICON_GLYPH
+                },
+                dim,
+            ),
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            "Visibility",
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, geom.visibility_row_y, 70.0, island_row_h),
+            scale_alpha(tokens.text_primary, dim),
+        );
+        let vis_trough = island_visibility_trough_rect(geom.visibility_row_y, island_row_h);
+        let vis_options: Vec<(&str, SettingsAction)> = IslandVisibilityMode::ALL
+            .into_iter()
+            .map(|mode| (mode.label(), SettingsAction::SetIslandVisibilityMode(mode)))
+            .collect();
+        let vis_selected = IslandVisibilityMode::ALL
+            .into_iter()
+            .position(|mode| mode == cfg.island_visibility_mode);
+        self.draw_segmented_control(
+            cfg,
+            SegmentedKind::IslandVisibility,
+            vis_trough,
+            7.5,
+            2.5,
+            2.0,
+            &vis_options,
+            vis_selected,
+            interactive,
+            dim,
+        );
+        self.draw_row_divider(cfg, geom.hide_delay_row_y);
+
+        // Row 4: Hide Delay slider (dimmed & disabled when Island disabled or AlwaysVisible)
+        let hide_delay_interactive = island_hide_delay_interactive(cfg);
+        let hide_delay_dim = if hide_delay_interactive { 1.0 } else { 0.38 };
         let hide_delay_label = if cfg.island_hover_hide_delay_ms == 0 {
             "Off".to_string()
         } else {
@@ -2321,34 +2383,27 @@ impl SettingsWindowView {
         };
         self.draw_slider_row(
             cfg,
-            behavior_card_y + 2.0 * island_row_h,
+            geom.hide_delay_row_y,
             island_row_h,
             RowIcon::FocusTimer,
             "Hide Delay",
             SliderKind::IslandHideDelay,
             cfg.island_hover_hide_delay_ms as f32,
             &hide_delay_label,
-            interactive,
-            dim,
+            hide_delay_interactive,
+            hide_delay_dim,
         );
 
-        // SIZE card (y: 318..398, Size slider 38px + Presets segmented row 42px)
-        let size_label_y = behavior_card_y + 3.0 * island_row_h + GROUP_GAP; // 298.0
-        self.draw_section_label(cfg, "SIZE", size_label_y);
-        let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 318.0
+        // SIZE card (y: 356..436, Size slider 38px + Presets segmented row 42px)
+        self.draw_section_label(cfg, "SIZE", geom.size_label_y);
         self.draw_card(
             cfg,
-            rect_f(
-                CONTENT_X,
-                size_card_y,
-                CONTENT_W,
-                island_row_h + preset_row_h,
-            ),
+            rect_f(CONTENT_X, geom.size_card_y, CONTENT_W, geom.size_card_h),
         );
 
         self.draw_slider_row(
             cfg,
-            size_card_y,
+            geom.size_card_y,
             island_row_h,
             RowIcon::IslandSize,
             "Size",
@@ -2358,12 +2413,11 @@ impl SettingsWindowView {
             interactive,
             dim,
         );
-        self.draw_row_divider(cfg, size_card_y + island_row_h);
+        self.draw_row_divider(cfg, geom.presets_row_y);
 
         // Monochrome platinum segmented preset control inside recessed obsidian trough
-        let py = size_card_y + island_row_h;
+        let py = geom.presets_row_y;
         let cy = py + preset_row_h * 0.5;
-        let tokens = ThemeTokens::from_config(cfg);
         self.draw_row_icon(
             RowIcon::Presets,
             CONTENT_X + 14.0,
@@ -4687,7 +4741,7 @@ impl SettingsWindowView {
             spotlight_hotkey,
         );
 
-        // 2-column monochrome shortcut legend strip (5 rows within GENERAL_LEGEND_H = 96px)
+        // 2-column monochrome shortcut legend strip (6 rows within GENERAL_LEGEND_H = 100px)
         self.draw_shortcut_legend_strip(
             cfg,
             geom.legend_card_y,
@@ -4751,9 +4805,9 @@ impl SettingsWindowView {
             div_col,
         );
 
-        let pad_y = 3.0;
-        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 5.0; // 18.0
-        for r in 1..5 {
+        let pad_y = 2.0;
+        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 6.0; // 16.0
+        for r in 1..6 {
             let ry = card_y + pad_y + r as f32 * row_h;
             self.surface.draw_line(
                 CONTENT_X + 10.0,
@@ -4804,7 +4858,7 @@ impl SettingsWindowView {
         let entries = shortcut_legend_entries(intercept_win_a, global_shortcuts_enabled);
 
         let half_w = CONTENT_W * 0.5;
-        let cap_h = 15.0;
+        let cap_h = 14.0;
         for entry in entries {
             let cell_left = if entry.col == 0 { CONTENT_X } else { mid_x };
             let cell_right = cell_left + half_w;
@@ -5678,6 +5732,33 @@ impl SettingsWindowView {
                 self.surface
                     .draw_line(x + 10.3, y + 7.0, x + 7.5, y + 9.8, 1.35, col);
             }
+            RowIcon::FollowDisplay => {
+                // Crisp 15x15 dual-display monochrome vector icon
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.4, y + 2.4, 7.6, 5.8),
+                    1.4,
+                    1.2,
+                    col,
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 6.0, y + 5.8, 7.6, 5.8),
+                    1.4,
+                    1.2,
+                    col,
+                );
+                self.surface
+                    .draw_line(x + 8.0, y + 13.0, x + 11.6, y + 13.0, 1.25, col);
+            }
+            RowIcon::AppBadges => {
+                // Crisp 15x15 rounded-square + top-right dot icon
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 2.0, y + 3.2, 9.6, 9.6),
+                    2.2,
+                    1.3,
+                    col,
+                );
+                self.surface.fill_ellipse(x + 11.8, y + 3.4, 2.2, 2.2, col);
+            }
             RowIcon::Acrylic => {
                 self.surface.stroke_rounded_rect(
                     rect_f(x + 1.8, y + 2.2, 8.0, 8.0),
@@ -6416,6 +6497,66 @@ fn widgets_tab_geometry() -> WidgetsTabGeometry {
     }
 }
 
+struct IslandTabGeometry {
+    row_h: f32,
+    preset_row_h: f32,
+    behavior_label_y: f32,
+    behavior_card_y: f32,
+    behavior_card_h: f32,
+    visibility_row_y: f32,
+    hide_delay_row_y: f32,
+    size_label_y: f32,
+    size_card_y: f32,
+    size_card_h: f32,
+    presets_row_y: f32,
+}
+
+#[cfg(test)]
+impl IslandTabGeometry {
+    fn bottom_y(&self) -> f32 {
+        self.size_card_y + self.size_card_h
+    }
+}
+
+fn island_tab_geometry() -> IslandTabGeometry {
+    let row_h = 38.0;
+    let preset_row_h = 42.0;
+    let behavior_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
+    let behavior_card_y = behavior_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
+    let behavior_card_h = 4.0 * row_h; // 152.0
+    let visibility_row_y = behavior_card_y + 2.0 * row_h; // 246.0
+    let hide_delay_row_y = behavior_card_y + 3.0 * row_h; // 284.0
+    let size_label_y = behavior_card_y + behavior_card_h + GROUP_GAP; // 336.0
+    let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 356.0
+    let size_card_h = row_h + preset_row_h; // 80.0
+    let presets_row_y = size_card_y + row_h; // 394.0
+    IslandTabGeometry {
+        row_h,
+        preset_row_h,
+        behavior_label_y,
+        behavior_card_y,
+        behavior_card_h,
+        visibility_row_y,
+        hide_delay_row_y,
+        size_label_y,
+        size_card_y,
+        size_card_h,
+        presets_row_y,
+    }
+}
+
+fn island_visibility_trough_rect(y: f32, h: f32) -> D2D_RECT_F {
+    let trough_w = 304.0;
+    let trough_h = 26.0;
+    let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
+    let trough_y = y + h * 0.5 - trough_h * 0.5;
+    rect_f(trough_x, trough_y, trough_w, trough_h)
+}
+
+fn island_hide_delay_interactive(cfg: &AppConfig) -> bool {
+    cfg.dynamic_island_enabled && cfg.island_visibility_mode != IslandVisibilityMode::AlwaysVisible
+}
+
 fn widget_placement_trough_rect(y: f32, h: f32) -> D2D_RECT_F {
     let trough_w = 248.0;
     let trough_h = 24.0;
@@ -6434,7 +6575,7 @@ struct ShortcutLegendEntry {
 fn shortcut_legend_entries(
     intercept_win_a: bool,
     global_shortcuts_enabled: bool,
-) -> [ShortcutLegendEntry; 9] {
+) -> [ShortcutLegendEntry; 11] {
     [
         ShortcutLegendEntry {
             row: 0,
@@ -6526,6 +6667,26 @@ fn shortcut_legend_entries(
                 &[("Ctrl+Alt+O", 68.0, true)]
             } else {
                 &[("Ctrl+Alt+O", 68.0, false)]
+            },
+        },
+        ShortcutLegendEntry {
+            row: 4,
+            col: 1,
+            label: "Clipboard",
+            caps: if global_shortcuts_enabled {
+                &[("Ctrl+Alt+V", 68.0, true)]
+            } else {
+                &[("Ctrl+Alt+V", 68.0, false)]
+            },
+        },
+        ShortcutLegendEntry {
+            row: 5,
+            col: 0,
+            label: "Snap",
+            caps: if global_shortcuts_enabled {
+                &[("Ctrl+Alt+Arrows", 98.0, true)]
+            } else {
+                &[("Ctrl+Alt+Arrows", 98.0, false)]
             },
         },
     ]
@@ -6686,6 +6847,13 @@ fn dock_stacks_layout(stacks_card_y: f32, stacks: &[DockStackConfig]) -> DockSta
 #[cfg(test)]
 fn dock_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAction> {
     let geom = dock_tab_geometry();
+    let (follow_r, badges_r) = dock_paired_toggle_rects(geom.beh_card_y + 2.0 * DOCK_ROW_H, DOCK_ROW_H);
+    if point_in_rect(lx, ly, follow_r) {
+        return Some(SettingsAction::ToggleDockFollowCursor);
+    }
+    if point_in_rect(lx, ly, badges_r) {
+        return Some(SettingsAction::ToggleDockBadges);
+    }
     let (launch_r, preview_r) = dock_paired_toggle_rects(geom.beh_card_y + 3.0 * DOCK_ROW_H, DOCK_ROW_H);
     if point_in_rect(lx, ly, launch_r) {
         return Some(SettingsAction::SetLaunchAnimation(!cfg.launch_animation_enabled));
@@ -7124,6 +7292,27 @@ mod tests {
         };
 
         let geom = dock_tab_geometry();
+        let (follow_r, badges_r) =
+            dock_paired_toggle_rects(geom.beh_card_y + 2.0 * DOCK_ROW_H, DOCK_ROW_H);
+        assert!(follow_r.right < badges_r.left);
+        assert!(badges_r.right <= CONTENT_X + CONTENT_W);
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (follow_r.left + follow_r.right) * 0.5,
+                (follow_r.top + follow_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::ToggleDockFollowCursor)
+        );
+        assert_eq!(
+            dock_tab_action_at(
+                &cfg,
+                (badges_r.left + badges_r.right) * 0.5,
+                (badges_r.top + badges_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::ToggleDockBadges)
+        );
+
         let (launch_r, preview_r) =
             dock_paired_toggle_rects(geom.beh_card_y + 3.0 * DOCK_ROW_H, DOCK_ROW_H);
         assert!(launch_r.right < preview_r.left);
@@ -7290,17 +7479,20 @@ mod tests {
         assert!(quit_r.right <= CONTENT_X + CONTENT_W);
         assert!(quit_r.bottom <= geom.maint_bottom);
 
-        // All 9 shortcut legend entries (8 Ctrl+Alt+* shortcuts incl. OCR) fit inside GENERAL_LEGEND_H with zero overlap
+        // All 11 shortcut legend entries (incl. OCR, Clipboard, Snap) fit inside GENERAL_LEGEND_H with zero overlap
         let entries = shortcut_legend_entries(true, true);
+        assert_eq!(entries.len(), 11);
         assert!(entries.iter().any(|e| e.label == "OCR" && e.caps[0].0 == "Ctrl+Alt+O"));
-        let pad_y = 3.0;
-        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 5.0;
-        let cap_h = 15.0;
+        assert!(entries.iter().any(|e| e.label == "Clipboard" && e.caps[0].0 == "Ctrl+Alt+V"));
+        assert!(entries.iter().any(|e| e.label == "Snap" && e.caps[0].0 == "Ctrl+Alt+Arrows"));
+        let pad_y = 2.0;
+        let row_h = (GENERAL_LEGEND_H - pad_y * 2.0) / 6.0;
+        let cap_h = 14.0;
         let half_w = CONTENT_W * 0.5;
         let mid_x = CONTENT_X + half_w;
         assert!(row_h >= cap_h + 2.0);
         for (i, entry) in entries.iter().enumerate() {
-            assert!(entry.row < 5 && entry.col < 2);
+            assert!(entry.row < 6 && entry.col < 2);
             let cell_left = if entry.col == 0 { CONTENT_X } else { mid_x };
             let cell_right = cell_left + half_w;
             let ry = geom.legend_card_y + pad_y + entry.row as f32 * row_h;
@@ -7747,5 +7939,150 @@ mod tests {
             ),
             Some(SettingsAction::SetWidgetAwake(WidgetPlacement::Both))
         );
+    }
+
+    fn island_visibility_segment_rects(y: f32, h: f32) -> [D2D_RECT_F; 4] {
+        let trough = island_visibility_trough_rect(y, h);
+        let pad = 2.5;
+        let seg_gap = 2.0;
+        let trough_w = trough.right - trough.left;
+        let trough_h = trough.bottom - trough.top;
+        let seg_w = (trough_w - pad * 2.0 - seg_gap * 3.0) / 4.0;
+        let seg_h = trough_h - pad * 2.0;
+        std::array::from_fn(|idx| {
+            rect_f(
+                trough.left + pad + idx as f32 * (seg_w + seg_gap),
+                trough.top + pad,
+                seg_w,
+                seg_h,
+            )
+        })
+    }
+
+    fn island_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAction> {
+        let geom = island_tab_geometry();
+        if cfg.dynamic_island_enabled {
+            let segs = island_visibility_segment_rects(geom.visibility_row_y, geom.row_h);
+            for (idx, mode) in IslandVisibilityMode::ALL.into_iter().enumerate() {
+                if point_in_rect(lx, ly, segs[idx]) {
+                    return Some(SettingsAction::SetIslandVisibilityMode(mode));
+                }
+            }
+        }
+        if island_hide_delay_interactive(cfg) {
+            let cy = geom.hide_delay_row_y + geom.row_h * 0.5;
+            let track = rect_f(
+                SLIDER_TRACK_X,
+                cy - SLIDER_TRACK_H * 0.5,
+                SLIDER_TRACK_W,
+                SLIDER_TRACK_H,
+            );
+            let hit = rect_f(
+                track.left - 8.0,
+                cy - 14.0,
+                SLIDER_TRACK_W + 16.0,
+                28.0,
+            );
+            if point_in_rect(lx, ly, hit) {
+                let frac = slider_x_to_frac(lx, track);
+                return Some(
+                    SliderKind::IslandHideDelay
+                        .action(SliderKind::IslandHideDelay.frac_to_value(frac)),
+                );
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn island_tab_visibility_layout_and_hit_testing() {
+        let geom = island_tab_geometry();
+        assert_eq!(geom.behavior_card_y, 170.0);
+        assert_eq!(geom.behavior_card_h, 152.0);
+        assert_eq!(geom.visibility_row_y, 246.0);
+        assert_eq!(geom.hide_delay_row_y, 284.0);
+        assert_eq!(geom.size_card_y, 356.0);
+        assert_eq!(geom.bottom_y(), 436.0);
+        assert!(geom.bottom_y() <= 462.0);
+        assert!(geom.behavior_card_y + geom.behavior_card_h < geom.size_label_y);
+        assert!(geom.size_label_y + SECTION_LABEL_H < geom.size_card_y);
+
+        // Visibility trough fits cleanly without overlapping the "Visibility" label or card right edge
+        let trough = island_visibility_trough_rect(geom.visibility_row_y, geom.row_h);
+        assert!(trough.left >= CONTENT_X + 38.0 + 70.0);
+        assert!(trough.right <= CONTENT_X + CONTENT_W - 14.0 + 1e-4);
+        assert!(trough.top >= geom.visibility_row_y);
+        assert!(trough.bottom <= geom.hide_delay_row_y);
+
+        let segs = island_visibility_segment_rects(geom.visibility_row_y, geom.row_h);
+        for idx in 0..4 {
+            let seg_w = segs[idx].right - segs[idx].left;
+            assert!(
+                seg_w >= 70.0,
+                "segment {} ({}) too narrow ({seg_w}px) for crisp label fit",
+                idx,
+                IslandVisibilityMode::ALL[idx].label()
+            );
+            assert!(segs[idx].right <= trough.right);
+            if idx + 1 < 4 {
+                assert!(segs[idx].right < segs[idx + 1].left);
+            }
+        }
+
+        // All 4 Visibility segments hit cleanly when Island is enabled
+        let mut cfg = AppConfig::default();
+        for (idx, mode) in IslandVisibilityMode::ALL.into_iter().enumerate() {
+            assert_eq!(
+                island_tab_action_at(
+                    &cfg,
+                    (segs[idx].left + segs[idx].right) * 0.5,
+                    (segs[idx].top + segs[idx].bottom) * 0.5,
+                ),
+                Some(SettingsAction::SetIslandVisibilityMode(mode))
+            );
+        }
+
+        // Hide Delay slider is enabled under FollowDock, AutoHide, and ActivityOnly
+        let slider_mid_x = SLIDER_TRACK_X + SLIDER_TRACK_W * 0.5;
+        let slider_cy = geom.hide_delay_row_y + geom.row_h * 0.5;
+        for mode in [
+            IslandVisibilityMode::FollowDock,
+            IslandVisibilityMode::AutoHide,
+            IslandVisibilityMode::ActivityOnly,
+        ] {
+            cfg.island_visibility_mode = mode;
+            assert!(island_hide_delay_interactive(&cfg));
+            assert_eq!(
+                island_tab_action_at(&cfg, slider_mid_x, slider_cy),
+                Some(SettingsAction::SetIslandHoverHideDelayMs(750))
+            );
+        }
+
+        // Hide Delay slider is dimmed & disabled under AlwaysVisible (Visibility stays interactive)
+        cfg.island_visibility_mode = IslandVisibilityMode::AlwaysVisible;
+        assert!(!island_hide_delay_interactive(&cfg));
+        assert_eq!(island_tab_action_at(&cfg, slider_mid_x, slider_cy), None);
+        assert_eq!(
+            island_tab_action_at(
+                &cfg,
+                (segs[0].left + segs[0].right) * 0.5,
+                (segs[0].top + segs[0].bottom) * 0.5,
+            ),
+            Some(SettingsAction::SetIslandVisibilityMode(
+                IslandVisibilityMode::FollowDock
+            ))
+        );
+
+        // Both Visibility and Hide Delay are disabled when Island is disabled
+        cfg.dynamic_island_enabled = false;
+        cfg.island_visibility_mode = IslandVisibilityMode::AutoHide;
+        assert!(!island_hide_delay_interactive(&cfg));
+        assert_eq!(island_tab_action_at(&cfg, slider_mid_x, slider_cy), None);
+        for seg in segs {
+            assert_eq!(
+                island_tab_action_at(&cfg, (seg.left + seg.right) * 0.5, (seg.top + seg.bottom) * 0.5),
+                None
+            );
+        }
     }
 }

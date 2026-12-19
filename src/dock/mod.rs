@@ -8,7 +8,6 @@ use crate::gfx::dcomp::{
 };
 use crate::gfx::spring::{fisheye_scale, Spring};
 use crate::shell::icons::{extract_icon, RawIcon, RECYCLE_BIN_SHELL};
-use crate::shell::taskbar::any_maximized_app_on_primary;
 use crate::shell::windows::DockAppItem;
 use crate::sys::audio::AudioState;
 use crate::sys::media::MediaSnapshot;
@@ -18,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
-use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{HWND, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -28,6 +27,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{
+    MonitorFromRect, MonitorFromWindow, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -36,6 +39,9 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed,
 };
 
 const DEFAULT_PLATINUM_ACCENT: (f32, f32, f32) = (0.86, 0.91, 1.0);
@@ -1107,6 +1113,7 @@ pub struct DockView {
     pub dock_rect: D2D_RECT_F,
     pub is_hidden: bool,
     update_tag: Option<String>,
+    app_badges: HashMap<String, u32>,
     hide_spring: Spring,
     last_overlap_check: Instant,
     has_overlap: bool,
@@ -1152,6 +1159,7 @@ pub struct DockView {
     fmt_widget_val: IDWriteTextFormat,
     fmt_side_widget: IDWriteTextFormat,
     fmt_tip: IDWriteTextFormat,
+    fmt_badge: IDWriteTextFormat,
 }
 
 fn apply_update_tag(state: &mut Option<String>, tag: Option<String>) -> bool {
@@ -1161,6 +1169,123 @@ fn apply_update_tag(state: &mut Option<String>, tag: Option<String>) -> bool {
         *state = tag;
         true
     }
+}
+
+/// Normalizes an application display name, executable name, or AUMID fragment into a
+/// canonical lowercase key for matching Windows toast notifications to Dock icons.
+pub fn normalize_badge_app_key(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some(stripped) = s.strip_suffix(".exe") {
+        s = stripped.to_string();
+    }
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    match collapsed.as_str() {
+        "google chrome" | "chrome" => "chrome".to_string(),
+        "microsoft edge" | "msedge" | "edge" => "edge".to_string(),
+        "ms teams" | "msteams" | "microsoft teams" | "teams" => "teams".to_string(),
+        "visual studio code" | "vscode" | "code" => "code".to_string(),
+        "mozilla firefox" | "firefox" => "firefox".to_string(),
+        "mozilla thunderbird" | "thunderbird" => "thunderbird".to_string(),
+        "telegram desktop" | "telegram" => "telegram".to_string(),
+        "outlook new" | "olk" | "microsoft outlook" | "outlook" => "outlook".to_string(),
+        "whatsapp root" | "whatsapp" => "whatsapp".to_string(),
+        _ => collapsed,
+    }
+}
+
+pub fn badge_keys_for_app_item(item: &DockAppItem) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    let mut push_candidate = |k: String| {
+        if !k.is_empty() && !candidates.contains(&k) {
+            candidates.push(k);
+        }
+    };
+    let name_key = normalize_badge_app_key(&item.name);
+    push_candidate(name_key.clone());
+    if let Some(last_tok) = name_key.split_whitespace().last() {
+        push_candidate(last_tok.to_string());
+    }
+    let path_hint = if !item.exe_path.is_empty() {
+        item.exe_path.as_str()
+    } else {
+        item.launch_target.as_str()
+    };
+    if !path_hint.is_empty() {
+        if let Some(stem) = Path::new(path_hint).file_stem().and_then(|s| s.to_str()) {
+            let stem_key = normalize_badge_app_key(stem);
+            push_candidate(stem_key.clone());
+            if let Some(last_tok) = stem_key.split_whitespace().last() {
+                push_candidate(last_tok.to_string());
+            }
+        }
+    }
+    candidates
+}
+
+fn badge_count_for_item(item: &DockAppItem, badges: &HashMap<String, u32>) -> u32 {
+    if badges.is_empty() {
+        return 0;
+    }
+    let candidates = badge_keys_for_app_item(item);
+
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut total: u32 = 0;
+    for (raw_k, &count) in badges {
+        if count == 0 {
+            continue;
+        }
+        let norm_k = normalize_badge_app_key(raw_k);
+        if norm_k.is_empty() || seen_keys.contains(&norm_k) {
+            continue;
+        }
+        if candidates.iter().any(|c| c == &norm_k) {
+            seen_keys.insert(norm_k);
+            total = total.saturating_add(count);
+        }
+    }
+    total
+}
+
+fn format_badge_count(count: u32) -> Option<String> {
+    match count {
+        0 => None,
+        1..=99 => Some(count.to_string()),
+        _ => Some("99+".to_string()),
+    }
+}
+
+fn badge_pill_rect(
+    icon_rect: D2D_RECT_F,
+    text: &str,
+    host_width: f32,
+    host_height: f32,
+) -> D2D_RECT_F {
+    let icon_size = (icon_rect.right - icon_rect.left).max(16.0);
+    let h = (15.5 + ((icon_size - 36.0) / 28.0).clamp(0.0, 1.0) * 1.0).clamp(15.5, 16.5);
+    let w = match text.len() {
+        0 | 1 => h,
+        2 => (h + 5.0).clamp(20.5, 22.0),
+        _ => (h + 8.0).clamp(23.5, 24.5),
+    };
+    let raw_x = icon_rect.right - w * 0.78;
+    let raw_y = icon_rect.top - h * 0.18;
+    let margin = 2.0;
+    let max_x = (host_width - w - margin).max(margin);
+    let max_y = (host_height - h - margin).max(margin);
+    rect_f(raw_x.clamp(margin, max_x), raw_y.clamp(margin, max_y), w, h)
 }
 
 impl DockView {
@@ -1264,12 +1389,14 @@ impl DockView {
                 false,
             )?,
             fmt_tip: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Center, false)?,
+            fmt_badge: gfx.create_text_format(9.5, FontWeight::Bold, TextAlign::Center, false)?,
             surface,
             host_width: host_width as f32 / dpi_scale,
             host_height: host_height as f32 / dpi_scale,
             dock_rect: rect_f(0.0, 0.0, 0.0, 0.0),
             is_hidden: false,
             update_tag: None,
+            app_badges: HashMap::new(),
             hide_spring: Spring::smooth(0.0),
             last_overlap_check: Instant::now(),
             has_overlap: false,
@@ -1319,6 +1446,15 @@ impl DockView {
 
     pub fn set_update_available(&mut self, tag: Option<String>) -> bool {
         apply_update_tag(&mut self.update_tag, tag)
+    }
+
+    pub fn set_app_badges(&mut self, badges: HashMap<String, u32>) -> bool {
+        if self.app_badges == badges {
+            false
+        } else {
+            self.app_badges = badges;
+            true
+        }
     }
 
     /// Resets transient hover, drag, and droplet spring state when the Dock moves to a new edge
@@ -1568,6 +1704,7 @@ impl DockView {
     }
 
     /// Advances springs & auto-hide state; returns true if another frame should render.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
         dt: f32,
@@ -1576,6 +1713,7 @@ impl DockView {
         cursor_at_dock_edge: bool,
         popup_open: bool,
         suppressed_fullscreen: bool,
+        active_mon_bounds: RECT,
     ) -> bool {
         let mut animating = false;
         let pos = cfg.dock_position;
@@ -1586,10 +1724,10 @@ impl DockView {
                 .resize(items.len(), Spring::dock_fisheye(1.0));
         }
 
-        // Smart Auto-Hide check every 250ms — hide ONLY when an app on the primary monitor is maximized
+        // Smart Auto-Hide check every 250ms — hide ONLY when an app on the active Dock monitor is maximized
         if cfg.smart_auto_hide && self.last_overlap_check.elapsed().as_millis() >= 250 {
             self.last_overlap_check = Instant::now();
-            self.has_overlap = any_maximized_app_on_primary();
+            self.has_overlap = any_maximized_app_on_monitor(items, active_mon_bounds);
         } else if !cfg.smart_auto_hide {
             self.has_overlap = false;
         }
@@ -2024,6 +2162,8 @@ impl DockView {
                             );
                         }
                     }
+
+                    self.draw_app_badge(item, rect_f(ix, iy, draw_size, draw_size));
                 }
 
                 let drop_w = (icon_base + 8.0).min(sw - 2.0).max(26.0);
@@ -3353,6 +3493,8 @@ impl DockView {
                             );
                         }
                     }
+
+                    self.draw_app_badge(item, rect_f(ix, iy, draw_size, draw_size));
                 }
 
                 let drop_w = (dock_w - 6.0).max(30.0);
@@ -4383,6 +4525,26 @@ impl DockView {
                     .draw_line(cx - 2.5, cy, cx + 2.5, cy + 5.0, 1.8, col);
             }
         }
+    }
+
+    fn draw_app_badge(&self, item: &DockAppItem, icon_rect: D2D_RECT_F) {
+        let count = badge_count_for_item(item, &self.app_badges);
+        let Some(text) = format_badge_count(count) else {
+            return;
+        };
+        let pill = badge_pill_rect(icon_rect, &text, self.host_width, self.host_height);
+        let h = pill.bottom - pill.top;
+        let w = pill.right - pill.left;
+        let radius = h * 0.5;
+        let shadow_rect = rect_f(pill.left, pill.top + 1.0, w, h);
+        self.surface
+            .fill_rounded_rect(shadow_rect, radius, (0.0, 0.0, 0.0, 0.35));
+        self.surface
+            .fill_rounded_rect(pill, radius, (0.96, 0.24, 0.22, 0.96));
+        self.surface
+            .stroke_rounded_rect(pill, radius, 0.9, (1.0, 1.0, 1.0, 0.42));
+        self.surface
+            .draw_text(&text, &self.fmt_badge, pill, (1.0, 1.0, 1.0, 0.99));
     }
 
     fn draw_launch_fx(
@@ -6062,6 +6224,47 @@ fn extract_dominant_accent(raw: &RawIcon) -> (f32, f32, f32) {
     )
 }
 
+fn any_maximized_app_on_monitor(items: &[DockAppItem], bounds: RECT) -> bool {
+    let target_hmon = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) };
+    if target_hmon.0.is_null() {
+        return false;
+    }
+    let mon_w = (bounds.right - bounds.left).max(1);
+    let mon_h = (bounds.bottom - bounds.top).max(1);
+    for item in items {
+        for &hwnd in &item.hwnds {
+            unsafe {
+                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    continue;
+                }
+                if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != target_hmon {
+                    continue;
+                }
+                if IsZoomed(hwnd).as_bool() {
+                    return true;
+                }
+                let mut r = RECT::default();
+                let got_dwm = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut r as *mut _ as *mut _,
+                    std::mem::size_of::<RECT>() as u32,
+                )
+                .is_ok();
+                if !got_dwm && GetWindowRect(hwnd, &mut r).is_err() {
+                    continue;
+                }
+                let win_w = r.right - r.left;
+                let win_h = r.bottom - r.top;
+                if win_w * 100 >= mon_w * 96 && win_h * 100 >= mon_h * 92 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7257,5 +7460,66 @@ mod tests {
             assert!((18.0..=20.0).contains(&w));
             assert!((18.0..=20.0).contains(&h));
         }
+    }
+
+    #[test]
+    fn normalize_badge_app_key_and_lookup_match_variants_without_double_counting() {
+        assert_eq!(normalize_badge_app_key("  Discord.exe "), "discord");
+        assert_eq!(normalize_badge_app_key("Google Chrome"), "chrome");
+        assert_eq!(normalize_badge_app_key("chrome.exe"), "chrome");
+        assert_eq!(normalize_badge_app_key("ms-teams.exe"), "teams");
+        assert_eq!(normalize_badge_app_key("Microsoft Teams"), "teams");
+
+        let mut discord = dummy_item("pin:discord");
+        discord.name = "Discord".to_string();
+        discord.exe_path = r"C:\Users\demo\AppData\Local\Discord\app-1.0\Discord.exe".to_string();
+
+        let mut chrome = dummy_item("pin:chrome");
+        chrome.name = "Google Chrome".to_string();
+        chrome.exe_path = r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string();
+
+        let mut badges = HashMap::new();
+        badges.insert("discord".to_string(), 4);
+        badges.insert("Discord.exe".to_string(), 4);
+        badges.insert("Chrome".to_string(), 12);
+
+        assert_eq!(badge_count_for_item(&discord, &badges), 4);
+        assert_eq!(badge_count_for_item(&chrome, &badges), 12);
+
+        let slack = dummy_item("Slack");
+        assert_eq!(badge_count_for_item(&slack, &badges), 0);
+    }
+
+    #[test]
+    fn format_badge_count_caps_at_99_plus() {
+        assert_eq!(format_badge_count(0), None);
+        assert_eq!(format_badge_count(1), Some("1".to_string()));
+        assert_eq!(format_badge_count(99), Some("99".to_string()));
+        assert_eq!(format_badge_count(142), Some("99+".to_string()));
+    }
+
+    #[test]
+    fn badge_pill_rect_stays_inside_host_bounds_when_magnified() {
+        // Horizontal magnified icon near top/right edge of host
+        let horiz_icon = rect_f(755.0, 2.0, 64.0, 64.0);
+        let pill_h = badge_pill_rect(horiz_icon, "99+", 800.0, 96.0);
+        assert!(pill_h.left >= 2.0);
+        assert!(pill_h.top >= 2.0);
+        assert!(pill_h.right <= 798.0);
+        assert!(pill_h.bottom <= 94.0);
+        let h_height = pill_h.bottom - pill_h.top;
+        assert!((15.5..=16.5).contains(&h_height));
+        assert!((pill_h.right - pill_h.left) >= 23.0);
+
+        // Vertical magnified icon near right/bottom edge of host
+        let vert_icon = rect_f(32.0, 748.0, 60.0, 60.0);
+        let pill_v = badge_pill_rect(vert_icon, "3", 96.0, 800.0);
+        assert!(pill_v.left >= 2.0);
+        assert!(pill_v.top >= 2.0);
+        assert!(pill_v.right <= 94.0);
+        assert!(pill_v.bottom <= 798.0);
+        let v_w = pill_v.right - pill_v.left;
+        let v_h = pill_v.bottom - pill_v.top;
+        assert!((v_w - v_h).abs() < 0.01);
     }
 }

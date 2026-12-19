@@ -1,17 +1,24 @@
+use crate::config::DockPosition;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, GetRgnBox, GetWindowRgn,
-    MonitorFromPoint, MonitorFromWindow, SetWindowRgn, HRGN, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, NULLREGION, RGN_COPY, RGN_ERROR,
+    CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetRgnBox,
+    GetWindowRgn, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, SetWindowRgn, HDC,
+    HMONITOR, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    MONITOR_DEFAULTTOPRIMARY, NULLREGION, RGN_COPY, RGN_ERROR,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenEventW, OpenProcess, ResetEvent, SetEvent, WaitForSingleObject,
     EVENT_MODIFY_STATE, INFINITE, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
@@ -19,9 +26,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    IsZoomed, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SW_HIDE, SW_SHOW,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_THICKFRAME,
+    IsZoomed, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, MONITORINFOF_PRIMARY,
+    SW_HIDE, SW_SHOW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -31,22 +38,30 @@ pub struct MonitorMetrics {
     pub work: RECT,
 }
 
+fn monitor_info(hmon: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(hmon, &mut info) }
+        .as_bool()
+        .then_some(info)
+}
+
+impl From<MONITORINFO> for MonitorMetrics {
+    fn from(info: MONITORINFO) -> Self {
+        Self {
+            bounds: info.rcMonitor,
+            work: info.rcWork,
+        }
+    }
+}
+
 pub fn primary_monitor() -> MonitorMetrics {
-    unsafe {
-        let hmon = MonitorFromPoint(
-            windows::Win32::Foundation::POINT { x: 0, y: 0 },
-            MONITOR_DEFAULTTOPRIMARY,
-        );
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            MonitorMetrics {
-                bounds: info.rcMonitor,
-                work: info.rcWork,
-            }
-        } else {
+    let hmon = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    monitor_info(hmon)
+        .map(MonitorMetrics::from)
+        .unwrap_or_else(|| {
             let r = RECT {
                 left: 0,
                 top: 0,
@@ -54,8 +69,67 @@ pub fn primary_monitor() -> MonitorMetrics {
                 bottom: 768,
             };
             MonitorMetrics { bounds: r, work: r }
+        })
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorMetrics> {
+    unsafe extern "system" fn collect(hmon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let Some(info) = monitor_info(hmon) else {
+            return BOOL(0);
+        };
+        // EnumDisplayMonitors invokes this callback synchronously while the vector is live.
+        let monitors = unsafe { &mut *(data.0 as *mut Vec<MonitorMetrics>) };
+        if info.dwFlags & MONITORINFOF_PRIMARY != 0 {
+            monitors.insert(0, info.into());
+        } else {
+            monitors.push(info.into());
         }
+        BOOL(1)
     }
+
+    let mut monitors = Vec::new();
+    let data = LPARAM(std::ptr::addr_of_mut!(monitors) as isize);
+    if !unsafe { EnumDisplayMonitors(None, None, Some(collect), data) }.as_bool()
+        || monitors.is_empty()
+    {
+        return vec![primary_monitor()];
+    }
+    monitors
+}
+
+pub fn monitor_dpi_for_rect(bounds: RECT) -> f32 {
+    let hmon = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) };
+    let (mut x, mut y) = (0, 0);
+    if hmon.0.is_null()
+        || unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_err()
+    {
+        return 96.0;
+    }
+    x.clamp(96, 384) as f32
+}
+
+pub fn monitor_at_dock_edge(
+    pt: POINT,
+    pos: DockPosition,
+    monitors: &[MonitorMetrics],
+    edge_px: i32,
+) -> Option<MonitorMetrics> {
+    if edge_px <= 0 {
+        return None;
+    }
+    monitors.iter().copied().find(|monitor| {
+        let r = monitor.bounds;
+        // Win32 rectangles exclude right and bottom, including at shared display seams.
+        if !(r.left..r.right).contains(&pt.x) || !(r.top..r.bottom).contains(&pt.y) {
+            return false;
+        }
+        match pos {
+            DockPosition::Bottom => pt.y >= r.bottom.saturating_sub(edge_px),
+            DockPosition::Left => pt.x < r.left.saturating_add(edge_px),
+            DockPosition::Right => pt.x >= r.right.saturating_sub(edge_px),
+            DockPosition::Top => pt.y < r.top.saturating_add(edge_px),
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -688,9 +762,17 @@ pub fn is_fullscreen_bounds(
 
 /// Returns true only when a true fullscreen app (game / F11 video) covers the primary monitor.
 pub fn is_any_true_fullscreen_on_primary() -> bool {
+    is_any_true_fullscreen_on_monitor(primary_monitor().bounds, &[])
+}
+
+pub fn is_any_true_fullscreen_on_monitor(bounds: RECT, ignore_hwnds: &[HWND]) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+        if fg.0.is_null()
+            || ignore_hwnds.contains(&fg)
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+        {
             return false;
         }
         let mut pid = 0u32;
@@ -700,7 +782,10 @@ pub fn is_any_true_fullscreen_on_primary() -> bool {
         }
         let root = GetAncestor(fg, GA_ROOTOWNER);
         let target = if !root.0.is_null() { root } else { fg };
-        if is_window_cloaked(target) || !has_taskbar_button(target) {
+        if ignore_hwnds.contains(&target)
+            || is_window_cloaked(target)
+            || !has_taskbar_button(target)
+        {
             return false;
         }
         let ex = GetWindowLongPtrW(target, GWL_EXSTYLE) as u32;
@@ -715,11 +800,10 @@ pub fn is_any_true_fullscreen_on_primary() -> bool {
             return false;
         }
         let hmon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        let Some(info) = monitor_info(hmon) else {
+            return false;
         };
-        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+        if info.rcMonitor != bounds {
             return false;
         }
         let mut rect = RECT::default();
@@ -739,6 +823,7 @@ pub fn is_any_true_fullscreen_on_primary() -> bool {
 
 /// Checks if any visible, non-minimized foreign app window on the primary monitor is maximized
 /// (for Smart Auto-Hide). Restored/floating windows and minimized apps keep the Dock & Island visible.
+#[allow(dead_code)]
 pub fn any_maximized_app_on_primary() -> bool {
     struct Ctx {
         primary_hmon: isize,
@@ -823,6 +908,68 @@ pub fn any_maximized_app_on_primary() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn monitor(left: i32, top: i32) -> MonitorMetrics {
+        let bounds = RECT {
+            left,
+            top,
+            right: left + 100,
+            bottom: top + 80,
+        };
+        MonitorMetrics {
+            bounds,
+            work: bounds,
+        }
+    }
+
+    fn check_all_edges(monitors: &[MonitorMetrics]) {
+        for monitor in monitors {
+            let r = monitor.bounds;
+            let (x, y) = (r.left + 50, r.top + 40);
+            for (pos, edge, inward) in [
+                (DockPosition::Bottom, (x, r.bottom - 1), (0, -1)),
+                (DockPosition::Top, (x, r.top), (0, 1)),
+                (DockPosition::Left, (r.left, y), (1, 0)),
+                (DockPosition::Right, (r.right - 1, y), (-1, 0)),
+            ] {
+                for offset in [-1, 0, 1, 2] {
+                    let pt = POINT {
+                        x: edge.0 + inward.0 * offset,
+                        y: edge.1 + inward.1 * offset,
+                    };
+                    let hit = monitor_at_dock_edge(pt, pos, monitors, 2);
+                    assert_eq!(
+                        hit.map(|m| m.bounds),
+                        (0..2).contains(&offset).then_some(r),
+                        "{pos:?} at {pt:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dock_edges_respect_side_by_side_monitor_spans() {
+        check_all_edges(&[monitor(0, 0), monitor(-100, 0)]);
+    }
+
+    #[test]
+    fn dock_edges_respect_stacked_monitor_spans() {
+        check_all_edges(&[monitor(0, 0), monitor(0, -80)]);
+    }
+
+    #[test]
+    fn dock_edges_ignore_gaps_and_nonpositive_bands() {
+        let monitors = [monitor(0, 0), monitor(100, 30)];
+        let gap = POINT { x: 110, y: 0 };
+        assert!(monitor_at_dock_edge(gap, DockPosition::Top, &monitors, 2).is_none());
+        for width in [0, -1] {
+            assert!(
+                monitor_at_dock_edge(POINT::default(), DockPosition::Left, &monitors, width)
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn zoomed_borderless_window_is_not_fullscreen_under_smart_autohide() {

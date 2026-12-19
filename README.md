@@ -6,7 +6,7 @@
 
 **Hardware-accelerated macOS-inspired Dock & Dynamic Island for Windows 10 / 11 — written in pure Rust.**
 
-*v1.5.2 · Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
+*v1.6.0 · Free & Open Source (GPL-3.0) · Windows x64 · Zero Runtime Dependencies*
 
 </div>
 
@@ -16,7 +16,7 @@
 
 ChalzDock replaces sluggish web-wrapped Windows docks with a single **3.21 MiB (`3,365,888` bytes)** native executable rendered directly on **Direct3D 11 HLSL**, **Direct2D**, **DirectComposition**, and **DirectWrite**.
 
-It delivers **Liquid Glass Cinema Wall 3D Alt-Tab Switcher** (curved D3D11 HLSL 3D window carousel with live GPU capture, customizable Card Size / 3D Tilt / Backdrop Dim / Reflections in Settings → Switcher), **10-Widget Modular Dock & Island Suite** (scrollable Settings → Widgets catalog with `Island | Dock | Both | Off` placement for **Now Playing**, **3D Glossy Weather**, **AI Quota Rings** with Claude/Codex/Antigravity logos, **Focus Timer**, **Quick Shelf**, and **Keep Awake**, plus Dock module toggles for **System Stats**, **Battery**, **Quick Tools**, **Focus/DND**, and **Glass Bubble Lens**), **Live Microphone Privacy Alerts** (Dynamic Island live `"Mic Active"` toast + glowing orange idle dot + macOS-style Control Center top banner with 1-click mute across all active mics), **Windows 10 Native System Tray Support** (`ToolbarWindow32` + `IconStreams` fallback), **1-Click Dock & Island Self-Updater** (brushed-platinum Dock update button + clickable Island release banner), **4-Edge Dock positioning** (`Bottom`, `Left`, `Right`, `Top`), **DockDoor-Style Live 60fps Window Preview Controls**, **Colorful Customizable Dock Stacks**, **Offline Screen Text Extractor / OCR (`Ctrl+Alt+O`)**, **Keep-Awake / Caffeine Mode**, **1-Click Audio Output Quick-Switcher**, **Dedicated-Thread Win-Key & Alt-Tab Hook**, **Liquid Glass Color Picker (`Ctrl+Alt+P`)**, **Instant Region Snip (`Ctrl+Alt+S`)**, **Do Not Disturb / Focus Mode**, **Smart Windows Update button**, and a **Glanceable Liquid Glass Dynamic Island** — all without Electron, Chromium, WebView2, or .NET.
+It delivers **Multi-Monitor Control Center (`Displays` tab)** (native Win32 DDC/CI per-monitor Brightness, Contrast, and Speaker Volume sliders, Sync Brightness, and Extend / Copy / PC / 2nd display projection), **Multi-Monitor Dock (`Follow Display`)** (cursor-edge follow across displays at native DPI with a single swapchain), **Per-App Dock Notification Badges** (unread badges synced with Dynamic Island), **Liquid Glass Clipboard Manager (`Ctrl+Alt+V`)** (40-item / 8-image in-memory history that honors standard Windows clipboard exclusion formats, with live search, filter pills, pin/delete/clear, and auto-paste), **DWM Keyboard Window Snapping** (`Ctrl+Alt+Arrows` halves, `Ctrl+Alt+1–4` quadrants, `Ctrl+Alt+0` center, `Ctrl+Alt+Enter` maximize/restore), **Independent Dynamic Island Visibility Modes** (`Follow Dock`, `Always`, `Auto-Hide`, `Activity` with configurable `Hide Delay` and browser-tab click-through), **Spotlight Offline Unit Converter & Quick System Commands** (`Alt+Space` for unit/data/CSS conversions, system actions, and verified `kill <app>`), **Liquid Glass Cinema Wall 3D Alt-Tab Switcher**, **10-Widget Modular Dock & Island Suite** (scrollable Settings → Widgets catalog with `Island | Dock | Both | Off` placement for **Now Playing**, **3D Glossy Weather**, **AI Quota Rings**, **Focus Timer**, **Quick Shelf**, and **Keep Awake**, plus Dock module toggles for **System Stats**, **Battery**, **Quick Tools**, **Focus/DND**, and **Glass Bubble Lens**), **Live Microphone Privacy Alerts**, **Windows 10 Native System Tray Support**, **1-Click Self-Updater**, **4-Edge Dock positioning**, **DockDoor-Style Live 60fps Window Preview Controls**, **Colorful Customizable Dock Stacks**, **Offline Screen Text Extractor / OCR (`Ctrl+Alt+O`)**, **Liquid Glass Color Picker (`Ctrl+Alt+P`)**, **Instant Region Snip (`Ctrl+Alt+S`)**, and **Do Not Disturb / Focus Mode** — all without Electron, Chromium, WebView2, or .NET.
 
 <div align="center">
   <img src="assets/chalzdock-icon-dock.png" alt="Dock" width="64" />&nbsp;&nbsp;
@@ -30,7 +30,7 @@ It delivers **Liquid Glass Cinema Wall 3D Alt-Tab Switcher** (curved D3D11 HLSL 
 
 ## Measured Footprint & Architecture Comparison
 
-Sampled on Windows 11 (`ChalzDock.exe`, release build; memory rows from historical `0.1.0` `Get-Process PrivateMemorySize64` sample — current `v1.5.2` with native HLSL Liquid Glass runs ~52–64 MB cold idle / ~2.3 MB watchdog — binary size & idle pacing reflect `v1.5.2`):
+Sampled on Windows 11 (`ChalzDock.exe`, release build; memory rows from historical `0.1.0` `Get-Process PrivateMemorySize64` sample — current `v1.6.0` with native HLSL Liquid Glass runs ~52–64 MB cold idle / ~2.3 MB watchdog — binary size & idle pacing reflect `v1.6.0`):
 
 | Area | `ChalzDock.exe` (Local Windows 11 Sample) | `--watchdog` Child Process | .NET / WPF Architecture (Illustrative) | Electron / JS Architecture (Illustrative) |
 | :--- | :--- | :--- | :--- | :--- |

@@ -18,6 +18,34 @@ pub enum ThemePreset {
     LiquidGlass,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandVisibilityMode {
+    #[default]
+    FollowDock,
+    AlwaysVisible,
+    AutoHide,
+    ActivityOnly,
+}
+
+impl IslandVisibilityMode {
+    pub const ALL: [Self; 4] = [
+        Self::FollowDock,
+        Self::AlwaysVisible,
+        Self::AutoHide,
+        Self::ActivityOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FollowDock => "Follow Dock",
+            Self::AlwaysVisible => "Always",
+            Self::AutoHide => "Auto-Hide",
+            Self::ActivityOnly => "Activity",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WidgetPlacement {
@@ -371,6 +399,10 @@ pub struct AppConfig {
     pub dock_opacity: f32,
     #[serde(default)]
     pub dock_position: DockPosition,
+    #[serde(default)]
+    pub dock_follow_cursor: bool,
+    #[serde(default = "default_true")]
+    pub dock_badges_enabled: bool,
     pub magnification_enabled: bool,
     #[serde(default = "default_liquid_lens_enabled")]
     pub liquid_lens_enabled: bool,
@@ -380,12 +412,16 @@ pub struct AppConfig {
     pub dynamic_island_hide_in_fullscreen: bool,
     pub dynamic_island_opacity: f32,
     pub dynamic_island_scale: f32,
+    #[serde(default)]
+    pub island_visibility_mode: IslandVisibilityMode,
     #[serde(default = "default_island_hover_hide_delay_ms")]
     pub island_hover_hide_delay_ms: u32,
     pub island_notifications_enabled: bool,
     pub island_suppress_native_toasts: bool,
     #[serde(default)]
     pub dnd_enabled: bool,
+    #[serde(default)]
+    pub sync_display_brightness: bool,
     pub intercept_win_key: bool,
     pub intercept_win_r: bool,
     #[serde(default = "default_true")]
@@ -457,6 +493,8 @@ impl Default for AppConfig {
             dock_bottom_gap: 8.0,
             dock_opacity: 0.76,
             dock_position: DockPosition::Bottom,
+            dock_follow_cursor: false,
+            dock_badges_enabled: true,
             magnification_enabled: true,
             liquid_lens_enabled: true,
             auto_check_updates: true,
@@ -465,10 +503,12 @@ impl Default for AppConfig {
             dynamic_island_hide_in_fullscreen: true,
             dynamic_island_opacity: 0.84,
             dynamic_island_scale: 1.0,
+            island_visibility_mode: IslandVisibilityMode::FollowDock,
             island_hover_hide_delay_ms: 450,
             island_notifications_enabled: true,
             island_suppress_native_toasts: true,
             dnd_enabled: false,
+            sync_display_brightness: false,
             intercept_win_key: true,
             intercept_win_r: true,
             intercept_win_a: true,
@@ -876,6 +916,38 @@ mod tests {
         assert!(config.island_notifications_enabled);
         assert!(config.island_suppress_native_toasts);
         assert!(!config.dynamic_island_enabled);
+    }
+
+    #[test]
+    fn dock_follow_and_badges_default_on_legacy_load_and_reset_and_round_trip() {
+        let mut config: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert!(!config.dock_follow_cursor);
+        assert!(config.dock_badges_enabled);
+
+        config.dock_follow_cursor = true;
+        config.dock_badges_enabled = false;
+        let json = serde_json::to_value(config).unwrap();
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(restored.dock_follow_cursor);
+        assert!(!restored.dock_badges_enabled);
+
+        // SettingsAction::ResetDefaults replaces the entire config with this value.
+        let defaults = AppConfig::default();
+        assert!(!defaults.dock_follow_cursor);
+        assert!(defaults.dock_badges_enabled);
+    }
+
+    #[test]
+    fn display_brightness_sync_defaults_off_and_round_trips_enabled() {
+        assert!(!AppConfig::default().sync_display_brightness);
+        let mut config: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert!(!config.sync_display_brightness);
+
+        config.sync_display_brightness = true;
+        let json = serde_json::to_value(config).unwrap();
+        assert_eq!(json["sync_display_brightness"], true);
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(restored.sync_display_brightness);
     }
 
     #[test]
@@ -1341,6 +1413,40 @@ mod tests {
         assert_eq!(overcrowded.dock_stacks[3].id, "s4");
         assert_eq!(overcrowded.dock_stacks[0].custom_icon_path, None);
         assert_eq!(restored.clamped().dock_stacks, stacks);
+    }
+
+    #[test]
+    fn island_visibility_mode_defaults_round_trip_and_legacy_json() {
+        assert_eq!(
+            AppConfig::default().island_visibility_mode,
+            IslandVisibilityMode::FollowDock
+        );
+
+        let labels: Vec<&str> = IslandVisibilityMode::ALL
+            .into_iter()
+            .map(IslandVisibilityMode::label)
+            .collect();
+        assert_eq!(labels, vec!["Follow Dock", "Always", "Auto-Hide", "Activity"]);
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":50}"#).unwrap();
+        assert_eq!(legacy.island_visibility_mode, IslandVisibilityMode::FollowDock);
+
+        let expected_wire = [
+            (IslandVisibilityMode::FollowDock, "follow_dock"),
+            (IslandVisibilityMode::AlwaysVisible, "always_visible"),
+            (IslandVisibilityMode::AutoHide, "auto_hide"),
+            (IslandVisibilityMode::ActivityOnly, "activity_only"),
+        ];
+        for (mode, wire) in expected_wire {
+            let cfg = AppConfig {
+                island_visibility_mode: mode,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["island_visibility_mode"], wire);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.island_visibility_mode, mode);
+        }
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {

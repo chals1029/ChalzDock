@@ -1,7 +1,7 @@
 use crate::ai::oauth::{start_sign_in, AuthToastEvent};
 use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AccountSlot, AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
-use crate::config::{AppConfig, WidgetPlacement};
+use crate::config::{AppConfig, IslandVisibilityMode, WidgetPlacement};
 use crate::gfx::dcomp::{
     point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, GlassButtonStyle,
     LiquidDropletParams, SurfaceRole, TextAlign,
@@ -54,6 +54,7 @@ const NOTIF_ROW_GAP: f32 = 6.0;
 const WEB_SEARCH_MAX_QUERY_CHARS: usize = 120;
 const MAX_RECENT_WEB_SEARCHES: usize = 4;
 
+const ISLAND_SHELF_VISIBLE_MAX: usize = 8;
 const SHELF_VISIBLE_ROWS: usize = 5;
 const SHELF_ROW_H: f32 = 40.0;
 const SHELF_ROW_GAP: f32 = 5.0;
@@ -338,16 +339,18 @@ fn build_color_toast(
     b: u8,
     hex: &str,
     copied: bool,
+    saved_to_shelf: bool,
     now: Instant,
 ) -> IslandToast {
+    let (title, subtitle) = match (copied, saved_to_shelf) {
+        (true, true) => (hex.to_string(), "Copied & saved to Shelf".into()),
+        (true, false) => (hex.to_string(), "Copied · Shelf full (unpin to save)".into()),
+        (false, true) => (hex.to_string(), "Saved to Shelf (Clipboard busy)".into()),
+        (false, false) => ("Copy Failed".into(), "Clipboard busy · Shelf full".into()),
+    };
     IslandToast {
-        title: hex.to_string(),
-        subtitle: if copied {
-            "Copied & saved to Shelf"
-        } else {
-            "Saved to Shelf (Clipboard busy)"
-        }
-        .into(),
+        title,
+        subtitle,
         progress: None,
         muted_speaker: false,
         hud_kind: HudKind::ColorPick { r, g, b },
@@ -358,14 +361,31 @@ fn build_color_toast(
     }
 }
 
-fn build_snip_toast(width: u32, height: u32, copied: bool, now: Instant) -> IslandToast {
+fn build_snip_toast(
+    width: u32,
+    height: u32,
+    copied: bool,
+    saved_to_shelf: bool,
+    now: Instant,
+) -> IslandToast {
+    let (title, subtitle) = match (copied, saved_to_shelf) {
+        (true, true) => (
+            "Snip Copied".into(),
+            format!("{width} × {height} · Saved to Shelf"),
+        ),
+        (true, false) => (
+            "Snip Copied".into(),
+            "Copied · Shelf full (unpin to save)".into(),
+        ),
+        (false, true) => (
+            "Snip Saved".into(),
+            "Saved to Shelf (Clipboard busy)".into(),
+        ),
+        (false, false) => ("Snip Not Saved".into(), "Clipboard busy · Shelf full".into()),
+    };
     IslandToast {
-        title: if copied { "Snip Copied" } else { "Snip Saved" }.into(),
-        subtitle: if copied {
-            format!("{width} × {height} · Saved to Shelf")
-        } else {
-            "Saved to Shelf (Clipboard busy)".into()
-        },
+        title,
+        subtitle,
         progress: None,
         muted_speaker: false,
         hud_kind: HudKind::Snip,
@@ -399,7 +419,13 @@ fn build_dnd_toast(on: bool, now: Instant) -> IslandToast {
     }
 }
 
-fn build_ocr_toast(word_count: usize, preview: &str, copied: bool, now: Instant) -> IslandToast {
+fn build_ocr_toast(
+    word_count: usize,
+    preview: &str,
+    copied: bool,
+    saved_to_shelf: bool,
+    now: Instant,
+) -> IslandToast {
     if word_count == 0 {
         return IslandToast {
             title: "No Text Detected".into(),
@@ -414,21 +440,31 @@ fn build_ocr_toast(word_count: usize, preview: &str, copied: bool, now: Instant)
         };
     }
     let trimmed_preview = preview.trim();
-    IslandToast {
-        title: if copied {
-            format!("Extracted {word_count} words")
-        } else {
-            "Text Saved to Shelf".into()
-        },
-        subtitle: if copied {
+    let (title, subtitle) = match (copied, saved_to_shelf) {
+        (true, true) => (
+            format!("Extracted {word_count} words"),
             if trimmed_preview.is_empty() {
                 "Copied & saved to Shelf".into()
             } else {
                 trimmed_preview.to_string()
-            }
-        } else {
-            "Clipboard busy · Saved to Shelf".into()
-        },
+            },
+        ),
+        (true, false) => (
+            format!("Extracted {word_count} words"),
+            "Copied · Shelf full (unpin to save)".into(),
+        ),
+        (false, true) => (
+            "Text Saved to Shelf".into(),
+            "Saved to Shelf (Clipboard busy)".into(),
+        ),
+        (false, false) => (
+            "Text Copy Failed".into(),
+            "Clipboard busy · Shelf full".into(),
+        ),
+    };
+    IslandToast {
+        title,
+        subtitle,
         progress: None,
         muted_speaker: false,
         hud_kind: HudKind::Ocr,
@@ -529,9 +565,20 @@ fn tick_toast_expiry(
     expired
 }
 
+pub(crate) fn island_has_live_activity(
+    media_playing: bool,
+    timer_running: bool,
+    mic_active: bool,
+    drag_in_progress: bool,
+) -> bool {
+    media_playing || timer_running || mic_active || drag_in_progress
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_island_auto_hide(
+    mode: IslandVisibilityMode,
     dock_hidden: bool,
+    has_live_activity: bool,
     expanded: bool,
     has_toast: bool,
     hovering_or_edge: bool,
@@ -540,7 +587,13 @@ fn resolve_island_auto_hide(
     was_hovering_or_edge: &mut bool,
     grace_until: &mut Option<Instant>,
 ) -> bool {
-    if !dock_hidden {
+    let eligible_to_hide = match mode {
+        IslandVisibilityMode::FollowDock => dock_hidden,
+        IslandVisibilityMode::AlwaysVisible => false,
+        IslandVisibilityMode::AutoHide => true,
+        IslandVisibilityMode::ActivityOnly => !has_live_activity,
+    };
+    if !eligible_to_hide {
         *was_hovering_or_edge = false;
         *grace_until = None;
         return false;
@@ -571,6 +624,24 @@ fn resolve_island_auto_hide(
         *grace_until = None;
     }
     true
+}
+
+fn is_cursor_in_reveal_corridor(
+    is_hidden: bool,
+    pill_rect: D2D_RECT_F,
+    dest_rect: D2D_RECT_F,
+    cursor_dip: Option<(f32, f32)>,
+) -> bool {
+    if is_hidden {
+        return false;
+    }
+    let Some((x, y)) = cursor_dip else {
+        return false;
+    };
+    let left = pill_rect.left.min(dest_rect.left);
+    let right = pill_rect.right.max(dest_rect.right);
+    let bottom = dest_rect.bottom.max(pill_rect.bottom);
+    y >= 0.0 && y <= bottom && x >= left && x <= right
 }
 
 fn reconcile_cursor_pos(
@@ -627,6 +698,12 @@ pub enum IslandAction {
     ShelfClearAll,
     TriggerAppUpdate,
     DismissToast,
+    NotificationHistoryDismissed {
+        seq_id: u64,
+        app_name: String,
+        notif_id: i64,
+    },
+    NotificationHistoryCleared,
 }
 
 #[derive(Debug, Clone)]
@@ -677,12 +754,12 @@ struct NotifFeedState<'a> {
 impl NotifFeedState<'_> {
     fn record_notification(
         &mut self,
-        notif: &SystemNotification,
+        notif: &mut SystemNotification,
         viewing_notifications: bool,
         avatar: Option<ID2D1Bitmap1>,
-    ) -> bool {
+    ) -> Option<u64> {
         if is_duplicate_notification(self.notif_history, notif) {
-            return false;
+            return None;
         }
         let received_unix = if notif.received_unix > 0 {
             notif.received_unix
@@ -691,6 +768,7 @@ impl NotifFeedState<'_> {
         };
         let seq_id = *self.next_notif_seq;
         *self.next_notif_seq = self.next_notif_seq.saturating_add(1);
+        notif.event_id = seq_id;
         self.notif_history.push_front(NotifHistoryEntry {
             seq_id,
             notif_id: notif.id,
@@ -703,7 +781,7 @@ impl NotifFeedState<'_> {
             avatar,
         });
         self.notif_history.truncate(MAX_NOTIF_HISTORY);
-        true
+        Some(seq_id)
     }
 
     fn clear_notifications(&mut self) {
@@ -837,6 +915,7 @@ pub struct DynamicIslandView {
     pub page_index: usize,
     pub expanded: bool,
     pub is_hidden: bool,
+    visibility_mode: IslandVisibilityMode,
     hover_hide_delay_ms: u32,
     was_hovering_or_edge: bool,
     hide_grace_until: Option<Instant>,
@@ -1063,6 +1142,7 @@ impl DynamicIslandView {
             ai_provider_index: 0,
             wave_phase: 0.0,
             mouse_pos: None,
+            visibility_mode: IslandVisibilityMode::FollowDock,
             hover_hide_delay_ms: 450,
             was_hovering_or_edge: false,
             hide_grace_until: None,
@@ -1098,6 +1178,21 @@ impl DynamicIslandView {
         }
     }
 
+    pub fn set_visibility_mode(&mut self, mode: IslandVisibilityMode) {
+        let changed = self.visibility_mode != mode;
+        self.visibility_mode = mode;
+        if mode == IslandVisibilityMode::AlwaysVisible {
+            let cleared = self.was_hovering_or_edge || self.hide_grace_until.is_some();
+            self.was_hovering_or_edge = false;
+            self.hide_grace_until = None;
+            if changed || cleared {
+                self.render_dirty = true;
+            }
+        } else if changed {
+            self.render_dirty = true;
+        }
+    }
+
     pub fn set_hover_hide_delay_ms(&mut self, ms: u32) {
         let clamped = ms.min(1500);
         self.hover_hide_delay_ms = clamped;
@@ -1118,6 +1213,15 @@ impl DynamicIslandView {
     pub fn reconcile_live_cursor(&mut self, cursor_dip: Option<(f32, f32)>) -> bool {
         let drag_active = self.is_drag_active();
         reconcile_cursor_pos(&mut self.mouse_pos, drag_active, self.pill_rect, cursor_dip)
+    }
+
+    pub fn cursor_in_reveal_corridor(&self, cursor_dip: Option<(f32, f32)>) -> bool {
+        let cx = ISLAND_HOST_W as f32 * 0.5;
+        let dest_w = self.width_spring.target;
+        let dest_h = self.height_spring.target;
+        let dest_top = self.top_y_spring.target;
+        let dest_rect = rect_f(cx - dest_w * 0.5, dest_top, dest_w, dest_h);
+        is_cursor_in_reveal_corridor(self.is_hidden, self.pill_rect, dest_rect, cursor_dip)
     }
 
     pub fn current_page(&self) -> IslandPage {
@@ -1216,12 +1320,34 @@ impl DynamicIslandView {
         self.post_hud_toast(build_power_toast(ev, Instant::now()));
     }
 
-    pub fn post_color_hud(&mut self, r: u8, g: u8, b: u8, hex: &str, copied: bool) {
-        self.post_hud_toast(build_color_toast(r, g, b, hex, copied, Instant::now()));
+    pub fn post_color_hud(
+        &mut self,
+        r: u8,
+        g: u8,
+        b: u8,
+        hex: &str,
+        copied: bool,
+        saved_to_shelf: bool,
+    ) {
+        self.post_hud_toast(build_color_toast(
+            r,
+            g,
+            b,
+            hex,
+            copied,
+            saved_to_shelf,
+            Instant::now(),
+        ));
     }
 
-    pub fn post_snip_hud(&mut self, width: u32, height: u32, copied: bool) {
-        self.post_hud_toast(build_snip_toast(width, height, copied, Instant::now()));
+    pub fn post_snip_hud(&mut self, width: u32, height: u32, copied: bool, saved_to_shelf: bool) {
+        self.post_hud_toast(build_snip_toast(
+            width,
+            height,
+            copied,
+            saved_to_shelf,
+            Instant::now(),
+        ));
     }
 
     pub fn post_dnd_hud(&mut self, on: bool) {
@@ -1235,8 +1361,20 @@ impl DynamicIslandView {
         }
     }
 
-    pub fn post_ocr_hud(&mut self, word_count: usize, preview: &str, copied: bool) {
-        self.post_hud_toast(build_ocr_toast(word_count, preview, copied, Instant::now()));
+    pub fn post_ocr_hud(
+        &mut self,
+        word_count: usize,
+        preview: &str,
+        copied: bool,
+        saved_to_shelf: bool,
+    ) {
+        self.post_hud_toast(build_ocr_toast(
+            word_count,
+            preview,
+            copied,
+            saved_to_shelf,
+            Instant::now(),
+        ));
     }
 
     pub fn post_awake_hud(&mut self, label: &str, active: bool) {
@@ -1306,9 +1444,10 @@ impl DynamicIslandView {
 
     /// Records an incoming system notification into the scrollable Notifications history tab.
     /// Deduplicates by `notif.id` when `notif.id > 0` (and avoids back-to-back synthetic duplicates).
-    pub fn record_notification(&mut self, gfx: &GfxContext, notif: &SystemNotification) {
+    /// Returns `true` and stamps `notif.event_id` when accepted; returns `false` if deduplicated.
+    pub fn record_notification(&mut self, gfx: &GfxContext, notif: &mut SystemNotification) -> bool {
         if is_duplicate_notification(&self.notif_history, notif) {
-            return;
+            return false;
         }
         let avatar = notif
             .avatar_bgra
@@ -1327,8 +1466,12 @@ impl DynamicIslandView {
         if self
             .notif_feed()
             .record_notification(notif, viewing_notifications, avatar)
+            .is_some()
         {
             self.render_dirty = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1723,9 +1866,8 @@ impl DynamicIslandView {
         }
     }
 
-    pub fn clear_drag_hover(&mut self) {
-        self.auto_expanded_for_drag = false;
-        self.drag_in_progress = false;
+    pub fn finish_shelf_drop(&mut self) {
+        self.collapse_after_drag_leave_if_auto();
     }
 
     pub fn drag_hover_active(&self) -> bool {
@@ -1758,7 +1900,7 @@ impl DynamicIslandView {
         self.shelf_version = shelf.version();
         self.shelf_bitmaps.clear();
 
-        for item in shelf.items().iter().take(MAX_SHELF_ITEMS) {
+        for item in shelf.items().iter().take(ISLAND_SHELF_VISIBLE_MAX) {
             let pixels = match &item.kind {
                 ShelfKind::Image {
                     thumb_w,
@@ -1797,14 +1939,25 @@ impl DynamicIslandView {
         )?;
         match target {
             HitTarget::DismissNotifHistory(seq_id) => {
+                let dismissed = self
+                    .notif_history
+                    .iter()
+                    .find(|e| e.seq_id == seq_id)
+                    .map(|e| (e.seq_id, e.app_name.clone(), e.notif_id));
                 self.notif_history.retain(|e| e.seq_id != seq_id);
                 self.hits_dirty = true;
                 self.render_dirty = true;
-                None
+                dismissed.map(|(seq_id, app_name, notif_id)| {
+                    IslandAction::NotificationHistoryDismissed {
+                        seq_id,
+                        app_name,
+                        notif_id,
+                    }
+                })
             }
             HitTarget::ClearNotifHistory => {
                 self.clear_notifications();
-                None
+                Some(IslandAction::NotificationHistoryCleared)
             }
             HitTarget::SelectAiProvider(idx) => {
                 self.ai_provider_index = idx % AiProvider::ALL.len();
@@ -2057,10 +2210,18 @@ impl DynamicIslandView {
             animating = true;
         }
 
-        // Sync Smart Auto-Hide with the bottom Dock (with configurable hover-leave grace delay)
+        // Resolve Dynamic Island auto-hide according to visibility_mode (with configurable hover-leave grace delay)
         let hovering_or_edge = self.mouse_pos.is_some() || cursor_at_top_edge;
+        let has_live_activity = island_has_live_activity(
+            media.is_playing,
+            self.timer.running,
+            self.mic_usage.active,
+            self.is_drag_active(),
+        );
         let want_hide = resolve_island_auto_hide(
+            self.visibility_mode,
             dock_hidden,
+            has_live_activity,
             self.expanded,
             self.toast.is_some(),
             hovering_or_edge,
@@ -2171,6 +2332,7 @@ impl DynamicIslandView {
         shelf: &ShelfStore,
         update_status: &UpdateStatus,
     ) {
+        self.set_visibility_mode(cfg.island_visibility_mode);
         self.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
         self.update_available = matches!(update_status, UpdateStatus::Available(_));
         let next_show_media = cfg.widget_media.on_island();
@@ -2195,7 +2357,7 @@ impl DynamicIslandView {
             self.render_dirty = true;
         }
         self.sync_shelf_bitmaps(gfx, shelf);
-        self.shelf_len = shelf.items().len();
+        self.shelf_len = shelf.items().len().min(ISLAND_SHELF_VISIBLE_MAX);
         let (_, _, _) = shelf_visible_range(self.shelf_len, self.shelf_scroll, SHELF_VISIBLE_ROWS);
         self.shelf_scroll = self
             .shelf_scroll
@@ -5565,7 +5727,8 @@ impl DynamicIslandView {
     ) {
         let a = alpha.clamp(0.0, 1.0);
         let pad = 16.0;
-        let items = shelf.items();
+        let total_items = shelf.items().len();
+        let items = island_shelf_visible_items(shelf.items());
         let (clamped_scroll, vis_start, vis_end) =
             shelf_visible_range(items.len(), self.shelf_scroll, SHELF_VISIBLE_ROWS);
         self.shelf_scroll = clamped_scroll;
@@ -5576,10 +5739,10 @@ impl DynamicIslandView {
             rect_f(x0 + pad, content_y + 2.0, 56.0, 24.0),
             (0.96, 0.97, 0.99, a),
         );
-        let count_r = rect_f(x0 + pad + 48.0, content_y + 4.0, 38.0, 20.0);
+        let count_r = rect_f(x0 + pad + 48.0, content_y + 4.0, 44.0, 20.0);
         self.draw_glass_plate(count_r, 10.0, a, 0.24);
         self.surface.draw_text(
-            &format!("{}/{}", items.len(), MAX_SHELF_ITEMS),
+            &format!("{}/{}", total_items, MAX_SHELF_ITEMS),
             &self.fmt_tiny_center,
             count_r,
             (0.90, 0.92, 0.96, 0.94 * a),
@@ -5594,7 +5757,7 @@ impl DynamicIslandView {
             );
         }
 
-        if !items.is_empty() {
+        if total_items > 0 {
             let clear_r = rect_f(x0 + w - pad - 26.0, content_y + 1.0, 26.0, 26.0);
             let clear_hov = self
                 .mouse_pos
@@ -5761,7 +5924,8 @@ impl DynamicIslandView {
                 }
             };
             let text_x = thumb_r.right + 10.0;
-            let text_w = (remove_r.left - 8.0 - text_x).max(40.0);
+            let text_right_pad = if item.pinned { 24.0 } else { 8.0 };
+            let text_w = (remove_r.left - text_right_pad - text_x).max(40.0);
             self.surface.draw_text(
                 &title_text,
                 &self.fmt_title,
@@ -5774,6 +5938,13 @@ impl DynamicIslandView {
                 rect_f(text_x, row_r.top + 21.0, text_w, 14.0),
                 (0.62, 0.65, 0.70, 0.88 * a),
             );
+            if item.pinned {
+                self.draw_shelf_pin_icon(
+                    remove_r.left - 12.0,
+                    row_r.top + SHELF_ROW_H * 0.5,
+                    (0.894, 0.894, 0.906, 0.88 * a),
+                );
+            }
 
             self.hits.push(HitBox {
                 rect: activate_r,
@@ -5822,6 +5993,19 @@ impl DynamicIslandView {
                 (0.90, 0.92, 0.96, 0.44 * a),
             );
         }
+    }
+
+    fn draw_shelf_pin_icon(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        self.surface
+            .draw_line(cx - 2.6, cy - 3.8, cx + 2.6, cy - 3.8, 1.3, col);
+        self.surface
+            .draw_line(cx - 1.5, cy - 3.8, cx - 1.9, cy + 0.4, 1.15, col);
+        self.surface
+            .draw_line(cx + 1.5, cy - 3.8, cx + 1.9, cy + 0.4, 1.15, col);
+        self.surface
+            .draw_line(cx - 3.4, cy + 0.4, cx + 3.4, cy + 0.4, 1.25, col);
+        self.surface
+            .draw_line(cx, cy + 0.4, cx, cy + 4.4, 1.2, col);
     }
 
     fn draw_map_pin_icon(&self, cx: f32, cy: f32, scale: f32, col: (f32, f32, f32, f32)) {
@@ -8237,6 +8421,12 @@ fn apply_drag_leave(expanded: &mut bool, auto_expanded_for_drag: &mut bool) -> b
     changed
 }
 
+fn island_shelf_visible_items(
+    items: &[crate::sys::shelf::ShelfItem],
+) -> &[crate::sys::shelf::ShelfItem] {
+    &items[..items.len().min(ISLAND_SHELF_VISIBLE_MAX)]
+}
+
 fn shelf_visible_range(total: usize, scroll: usize, visible_rows: usize) -> (usize, usize, usize) {
     let max_scroll = total.saturating_sub(visible_rows);
     let clamped = scroll.min(max_scroll);
@@ -8516,6 +8706,7 @@ mod tests {
     fn make_notif(id: i64, app: &str, title: &str, body: &str, unix: u64) -> SystemNotification {
         SystemNotification {
             id,
+            event_id: 0,
             app_name: app.into(),
             title: title.into(),
             body: body.into(),
@@ -9006,6 +9197,26 @@ mod tests {
     }
 
     #[test]
+    fn shelf_visible_list_caps_at_eight_items_when_store_exceeds_cap() {
+        let mut store = ShelfStore::new();
+        for i in 0..15 {
+            assert!(store.push_text(&format!("clipboard entry {i}")));
+        }
+        assert_eq!(store.items().len(), 15);
+        assert!(store.items().len() > ISLAND_SHELF_VISIBLE_MAX);
+
+        let visible = island_shelf_visible_items(store.items());
+        assert_eq!(visible.len(), ISLAND_SHELF_VISIBLE_MAX);
+        assert_eq!(visible.len(), 8);
+
+        let (clamped_scroll, vis_start, vis_end) =
+            shelf_visible_range(visible.len(), usize::MAX, SHELF_VISIBLE_ROWS);
+        assert_eq!(clamped_scroll, 3);
+        assert_eq!(vis_start, 3);
+        assert_eq!(vis_end, 8);
+    }
+
+    #[test]
     fn weather_search_layout_and_header_buttons_never_overlap_or_clip_under_upper_tabs() {
         let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
         let y0 = TOP_MARGIN;
@@ -9130,7 +9341,7 @@ mod tests {
         let mut toast = None;
         let mut notif_hover_anchor = None;
 
-        let notif = make_notif(42, "Discord", "Alice", "Queued banner", 1700);
+        let mut notif = make_notif(42, "Discord", "Alice", "Queued banner", 1700);
         {
             let mut feed = NotifFeedState {
                 notif_history: &mut notif_history,
@@ -9140,7 +9351,8 @@ mod tests {
                 toast: &mut toast,
                 notif_hover_anchor: &mut notif_hover_anchor,
             };
-            assert!(feed.record_notification(&notif, false, None));
+            assert_eq!(feed.record_notification(&mut notif, false, None), Some(1));
+            assert_eq!(notif.event_id, 1);
             assert_eq!(feed.notif_history.len(), 1);
 
             feed.clear_notifications();
@@ -9159,7 +9371,7 @@ mod tests {
         }
 
         // Also verify single-entry dismissal followed by re-posted banner does not resurrect it
-        let notif2 = make_notif(43, "Slack", "Bob", "Interrupted banner", 1701);
+        let mut notif2 = make_notif(43, "Slack", "Bob", "Interrupted banner", 1701);
         let mut feed = NotifFeedState {
             notif_history: &mut notif_history,
             next_notif_seq: &mut next_notif_seq,
@@ -9168,13 +9380,26 @@ mod tests {
             toast: &mut toast,
             notif_hover_anchor: &mut notif_hover_anchor,
         };
-        assert!(feed.record_notification(&notif2, false, None));
+        assert_eq!(feed.record_notification(&mut notif2, false, None), Some(2));
+        assert_eq!(notif2.event_id, 2);
         let seq_id = feed.notif_history.front().unwrap().seq_id;
         feed.notif_history.retain(|e| e.seq_id != seq_id);
         assert!(feed.notif_history.is_empty());
 
         feed.post_notification(&notif2, false, Instant::now());
         assert!(feed.notif_history.is_empty());
+
+        // Synthetic alerts: same-second duplicate is rejected (None, event_id stays 0),
+        // while a distinct occurrence gets its own monotonic seq_id stamped on event_id.
+        let mut synth1 = make_notif(-1002, "ChalzDock", "Sleep unavailable", "Failed", 1800);
+        let mut synth_dup = make_notif(-1002, "ChalzDock", "Sleep unavailable", "Failed", 1800);
+        let mut synth2 = make_notif(-1002, "ChalzDock", "Sleep unavailable", "Failed", 1801);
+        assert_eq!(feed.record_notification(&mut synth1, false, None), Some(3));
+        assert_eq!(synth1.event_id, 3);
+        assert_eq!(feed.record_notification(&mut synth_dup, false, None), None);
+        assert_eq!(synth_dup.event_id, 0);
+        assert_eq!(feed.record_notification(&mut synth2, false, None), Some(4));
+        assert_eq!(synth2.event_id, 4);
         assert!(feed
             .toast
             .as_ref()
@@ -9436,7 +9661,7 @@ mod tests {
         let base = Instant::now();
 
         // ColorPick HUD: bright color preserves normalized RGB accent; dark color lifts accent for glow
-        let color = build_color_toast(0x26, 0x84, 0xFF, "#2684FF", true, base);
+        let color = build_color_toast(0x26, 0x84, 0xFF, "#2684FF", true, true, base);
         assert_eq!(
             color.hud_kind,
             HudKind::ColorPick {
@@ -9452,31 +9677,54 @@ mod tests {
         assert!((color.accent.2 - 1.0).abs() < 1e-5);
         assert_eq!(color.expires_at, base + Duration::from_millis(2200));
 
-        let color_busy = build_color_toast(0x26, 0x84, 0xFF, "#2684FF", false, base);
+        let color_shelf_full = build_color_toast(0x26, 0x84, 0xFF, "#2684FF", true, false, base);
+        assert_eq!(color_shelf_full.title, "#2684FF");
+        assert_eq!(
+            color_shelf_full.subtitle,
+            "Copied · Shelf full (unpin to save)"
+        );
+
+        let color_busy = build_color_toast(0x26, 0x84, 0xFF, "#2684FF", false, true, base);
+        assert_eq!(color_busy.title, "#2684FF");
         assert_eq!(color_busy.subtitle, "Saved to Shelf (Clipboard busy)");
 
-        let dark_color = build_color_toast(0, 0, 0, "#000000", true, base);
+        let color_failed = build_color_toast(0x26, 0x84, 0xFF, "#2684FF", false, false, base);
+        assert_eq!(color_failed.title, "Copy Failed");
+        assert_eq!(color_failed.subtitle, "Clipboard busy · Shelf full");
+
+        let dark_color = build_color_toast(0, 0, 0, "#000000", true, true, base);
         assert_eq!(
             dark_color.hud_kind,
             HudKind::ColorPick { r: 0, g: 0, b: 0 }
         );
         assert!(dark_color.accent.0 > 0.4 && dark_color.accent.1 > 0.4 && dark_color.accent.2 > 0.4);
 
-        let navy_color = build_color_toast(10, 22, 42, "#0A162A", true, base);
+        let navy_color = build_color_toast(10, 22, 42, "#0A162A", true, true, base);
         assert!(navy_color.accent.2 > navy_color.accent.0);
         assert!(navy_color.accent.2 > 0.25);
 
         // Snip HUD
-        let snip = build_snip_toast(1920, 1080, true, base);
+        let snip = build_snip_toast(1920, 1080, true, true, base);
         assert_eq!(snip.hud_kind, HudKind::Snip);
         assert_eq!(snip.title, "Snip Copied");
         assert_eq!(snip.subtitle, "1920 × 1080 · Saved to Shelf");
         assert_eq!(snip.accent, (0.42, 0.76, 1.0));
         assert_eq!(snip.expires_at, base + Duration::from_millis(2200));
 
-        let snip_busy = build_snip_toast(1920, 1080, false, base);
+        let snip_shelf_full = build_snip_toast(1920, 1080, true, false, base);
+        assert_eq!(snip_shelf_full.title, "Snip Copied");
+        assert_eq!(
+            snip_shelf_full.subtitle,
+            "Copied · Shelf full (unpin to save)"
+        );
+
+        let snip_busy = build_snip_toast(1920, 1080, false, true, base);
         assert_eq!(snip_busy.title, "Snip Saved");
         assert_eq!(snip_busy.subtitle, "Saved to Shelf (Clipboard busy)");
+
+        let snip_failed = build_snip_toast(1920, 1080, false, false, base);
+        assert_eq!(snip_failed.title, "Snip Not Saved");
+        assert_eq!(snip_failed.subtitle, "Clipboard busy · Shelf full");
 
         // DND HUD (ON & OFF)
         let dnd_on = build_dnd_toast(true, base);
@@ -9758,29 +10006,42 @@ mod tests {
     fn ocr_and_awake_huds_build_collapse_picker_and_expire_cleanly() {
         let base = Instant::now();
 
-        // OCR HUD: with text (copied)
-        let ocr_ok = build_ocr_toast(14, "Hello world from OCR", true, base);
+        // OCR HUD: with text (copied & saved)
+        let ocr_ok = build_ocr_toast(14, "Hello world from OCR", true, true, base);
         assert_eq!(ocr_ok.hud_kind, HudKind::Ocr);
         assert_eq!(ocr_ok.title, "Extracted 14 words");
         assert_eq!(ocr_ok.subtitle, "Hello world from OCR");
         assert_eq!(ocr_ok.accent, (0.46, 0.80, 1.0));
         assert_eq!(ocr_ok.expires_at, base + Duration::from_millis(2400));
 
-        // OCR HUD: with text (copied, empty preview fallback)
-        let ocr_empty_preview = build_ocr_toast(3, "   ", true, base);
+        // OCR HUD: with text (copied & saved, empty preview fallback)
+        let ocr_empty_preview = build_ocr_toast(3, "   ", true, true, base);
         assert_eq!(ocr_empty_preview.title, "Extracted 3 words");
         assert_eq!(ocr_empty_preview.subtitle, "Copied & saved to Shelf");
 
-        // OCR HUD: clipboard busy
-        let ocr_busy = build_ocr_toast(7, "Ignored", false, base);
+        // OCR HUD: copied but shelf full
+        let ocr_shelf_full = build_ocr_toast(9, "Preview ignored", true, false, base);
+        assert_eq!(ocr_shelf_full.title, "Extracted 9 words");
+        assert_eq!(
+            ocr_shelf_full.subtitle,
+            "Copied · Shelf full (unpin to save)"
+        );
+
+        // OCR HUD: clipboard busy, saved to shelf
+        let ocr_busy = build_ocr_toast(7, "Ignored", false, true, base);
         assert_eq!(ocr_busy.hud_kind, HudKind::Ocr);
         assert_eq!(ocr_busy.title, "Text Saved to Shelf");
-        assert_eq!(ocr_busy.subtitle, "Clipboard busy · Saved to Shelf");
+        assert_eq!(ocr_busy.subtitle, "Saved to Shelf (Clipboard busy)");
         assert_eq!(ocr_busy.accent, (0.46, 0.80, 1.0));
         assert_eq!(ocr_busy.expires_at, base + Duration::from_millis(2400));
 
+        // OCR HUD: clipboard busy and shelf full
+        let ocr_failed = build_ocr_toast(7, "Ignored", false, false, base);
+        assert_eq!(ocr_failed.title, "Text Copy Failed");
+        assert_eq!(ocr_failed.subtitle, "Clipboard busy · Shelf full");
+
         // OCR HUD: 0 words
-        let ocr_zero = build_ocr_toast(0, "", true, base);
+        let ocr_zero = build_ocr_toast(0, "", true, true, base);
         assert_eq!(ocr_zero.hud_kind, HudKind::Ocr);
         assert_eq!(ocr_zero.title, "No Text Detected");
         assert_eq!(ocr_zero.subtitle, "Try a clearer selection");
@@ -9905,6 +10166,7 @@ mod tests {
     fn update_notification_classifier_matches_only_chalzdock_update_alerts() {
         let update_notif = SystemNotification {
             id: -1001,
+            event_id: 0,
             app_name: "ChalzDock".into(),
             title: "Update v1.4.1 ready".into(),
             body: "Click to install".into(),
@@ -9948,16 +10210,18 @@ mod tests {
         let mut toast = None;
         let mut hover_anchor = None;
 
-        let update_notif = SystemNotification {
+        let mut update_notif = SystemNotification {
             id: -1001,
+            event_id: 0,
             app_name: "ChalzDock".into(),
             title: "Update v1.4.1 ready".into(),
             body: "Click to install".into(),
             received_unix: 100,
             avatar_bgra: None,
         };
-        let regular_notif = SystemNotification {
+        let mut regular_notif = SystemNotification {
             id: 77,
+            event_id: 0,
             app_name: "Discord".into(),
             title: "Alex".into(),
             body: "Ping".into(),
@@ -9973,8 +10237,8 @@ mod tests {
             toast: &mut toast,
             notif_hover_anchor: &mut hover_anchor,
         };
-        assert!(feed.record_notification(&update_notif, false, None));
-        assert!(feed.record_notification(&regular_notif, false, None));
+        assert!(feed.record_notification(&mut update_notif, false, None).is_some());
+        assert!(feed.record_notification(&mut regular_notif, false, None).is_some());
         feed.post_notification(&update_notif, false, now);
 
         assert!(feed.notif_history[1].is_update_notif);
@@ -10235,7 +10499,9 @@ mod tests {
 
         // Cursor at top edge keeps grace_until None during continuous hover
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             true,
@@ -10250,7 +10516,9 @@ mod tests {
         // Leaving edge starts the 450ms grace countdown
         let t_exit = t0 + Duration::from_millis(100);
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10264,7 +10532,9 @@ mod tests {
 
         // Still visible at +200ms and +449ms after exit
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10275,7 +10545,9 @@ mod tests {
         ));
         assert!(grace.is_some());
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10288,7 +10560,9 @@ mod tests {
 
         // At +450ms after exit, grace expires and clears
         assert!(resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10307,7 +10581,9 @@ mod tests {
         let mut grace = None;
 
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             true,
@@ -10321,7 +10597,9 @@ mod tests {
         // Leave -> arms grace; re-enter Island at +300ms -> clears grace during continuous hover
         let t_leave1 = t0 + Duration::from_millis(10);
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10334,7 +10612,9 @@ mod tests {
 
         let t_hover = t_leave1 + Duration::from_millis(300);
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             true,
@@ -10348,7 +10628,9 @@ mod tests {
         // Stay hovered past original deadline -> still open with grace_until == None
         let t_still_hover = t_leave1 + Duration::from_millis(600);
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             true,
@@ -10362,7 +10644,9 @@ mod tests {
         // Leave -> fresh 450ms countdown (+400ms still open, +450ms hides)
         let t_leave2 = t_still_hover + Duration::from_millis(10);
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10373,7 +10657,9 @@ mod tests {
         ));
         assert!(grace.is_some());
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10383,7 +10669,9 @@ mod tests {
             &mut grace,
         ));
         assert!(resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10402,7 +10690,9 @@ mod tests {
         let mut grace = None;
 
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             true,
@@ -10413,7 +10703,9 @@ mod tests {
         ));
         assert!(grace.is_none());
         assert!(resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10433,7 +10725,9 @@ mod tests {
 
         // Toast active clears any stale grace and keeps grace_until None
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             true,
             false,
@@ -10447,7 +10741,9 @@ mod tests {
         // Expanded clears any stale grace and keeps grace_until None
         grace = Some(t0 + Duration::from_millis(450));
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             true,
             false,
             false,
@@ -10460,7 +10756,9 @@ mod tests {
 
         // Once toast/expanded ends without hover, hides immediately
         assert!(resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
             true,
+            false,
             false,
             false,
             false,
@@ -10478,6 +10776,8 @@ mod tests {
         let mut grace = Some(t0 + Duration::from_millis(450));
 
         assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::FollowDock,
+            false,
             false,
             false,
             false,
@@ -10488,6 +10788,289 @@ mod tests {
             &mut grace,
         ));
         assert!(!was_hover);
+        assert!(grace.is_none());
+    }
+
+    #[test]
+    fn visibility_mode_always_visible_never_hides_or_arms_grace() {
+        let t0 = Instant::now();
+        let mut was_hover = true;
+        let mut grace = Some(t0 + Duration::from_millis(450));
+
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::AlwaysVisible,
+            true,
+            false,
+            false,
+            false,
+            false,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(!was_hover);
+        assert!(grace.is_none());
+
+        // Even after hover and exit while dock is hidden, stays visible and never arms grace
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::AlwaysVisible,
+            true,
+            false,
+            false,
+            false,
+            true,
+            450,
+            t0 + Duration::from_millis(10),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(!was_hover);
+        assert!(grace.is_none());
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::AlwaysVisible,
+            true,
+            false,
+            false,
+            false,
+            false,
+            450,
+            t0 + Duration::from_millis(20),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+    }
+
+    #[test]
+    fn visibility_mode_auto_hide_hides_independently_of_dock_with_hover_grace() {
+        let t0 = Instant::now();
+        let mut was_hover = false;
+        let mut grace = None;
+
+        // Hides even when dock_hidden == false (and even when live activity exists)
+        assert!(resolve_island_auto_hide(
+            IslandVisibilityMode::AutoHide,
+            false,
+            true,
+            false,
+            false,
+            false,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+
+        // Top-edge hover reveals, then hover exit honors Hide Delay grace
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::AutoHide,
+            false,
+            false,
+            false,
+            false,
+            true,
+            450,
+            t0 + Duration::from_millis(20),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(was_hover);
+        let t_exit = t0 + Duration::from_millis(40);
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::AutoHide,
+            false,
+            false,
+            false,
+            false,
+            false,
+            450,
+            t_exit,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_some());
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::AutoHide,
+            false,
+            false,
+            false,
+            false,
+            false,
+            450,
+            t_exit + Duration::from_millis(449),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(resolve_island_auto_hide(
+            IslandVisibilityMode::AutoHide,
+            false,
+            false,
+            false,
+            false,
+            false,
+            450,
+            t_exit + Duration::from_millis(450),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_none());
+
+        // Stays visible when expanded or toast active
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::AutoHide,
+            false,
+            false,
+            true,
+            false,
+            false,
+            450,
+            t_exit + Duration::from_millis(500),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::AutoHide,
+            false,
+            false,
+            false,
+            true,
+            false,
+            450,
+            t_exit + Duration::from_millis(510),
+            &mut was_hover,
+            &mut grace,
+        ));
+    }
+
+    #[test]
+    fn visibility_mode_activity_only_tracks_live_activity_and_hover_grace() {
+        assert!(!island_has_live_activity(false, false, false, false));
+        assert!(island_has_live_activity(true, false, false, false));
+        assert!(island_has_live_activity(false, true, false, false));
+        assert!(island_has_live_activity(false, false, true, false));
+        assert!(island_has_live_activity(false, false, false, true));
+
+        let t0 = Instant::now();
+        let mut was_hover = false;
+        let mut grace = None;
+
+        // Idle hides even when Dock is visible
+        assert!(resolve_island_auto_hide(
+            IslandVisibilityMode::ActivityOnly,
+            false,
+            island_has_live_activity(false, false, false, false),
+            false,
+            false,
+            false,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+
+        // Any live activity (media, timer, mic, drag) keeps Island visible even when Dock is hidden
+        for (media, timer, mic, drag) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            was_hover = true;
+            grace = Some(t0 + Duration::from_millis(450));
+            assert!(!resolve_island_auto_hide(
+                IslandVisibilityMode::ActivityOnly,
+                true,
+                island_has_live_activity(media, timer, mic, drag),
+                false,
+                false,
+                false,
+                450,
+                t0,
+                &mut was_hover,
+                &mut grace,
+            ));
+            assert!(!was_hover);
+            assert!(grace.is_none());
+        }
+
+        // Expanded and toast also keep Island visible while idle
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::ActivityOnly,
+            false,
+            false,
+            true,
+            false,
+            false,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::ActivityOnly,
+            false,
+            false,
+            false,
+            true,
+            false,
+            450,
+            t0,
+            &mut was_hover,
+            &mut grace,
+        ));
+
+        // Idle hover reveals and respects Hide Delay grace on exit
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::ActivityOnly,
+            false,
+            false,
+            false,
+            false,
+            true,
+            450,
+            t0 + Duration::from_millis(10),
+            &mut was_hover,
+            &mut grace,
+        ));
+        let t_exit = t0 + Duration::from_millis(30);
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::ActivityOnly,
+            false,
+            false,
+            false,
+            false,
+            false,
+            450,
+            t_exit,
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(grace.is_some());
+        assert!(!resolve_island_auto_hide(
+            IslandVisibilityMode::ActivityOnly,
+            false,
+            false,
+            false,
+            false,
+            false,
+            450,
+            t_exit + Duration::from_millis(449),
+            &mut was_hover,
+            &mut grace,
+        ));
+        assert!(resolve_island_auto_hide(
+            IslandVisibilityMode::ActivityOnly,
+            false,
+            false,
+            false,
+            false,
+            false,
+            450,
+            t_exit + Duration::from_millis(450),
+            &mut was_hover,
+            &mut grace,
+        ));
         assert!(grace.is_none());
     }
 
@@ -10508,5 +11091,50 @@ mod tests {
         let mut drag_pos = Some((150.0, 20.0));
         assert!(!reconcile_cursor_pos(&mut drag_pos, true, pill, Some((50.0, 80.0))));
         assert_eq!(drag_pos, Some((150.0, 20.0)));
+    }
+
+    #[test]
+    fn reveal_corridor_bridges_top_gap_only_when_revealed() {
+        let settled_pill = rect_f(100.0, 10.0, 120.0, 30.0);
+        let rising_pill = rect_f(100.0, -24.0, 120.0, 30.0);
+        // Hidden: never triggers in the top gap or destination pill (preserves browser-tab safety)
+        assert!(!is_cursor_in_reveal_corridor(
+            true,
+            rising_pill,
+            settled_pill,
+            Some((160.0, 6.0)),
+        ));
+        assert!(!is_cursor_in_reveal_corridor(
+            true,
+            rising_pill,
+            settled_pill,
+            Some((160.0, 20.0)),
+        ));
+        // Revealed & animating down: keeps reveal active through Y=0 -> 8 -> 20 DIP into destination pill
+        assert!(is_cursor_in_reveal_corridor(
+            false,
+            rising_pill,
+            settled_pill,
+            Some((160.0, 8.0)),
+        ));
+        assert!(is_cursor_in_reveal_corridor(
+            false,
+            rising_pill,
+            settled_pill,
+            Some((160.0, 20.0)),
+        ));
+        // Outside horizontal span or below destination pill: immediately releases reveal
+        assert!(!is_cursor_in_reveal_corridor(
+            false,
+            rising_pill,
+            settled_pill,
+            Some((80.0, 20.0)),
+        ));
+        assert!(!is_cursor_in_reveal_corridor(
+            false,
+            rising_pill,
+            settled_pill,
+            Some((160.0, 45.0)),
+        ));
     }
 }

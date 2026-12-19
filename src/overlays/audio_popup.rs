@@ -8,6 +8,7 @@ use crate::sys::audio::{
     AppAudioSession, AudioController, AudioDeviceInfo, AudioState, MicUsageState,
 };
 use crate::sys::brightness::BrightnessController;
+use crate::sys::monitors::{DisplayTopology, MonitorSnapshot, MonitorsState};
 use crate::sys::quick_controls::{
     open_accessibility_settings, open_battery_settings, open_bluetooth_settings,
     open_wifi_settings, open_windows_settings, open_windows_update, trigger_live_captions,
@@ -96,10 +97,42 @@ pub enum AudioPopupOutcome {
     MicMuteToggled(bool),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioAction {
+    SetBrightness(u8),
+    SetMonitorBrightness {
+        monitor_id: String,
+        is_internal: bool,
+        pct: u8,
+    },
+    SetMonitorContrast {
+        monitor_id: String,
+        pct: u8,
+    },
+    SetMonitorSpeakerVolume {
+        monitor_id: String,
+        pct: u8,
+    },
+    ToggleSyncDisplayBrightness,
+    SetDisplayTopology(DisplayTopology),
+    RefreshDisplays,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioTab {
     Controls,
+    Displays,
     Devices,
+}
+
+impl AudioTab {
+    fn index(self) -> f32 {
+        match self {
+            Self::Controls => 0.0,
+            Self::Displays => 1.0,
+            Self::Devices => 2.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +190,9 @@ enum HitAction {
     StartColorPicker,
     StartRegionSnip,
     StartTextExtract,
+    ToggleSyncDisplayBrightness,
+    SetDisplayTopology(DisplayTopology),
+    RefreshDisplays,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,6 +201,9 @@ enum DragTarget {
     Output,
     Mic,
     App(usize),
+    MonitorBrightness(usize),
+    MonitorContrast(usize),
+    MonitorSpeaker(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,6 +261,7 @@ struct SliderTrack {
     hit_rect: D2D_RECT_F,
     target: DragTarget,
     thumb_inset: f32,
+    monitor_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -418,9 +458,9 @@ fn glass_tabs_lens_geometry(
 ) -> (D2D_RECT_F, f32) {
     let pad = 3.0;
     let inner_w = (seg_bg.right - seg_bg.left) - pad * 2.0;
-    let tab_w = inner_w * 0.5;
+    let tab_w = inner_w / 3.0;
     let tab_h = (seg_bg.bottom - seg_bg.top) - pad * 2.0;
-    let t = tab_lens_x.value.clamp(-0.08, 1.08);
+    let t = tab_lens_x.value.clamp(-0.08, 2.08);
     let in_flight = (((tab_lens_x.value - tab_lens_x.target).abs() * 2.6)
         + (tab_lens_x.velocity.abs() * 0.14))
         .clamp(0.0, 1.0);
@@ -448,10 +488,13 @@ pub struct AudioPopupView {
     outputs: Vec<AudioDeviceInfo>,
     inputs: Vec<AudioDeviceInfo>,
     sessions: Vec<AppAudioSession>,
+    monitors_cache: MonitorsState,
+    pending_actions: Vec<AudioAction>,
     gpu_icons: HashMap<String, ID2D1Bitmap1>,
     hits: Vec<(D2D_RECT_F, HitAction)>,
     sliders: Vec<SliderTrack>,
     dragging: Option<DragTarget>,
+    dragging_monitor_id: Option<String>,
     drag_start_pos: Option<(f32, f32)>,
     drag_moved: bool,
     live_captions_pulse_until: Option<Instant>,
@@ -480,6 +523,7 @@ pub struct AudioPopupView {
     sub_back_hover: Spring,
     sub_scan_hover: Spring,
     slider_anims: HashMap<DragTarget, SliderAnimState>,
+    monitor_slider_anims: HashMap<(String, u8), SliderAnimState>,
     toggle_anims: HashMap<&'static str, ToggleAnimState>,
 
     pressed_action: Option<HitAction>,
@@ -524,10 +568,13 @@ impl AudioPopupView {
             outputs: Vec::new(),
             inputs: Vec::new(),
             sessions: Vec::new(),
+            monitors_cache: MonitorsState::default(),
+            pending_actions: Vec::new(),
             gpu_icons: HashMap::new(),
             hits: Vec::new(),
             sliders: Vec::new(),
             dragging: None,
+            dragging_monitor_id: None,
             drag_start_pos: None,
             drag_moved: false,
             live_captions_pulse_until: None,
@@ -575,6 +622,7 @@ impl AudioPopupView {
             sub_back_hover: hover_spring(),
             sub_scan_hover: hover_spring(),
             slider_anims: HashMap::new(),
+            monitor_slider_anims: HashMap::new(),
             toggle_anims: HashMap::new(),
             pressed_action: None,
             mouse_pos: None,
@@ -603,8 +651,7 @@ impl AudioPopupView {
         };
         self.list_scroll_y = 0.0;
         self.max_list_scroll_y = 0.0;
-        self.tab_lens_x
-            .snap(if self.tab == AudioTab::Devices { 1.0 } else { 0.0 });
+        self.tab_lens_x.snap(self.tab.index());
         for i in 0..6 {
             self.tile_hover[i].snap(0.0);
             self.tile_press[i].snap(0.0);
@@ -647,6 +694,7 @@ impl AudioPopupView {
     pub fn on_scroll(&mut self, delta: f32) -> bool {
         let step = match (self.tab, self.page) {
             (AudioTab::Devices, _) => DEVICE_ROW_STRIDE,
+            (AudioTab::Displays, _) => 44.0,
             (AudioTab::Controls, ControlPage::WifiPicker) => WIFI_ROW_STRIDE,
             (AudioTab::Controls, ControlPage::BluetoothPicker) => BT_ROW_STRIDE,
             (AudioTab::Controls, ControlPage::Main) => APP_ROW_STRIDE,
@@ -785,6 +833,13 @@ impl AudioPopupView {
             }
         }
 
+        for anim in self.monitor_slider_anims.values_mut() {
+            anim.lens_open.target = 0.0;
+            if anim.step(dt) {
+                animating = true;
+            }
+        }
+
         for anim in self.toggle_anims.values_mut() {
             if anim.pos.step(dt) {
                 animating = true;
@@ -818,6 +873,7 @@ impl AudioPopupView {
             || !self.sub_back_hover.is_settled()
             || !self.sub_scan_hover.is_settled()
             || self.slider_anims.values().any(|a| !a.is_settled())
+            || self.monitor_slider_anims.values().any(|a| !a.is_settled())
             || self
                 .toggle_anims
                 .values()
@@ -829,9 +885,13 @@ impl AudioPopupView {
         self.inputs = audio.list_devices(true);
         self.sessions = audio.list_app_sessions();
         self.dragging = None;
+        self.dragging_monitor_id = None;
         self.drag_start_pos = None;
         self.drag_moved = false;
         for anim in self.slider_anims.values_mut() {
+            anim.lens_open.target = 0.0;
+        }
+        for anim in self.monitor_slider_anims.values_mut() {
             anim.lens_open.target = 0.0;
         }
         self.pressed_action = None;
@@ -860,19 +920,51 @@ impl AudioPopupView {
                 }
                 self.drag_moved = true;
             }
+            if let Some(ref mon_id) = self.dragging_monitor_id {
+                if !self
+                    .monitors_cache
+                    .monitors
+                    .iter()
+                    .any(|m| m.id == *mon_id)
+                {
+                    self.cancel_drag();
+                    return false;
+                }
+            }
+            let target_kind = monitor_drag_kind(target);
             for sl in &self.sliders {
-                if sl.target == target {
+                let matches = if let (Some(ref drag_id), Some(kind)) =
+                    (&self.dragging_monitor_id, target_kind)
+                {
+                    sl.monitor_id.as_deref() == Some(drag_id.as_str())
+                        && monitor_drag_kind(sl.target) == Some(kind)
+                } else {
+                    sl.target == target
+                };
+                if matches {
                     let frac = slider_x_to_frac(lx, sl.rect, sl.thumb_inset);
                     let (min_x, max_x) = slider_travel_bounds(sl.rect, sl.thumb_inset);
                     let travel_w = (max_x - min_x).max(1.0);
-                    let anim = self
-                        .slider_anims
-                        .entry(target)
-                        .or_insert_with(|| SliderAnimState::new(frac, travel_w));
-                    anim.last_track_w = travel_w;
-                    anim.thumb_pos.target = frac;
-                    anim.lens_open.target = 1.0;
-                    self.apply_slider(target, frac, audio, brightness);
+                    if let (Some(ref drag_id), Some(kind)) =
+                        (&self.dragging_monitor_id, target_kind)
+                    {
+                        let anim = self
+                            .monitor_slider_anims
+                            .entry((drag_id.clone(), kind))
+                            .or_insert_with(|| SliderAnimState::new(frac, travel_w));
+                        anim.last_track_w = travel_w;
+                        anim.thumb_pos.target = frac;
+                        anim.lens_open.target = 1.0;
+                    } else {
+                        let anim = self
+                            .slider_anims
+                            .entry(target)
+                            .or_insert_with(|| SliderAnimState::new(frac, travel_w));
+                        anim.last_track_w = travel_w;
+                        anim.thumb_pos.target = frac;
+                        anim.lens_open.target = 1.0;
+                    }
+                    self.apply_slider(sl.target, frac, audio, brightness);
                     return true;
                 }
             }
@@ -886,9 +978,13 @@ impl AudioPopupView {
 
     pub fn cancel_drag(&mut self) {
         self.dragging = None;
+        self.dragging_monitor_id = None;
         self.drag_start_pos = None;
         self.drag_moved = false;
         for anim in self.slider_anims.values_mut() {
+            anim.lens_open.target = 0.0;
+        }
+        for anim in self.monitor_slider_anims.values_mut() {
             anim.lens_open.target = 0.0;
         }
         self.pressed_action = None;
@@ -904,25 +1000,50 @@ impl AudioPopupView {
         self.mouse_pos = Some((x, y));
         let (lx, ly) = self.unfold_transform.to_logical(x, y);
         self.pressed_action = None;
-        if self.tab == AudioTab::Controls && self.page == ControlPage::Main {
+        if (self.tab == AudioTab::Controls && self.page == ControlPage::Main)
+            || self.tab == AudioTab::Displays
+        {
             for sl in &self.sliders {
-                if matches!(sl.target, DragTarget::Brightness) && !brightness.supported() {
+                if matches!(sl.target, DragTarget::Brightness)
+                    && !brightness.supported()
+                    && external_brightness_target(&self.monitors_cache.monitors).is_none()
+                {
                     continue;
                 }
                 if point_in_rect(lx, ly, sl.hit_rect) {
                     self.dragging = Some(sl.target);
+                    self.dragging_monitor_id = if matches!(sl.target, DragTarget::Brightness)
+                        && !brightness.supported()
+                    {
+                        external_brightness_target(&self.monitors_cache.monitors)
+                            .map(|m| m.id.clone())
+                    } else {
+                        sl.monitor_id.clone()
+                    };
                     self.drag_start_pos = Some((lx, ly));
                     self.drag_moved = true;
                     let frac = slider_x_to_frac(lx, sl.rect, sl.thumb_inset);
                     let (min_x, max_x) = slider_travel_bounds(sl.rect, sl.thumb_inset);
                     let travel_w = (max_x - min_x).max(1.0);
-                    let anim = self
-                        .slider_anims
-                        .entry(sl.target)
-                        .or_insert_with(|| SliderAnimState::new(frac, travel_w));
-                    anim.last_track_w = travel_w;
-                    anim.thumb_pos.target = frac;
-                    anim.lens_open.target = 1.0;
+                    if let (Some(ref drag_id), Some(kind)) =
+                        (&self.dragging_monitor_id, monitor_drag_kind(sl.target))
+                    {
+                        let anim = self
+                            .monitor_slider_anims
+                            .entry((drag_id.clone(), kind))
+                            .or_insert_with(|| SliderAnimState::new(frac, travel_w));
+                        anim.last_track_w = travel_w;
+                        anim.thumb_pos.target = frac;
+                        anim.lens_open.target = 1.0;
+                    } else {
+                        let anim = self
+                            .slider_anims
+                            .entry(sl.target)
+                            .or_insert_with(|| SliderAnimState::new(frac, travel_w));
+                        anim.last_track_w = travel_w;
+                        anim.thumb_pos.target = frac;
+                        anim.lens_open.target = 1.0;
+                    }
                     self.apply_slider(sl.target, frac, audio, brightness);
                     return true;
                 }
@@ -948,10 +1069,14 @@ impl AudioPopupView {
         let (lx, ly) = self.unfold_transform.to_logical(x, y);
         let pressed = self.pressed_action.take();
         if let Some(target) = self.dragging.take() {
+            self.dragging_monitor_id = None;
             let moved = self.drag_moved;
             let start_pos = self.drag_start_pos.take();
             self.drag_moved = false;
             if let Some(anim) = self.slider_anims.get_mut(&target) {
+                anim.lens_open.target = 0.0;
+            }
+            for anim in self.monitor_slider_anims.values_mut() {
                 anim.lens_open.target = 0.0;
             }
             if should_toggle_slider_icon_mute(target, moved, start_pos, lx, ly, &self.sliders) {
@@ -983,7 +1108,7 @@ impl AudioPopupView {
         match matched {
             HitAction::SwitchTab(t) => {
                 self.tab = t;
-                self.tab_lens_x.target = if t == AudioTab::Devices { 1.0 } else { 0.0 };
+                self.tab_lens_x.target = t.index();
                 self.page = ControlPage::Main;
                 self.list_scroll_y = 0.0;
                 self.max_list_scroll_y = 0.0;
@@ -1108,8 +1233,23 @@ impl AudioPopupView {
             | HitAction::StartColorPicker
             | HitAction::StartRegionSnip
             | HitAction::StartTextExtract => {}
+            HitAction::ToggleSyncDisplayBrightness => {
+                self.pending_actions
+                    .push(AudioAction::ToggleSyncDisplayBrightness);
+            }
+            HitAction::SetDisplayTopology(topo) => {
+                self.pending_actions
+                    .push(AudioAction::SetDisplayTopology(topo));
+            }
+            HitAction::RefreshDisplays => {
+                self.pending_actions.push(AudioAction::RefreshDisplays);
+            }
         }
         outcome
+    }
+
+    pub fn drain_actions(&mut self) -> Vec<AudioAction> {
+        std::mem::take(&mut self.pending_actions)
     }
 
     fn apply_slider(
@@ -1119,17 +1259,33 @@ impl AudioPopupView {
         audio: &mut AudioController,
         brightness: &BrightnessController,
     ) {
+        let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
         match target {
-            DragTarget::Brightness => {
-                if brightness.supported() {
-                    brightness.set_percent((frac * 100.0).round().clamp(0.0, 100.0) as u8);
-                }
-            }
             DragTarget::Output => audio.set_volume(frac),
             DragTarget::Mic => audio.set_mic_volume(frac),
             DragTarget::App(idx) => {
                 if let Some(s) = self.sessions.get_mut(idx) {
                     s.set_volume(frac);
+                }
+            }
+            DragTarget::Brightness
+            | DragTarget::MonitorBrightness(_)
+            | DragTarget::MonitorContrast(_)
+            | DragTarget::MonitorSpeaker(_) => {
+                let internal_supported = brightness.supported();
+                if matches!(target, DragTarget::Brightness) && internal_supported {
+                    brightness.set_percent(pct);
+                }
+                if let Some(action) = resolve_monitor_drag_action(
+                    target,
+                    self.dragging_monitor_id.as_deref(),
+                    &self.monitors_cache.monitors,
+                    internal_supported,
+                    pct,
+                ) {
+                    self.pending_actions.push(action);
+                } else {
+                    self.cancel_drag();
                 }
             }
         }
@@ -1157,7 +1313,9 @@ impl AudioPopupView {
         state: AudioState,
         brightness_pct: Option<u8>,
         qc: &QuickControlsSnapshot,
+        monitors: &MonitorsState,
     ) {
+        self.monitors_cache = monitors.clone();
         if self.visible && self.needs_open_unfold {
             self.on_open();
         }
@@ -1221,6 +1379,7 @@ impl AudioPopupView {
 
         match (self.tab, self.page) {
             (AudioTab::Devices, _) => self.draw_devices_tab(cfg),
+            (AudioTab::Displays, _) => self.draw_displays_tab(cfg, monitors),
             (AudioTab::Controls, ControlPage::Main) => {
                 self.draw_controls_tab(cfg, state, brightness_pct, qc);
             }
@@ -1445,23 +1604,19 @@ impl AudioPopupView {
             return;
         }
 
-        // Main Header: Crisp "Control Center" (15.5px SemiBold) on left + GlassTabs ("Travel") on right
+        // Main Header: Crisp "Control Center" (15.5px SemiBold) on left + 3-slot GlassTabs on right
         self.surface.draw_text_themed(
             cfg,
             "Control Center",
             &self.fmt_hdr,
-            rect_f(SHELL_PAD_X + 2.0, 14.0, 168.0, 26.0),
+            rect_f(SHELL_PAD_X + 2.0, 14.0, 136.0, 26.0),
             tokens.text_primary,
         );
 
-        let seg_bg = rect_f(self.w - SHELL_PAD_X - 150.0, 13.0, 150.0, 28.0);
+        let seg_bg = rect_f(self.w - SHELL_PAD_X - 198.0, 13.0, 198.0, 28.0);
         let seg_hov = self.is_hovered(seg_bg);
         self.tab_hover.target = if seg_hov { 1.0 } else { 0.0 };
-        self.tab_lens_x.target = if self.tab == AudioTab::Devices {
-            1.0
-        } else {
-            0.0
-        };
+        self.tab_lens_x.target = self.tab.index();
 
         // Sleek smoked glass track for GlassTabs
         self.surface
@@ -1469,8 +1624,9 @@ impl AudioPopupView {
         self.surface
             .stroke_rounded_rect(seg_bg, 14.0, 0.9, (1.0, 1.0, 1.0, 0.14));
 
-        let tab_controls = rect_f(seg_bg.left + 3.0, seg_bg.top + 3.0, 72.0, 22.0);
-        let tab_dev = rect_f(seg_bg.left + 75.0, seg_bg.top + 3.0, 72.0, 22.0);
+        let tab_controls = rect_f(seg_bg.left + 3.0, seg_bg.top + 3.0, 64.0, 22.0);
+        let tab_displays = rect_f(seg_bg.left + 67.0, seg_bg.top + 3.0, 64.0, 22.0);
+        let tab_dev = rect_f(seg_bg.left + 131.0, seg_bg.top + 3.0, 64.0, 22.0);
 
         let (lens_rect, in_flight) = glass_tabs_lens_geometry(seg_bg, &self.tab_lens_x);
         let lens_r = ((lens_rect.bottom - lens_rect.top) * 0.5).max(1.0);
@@ -1492,6 +1648,7 @@ impl AudioPopupView {
         // Draw tab labels cleanly before in-flight optical lens refraction
         for (r, label, kind) in [
             (tab_controls, "Controls", AudioTab::Controls),
+            (tab_displays, "Displays", AudioTab::Displays),
             (tab_dev, "Devices", AudioTab::Devices),
         ] {
             let active = self.tab == kind;
@@ -1769,11 +1926,14 @@ impl AudioPopupView {
         y += TOOL_PILL_H + TOOL_PILL_BOTTOM_GAP;
 
         // 2. Sliders Plate (DISPLAY, OUTPUT, INPUT) — ONE clean translucent glass plate, NO nested boxes
-        let bri_supported = brightness_pct.is_some();
-        let bri_pct_txt = brightness_pct
+        let effective_bri_pct = main_controls_brightness(brightness_pct, &self.monitors_cache);
+        let bri_supported = effective_bri_pct.is_some();
+        let bri_pct_txt = effective_bri_pct
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| "N/A".to_string());
-        let bri_level = brightness_pct.map(|p| f32::from(p) / 100.0).unwrap_or(0.0);
+        let bri_level = effective_bri_pct
+            .map(|p| f32::from(p) / 100.0)
+            .unwrap_or(0.0);
 
         let def_out = self
             .outputs
@@ -2514,20 +2674,46 @@ impl AudioPopupView {
     ) {
         let tokens = ThemeTokens::from_config(cfg);
         let sec_w = sec_label.len() as f32 * 6.8 + 8.0;
+        let is_display_row = matches!(target, DragTarget::Brightness);
+        let header_hit = rect_f(x, y - 1.0, (w - 50.0).max(40.0), SLIDER_HEADER_H + 2.0);
+        let header_hov = is_display_row && self.is_hovered(header_hit);
         self.surface.draw_text_themed(
             cfg,
             sec_label,
             &self.fmt_sec,
             rect_f(x, y, sec_w, SLIDER_HEADER_H),
-            (0.76, 0.82, 0.90, 0.86),
+            if header_hov {
+                tokens.text_primary
+            } else {
+                (0.76, 0.82, 0.90, 0.86)
+            },
         );
         self.surface.draw_text_themed(
             cfg,
             &format!("·  {sub_label}"),
             &self.fmt_sub,
-            rect_f(x + sec_w, y, (w - sec_w - 50.0).max(20.0), SLIDER_HEADER_H),
-            (0.92, 0.95, 1.0, 0.92),
+            rect_f(x + sec_w, y, (w - sec_w - 64.0).max(20.0), SLIDER_HEADER_H),
+            if header_hov {
+                tokens.text_primary
+            } else {
+                (0.92, 0.95, 1.0, 0.92)
+            },
         );
+        if is_display_row {
+            let chev_x = x + sec_w + (sub_label.len() as f32 * 5.6 + 18.0).min(w - sec_w - 62.0);
+            let chev_y = y + SLIDER_HEADER_H * 0.5;
+            let chev_col = if header_hov {
+                tokens.text_primary
+            } else {
+                (0.76, 0.82, 0.90, 0.72)
+            };
+            self.surface
+                .draw_line(chev_x, chev_y - 3.0, chev_x + 3.0, chev_y, 1.3, chev_col);
+            self.surface
+                .draw_line(chev_x + 3.0, chev_y, chev_x, chev_y + 3.0, 1.3, chev_col);
+            self.hits
+                .push((header_hit, HitAction::SwitchTab(AudioTab::Displays)));
+        }
         let pct_col = if muted_or_unsupported && icon_kind != 0 {
             (0.95, 0.45, 0.45, 0.96)
         } else if muted_or_unsupported {
@@ -2815,6 +3001,7 @@ impl AudioPopupView {
                 hit_rect,
                 target,
                 thumb_inset,
+                monitor_id: None,
             });
         }
     }
@@ -3391,6 +3578,636 @@ impl AudioPopupView {
             self.surface.pop_rounded_clip();
         }
         self.draw_list_scrollbar(list_plate, self.list_scroll_y, max_scroll);
+    }
+
+    fn draw_displays_tab(&mut self, cfg: &AppConfig, monitors: &MonitorsState) {
+        let tokens = ThemeTokens::from_config(cfg);
+        let content_w = self.w - SHELL_PAD_X * 2.0;
+
+        // 1. Top row: "DISPLAYS" + optional scanning hint + icon-only Sync & Refresh buttons
+        let top_y = CONTENT_TOP_Y;
+        self.surface.draw_text_themed(
+            cfg,
+            "DISPLAYS",
+            &self.fmt_sec,
+            rect_f(SHELL_PAD_X + 2.0, top_y + 4.0, 74.0, 16.0),
+            (0.76, 0.82, 0.90, 0.86),
+        );
+        if monitors.scanning && monitors.monitors.is_empty() {
+            self.surface.draw_text_themed(
+                cfg,
+                "Scanning...",
+                &self.fmt_sub,
+                rect_f(SHELL_PAD_X + 74.0, top_y + 4.0, 120.0, 16.0),
+                (0.72, 0.76, 0.84, 0.68),
+            );
+        }
+
+        let btn_sz = 26.0;
+        let refresh_r = rect_f(self.w - SHELL_PAD_X - btn_sz, top_y, btn_sz, btn_sz);
+        let sync_r = rect_f(refresh_r.left - 8.0 - btn_sz, top_y, btn_sz, btn_sz);
+
+        // Sync All Brightness icon-only button
+        let sync_on = cfg.sync_display_brightness;
+        let sync_hov = self.is_hovered(sync_r);
+        let sync_press = self.is_action_pressed(&HitAction::ToggleSyncDisplayBrightness);
+        let sync_fill = if sync_on {
+            (0.20, 0.21, 0.25, if sync_press { 0.96 } else { 0.88 })
+        } else if sync_press {
+            (1.0, 1.0, 1.0, 0.16)
+        } else if sync_hov {
+            (1.0, 1.0, 1.0, 0.12)
+        } else {
+            (1.0, 1.0, 1.0, 0.05)
+        };
+        let sync_rim = if sync_on {
+            (0.89, 0.89, 0.91, 0.45)
+        } else {
+            (1.0, 1.0, 1.0, 0.12)
+        };
+        self.surface.fill_rounded_rect(sync_r, 13.0, sync_fill);
+        self.surface
+            .stroke_rounded_rect(sync_r, 13.0, 0.9, sync_rim);
+        let sync_col = if sync_on || sync_hov {
+            tokens.text_primary
+        } else {
+            (0.68, 0.72, 0.78, 0.88)
+        };
+        self.draw_link_icon(
+            (sync_r.left + sync_r.right) * 0.5,
+            (sync_r.top + sync_r.bottom) * 0.5,
+            sync_col,
+        );
+        self.hits
+            .push((sync_r, HitAction::ToggleSyncDisplayBrightness));
+
+        // Refresh Displays icon-only button
+        let ref_hov = self.is_hovered(refresh_r);
+        let ref_press = self.is_action_pressed(&HitAction::RefreshDisplays);
+        let ref_fill = if ref_press {
+            (1.0, 1.0, 1.0, 0.16)
+        } else if ref_hov {
+            (1.0, 1.0, 1.0, 0.12)
+        } else {
+            (1.0, 1.0, 1.0, 0.05)
+        };
+        self.surface.fill_rounded_rect(refresh_r, 13.0, ref_fill);
+        self.surface
+            .stroke_rounded_rect(refresh_r, 13.0, 0.9, (1.0, 1.0, 1.0, 0.12));
+        let ref_col = if ref_hov {
+            tokens.text_primary
+        } else {
+            (0.68, 0.72, 0.78, 0.88)
+        };
+        self.draw_refresh_arrow_icon(
+            (refresh_r.left + refresh_r.right) * 0.5,
+            (refresh_r.top + refresh_r.bottom) * 0.5,
+            ref_col,
+        );
+        self.hits.push((refresh_r, HitAction::RefreshDisplays));
+
+        // 2. Display Mode 4-way segmented bar
+        let mode_lbl_y = top_y + 32.0;
+        let interactive = display_mode_interactive(monitors);
+        let mode_alpha = if interactive { 1.0 } else { 0.38 };
+        self.surface.draw_text_themed(
+            cfg,
+            "DISPLAY MODE",
+            &self.fmt_sec,
+            rect_f(SHELL_PAD_X + 2.0, mode_lbl_y, 160.0, 15.0),
+            (0.76, 0.82, 0.90, 0.86 * mode_alpha),
+        );
+
+        let bar_y = mode_lbl_y + 18.0;
+        let bar_r = rect_f(SHELL_PAD_X, bar_y, content_w, 46.0);
+        self.draw_glass_plate(bar_r, 14.0);
+
+        let pad = 3.0;
+        let gap = 3.0;
+        let seg_w = (content_w - pad * 2.0 - gap * 3.0) / 4.0;
+        let seg_h = 46.0 - pad * 2.0;
+        for (i, &topo) in DisplayTopology::ALL.iter().enumerate() {
+            let sx = bar_r.left + pad + (i as f32) * (seg_w + gap);
+            let seg_r = rect_f(sx, bar_r.top + pad, seg_w, seg_h);
+            let active = monitors.topology == Some(topo);
+            let hov = interactive && self.is_hovered(seg_r);
+            let pressed = interactive && self.is_action_pressed(&HitAction::SetDisplayTopology(topo));
+
+            if active {
+                self.surface.fill_rounded_rect(
+                    seg_r,
+                    11.0,
+                    (0.16, 0.17, 0.21, 0.90 * mode_alpha),
+                );
+                self.surface.stroke_rounded_rect(
+                    seg_r,
+                    11.0,
+                    0.9,
+                    (1.0, 1.0, 1.0, 0.24 * mode_alpha),
+                );
+            } else if pressed {
+                self.surface
+                    .fill_rounded_rect(seg_r, 11.0, (1.0, 1.0, 1.0, 0.12));
+            } else if hov {
+                self.surface
+                    .fill_rounded_rect(seg_r, 11.0, (1.0, 1.0, 1.0, 0.08));
+            }
+
+            let fg = if active {
+                (
+                    tokens.text_primary.0,
+                    tokens.text_primary.1,
+                    tokens.text_primary.2,
+                    tokens.text_primary.3 * mode_alpha,
+                )
+            } else if hov {
+                (0.92, 0.95, 1.0, 0.92)
+            } else {
+                (0.74, 0.78, 0.85, 0.80 * mode_alpha)
+            };
+
+            let icx = (seg_r.left + seg_r.right) * 0.5;
+            let icy = seg_r.top + 13.0;
+            self.draw_topology_icon(icx, icy, topo, fg);
+            self.surface.draw_text_themed(
+                cfg,
+                display_mode_short_label(topo),
+                &self.fmt_cap,
+                rect_f(seg_r.left + 2.0, seg_r.bottom - 17.0, seg_w - 4.0, 15.0),
+                fg,
+            );
+
+            if interactive {
+                self.hits
+                    .push((seg_r, HitAction::SetDisplayTopology(topo)));
+            }
+        }
+
+        // 3. Optional monochrome error strip (below Display Mode) + Scrollable Per-Monitor Cards
+        if let Some(ref err_msg) = monitors.last_error {
+            let err_r = rect_f(SHELL_PAD_X, bar_y + 52.0, content_w, 20.0);
+            self.surface
+                .fill_rounded_rect(err_r, 8.0, (1.0, 1.0, 1.0, 0.05));
+            self.surface
+                .stroke_rounded_rect(err_r, 8.0, 0.8, (1.0, 1.0, 1.0, 0.10));
+            self.surface.draw_text_themed(
+                cfg,
+                err_msg,
+                &self.fmt_sub,
+                rect_f(err_r.left + 10.0, err_r.top + 2.0, content_w - 20.0, 16.0),
+                (0.82, 0.84, 0.88, 0.84),
+            );
+        }
+
+        let viewport = displays_viewport_bounds(self.w, self.h, monitors.last_error.is_some());
+        let avail_h = (viewport.bottom - viewport.top).max(0.0);
+        let total_h = displays_content_height(monitors);
+        let max_scroll = (total_h - avail_h).max(0.0);
+        self.max_list_scroll_y = max_scroll;
+        self.list_scroll_y = self.list_scroll_y.clamp(0.0, max_scroll);
+
+        let clip_r = rect_f(SHELL_PAD_X - 2.0, viewport.top, content_w + 4.0, avail_h);
+        let clipped = self.surface.push_rounded_clip(clip_r, 14.0);
+
+        if monitors.monitors.is_empty() {
+            let empty_r = rect_f(SHELL_PAD_X, viewport.top, content_w, 56.0);
+            if clip_rect_to_viewport(empty_r, viewport).is_some() {
+                self.draw_glass_plate(empty_r, 14.0);
+                let msg = if monitors.scanning {
+                    "Detecting displays..."
+                } else {
+                    "No displays detected"
+                };
+                self.surface.draw_text_themed(
+                    cfg,
+                    msg,
+                    &self.fmt_sub,
+                    rect_f(empty_r.left + 14.0, empty_r.top + 18.0, content_w - 28.0, 20.0),
+                    tokens.text_muted,
+                );
+            }
+        } else {
+            let mut y = viewport.top - self.list_scroll_y;
+            for (idx, m) in monitors.monitors.iter().enumerate() {
+                let card_h = monitor_card_height(m);
+                let card_r = rect_f(SHELL_PAD_X, y, content_w, card_h);
+                y += card_h + 10.0;
+
+                if clip_rect_to_viewport(card_r, viewport).is_none() {
+                    continue;
+                }
+
+                self.draw_glass_plate(card_r, 14.0);
+                let inner_x = card_r.left + 14.0;
+                let inner_w = content_w - 28.0;
+
+                // Card header: monitor icon + name + status badge
+                let hdr_y = card_r.top + 12.0;
+                let hdr_cy = hdr_y + 11.0;
+                self.draw_display_monitor_icon(
+                    inner_x + 8.0,
+                    hdr_cy,
+                    m.is_internal,
+                    (0.89, 0.89, 0.91, 0.90),
+                );
+
+                let badge = display_badge_label(m);
+
+                let badge_w = match badge {
+                    Some(lbl) => {
+                        let bw = if lbl.len() > 12 {
+                            126.0
+                        } else if lbl.len() > 8 {
+                            74.0
+                        } else {
+                            58.0
+                        };
+                        let br = rect_f(card_r.right - 14.0 - bw, hdr_y + 2.0, bw, 18.0);
+                        let btext = if lbl.contains("DDC/CI Off") {
+                            tokens.text_secondary
+                        } else {
+                            (0.86, 0.88, 0.92, 0.90)
+                        };
+                        self.surface
+                            .fill_rounded_rect(br, 9.0, (1.0, 1.0, 1.0, 0.08));
+                        self.surface.stroke_rounded_rect(
+                            br,
+                            9.0,
+                            0.8,
+                            (1.0, 1.0, 1.0, 0.12),
+                        );
+                        self.surface.draw_text(lbl, &self.fmt_cap, br, btext);
+                        bw + 8.0
+                    }
+                    None => 0.0,
+                };
+
+                let name_w = (inner_w - 24.0 - badge_w).max(40.0);
+                self.surface.draw_text_themed(
+                    cfg,
+                    &m.name,
+                    &self.fmt_name,
+                    rect_f(inner_x + 24.0, hdr_y + 1.0, name_w, 20.0),
+                    tokens.text_primary,
+                );
+
+                let mut sy = hdr_y + 22.0 + 8.0;
+                let mut drew_slider = false;
+                if let Some(pct) = m.brightness {
+                    self.draw_display_slider_row(
+                        cfg,
+                        inner_x,
+                        sy,
+                        inner_w,
+                        0,
+                        "Brightness",
+                        pct,
+                        &m.id,
+                        DragTarget::MonitorBrightness(idx),
+                        viewport,
+                    );
+                    sy += 40.0;
+                    drew_slider = true;
+                }
+                if let Some(pct) = m.contrast {
+                    self.draw_display_slider_row(
+                        cfg,
+                        inner_x,
+                        sy,
+                        inner_w,
+                        1,
+                        "Contrast",
+                        pct,
+                        &m.id,
+                        DragTarget::MonitorContrast(idx),
+                        viewport,
+                    );
+                    sy += 40.0;
+                    drew_slider = true;
+                }
+                if let Some(pct) = m.speaker_volume {
+                    self.draw_display_slider_row(
+                        cfg,
+                        inner_x,
+                        sy,
+                        inner_w,
+                        2,
+                        "Speaker",
+                        pct,
+                        &m.id,
+                        DragTarget::MonitorSpeaker(idx),
+                        viewport,
+                    );
+                    drew_slider = true;
+                }
+
+                if !drew_slider && !m.is_internal && !m.ddc_supported {
+                    self.surface.draw_text_themed(
+                        cfg,
+                        "Enable DDC/CI in monitor menu",
+                        &self.fmt_sub,
+                        rect_f(inner_x + 2.0, sy, inner_w - 4.0, 18.0),
+                        (0.68, 0.72, 0.78, 0.72),
+                    );
+                }
+            }
+        }
+
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.draw_list_scrollbar(viewport, self.list_scroll_y, max_scroll);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_display_slider_row(
+        &mut self,
+        cfg: &AppConfig,
+        x: f32,
+        y: f32,
+        w: f32,
+        glyph_kind: u8,
+        label: &str,
+        pct: u8,
+        monitor_id: &str,
+        target: DragTarget,
+        viewport: D2D_RECT_F,
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
+        let pct_clamped = pct.min(100);
+        let val = f32::from(pct_clamped) / 100.0;
+
+        // Row header: glyph + label on left, % readout on right
+        let icx = x + 7.0;
+        let icy = y + 8.0;
+        let glyph_col = (0.76, 0.80, 0.86, 0.88);
+        match glyph_kind {
+            0 => {
+                // Sun (Brightness)
+                self.surface.stroke_ellipse(icx, icy, 2.8, 2.8, 1.2, glyph_col);
+                for (dx, dy) in [
+                    (0.0, -5.2),
+                    (0.0, 5.2),
+                    (-5.2, 0.0),
+                    (5.2, 0.0),
+                    (-3.7, -3.7),
+                    (3.7, -3.7),
+                    (-3.7, 3.7),
+                    (3.7, 3.7),
+                ] {
+                    self.surface.draw_line(
+                        icx + dx * 0.75,
+                        icy + dy * 0.75,
+                        icx + dx,
+                        icy + dy,
+                        1.1,
+                        glyph_col,
+                    );
+                }
+            }
+            1 => {
+                // Contrast half-circle
+                self.surface.stroke_ellipse(icx, icy, 4.6, 4.6, 1.2, glyph_col);
+                self.surface
+                    .fill_rounded_rect(rect_f(icx, icy - 4.0, 4.2, 8.0), 2.0, glyph_col);
+            }
+            _ => {
+                // Speaker
+                self.surface
+                    .fill_rounded_rect(rect_f(icx - 4.5, icy - 2.2, 3.2, 4.4), 1.0, glyph_col);
+                self.surface
+                    .draw_line(icx - 1.3, icy - 2.2, icx + 1.8, icy - 4.5, 1.2, glyph_col);
+                self.surface
+                    .draw_line(icx - 1.3, icy + 2.2, icx + 1.8, icy + 4.5, 1.2, glyph_col);
+                self.surface
+                    .draw_line(icx + 1.8, icy - 4.5, icx + 1.8, icy + 4.5, 1.2, glyph_col);
+                self.surface
+                    .draw_line(icx + 4.2, icy - 2.5, icx + 4.2, icy + 2.5, 1.2, glyph_col);
+            }
+        }
+
+        self.surface.draw_text_themed(
+            cfg,
+            label,
+            &self.fmt_sub,
+            rect_f(x + 20.0, y, (w - 72.0).max(40.0), 16.0),
+            (0.86, 0.89, 0.94, 0.90),
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            &format!("{pct_clamped}%"),
+            &self.fmt_pct,
+            rect_f(x + w - 48.0, y, 48.0, 16.0),
+            tokens.text_primary,
+        );
+
+        // Match Control Center's Liquid Glass RangeSlider (Apple blue fill + morphing white stadium pill + live HLSL lens on drag)
+        let track_h = 6.0;
+        let track_r = track_h * 0.5;
+        let track = rect_f(x + 2.0, y + 24.0, (w - 4.0).max(20.0), track_h);
+        let track_w = (track.right - track.left).max(1.0);
+        let track_cy = track.top + track_h * 0.5;
+        let thumb_inset = COMPACT_SLIDER_THUMB_INSET;
+        let (min_x, max_x) = slider_travel_bounds(track, thumb_inset);
+        let travel_w = (max_x - min_x).max(1.0);
+        let is_active_drag = is_monitor_slider_actively_dragged(
+            self.dragging,
+            self.dragging_monitor_id.as_deref(),
+            self.drag_moved,
+            monitor_id,
+            glyph_kind,
+        );
+
+        let anim = self
+            .monitor_slider_anims
+            .entry((monitor_id.to_owned(), glyph_kind))
+            .or_insert_with(|| SliderAnimState::new(val, travel_w));
+        anim.last_track_w = travel_w;
+        anim.thumb_pos.target = val;
+        anim.lens_open.target = if is_active_drag { 1.0 } else { 0.0 };
+        let vis_v = anim.thumb_pos.value.clamp(0.0, 1.0);
+        let lens_open = anim.lens_open.value.clamp(0.0, 1.0);
+        let drag_vel = anim.drag_vel_smooth;
+
+        // 1. Slim unfilled translucent track
+        self.surface
+            .fill_rounded_rect(track, track_r, (1.0, 1.0, 1.0, 0.16));
+
+        // 2. Active fill (vibrant Apple blue in Liquid Glass; brushed platinum in Smoked Obsidian)
+        let thumb_cx = slider_frac_to_x(vis_v, track, thumb_inset);
+        let fill_w = if vis_v >= 0.995 {
+            track_w
+        } else if vis_v > 0.004 {
+            (thumb_cx - track.left).clamp(track_h, track_w)
+        } else {
+            0.0
+        };
+        if fill_w > 0.0 {
+            let fill_col = if tokens.is_liquid {
+                APPLE_BLUE_RGBA
+            } else {
+                (0.89, 0.89, 0.91, 0.92)
+            };
+            self.surface.fill_rounded_rect(
+                rect_f(track.left, track.top, fill_w, track_h),
+                track_r,
+                fill_col,
+            );
+        }
+
+        // 3. Morphing RangeSlider Thumb (Rest White Stadium Pill <-> Live HLSL Refracting Liquid Glass Lens)
+        let (thumb_w, thumb_h, white_alpha) =
+            range_slider_thumb_geometry(lens_open, drag_vel, true);
+        let thumb_r = thumb_h * 0.5;
+        let thumb_rect = rect_f(
+            thumb_cx - thumb_w * 0.5,
+            track_cy - thumb_h * 0.5,
+            thumb_w,
+            thumb_h,
+        );
+
+        let shadow_op = (1.0 - lens_open * 0.35).clamp(0.4, 1.0);
+        self.surface.fill_rounded_rect(
+            rect_f(
+                thumb_rect.left - 1.2,
+                thumb_rect.top + 1.4,
+                thumb_w + 2.4,
+                thumb_h + 1.6,
+            ),
+            thumb_r + 1.2,
+            (0.0, 0.0, 0.03, 0.22 * shadow_op),
+        );
+
+        if white_alpha > 0.01 {
+            self.surface
+                .fill_rounded_rect(thumb_rect, thumb_r, (0.98, 0.99, 1.0, 0.98 * white_alpha));
+            self.surface.stroke_rounded_rect(
+                thumb_rect,
+                thumb_r,
+                0.85,
+                (1.0, 1.0, 1.0, 0.72 * white_alpha),
+            );
+            let lip_l = thumb_rect.left + thumb_r * 0.65;
+            let lip_r = thumb_rect.right - thumb_r * 0.65;
+            if lip_r > lip_l + 2.0 {
+                self.surface.draw_line(
+                    lip_l,
+                    thumb_rect.top + 1.1,
+                    lip_r,
+                    thumb_rect.top + 1.1,
+                    0.8,
+                    (1.0, 1.0, 1.0, 0.85 * white_alpha),
+                );
+            }
+        }
+
+        if lens_open > 0.05 {
+            self.surface.draw_liquid_lens_over_surface(
+                cfg,
+                LiquidDropletParams {
+                    rect: thumb_rect,
+                    radius: thumb_r,
+                    opacity: lens_open,
+                    accent_rgb: if tokens.is_liquid {
+                        APPLE_BLUE_RGB
+                    } else {
+                        (0.89, 0.89, 0.91)
+                    },
+                    accent_strength: if tokens.is_liquid { 0.42 } else { 0.24 },
+                    sheer_center: 1.0,
+                },
+            );
+        }
+
+        let hit_r = rect_f(
+            track.left - 5.0,
+            track.top - 9.0,
+            track_w + 10.0,
+            track_h + 18.0,
+        );
+        if let Some(clipped_hit) = clip_rect_to_viewport(hit_r, viewport) {
+            self.sliders.push(SliderTrack {
+                rect: track,
+                hit_rect: clipped_hit,
+                target,
+                thumb_inset,
+                monitor_id: Some(monitor_id.to_owned()),
+            });
+        }
+    }
+
+    fn draw_link_icon(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        self.surface
+            .stroke_rounded_rect(rect_f(cx - 6.5, cy - 2.6, 6.2, 5.2), 2.5, 1.3, col);
+        self.surface
+            .stroke_rounded_rect(rect_f(cx + 0.3, cy - 2.6, 6.2, 5.2), 2.5, 1.3, col);
+        self.surface
+            .draw_line(cx - 2.2, cy, cx + 2.2, cy, 1.3, col);
+    }
+
+    fn draw_refresh_arrow_icon(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        self.surface.stroke_ellipse(cx, cy, 5.0, 5.0, 1.3, col);
+        self.surface
+            .draw_line(cx + 2.0, cy - 5.2, cx + 5.2, cy - 4.6, 1.3, col);
+        self.surface
+            .draw_line(cx + 5.2, cy - 4.6, cx + 4.4, cy - 1.5, 1.3, col);
+    }
+
+    fn draw_display_monitor_icon(
+        &self,
+        cx: f32,
+        cy: f32,
+        is_internal: bool,
+        col: (f32, f32, f32, f32),
+    ) {
+        self.surface
+            .stroke_rounded_rect(rect_f(cx - 6.5, cy - 5.0, 13.0, 8.5), 1.8, 1.3, col);
+        if is_internal {
+            self.surface
+                .draw_line(cx - 8.0, cy + 5.0, cx + 8.0, cy + 5.0, 1.4, col);
+        } else {
+            self.surface
+                .draw_line(cx, cy + 3.5, cx, cy + 5.6, 1.3, col);
+            self.surface
+                .draw_line(cx - 3.5, cy + 5.8, cx + 3.5, cy + 5.8, 1.3, col);
+        }
+    }
+
+    fn draw_topology_icon(
+        &self,
+        cx: f32,
+        cy: f32,
+        topo: DisplayTopology,
+        col: (f32, f32, f32, f32),
+    ) {
+        match topo {
+            DisplayTopology::Extend => {
+                self.surface
+                    .stroke_rounded_rect(rect_f(cx - 8.0, cy - 4.5, 7.0, 8.0), 1.4, 1.2, col);
+                self.surface
+                    .stroke_rounded_rect(rect_f(cx + 1.0, cy - 4.5, 7.0, 8.0), 1.4, 1.2, col);
+            }
+            DisplayTopology::Clone => {
+                self.surface
+                    .stroke_rounded_rect(rect_f(cx - 6.8, cy - 5.0, 8.5, 7.2), 1.4, 1.2, col);
+                self.surface
+                    .stroke_rounded_rect(rect_f(cx - 1.7, cy - 2.2, 8.5, 7.2), 1.4, 1.2, col);
+            }
+            DisplayTopology::InternalOnly => {
+                self.surface
+                    .stroke_rounded_rect(rect_f(cx - 5.5, cy - 4.5, 11.0, 7.5), 1.5, 1.2, col);
+                self.surface
+                    .draw_line(cx - 7.0, cy + 4.5, cx + 7.0, cy + 4.5, 1.3, col);
+            }
+            DisplayTopology::ExternalOnly => {
+                self.surface
+                    .stroke_rounded_rect(rect_f(cx - 6.0, cy - 5.0, 12.0, 8.0), 1.5, 1.2, col);
+                self.surface
+                    .draw_line(cx, cy + 3.0, cx, cy + 5.0, 1.2, col);
+                self.surface
+                    .draw_line(cx - 3.0, cy + 5.2, cx + 3.0, cy + 5.2, 1.2, col);
+            }
+        }
     }
 
     fn draw_devices_tab(&mut self, cfg: &AppConfig) {
@@ -4068,6 +4885,171 @@ fn clip_rect_to_viewport(rect: D2D_RECT_F, viewport: D2D_RECT_F) -> Option<D2D_R
     }
 }
 
+fn monitor_drag_kind(target: DragTarget) -> Option<u8> {
+    match target {
+        DragTarget::MonitorBrightness(_) => Some(0),
+        DragTarget::MonitorContrast(_) => Some(1),
+        DragTarget::MonitorSpeaker(_) => Some(2),
+        _ => None,
+    }
+}
+
+fn is_monitor_slider_actively_dragged(
+    dragging: Option<DragTarget>,
+    dragging_monitor_id: Option<&str>,
+    drag_moved: bool,
+    monitor_id: &str,
+    glyph_kind: u8,
+) -> bool {
+    drag_moved
+        && dragging.and_then(monitor_drag_kind) == Some(glyph_kind)
+        && dragging_monitor_id == Some(monitor_id)
+}
+
+fn resolve_monitor_drag_action(
+    target: DragTarget,
+    dragging_monitor_id: Option<&str>,
+    monitors: &[MonitorSnapshot],
+    internal_supported: bool,
+    pct: u8,
+) -> Option<AudioAction> {
+    match target {
+        DragTarget::Brightness => {
+            if internal_supported {
+                Some(AudioAction::SetBrightness(pct))
+            } else {
+                let mon = if let Some(id) = dragging_monitor_id {
+                    monitors
+                        .iter()
+                        .find(|m| m.id == id && !m.is_internal && m.ddc_supported && m.brightness.is_some())
+                } else {
+                    external_brightness_target(monitors)
+                }?;
+                Some(AudioAction::SetMonitorBrightness {
+                    monitor_id: mon.id.clone(),
+                    is_internal: false,
+                    pct,
+                })
+            }
+        }
+        DragTarget::MonitorBrightness(idx) => {
+            let mon = match dragging_monitor_id {
+                Some(id) => monitors.iter().find(|m| m.id == id),
+                None => monitors.get(idx),
+            }?;
+            Some(AudioAction::SetMonitorBrightness {
+                monitor_id: mon.id.clone(),
+                is_internal: mon.is_internal,
+                pct,
+            })
+        }
+        DragTarget::MonitorContrast(idx) => {
+            let mon = match dragging_monitor_id {
+                Some(id) => monitors.iter().find(|m| m.id == id),
+                None => monitors.get(idx),
+            }?;
+            Some(AudioAction::SetMonitorContrast {
+                monitor_id: mon.id.clone(),
+                pct,
+            })
+        }
+        DragTarget::MonitorSpeaker(idx) => {
+            let mon = match dragging_monitor_id {
+                Some(id) => monitors.iter().find(|m| m.id == id),
+                None => monitors.get(idx),
+            }?;
+            Some(AudioAction::SetMonitorSpeakerVolume {
+                monitor_id: mon.id.clone(),
+                pct,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn external_brightness_target(monitors: &[MonitorSnapshot]) -> Option<&MonitorSnapshot> {
+    monitors
+        .iter()
+        .find(|m| !m.is_internal && m.ddc_supported && m.brightness.is_some() && m.is_primary)
+        .or_else(|| {
+            monitors
+                .iter()
+                .find(|m| !m.is_internal && m.ddc_supported && m.brightness.is_some())
+        })
+}
+
+fn main_controls_brightness(internal_pct: Option<u8>, monitors: &MonitorsState) -> Option<u8> {
+    if internal_pct.is_some() {
+        return internal_pct;
+    }
+    external_brightness_target(&monitors.monitors).and_then(|m| m.brightness)
+}
+
+fn display_badge_label(m: &MonitorSnapshot) -> Option<&'static str> {
+    if m.is_internal && m.is_primary {
+        Some("Built-in")
+    } else if !m.is_internal && !m.ddc_supported {
+        if m.is_primary {
+            Some("Primary · DDC/CI Off")
+        } else {
+            Some("DDC/CI Off")
+        }
+    } else if m.is_primary {
+        Some("Primary")
+    } else {
+        None
+    }
+}
+
+fn display_mode_interactive(monitors: &MonitorsState) -> bool {
+    monitors.monitors.len() >= 2
+}
+
+fn display_mode_short_label(topo: DisplayTopology) -> &'static str {
+    match topo {
+        DisplayTopology::Extend => "Extend",
+        DisplayTopology::Clone => "Copy",
+        DisplayTopology::InternalOnly => "PC",
+        DisplayTopology::ExternalOnly => "2nd",
+    }
+}
+
+fn monitor_card_height(m: &MonitorSnapshot) -> f32 {
+    let slider_count = [
+        m.brightness.is_some(),
+        m.contrast.is_some(),
+        m.speaker_volume.is_some(),
+    ]
+    .into_iter()
+    .filter(|&b| b)
+    .count();
+    let body_h = if slider_count > 0 {
+        8.0 + (slider_count as f32) * 40.0
+    } else if !m.is_internal && !m.ddc_supported && m.brightness.is_none() {
+        8.0 + 22.0
+    } else {
+        4.0
+    };
+    12.0 + 22.0 + body_h + 10.0
+}
+
+fn displays_viewport_bounds(popup_w: f32, popup_h: f32, has_error: bool) -> D2D_RECT_F {
+    let content_w = popup_w - SHELL_PAD_X * 2.0;
+    let footer_y = popup_h - FOOTER_H;
+    let max_bottom = footer_y - 8.0;
+    let top_y = CONTENT_TOP_Y + 32.0 + 18.0 + 46.0 + 12.0 + if has_error { 26.0 } else { 0.0 };
+    rect_f(SHELL_PAD_X, top_y, content_w, (max_bottom - top_y).max(0.0))
+}
+
+fn displays_content_height(monitors: &MonitorsState) -> f32 {
+    if monitors.monitors.is_empty() {
+        return 56.0;
+    }
+    let cards_h: f32 = monitors.monitors.iter().map(monitor_card_height).sum();
+    let gaps_h = (monitors.monitors.len().saturating_sub(1) as f32) * 10.0;
+    cards_h + gaps_h + 4.0
+}
+
 /// Applies a mouse-wheel `delta` (Win32 `WHEEL_DELTA = 120` units) to `scroll_y` clamped
 /// within `0.0..=max_scroll`.
 fn apply_scroll_delta(scroll_y: f32, max_scroll: f32, delta: f32, step_px: f32) -> f32 {
@@ -4334,15 +5316,15 @@ mod tests {
 
     #[test]
     fn glass_tabs_spring_travels_expands_in_flight_and_settles_cleanly() {
-        let seg_bg = rect_f(AUDIO_W as f32 - SHELL_PAD_X - 150.0, 13.0, 150.0, 28.0);
+        let seg_bg = rect_f(AUDIO_W as f32 - SHELL_PAD_X - 198.0, 13.0, 198.0, 28.0);
         let mut tab_x = Spring::new(0.0, 360.0, 29.0);
 
         let (rest_rect, rest_flight) = glass_tabs_lens_geometry(seg_bg, &tab_x);
         let rest_w = rest_rect.right - rest_rect.left;
         assert_eq!(rest_flight, 0.0);
-        assert!((rest_w - 72.0).abs() < 1e-3);
+        assert!((rest_w - 64.0).abs() < 1e-3);
 
-        // Trigger switch to Devices (target = 1.0)
+        // Trigger switch to Displays (target = 1.0)
         tab_x.target = 1.0;
         let mut saw_expanded_flight = false;
         for _ in 0..120 {
@@ -4357,9 +5339,219 @@ mod tests {
             "GlassTabs lens should expand and engage refraction while traveling"
         );
         assert!(tab_x.is_settled());
+        let (mid_rect, mid_flight) = glass_tabs_lens_geometry(seg_bg, &tab_x);
+        assert_eq!(mid_flight, 0.0);
+        assert!((mid_rect.left - (rest_rect.left + 64.0)).abs() < 0.5);
+
+        // Trigger switch to Devices (target = 2.0)
+        tab_x.target = 2.0;
+        for _ in 0..120 {
+            tab_x.step(1.0 / 60.0);
+        }
+        assert!(tab_x.is_settled());
         let (end_rect, end_flight) = glass_tabs_lens_geometry(seg_bg, &tab_x);
         assert_eq!(end_flight, 0.0);
-        assert!(end_rect.left > rest_rect.left + 70.0);
+        assert!((end_rect.left - (rest_rect.left + 128.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn displays_tab_layout_bounds_and_scroll_clamp_cleanly() {
+        let mk_mon = |id: &str, bri: Option<u8>, con: Option<u8>, spk: Option<u8>| MonitorSnapshot {
+            id: id.into(),
+            name: format!("Display {id}"),
+            is_primary: id == "0",
+            is_internal: id == "0",
+            ddc_supported: id != "0",
+            brightness: bri,
+            contrast: con,
+            speaker_volume: spk,
+        };
+
+        let vp = displays_viewport_bounds(AUDIO_W as f32, AUDIO_H as f32, false);
+        assert!(vp.top > HEADER_BOTTOM_Y);
+        assert!(vp.bottom <= AUDIO_H as f32 - FOOTER_H - 8.0 + 0.01);
+
+        let vp_err = displays_viewport_bounds(AUDIO_W as f32, AUDIO_H as f32, true);
+        assert!(vp_err.top > vp.top + 20.0);
+
+        let one = MonitorsState {
+            monitors: vec![mk_mon("0", Some(75), None, None)],
+            topology: Some(DisplayTopology::InternalOnly),
+            scanning: false,
+            last_error: None,
+        };
+        let one_h = displays_content_height(&one);
+        assert!(one_h < (vp.bottom - vp.top), "1 monitor should fit without scrolling");
+
+        let three = MonitorsState {
+            monitors: vec![
+                mk_mon("0", Some(75), Some(50), Some(40)),
+                mk_mon("1", Some(80), Some(60), Some(50)),
+                mk_mon("2", Some(90), Some(70), Some(60)),
+            ],
+            topology: Some(DisplayTopology::Extend),
+            scanning: false,
+            last_error: Some("Display mode failed".into()),
+        };
+        let three_h = displays_content_height(&three);
+        let max_scroll = (three_h - (vp.bottom - vp.top)).max(0.0);
+        assert!(max_scroll > 0.0, "3 full monitors should require scrolling");
+        assert_eq!(apply_scroll_delta(0.0, max_scroll, -2000.0, 44.0), max_scroll);
+        assert_eq!(apply_scroll_delta(max_scroll, max_scroll, 2000.0, 44.0), 0.0);
+    }
+
+    #[test]
+    fn display_mode_requires_two_or_more_monitors() {
+        let mk_mon = |id: &str| MonitorSnapshot {
+            id: id.into(),
+            name: format!("Monitor {id}"),
+            is_primary: id == "0",
+            is_internal: id == "0",
+            ddc_supported: false,
+            brightness: Some(50),
+            contrast: None,
+            speaker_volume: None,
+        };
+        let empty = MonitorsState::default();
+        assert!(!display_mode_interactive(&empty));
+
+        let single = MonitorsState {
+            monitors: vec![mk_mon("0")],
+            topology: None,
+            scanning: false,
+            last_error: None,
+        };
+        assert!(!display_mode_interactive(&single));
+
+        let dual = MonitorsState {
+            monitors: vec![mk_mon("0"), mk_mon("1")],
+            topology: Some(DisplayTopology::Extend),
+            scanning: false,
+            last_error: None,
+        };
+        assert!(display_mode_interactive(&dual));
+    }
+
+    #[test]
+    fn primary_external_without_ddc_still_shows_ddc_off_badge_and_external_brightness_fallback() {
+        let primary_no_ddc = MonitorSnapshot {
+            id: "ext-0".into(),
+            name: "Primary HDMI".into(),
+            is_primary: true,
+            is_internal: false,
+            ddc_supported: false,
+            brightness: None,
+            contrast: None,
+            speaker_volume: None,
+        };
+        assert_eq!(
+            display_badge_label(&primary_no_ddc),
+            Some("Primary · DDC/CI Off")
+        );
+
+        let secondary_ddc = MonitorSnapshot {
+            id: "ext-1".into(),
+            name: "Secondary DDC".into(),
+            is_primary: false,
+            is_internal: false,
+            ddc_supported: true,
+            brightness: Some(64),
+            contrast: None,
+            speaker_volume: None,
+        };
+        let state = MonitorsState {
+            monitors: vec![primary_no_ddc, secondary_ddc],
+            topology: Some(DisplayTopology::Extend),
+            scanning: false,
+            last_error: None,
+        };
+        assert_eq!(main_controls_brightness(None, &state), Some(64));
+        assert_eq!(main_controls_brightness(Some(42), &state), Some(42));
+    }
+
+    #[test]
+    fn monitor_drag_resolves_by_stable_id_on_reorder_and_cancels_when_removed() {
+        let mk_mon = |id: &str, primary: bool| MonitorSnapshot {
+            id: id.into(),
+            name: format!("Monitor {id}"),
+            is_primary: primary,
+            is_internal: false,
+            ddc_supported: true,
+            brightness: Some(50),
+            contrast: Some(50),
+            speaker_volume: Some(50),
+        };
+        let reordered = vec![mk_mon("ext-b", true), mk_mon("ext-a", false)];
+        let removed = vec![mk_mon("ext-b", true)];
+
+        // 1. Displays tab brightness drag started at index 0 ("ext-a") still targets "ext-a" after reorder to index 1
+        assert_eq!(
+            resolve_monitor_drag_action(
+                DragTarget::MonitorBrightness(0),
+                Some("ext-a"),
+                &reordered,
+                false,
+                72,
+            ),
+            Some(AudioAction::SetMonitorBrightness {
+                monitor_id: "ext-a".into(),
+                is_internal: false,
+                pct: 72,
+            })
+        );
+        // Active thumb styling tracks "ext-a" + brightness kind (0) even though DragTarget holds stale index 0
+        assert!(is_monitor_slider_actively_dragged(
+            Some(DragTarget::MonitorBrightness(0)),
+            Some("ext-a"),
+            true,
+            "ext-a",
+            0,
+        ));
+        assert!(!is_monitor_slider_actively_dragged(
+            Some(DragTarget::MonitorBrightness(0)),
+            Some("ext-a"),
+            true,
+            "ext-b",
+            0,
+        ));
+        // Removal cancels cleanly (returns None -> apply_slider calls cancel_drag)
+        assert_eq!(
+            resolve_monitor_drag_action(
+                DragTarget::MonitorBrightness(0),
+                Some("ext-a"),
+                &removed,
+                false,
+                72,
+            ),
+            None
+        );
+
+        // 2. External-only Controls Brightness drag locked to captured "ext-a" does NOT redirect to new primary "ext-b"
+        assert_eq!(
+            resolve_monitor_drag_action(
+                DragTarget::Brightness,
+                Some("ext-a"),
+                &reordered,
+                false,
+                64,
+            ),
+            Some(AudioAction::SetMonitorBrightness {
+                monitor_id: "ext-a".into(),
+                is_internal: false,
+                pct: 64,
+            })
+        );
+        // If captured external monitor disappears mid-drag, external-only Controls drag cancels instead of jumping
+        assert_eq!(
+            resolve_monitor_drag_action(
+                DragTarget::Brightness,
+                Some("ext-a"),
+                &removed,
+                false,
+                64,
+            ),
+            None
+        );
     }
 
     #[test]
@@ -4431,6 +5623,7 @@ mod tests {
             hit_rect: out_track,
             target: DragTarget::Output,
             thumb_inset: SLIDER_THUMB_INSET,
+            monitor_id: None,
         }];
 
         assert!(should_toggle_slider_icon_mute(

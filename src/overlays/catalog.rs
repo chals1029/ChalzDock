@@ -715,6 +715,243 @@ fn fuzzy_score_lower(q: &str, c: &str) -> i32 {
     0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitConversion {
+    pub display: String,
+    pub copy_value: String,
+    pub subtitle: String,
+}
+
+#[derive(PartialEq, Eq)]
+enum UnitDomain {
+    Length,
+    Mass,
+    Temperature,
+    Storage,
+    Typography,
+}
+
+struct Unit {
+    domain: UnitDomain,
+    symbol: &'static str,
+    scale: f64,
+    // Reading in this unit at zero in the domain's base unit (e.g. 32 °F at 0 °C).
+    zero: f64,
+}
+
+fn lookup_unit(name: &str) -> Option<Unit> {
+    use UnitDomain::*;
+    let (domain, symbol, scale, zero) = match name {
+        "mm" => (Length, "mm", 0.001, 0.0),
+        "cm" => (Length, "cm", 0.01, 0.0),
+        "m" => (Length, "m", 1.0, 0.0),
+        "km" => (Length, "km", 1000.0, 0.0),
+        "in" | "inch" | "inches" => (Length, "in", 0.0254, 0.0),
+        "ft" | "foot" | "feet" => (Length, "ft", 0.3048, 0.0),
+        "yd" | "yard" | "yards" => (Length, "yd", 0.9144, 0.0),
+        "mi" | "mile" | "miles" => (Length, "mi", 1609.344, 0.0),
+        "mg" => (Mass, "mg", 0.001, 0.0),
+        "g" => (Mass, "g", 1.0, 0.0),
+        "kg" => (Mass, "kg", 1000.0, 0.0),
+        "oz" => (Mass, "oz", 28.349_523_125, 0.0),
+        "lb" | "lbs" => (Mass, "lb", 453.592_37, 0.0),
+        "c" | "celsius" => (Temperature, "°C", 1.0, 0.0),
+        "f" | "fahrenheit" => (Temperature, "°F", 5.0 / 9.0, 32.0),
+        "k" | "kelvin" => (Temperature, "K", 1.0, 273.15),
+        "b" | "bytes" => (Storage, "B", 1.0, 0.0),
+        "kb" => (Storage, "kB", 1e3, 0.0),
+        "mb" => (Storage, "MB", 1e6, 0.0),
+        "gb" => (Storage, "GB", 1e9, 0.0),
+        "tb" => (Storage, "TB", 1e12, 0.0),
+        "kib" => (Storage, "KiB", 1024.0, 0.0),
+        "mib" => (Storage, "MiB", 1_048_576.0, 0.0),
+        "gib" => (Storage, "GiB", 1_073_741_824.0, 0.0),
+        "tib" => (Storage, "TiB", 1_099_511_627_776.0, 0.0),
+        "px" => (Typography, "px", 1.0, 0.0),
+        "rem" => (Typography, "rem", 16.0, 0.0),
+        "em" => (Typography, "em", 16.0, 0.0),
+        "pt" => (Typography, "pt", 4.0 / 3.0, 0.0),
+        _ => return None,
+    };
+    Some(Unit {
+        domain,
+        symbol,
+        scale,
+        zero,
+    })
+}
+
+pub fn evaluate_unit_conversion(query: &str) -> Option<UnitConversion> {
+    let query = query.trim();
+    let lower = query.to_ascii_lowercase();
+    // Read word separators from the right so "12 in in ft" keeps the source inch.
+    let (source, target) =
+        if let Some(pair) = lower.split_once("->").or_else(|| lower.split_once('=')) {
+            pair
+        } else {
+            let (head, target) = lower.rsplit_once(char::is_whitespace)?;
+            let (source, separator) = head.trim_end().rsplit_once(char::is_whitespace)?;
+            if !matches!(separator, "to" | "in") {
+                return None;
+            }
+            (source, target)
+        };
+    let source = source.trim_end();
+    let number = source.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let from = lookup_unit(&source[number.len()..])?;
+    let to = lookup_unit(target.trim())?;
+    let value = number.trim_end().parse::<f64>().ok()?;
+    if from.domain != to.domain || !value.is_finite() {
+        return None;
+    }
+    let converted = (value - from.zero) * (from.scale / to.scale) + to.zero;
+    if !converted.is_finite() {
+        return None;
+    }
+    let result = if converted == 0.0 {
+        "0".to_owned()
+    } else if converted.abs() < 0.0001 {
+        let formatted = format!("{converted:.4e}");
+        let (mantissa, exponent) = formatted.split_once('e')?;
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        format!("{mantissa}e{exponent}")
+    } else {
+        format!("{converted:.4}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    Some(UnitConversion {
+        display: format!("{result} {}", to.symbol),
+        copy_value: result,
+        subtitle: format!("{query}  •  Press Enter to copy result"),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotlightCommandKind {
+    Sleep,
+    Lock,
+    Restart,
+    Shutdown,
+    EmptyRecycleBin,
+    OpenSettings,
+    OpenControlCenter,
+    OpenSystemMonitor,
+    ToggleKeepAwake,
+    ToggleDnd,
+    StartColorPicker,
+    StartRegionSnip,
+    StartTextExtract,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotlightCommandMatch {
+    pub kind: SpotlightCommandKind,
+    pub title: String,
+    pub subtitle: String,
+}
+
+pub fn match_spotlight_commands(query: &str) -> Vec<SpotlightCommandMatch> {
+    use SpotlightCommandKind::*;
+    let query = query.trim();
+    if query.chars().nth(1).is_none() {
+        return Vec::new();
+    }
+    let query = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let commands: &[(SpotlightCommandKind, &str, &str, &[&str])] = &[
+        (Sleep, "Sleep", "Put this PC to sleep", &["sleep"]),
+        (Lock, "Lock", "Lock this PC", &["lock", "lock pc"]),
+        (
+            Restart,
+            "Restart",
+            "Restart this PC",
+            &["restart", "reboot"],
+        ),
+        (
+            Shutdown,
+            "Shut Down",
+            "Turn off this PC",
+            &["shutdown", "shut down", "power off"],
+        ),
+        (
+            EmptyRecycleBin,
+            "Empty Recycle Bin",
+            "Permanently delete recycled items",
+            &["empty bin", "empty recycle bin", "empty trash"],
+        ),
+        (
+            OpenSettings,
+            "Settings",
+            "Open ChalzDock settings",
+            &["settings"],
+        ),
+        (
+            OpenControlCenter,
+            "Control Center",
+            "Open Control Center",
+            &["control center"],
+        ),
+        (
+            OpenSystemMonitor,
+            "System Monitor",
+            "View system performance",
+            &["system monitor"],
+        ),
+        (
+            ToggleKeepAwake,
+            "Keep Awake",
+            "Toggle Keep Awake",
+            &["keep awake", "caffeine"],
+        ),
+        (
+            ToggleDnd,
+            "Do Not Disturb",
+            "Toggle Do Not Disturb",
+            &["dnd", "do not disturb", "focus"],
+        ),
+        (
+            StartColorPicker,
+            "Color Picker",
+            "Pick a color from the screen",
+            &["color picker"],
+        ),
+        (
+            StartRegionSnip,
+            "Region Snip",
+            "Capture part of the screen",
+            &["snip", "screenshot"],
+        ),
+        (
+            StartTextExtract,
+            "Extract Text",
+            "Copy text from the screen",
+            &["ocr", "extract text"],
+        ),
+    ];
+    commands
+        .iter()
+        .filter(|(kind, _, _, aliases)| match kind {
+            Sleep | Lock | Restart | Shutdown | EmptyRecycleBin => {
+                aliases.contains(&query.as_str())
+            }
+            OpenSettings | OpenControlCenter | OpenSystemMonitor | ToggleKeepAwake | ToggleDnd
+            | StartColorPicker | StartRegionSnip | StartTextExtract => {
+                aliases.iter().any(|alias| alias.contains(&query))
+            }
+        })
+        .map(|&(kind, title, subtitle, _)| SpotlightCommandMatch {
+            kind,
+            title: title.to_owned(),
+            subtitle: subtitle.to_owned(),
+        })
+        .collect()
+}
+
 /// Safe pure-Rust arithmetic evaluator for Spotlight (`+ - * / % ( )` and decimals).
 /// Returns `Some(formatted_result)` only when the input actually contains an operator.
 pub fn evaluate_math(expr: &str) -> Option<String> {
@@ -874,6 +1111,218 @@ impl<'a> MathParser<'a> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn assert_conversions(cases: &[(&str, &str)]) {
+        for &(query, expected) in cases {
+            let result = evaluate_unit_conversion(query).unwrap_or_else(|| panic!("{query}"));
+            assert_eq!(result.display, expected, "{query}");
+            assert_eq!(
+                result.copy_value,
+                expected.split_once(' ').unwrap().0,
+                "{query}"
+            );
+            assert!(result.subtitle.contains(query.trim()));
+        }
+    }
+
+    #[test]
+    fn conversion_length_supports_aliases_and_unambiguous_inches() {
+        assert_conversions(&[
+            ("10km to mi", "6.2137 mi"),
+            ("  1 MILE   IN   yards  ", "1760 yd"),
+            ("3 feet -> inches", "36 in"),
+            ("12 in in ft", "1 ft"),
+            ("1inch=mm", "25.4 mm"),
+            ("1 foot to cm", "30.48 cm"),
+            ("1 yard to m", "0.9144 m"),
+            ("1760 yd to miles", "1 mi"),
+            ("-.00001m to km", "-1e-8 km"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_mass_rounds_to_four_decimals_and_trims_zeroes() {
+        assert_conversions(&[
+            ("1kg to lbs", "2.2046 lb"),
+            ("1 lb = g", "453.5924 g"),
+            ("16oz->lb", "1 lb"),
+            ("500mg in g", "0.5 g"),
+            (".5 lbs to oz", "8 oz"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_temperature_applies_offsets_in_both_directions() {
+        assert_conversions(&[
+            ("32 c in f", "89.6 °F"),
+            ("-40 f to c", "-40 °C"),
+            ("32 Fahrenheit to Kelvin", "273.15 K"),
+            ("-273.15 Celsius = k", "0 K"),
+            ("0K -> fahrenheit", "-459.67 °F"),
+            ("273.15K to celsius", "0 °C"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_storage_distinguishes_decimal_and_binary_prefixes() {
+        assert_conversions(&[
+            ("2048 mb to gb", "2.048 GB"),
+            ("1TB to GB", "1000 GB"),
+            ("1 TiB to GiB", "1024 GiB"),
+            ("1 GiB to MB", "1073.7418 MB"),
+            ("1 gb in mib", "953.6743 MiB"),
+            ("1kib to bytes", "1024 B"),
+            ("1000b to KB", "1 kB"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_preserves_small_nonzero_display_and_copy_values() {
+        assert_conversions(&[
+            ("1 B to GB", "1e-9 GB"),
+            ("1 B to TB", "1e-12 TB"),
+            ("1 B to GiB", "9.3132e-10 GiB"),
+            ("-1 B to GB", "-1e-9 GB"),
+            ("0.0001 m to m", "0.0001 m"),
+            ("-0 m to m", "0 m"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_typography_uses_sixteen_pixel_em_and_rem() {
+        assert_conversions(&[
+            ("24 px to rem", "1.5 rem"),
+            ("1em to pt", "12 pt"),
+            ("12 pt in px", "16 px"),
+            ("1rem=em", "1 em"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_rejects_invalid_queries_and_nonfinite_results() {
+        for query in [
+            "",
+            "to",
+            "km to mi",
+            "10 km",
+            "10 km to kg",
+            "1 px to mm",
+            "1 gb to g",
+            "1 c in cm",
+            "10 km as mi",
+            "1 ft to unknown",
+            "1 in to in extra",
+            "1..2m to cm",
+            "1m=cm=mm",
+            "1 km to 🐈",
+            "NaN m to km",
+            "-inf g to kg",
+            "1e999 m to km",
+            "1e308 tb to b",
+        ] {
+            assert_eq!(evaluate_unit_conversion(query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn spotlight_commands_match_each_alias_once() {
+        use SpotlightCommandKind::*;
+        for (query, kind) in [
+            ("sleep", Sleep),
+            ("lock", Lock),
+            ("lock pc", Lock),
+            ("restart", Restart),
+            ("reboot", Restart),
+            ("shutdown", Shutdown),
+            ("shut down", Shutdown),
+            ("power off", Shutdown),
+            ("empty bin", EmptyRecycleBin),
+            ("empty recycle bin", EmptyRecycleBin),
+            ("empty trash", EmptyRecycleBin),
+            ("  EMPTY  Recycle\tBIN  ", EmptyRecycleBin),
+            ("settings", OpenSettings),
+            ("control center", OpenControlCenter),
+            ("system monitor", OpenSystemMonitor),
+            ("keep awake", ToggleKeepAwake),
+            ("caffeine", ToggleKeepAwake),
+            ("dnd", ToggleDnd),
+            ("do not disturb", ToggleDnd),
+            ("focus", ToggleDnd),
+            ("color picker", StartColorPicker),
+            ("snip", StartRegionSnip),
+            ("screenshot", StartRegionSnip),
+            ("ocr", StartTextExtract),
+            ("extract text", StartTextExtract),
+        ] {
+            let results = match_spotlight_commands(query);
+            assert_eq!(results.len(), 1, "{query}");
+            assert_eq!(results[0].kind, kind, "{query}");
+            assert!(!results[0].title.is_empty() && !results[0].subtitle.is_empty());
+        }
+    }
+
+    #[test]
+    fn power_and_recycle_commands_reject_partial_aliases_and_extra_words() {
+        use SpotlightCommandKind::*;
+        for query in [
+            "re",
+            "em",
+            "sh",
+            "sl",
+            "lo",
+            "  REB  ",
+            "recy",
+            "bin",
+            "empty recycle",
+            "shut",
+            "power",
+            "sleep now",
+            "restart later",
+            "empty trash now",
+        ] {
+            assert!(
+                !match_spotlight_commands(query).iter().any(|row| matches!(
+                    row.kind,
+                    Sleep | Lock | Restart | Shutdown | EmptyRecycleBin
+                )),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn spotlight_commands_match_prefixes_and_words_without_one_letter_noise() {
+        use SpotlightCommandKind::*;
+        for (query, kind) in [
+            ("  SET  ", OpenSettings),
+            ("  SYSTEM   mo", OpenSystemMonitor),
+            ("pick", StartColorPicker),
+            ("awake", ToggleKeepAwake),
+            ("ffei", ToggleKeepAwake),
+            ("do", ToggleDnd),
+            ("disturb", ToggleDnd),
+        ] {
+            let results = match_spotlight_commands(query);
+            assert_eq!(results.len(), 1, "{query}");
+            assert_eq!(results[0].kind, kind);
+        }
+        let shared = match_spotlight_commands("co");
+        assert_eq!(shared.len(), 2);
+        assert!(shared.iter().any(|row| row.kind == OpenControlCenter));
+        assert!(shared.iter().any(|row| row.kind == StartColorPicker));
+        for query in [
+            "",
+            " ",
+            " s ",
+            "é",
+            "ocra",
+            "boot",
+            "reboot later",
+            "kill app",
+        ] {
+            assert!(match_spotlight_commands(query).is_empty(), "{query}");
+        }
+    }
 
     #[test]
     fn entries_version_advances_after_scan_even_when_empty() {

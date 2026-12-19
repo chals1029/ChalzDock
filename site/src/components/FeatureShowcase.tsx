@@ -171,7 +171,7 @@ export function FeatureShowcase() {
               Every daily tool built into one bar.
             </h2>
             <p className="mt-1.5 text-sm text-zinc-400">
-              Real Direct2D captures from ChalzDock&apos;s core modules and v1.5.2 desktop tools.
+              Real Direct2D captures from ChalzDock&apos;s core modules and v1.6.0 desktop tools.
             </p>
           </div>
         </div>
@@ -261,14 +261,14 @@ export function FeatureShowcase() {
           })}
         </div>
 
-        {/* v1.5.2 Capabilities Grid (Hairline Grid, Zero Nested Cards) */}
+        {/* v1.6.0 Capabilities Grid (Hairline Grid, Zero Nested Cards) */}
         <div className="mt-16">
           <div className="mb-5 flex flex-wrap items-baseline justify-between gap-2">
             <h3 className="text-lg font-semibold tracking-[-0.02em] text-zinc-100">
-              Windows v1.5.2 Capabilities
+              Windows v1.6.0 Capabilities
             </h3>
             <span className="font-mono-tabular text-[11px] text-zinc-400">
-              D3D11 HLSL Liquid Glass · 459/459 Tests
+              D3D11 HLSL Liquid Glass · 539/539 Tests
             </span>
           </div>
 

@@ -1,0 +1,13 @@
+# Benchmark Sheet: Win32 Window Snapping & Clipboard Manager UX
+
+## 1. Win32 Keyboard Window Snapping (PowerToys FancyZones / Rectangle / Windows 11 Snap)
+- **DWM Invisible Border Compensation:** Standard Windows 10/11 top-level frames carry ~7px invisible resize shadows inside `GetWindowRect`. Always compute border deltas from `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` and expand the target `SetWindowPos` rect by those deltas so snapped halves and quadrants align flush edge-to-edge with the monitor work area.
+- **Work-Area & Multi-Monitor Respect:** Always snap inside `MONITORINFO.rcWork` from `MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)` so windows never cover docked panels or the native taskbar, and always stay on the window's current display.
+- **Safe Window Filtering:** Never snap desktop shells (`Progman`, `WorkerW`, `Shell_TrayWnd`), own overlay HWNDs, tool windows (`WS_EX_TOOLWINDOW`), or non-resizable dialogs lacking `WS_THICKFRAME`. Handle `ERROR_ACCESS_DENIED` gracefully when the foreground app is elevated (UIPI).
+- **Conflict-Free Hotkeys on Windows 11:** Windows 11 reserves `Win+Arrows`, `Win+Alt+Up/Down` (Snap Assist), and `Win+V` (Windows Clipboard History). Use the conflict-free `Ctrl+Alt+*` family (`Ctrl+Alt+Arrows`, `Ctrl+Alt+1–4`, `Ctrl+Alt+0`, `Ctrl+Alt+Enter`, `Ctrl+Alt+V`) gated by the app's Global Shortcuts toggle and tracked by `GlobalShortcutState` conflict reporting.
+
+## 2. Searchable Clipboard Manager Ergonomics (Raycast Clipboard / Maccy / Windows Win+V)
+- **Privacy & Password Manager Exclusion:** Always honor `ExcludeClipboardContentFromMonitorProcessing` and `CanIncludeInClipboardHistory` formats before reading clipboard content so password managers (1Password, Bitwarden, KeePass) are never captured or persisted.
+- **In-Memory & Bounded Footprint (`PRIVACY.md`):** Keep clipboard history strictly in-memory (cleared on exit, zero disk persistence unless explicitly opted in), cap total entries (`40`) and heavy DIB image entries (`8`, `<= 16 MiB` each) so memory stays lightweight even during heavy screenshot workflows.
+- **Zero-Friction Keyboard Flow:** Opening `Ctrl+Alt+V` captures the previous foreground HWND, focuses the search input immediately, supports `Up`/`Down` + live substring search + category filter pills (`All`, `Text`, `Images`, `Files`, `Pinned`), and uses `Enter` to copy + close + restore focus + send `Ctrl+V` (`SendInput`, off the UI loop after a short settle delay) while `Ctrl+Enter` copies without pasting.
+- **Icon-Only Universal Actions (`DESIGN.md`):** Render row Pin, row Delete, and header Clear Unpinned controls as monochrome icon-only buttons; preserve pinned clips across ring eviction and Clear Unpinned.
