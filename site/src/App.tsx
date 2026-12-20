@@ -1,9 +1,10 @@
 import { MotionConfig } from 'motion/react';
 import { Navbar } from './components/Navbar';
 import { HeroDesktopStage } from './components/HeroDesktopStage';
+import { FeatureShowcase } from './components/FeatureShowcase';
 import { OptimizationCompare } from './components/OptimizationCompare';
 import { ArchitectureFlow } from './components/ArchitectureFlow';
-import { FeatureShowcase } from './components/FeatureShowcase';
+import { DesktopSuite } from './components/DesktopSuite';
 import { FooterCta } from './components/FooterCta';
 
 export function App() {
@@ -13,9 +14,10 @@ export function App() {
         <Navbar />
         <main>
           <HeroDesktopStage />
+          <FeatureShowcase />
           <OptimizationCompare />
           <ArchitectureFlow />
-          <FeatureShowcase />
+          <DesktopSuite />
         </main>
         <FooterCta />
       </div>

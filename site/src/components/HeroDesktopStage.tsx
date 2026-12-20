@@ -1,320 +1,291 @@
-import { useMemo, useRef, useState } from 'react';
-import {
-  motion,
-  useReducedMotion,
-  useScroll,
-  useSpring,
-  useTransform,
-} from 'motion/react';
+import { useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Activity,
-  Calendar,
+  Check,
+  Copy,
   Download,
-  HardDrive,
-  Layers,
+  Github,
   LayoutGrid,
-  Monitor,
-  Music,
-  Pause,
-  Play,
-  RotateCcw,
   Sparkles,
+  type LucideIcon,
 } from 'lucide-react';
 import { WINDOWS_RELEASE } from '../data/dockData';
-import {
-  HERO_VIDEO_CHAPTERS,
-  type HeroChapterIconId,
-} from '../data/stageData';
+import { EASE_OUT_STRONG, REDUCED_INSTANT } from '../lib/motionTokens';
 
-const CHAPTER_ICONS: Record<HeroChapterIconId, typeof Monitor> = {
-  monitor: Monitor,
-  music: Music,
-  sparkles: Sparkles,
-  layers: Layers,
-  activity: Activity,
-  harddrive: HardDrive,
-  layoutgrid: LayoutGrid,
-  calendar: Calendar,
-};
+type HeroPreviewId = 'hub' | 'ai' | 'stats';
 
-const EASE_OUT = [0.23, 1, 0.32, 1] as const;
+interface HeroPreviewItem {
+  id: HeroPreviewId;
+  label: string;
+  caption: string;
+  src: string;
+  width: number;
+  height: number;
+  alt: string;
+  icon: LucideIcon;
+}
+
+const HERO_PREVIEWS: HeroPreviewItem[] = [
+  {
+    id: 'hub',
+    label: 'Home Hub',
+    caption: 'v1.7.0 Live Capture · 600 × 306 DIP Bento Home Hub',
+    src: '/screens/v170_island_hub.png',
+    width: 508,
+    height: 273,
+    alt: 'ChalzDock v1.7.0 Dynamic Island 11-module Bento Home Hub captured live on Windows 11',
+    icon: LayoutGrid,
+  },
+  {
+    id: 'ai',
+    label: 'Codex 7D AI',
+    caption: 'v1.7.0 Live Capture · ChatGPT / Codex 7D (161.5M tokens · 1,421 tool calls)',
+    src: '/screens/v170_island_ai.png',
+    width: 556,
+    height: 370,
+    alt: 'ChalzDock v1.7.0 Dynamic Island ChatGPT Codex 7D telemetry showing 161.5M tokens, 1,421 tool calls, $118.92 API-equivalent spend, and 4d streak',
+    icon: Sparkles,
+  },
+  {
+    id: 'stats',
+    label: 'System Stats',
+    caption: 'v1.7.0 Live Capture · Off-Thread CPU/RAM Rings, Battery & Peak Hours',
+    src: '/screens/v170_island_stats.png',
+    width: 556,
+    height: 377,
+    alt: 'ChalzDock v1.7.0 Dynamic Island System Stats showing CPU and Memory rings, CPU history, battery cycles, peak hours, and top apps',
+    icon: Activity,
+  },
+];
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+
+  try {
+    const input = document.createElement('textarea');
+    input.value = text;
+    input.setAttribute('readonly', '');
+    input.style.position = 'fixed';
+    input.style.opacity = '0';
+    input.style.pointerEvents = 'none';
+    document.body.appendChild(input);
+    input.focus();
+    input.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(input);
+    return ok === true;
+  } catch {
+    return false;
+  }
+}
 
 export function HeroDesktopStage() {
   const prefersReduced = useReducedMotion() ?? false;
+  const [previewId, setPreviewId] = useState<HeroPreviewId>('hub');
+  const [copiedSha, setCopiedSha] = useState(false);
 
-  const stageWrapperRef = useRef<HTMLDivElement>(null);
-  const { scrollYProgress } = useScroll({
-    target: stageWrapperRef,
-    offset: ['start end', 'center center'],
-  });
+  const activePreview = HERO_PREVIEWS.find((item) => item.id === previewId) ?? HERO_PREVIEWS[0];
 
-  const rawRotateX = useTransform(scrollYProgress, [0, 1], [6, 0]);
-  const rawScale = useTransform(scrollYProgress, [0, 1], [0.97, 1]);
-  const smoothRotateX = useSpring(rawRotateX, { stiffness: 160, damping: 24 });
-  const smoothScale = useSpring(rawScale, { stiffness: 160, damping: 24 });
-
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [videoFailed, setVideoFailed] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(20.67);
-
-  const showStaticFallback = prefersReduced || videoFailed;
-
-  const activeChapter = useMemo(() => {
-    let current = HERO_VIDEO_CHAPTERS[0];
-    for (const chapter of HERO_VIDEO_CHAPTERS) {
-      if (currentTime + 0.05 >= chapter.time) {
-        current = chapter;
-      }
-    }
-    return current;
-  }, [currentTime]);
-
-  const progress = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
-
-  const togglePlay = () => {
-    const video = videoRef.current;
-    if (!video) return;
-    if (video.paused) {
-      video.play().catch(() => {});
+  const handleCopySha = async () => {
+    const copied = await copyTextToClipboard(WINDOWS_RELEASE.sha256);
+    if (copied) {
+      setCopiedSha(true);
+      window.setTimeout(() => setCopiedSha(false), 1800);
     } else {
-      video.pause();
+      setCopiedSha(false);
     }
-  };
-
-  const handleRestart = () => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.currentTime = 0;
-    setCurrentTime(0);
-  };
-
-  const handleSeekChapter = (time: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.currentTime = time;
-    setCurrentTime(time);
   };
 
   return (
     <section
       id="top"
-      className="relative mx-auto max-w-6xl px-4 pb-16 pt-28 sm:px-6 sm:pt-32"
+      className="relative mx-auto max-w-6xl px-4 pb-20 pt-24 sm:px-6 sm:pb-24 sm:pt-28"
     >
-      {/* Above-the-fold open canvas */}
-      <div className="mx-auto max-w-3xl text-center">
+      {/* Above-the-Fold Editorial Header */}
+      <div className="mx-auto max-w-4xl text-center">
         <motion.div
-          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
+          initial={prefersReduced ? false : { opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.42, ease: EASE_OUT }}
-          className="mb-5 flex justify-center"
+          transition={{ duration: 0.36, ease: EASE_OUT_STRONG }}
+          className="mb-5 inline-flex items-center gap-2 rounded-full border border-white/[0.09] bg-white/[0.03] px-3 py-1"
         >
-          <motion.img
-            src="/brand/logo.png"
-            alt="ChalzDock emblem"
-            width={64}
-            height={64}
-            whileHover={prefersReduced ? undefined : { rotate: -5, scale: 1.05 }}
-            transition={{ type: 'spring', stiffness: 360, damping: 22 }}
-            className="h-16 w-16 rounded-[18px] object-cover shadow-[0_14px_34px_rgba(0,0,0,0.65)]"
-          />
+          <span className="h-1.5 w-1.5 rounded-full bg-[#E4E4E7]" />
+          <span className="font-mono-tabular text-[11px] font-medium tracking-wide text-[#C4C7D0]">
+            Windows 10 &amp; 11 · {WINDOWS_RELEASE.version} · 625/625 Tests
+          </span>
         </motion.div>
 
         <motion.h1
-          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 12 }}
+          initial={prefersReduced ? false : { opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.45, delay: prefersReduced ? 0 : 0.04, ease: EASE_OUT }}
-          className="text-balance font-bold leading-[0.98] tracking-[-0.035em] text-[#F5F7FB]"
-          style={{ fontSize: 'clamp(2.5rem, 5.8vw, 4.95rem)' }}
+          transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.04, ease: EASE_OUT_STRONG }}
+          className="text-balance font-bold leading-[0.98] tracking-[-0.04em] text-[#F4F4F5]"
+          style={{ fontSize: 'clamp(2.35rem, 5.4vw, 4.75rem)' }}
         >
-          Native Dock and Dynamic Island for Windows.
+          One of the most advanced Windows docks ever built.
         </motion.h1>
 
         <motion.p
-          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 8 }}
+          initial={prefersReduced ? false : { opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.08, ease: EASE_OUT }}
-          className="mx-auto mt-5 max-w-xl text-[15px] leading-relaxed text-[#9EA3B0] sm:text-[16px]"
+          transition={{ duration: 0.4, delay: prefersReduced ? 0 : 0.08, ease: EASE_OUT_STRONG }}
+          className="mx-auto mt-5 max-w-2xl text-pretty text-[15px] leading-relaxed text-[#9EA3B0] sm:text-[17px]"
         >
-          Pure Rust on Direct3D 11, Direct2D, and DirectComposition. Single 3.75 MiB executable
-          with zero Chromium bloat.
+          <span className="font-medium text-[#E4E4E7]">{WINDOWS_RELEASE.sizeLabel} single Rust EXE</span>{' '}
+          · Direct3D 11 HLSL Liquid Glass · 11-Module Dynamic Island · Zero Electron or .NET.
         </motion.p>
 
-        {/* Primary Windows CTA + GitHub Pill */}
+        {/* Actions + Copyable SHA-256 Pill */}
         <motion.div
-          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 8 }}
+          initial={prefersReduced ? false : { opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.42, delay: prefersReduced ? 0 : 0.12, ease: EASE_OUT }}
-          className="mt-7 flex flex-col items-center gap-4"
+          transition={{ duration: 0.4, delay: prefersReduced ? 0 : 0.12, ease: EASE_OUT_STRONG }}
+          className="mt-7 flex flex-col items-center gap-3.5"
         >
           <div className="flex flex-wrap items-center justify-center gap-2.5">
             <a
               href={WINDOWS_RELEASE.downloadUrl}
               download={WINDOWS_RELEASE.fileName}
-              className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_10px_30px_rgba(228,228,231,0.14)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
+              className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_34px_rgba(228,228,231,0.14)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
             >
               <Download className="h-4 w-4 stroke-[2.3]" />
               <span>Download for Windows</span>
+              <span className="font-mono-tabular text-xs font-medium text-[#08090B]/70">
+                {WINDOWS_RELEASE.version} · {WINDOWS_RELEASE.sizeLabel}
+              </span>
             </a>
 
             <a
               href={WINDOWS_RELEASE.repoUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.04] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.08] motion-safe:active:scale-[0.97]"
+              className="inline-flex items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.03] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.07] motion-safe:active:scale-[0.97]"
             >
-              <span>GitHub</span>
+              <Github className="h-4 w-4" />
+              <span>GitHub (GPL-3.0)</span>
             </a>
           </div>
 
-          <span className="font-mono-tabular text-[11px] text-[#7D8494]">
-            Windows 10/11 · {WINDOWS_RELEASE.version} · {WINDOWS_RELEASE.sizeLabel} · GPL-3.0
-          </span>
+          <button
+            type="button"
+            onClick={handleCopySha}
+            aria-label={copiedSha ? 'SHA-256 copied to clipboard' : 'Copy SHA-256 checksum'}
+            title={`Copy full SHA-256: ${WINDOWS_RELEASE.sha256}`}
+            className="font-mono-tabular inline-flex items-center gap-2 rounded-full border border-white/[0.08] bg-[#0E1015] px-3 py-1 text-[11px] text-[#9EA3B0] transition-[border-color,color,background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/20 hover:bg-[#14171E] hover:text-[#F4F4F5] motion-safe:active:scale-[0.97]"
+          >
+            <span className="text-[#717786]">SHA-256</span>
+            <span className="text-[#D4D4D8]">{WINDOWS_RELEASE.sha256Short}</span>
+            {copiedSha ? (
+              <span className="inline-flex items-center gap-1 text-[#E4E4E7]">
+                <Check className="h-3 w-3" />
+                Copied
+              </span>
+            ) : (
+              <Copy className="h-3 w-3 text-[#8F96A3]" />
+            )}
+          </button>
         </motion.div>
       </div>
 
-      {/* Scroll-Linked 3D Real ChalzDock Desktop Video Stage */}
-      <div
+      {/* Flagship Real v1.7.0 Product Stage (Strictly Real v1.7.0 Captures) */}
+      <motion.div
         id="stage"
-        ref={stageWrapperRef}
-        className="relative mx-auto mt-14 max-w-5xl scroll-mt-24"
-        style={{ perspective: '1200px' }}
+        initial={prefersReduced ? false : { opacity: 0, y: 14, scale: 0.985 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.48, delay: prefersReduced ? 0 : 0.16, ease: EASE_OUT_STRONG }}
+        className="studio-stage relative mt-12 overflow-hidden rounded-[22px] sm:mt-14 sm:rounded-[26px]"
       >
-        <motion.div
-          style={
-            prefersReduced
-              ? undefined
-              : {
-                  rotateX: smoothRotateX,
-                  scale: smoothScale,
-                  transformStyle: 'preserve-3d',
-                }
-          }
-          className="relative aspect-video w-full overflow-hidden rounded-[20px] border border-white/[0.12] bg-[#0B0D12] shadow-[0_32px_90px_rgba(0,0,0,0.75)] sm:rounded-[24px]"
-        >
-          {showStaticFallback ? (
+        {/* Stage Header Bar + Live v1.7.0 Capture Switcher */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] bg-white/[0.015] px-4 py-3 sm:px-6">
+          <div className="flex items-center gap-2.5">
             <img
-              src="/screens/desktop_hero.jpg"
-              alt="ChalzDock running live on Windows desktop"
-              width={1366}
-              height={768}
-              className="block h-full w-full select-none object-cover"
+              src="/brand/logo.png"
+              alt=""
+              width={20}
+              height={20}
+              className="h-5 w-5 rounded-[5px]"
             />
-          ) : (
-            <>
-              <video
-                ref={videoRef}
-                src="/media/hero-demo.mp4"
-                poster="/screens/desktop_hero.jpg"
-                autoPlay
-                muted
-                loop
-                playsInline
-                preload="auto"
-                onClick={togglePlay}
-                onPlay={() => setIsPlaying(true)}
-                onPlaying={() => setIsPlaying(true)}
-                onPause={() => setIsPlaying(false)}
-                onLoadedData={(e) => {
-                  setIsPlaying(!e.currentTarget.paused);
-                }}
-                onError={() => {
-                  setVideoFailed(true);
-                  setIsPlaying(false);
-                }}
-                onLoadedMetadata={(e) => {
-                  const vid = e.currentTarget;
-                  if (Number.isFinite(vid.duration) && vid.duration > 0) {
-                    setDuration(vid.duration);
-                  }
-                }}
-                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                aria-label="ChalzDock interactive Windows desktop tour"
-                className="block h-full w-full cursor-pointer select-none object-cover"
-              />
+            <span className="font-mono-tabular text-[11px] font-medium text-[#C4C7D0]">
+              {activePreview.caption}
+            </span>
+          </div>
 
-              {/* Subtle 2px silver progress rail at bottom inner edge of bezel */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-white/10"
-              >
-                <div
-                  style={{
-                    transform: `scaleX(${progress})`,
-                    transformOrigin: '0% 50%',
-                  }}
-                  className="h-full w-full bg-[#E4E4E7]/85 transition-transform duration-150 ease-linear"
-                />
-              </div>
-            </>
-          )}
-        </motion.div>
-
-        {/* Below the stage: Icon-Only Playback & Chapter Scrubber Pill + Quiet Caption */}
-        <div className="mt-5 flex flex-col items-center gap-2.5">
-          {!showStaticFallback && (
-            <div
-              role="group"
-              aria-label="Video playback and chapter scrubber"
-              className="glass-smoked inline-flex max-w-full flex-wrap items-center justify-center gap-0.5 rounded-full px-2 py-1.5 sm:gap-1"
-            >
-              <button
-                type="button"
-                onClick={togglePlay}
-                aria-label={isPlaying ? 'Pause video' : 'Play video'}
-                title={isPlaying ? 'Pause' : 'Play'}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#E4E4E7] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white/10 hover:text-white motion-safe:active:scale-95 sm:h-8 sm:w-8"
-              >
-                {isPlaying ? <Pause className="h-3.5 w-3.5 sm:h-4 sm:w-4" /> : <Play className="h-3.5 w-3.5 sm:h-4 sm:w-4" />}
-                <span className="sr-only">{isPlaying ? 'Pause video' : 'Play video'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleRestart}
-                aria-label="Restart video"
-                title="Restart"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#9EA3B0] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white/10 hover:text-[#F5F7FB] motion-safe:active:scale-95 sm:h-8 sm:w-8"
-              >
-                <RotateCcw className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-                <span className="sr-only">Restart video</span>
-              </button>
-
-              <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-white/12 sm:mx-1" />
-
-              {HERO_VIDEO_CHAPTERS.map((chapter) => {
-                const Icon = CHAPTER_ICONS[chapter.icon];
-                const active = activeChapter.id === chapter.id;
-                return (
-                  <button
-                    key={chapter.id}
-                    type="button"
-                    onClick={() => handleSeekChapter(chapter.time)}
-                    aria-label={chapter.label}
-                    aria-current={active ? 'step' : undefined}
-                    title={chapter.label}
-                    className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-safe:active:scale-95 sm:h-8 sm:w-8 ${
-                      active
-                        ? 'bg-[#E4E4E7] text-[#08090B]'
-                        : 'text-[#9EA3B0] hover:bg-white/10 hover:text-[#F5F7FB]'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-                    <span className="sr-only">{chapter.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          <span className="font-mono-tabular text-[11px] text-[#9EA3B0]">
-            {showStaticFallback
-              ? 'Live Windows 11 capture · Native Direct2D & DirectComposition'
-              : `Live Windows 11 capture · ${activeChapter.label}`}
-          </span>
+          <div
+            role="group"
+            aria-label="Hero v1.7.0 capture switcher"
+            className="inline-flex flex-wrap items-center rounded-full border border-white/[0.09] bg-[#08090B]/85 p-0.5"
+          >
+            {HERO_PREVIEWS.map((item) => {
+              const Icon = item.icon;
+              const selected = item.id === activePreview.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setPreviewId(item.id)}
+                  aria-pressed={selected}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-safe:active:scale-[0.97] ${
+                    selected
+                      ? 'bg-[#E4E4E7] text-[#08090B]'
+                      : 'text-[#9EA3B0] hover:text-[#F4F4F5]'
+                  }`}
+                >
+                  <Icon className="h-3 w-3 shrink-0" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
+
+        <div className="relative flex flex-col items-center justify-between gap-8 px-4 py-8 sm:gap-10 sm:px-8 sm:py-10">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-40 bg-gradient-to-t from-black/55 to-transparent"
+          />
+
+          {/* Top Layer: Real v1.7.0 Dynamic Island Capture (Home Hub / Codex 7D AI / System Stats) */}
+          <div className="relative z-10 flex min-h-[260px] w-full items-center justify-center sm:min-h-[370px]">
+            <AnimatePresence mode="wait">
+              <motion.img
+                key={activePreview.src}
+                src={activePreview.src}
+                alt={activePreview.alt}
+                width={activePreview.width}
+                height={activePreview.height}
+                initial={prefersReduced ? false : { opacity: 0, scale: 0.98 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={prefersReduced ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
+                transition={
+                  prefersReduced ? REDUCED_INSTANT : { duration: 0.2, ease: EASE_OUT_STRONG }
+                }
+                className="max-h-[370px] w-auto max-w-full rounded-[18px] border border-white/[0.12] object-contain shadow-[0_28px_72px_rgba(0,0,0,0.78)]"
+              />
+            </AnimatePresence>
+          </div>
+
+          {/* Bottom Layer: Full-Width Real v1.7.0 Liquid Glass Dock Bar */}
+          <div className="relative z-10 w-full">
+            <div className="overflow-hidden rounded-[16px] border border-white/[0.11] bg-[#0A0C10]/90 shadow-[0_24px_64px_rgba(0,0,0,0.82)]">
+              <img
+                src="/screens/v170_dock_bar.png"
+                alt="ChalzDock v1.7.0 Liquid Glass Dock Bar with Start, Spotlight, apps, Control Center, CPU/RAM/GPU telemetry, Clock, System Tray, Stacks, and Recycle Bin"
+                width={1366}
+                height={96}
+                className="block h-auto w-full select-none"
+              />
+            </div>
+          </div>
+        </div>
+      </motion.div>
     </section>
   );
 }
