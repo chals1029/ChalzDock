@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type CSSProperties } from 'react';
 import { motion, useInView, useReducedMotion } from 'motion/react';
 import { ARCH_SCHEMATIC_NODES, type ArchNodeId } from '../data/dockData';
 import {
@@ -31,24 +31,150 @@ const WIN_SVG_NODES: SvgNodePlacement<ArchNodeId>[] = [
   { id: 'media', x: 714, y: 256, w: 148, h: 50, sub: 'GSMTC · Clipboard' },
 ];
 
-const WATCHDOG_PATH = 'M 164 142 C 204 142, 206 52, 248 52 L 540 52';
-const MAIN_PIPELINE_PATH = 'M 164 153 L 684 153';
-const WORKER_PATHS = [
-  { id: 'worker-stats', d: 'M 299 256 L 299 182', pulseClass: 'arch-pulse-worker-stats' },
+interface CircuitConduit {
+  id: string;
+  from: ArchNodeId;
+  to: ArchNodeId;
+  d: string;
+  ports: [[number, number], [number, number]];
+  dashed?: boolean;
+  mainBus?: boolean;
+}
+
+const CIRCUIT_CONDUITS: CircuitConduit[] = [
   {
-    id: 'worker-conv',
-    d: 'M 461 256 C 461 215, 515 215, 515 182',
-    pulseClass: 'arch-pulse-worker-conv',
+    id: 'root-watchdog',
+    from: 'root',
+    to: 'watchdog',
+    d: 'M 164 140 L 194 140 Q 204 140 204 130 L 204 62 Q 204 52 214 52 L 248 52',
+    ports: [
+      [164, 140],
+      [248, 52],
+    ],
+    dashed: true,
   },
   {
-    id: 'worker-mon',
-    d: 'M 623 256 C 623 215, 565 215, 565 182',
-    pulseClass: 'arch-pulse-worker-mon',
+    id: 'watchdog-taskbar',
+    from: 'watchdog',
+    to: 'taskbar',
+    d: 'M 444 52 L 540 52',
+    ports: [
+      [444, 52],
+      [540, 52],
+    ],
+    dashed: true,
   },
   {
-    id: 'worker-media',
-    d: 'M 788 256 C 788 215, 773 215, 773 182',
-    pulseClass: 'arch-pulse-worker-media',
+    id: 'root-loop',
+    from: 'root',
+    to: 'loop',
+    d: 'M 164 153 L 228 153',
+    ports: [
+      [164, 153],
+      [228, 153],
+    ],
+    mainBus: true,
+  },
+  {
+    id: 'loop-dcomp',
+    from: 'loop',
+    to: 'dcomp',
+    d: 'M 404 153 L 456 153',
+    ports: [
+      [404, 153],
+      [456, 153],
+    ],
+    mainBus: true,
+  },
+  {
+    id: 'dcomp-reap',
+    from: 'dcomp',
+    to: 'reap',
+    d: 'M 632 153 L 684 153',
+    ports: [
+      [632, 153],
+      [684, 153],
+    ],
+    mainBus: true,
+  },
+  {
+    id: 'stats-loop',
+    from: 'stats',
+    to: 'loop',
+    d: 'M 299 256 L 299 182',
+    ports: [
+      [299, 256],
+      [299, 182],
+    ],
+  },
+  {
+    id: 'converter-dcomp',
+    from: 'converter',
+    to: 'dcomp',
+    d: 'M 461 256 L 461 227 Q 461 219 469 219 L 506 219 Q 514 219 514 211 L 514 182',
+    ports: [
+      [461, 256],
+      [514, 182],
+    ],
+  },
+  {
+    id: 'monitors-dcomp',
+    from: 'monitors',
+    to: 'dcomp',
+    d: 'M 623 256 L 623 227 Q 623 219 615 219 L 582 219 Q 574 219 574 211 L 574 182',
+    ports: [
+      [623, 256],
+      [574, 182],
+    ],
+  },
+  {
+    id: 'media-reap',
+    from: 'media',
+    to: 'reap',
+    d: 'M 788 256 L 788 182',
+    ports: [
+      [788, 256],
+      [788, 182],
+    ],
+  },
+];
+
+const CIRCUIT_STREAKS = [
+  {
+    id: 'streak-main-bus',
+    d: 'M 164 153 L 684 153',
+    dur: '2.8s',
+    delay: '0s',
+  },
+  {
+    id: 'streak-watchdog-bus',
+    d: 'M 164 140 L 194 140 Q 204 140 204 130 L 204 62 Q 204 52 214 52 L 540 52',
+    dur: '4.2s',
+    delay: '1.1s',
+  },
+  {
+    id: 'streak-worker-stats',
+    d: 'M 299 256 L 299 182',
+    dur: '2.6s',
+    delay: '0s',
+  },
+  {
+    id: 'streak-worker-converter',
+    d: 'M 461 256 L 461 227 Q 461 219 469 219 L 506 219 Q 514 219 514 211 L 514 182',
+    dur: '3.2s',
+    delay: '0.9s',
+  },
+  {
+    id: 'streak-worker-monitors',
+    d: 'M 623 256 L 623 227 Q 623 219 615 219 L 582 219 Q 574 219 574 211 L 574 182',
+    dur: '3.4s',
+    delay: '1.7s',
+  },
+  {
+    id: 'streak-worker-media',
+    d: 'M 788 256 L 788 182',
+    dur: '2.9s',
+    delay: '2.4s',
   },
 ] as const;
 
@@ -63,6 +189,11 @@ export function ArchitectureFlow() {
 
   const activeNode =
     ARCH_SCHEMATIC_NODES.find((node) => node.id === selectedWinId) ?? ARCH_SCHEMATIC_NODES[0];
+
+  const isConduitActive = (conduit: CircuitConduit) =>
+    selectedWinId === conduit.from ||
+    selectedWinId === conduit.to ||
+    (selectedWinId === 'root' && Boolean(conduit.mainBus));
 
   return (
     <section id="architecture" className="scroll-mt-16 border-t border-white/[0.08] py-20 sm:py-24">
@@ -91,7 +222,7 @@ export function ArchitectureFlow() {
           </div>
         </div>
 
-        {/* Desktop Visual Packet Schematic with Composite-Only Platinum Signal Pulses */}
+        {/* Desktop Visual Packet Schematic with Rounded-Elbow Circuit Traces & Exact offset-path Streaks */}
         <div
           ref={schematicRef}
           className="studio-stage relative hidden w-full overflow-hidden rounded-[20px] px-4 py-5 md:block"
@@ -101,85 +232,61 @@ export function ArchitectureFlow() {
           <svg viewBox="0 0 880 326" className="relative z-10 h-auto w-full select-none" aria-hidden="true">
             <defs>
               <linearGradient
-                id="platinum-pulse-trail"
+                id="circuit-streak-grad"
                 gradientUnits="userSpaceOnUse"
-                x1="-34"
+                x1="-16"
                 y1="0"
-                x2="4"
+                x2="2"
                 y2="0"
               >
                 <stop offset="0%" stopColor="rgba(228,228,231,0)" />
-                <stop offset="72%" stopColor="rgba(228,228,231,0.58)" />
-                <stop offset="100%" stopColor="rgba(244,244,245,0.96)" />
-              </linearGradient>
-              <linearGradient
-                id="platinum-pulse-vertical"
-                gradientUnits="userSpaceOnUse"
-                x1="0"
-                y1="20"
-                x2="0"
-                y2="-3"
-              >
-                <stop offset="0%" stopColor="rgba(228,228,231,0)" />
-                <stop offset="75%" stopColor="rgba(228,228,231,0.52)" />
-                <stop offset="100%" stopColor="rgba(244,244,245,0.9)" />
+                <stop offset="70%" stopColor="rgba(228,228,231,0.6)" />
+                <stop offset="100%" stopColor="rgba(244,244,245,0.95)" />
               </linearGradient>
             </defs>
 
-            {/* Static base conduits */}
-            <path
-              d={WATCHDOG_PATH}
-              fill="none"
-              stroke="rgba(255,255,255,0.14)"
-              strokeWidth="1.5"
-              strokeDasharray="4 4"
-            />
-            <path
-              d={MAIN_PIPELINE_PATH}
-              fill="none"
-              stroke="rgba(255,255,255,0.18)"
-              strokeWidth="1.75"
-            />
-            {WORKER_PATHS.map((wp) => (
-              <path
-                key={wp.id}
-                d={wp.d}
-                fill="none"
-                stroke="rgba(255,255,255,0.12)"
-                strokeWidth="1.25"
-              />
-            ))}
+            {/* Rounded-elbow circuit conduits with active endpoint lighting */}
+            {CIRCUIT_CONDUITS.map((conduit) => {
+              const active = isConduitActive(conduit);
+              return (
+                <path
+                  key={conduit.id}
+                  d={conduit.d}
+                  fill="none"
+                  stroke={active ? 'rgba(228,228,231,0.52)' : 'rgba(255,255,255,0.12)'}
+                  strokeWidth={active ? 1.6 : conduit.mainBus ? 1.4 : 1.25}
+                  strokeDasharray={conduit.dashed && !active ? '4 4' : undefined}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="transition-[stroke] duration-200"
+                />
+              );
+            })}
 
-            {/* Composite-only transform + opacity platinum signal pulses */}
-            {!reduceMotion && (
-              <>
-                <g className="arch-pulse-main">
-                  <rect x="-34" y="-1.5" width="38" height="3" rx="1.5" fill="url(#platinum-pulse-trail)" />
-                  <circle cx="0" cy="0" r="5" fill="rgba(228,228,231,0.22)" />
-                  <circle cx="0" cy="0" r="2.2" fill="#F4F4F5" />
+            {/* Exact-path GPU offset-path hairline streaks (rendered behind nodes) */}
+            {!reduceMotion &&
+              CIRCUIT_STREAKS.map((streak) => (
+                <g
+                  key={streak.id}
+                  className="circuit-streak"
+                  style={
+                    {
+                      offsetPath: `path("${streak.d}")`,
+                      ['--streak-dur' as string]: streak.dur,
+                      ['--streak-delay' as string]: streak.delay,
+                    } as CSSProperties
+                  }
+                >
+                  <rect
+                    x="-16"
+                    y="-0.85"
+                    width="18"
+                    height="1.7"
+                    rx="0.85"
+                    fill="url(#circuit-streak-grad)"
+                  />
                 </g>
-
-                <g className="arch-pulse-watchdog">
-                  <circle cx="0" cy="0" r="4.5" fill="rgba(228,228,231,0.2)" />
-                  <circle cx="0" cy="0" r="2" fill="#E4E4E7" />
-                </g>
-
-                {WORKER_PATHS.map((wp) => (
-                  <g key={`${wp.id}-pulse`} className={wp.pulseClass}>
-                    <rect
-                      x="-1.25"
-                      y="-3"
-                      width="2.5"
-                      height="23"
-                      rx="1.25"
-                      fill="url(#platinum-pulse-vertical)"
-                    />
-                    <circle cx="0" cy="0" r="4" fill="rgba(228,228,231,0.18)" />
-                    <circle cx="0" cy="0" r="1.8" fill="#E4E4E7" />
-                  </g>
-                ))}
-              </>
-            )}
+              ))}
 
             {WIN_SVG_NODES.map((placement, idx) => {
               const meta = ARCH_SCHEMATIC_NODES.find((n) => n.id === placement.id)!;
@@ -246,6 +353,30 @@ export function ArchitectureFlow() {
                     {placement.sub}
                   </text>
                 </motion.g>
+              );
+            })}
+
+            {/* Subtle terminal port dots along node borders */}
+            {CIRCUIT_CONDUITS.map((conduit) => {
+              const active = isConduitActive(conduit);
+              const fill = active ? 'rgba(228,228,231,0.75)' : 'rgba(255,255,255,0.2)';
+              return (
+                <g key={`${conduit.id}-ports`}>
+                  <circle
+                    cx={conduit.ports[0][0]}
+                    cy={conduit.ports[0][1]}
+                    r="2"
+                    fill={fill}
+                    className="transition-[fill] duration-200"
+                  />
+                  <circle
+                    cx={conduit.ports[1][0]}
+                    cy={conduit.ports[1][1]}
+                    r="2"
+                    fill={fill}
+                    className="transition-[fill] duration-200"
+                  />
+                </g>
               );
             })}
           </svg>
