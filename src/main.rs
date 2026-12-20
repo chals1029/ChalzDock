@@ -9,6 +9,7 @@ mod overlays;
 mod shell;
 mod sys;
 
+use crate::ai::analytics::{AiActivityRange, AiAnalyticsManager};
 use crate::ai::oauth::AuthToastEvent;
 use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
@@ -25,7 +26,8 @@ use crate::gfx::dcomp::{
     CompositionSurface, GfxContext,
 };
 use crate::island::{
-    DynamicIslandView, IslandAction, IslandPage, LockKeyKind, ISLAND_HOST_H, ISLAND_HOST_W,
+    DropRoute, DynamicIslandView, IslandAction, IslandPage, LockKeyKind, ISLAND_HOST_H,
+    ISLAND_HOST_W,
 };
 use crate::overlays::alt_tab_3d::{
     capture_window_bgra, AltTab3DView, AltTabWindowEntry, MAX_ALT_TAB_CARDS,
@@ -74,6 +76,7 @@ use crate::shell::windows::{
 use crate::sys::audio::{AudioController, MicPrivacyMonitor};
 use crate::sys::awake::{AwakeController, AwakeMode};
 use crate::sys::brightness::{sleep_pc, BrightnessController};
+use crate::sys::converter::{is_convertible_file, validate_local_output_dir, FileConverter};
 use crate::sys::ocr::{extract_text_from_bgra, ocr_preview_summary};
 use crate::sys::run_dialog::{
     browse_for_executable, execute_run_command, load_run_mru, save_run_mru_entry,
@@ -84,9 +87,10 @@ use crate::sys::updater::{
 };
 use crate::sys::media::{MediaCommand, MediaService};
 use crate::sys::notifications::{NotificationService, SystemNotification};
-use crate::sys::power::PowerMonitor;
-use crate::sys::shelf::{install_drop_target, ShelfDragEvent, ShelfKind, ShelfStore};
-use crate::sys::stats::StatsMonitor;
+use crate::sys::power::{BatteryHealth, PowerEvent, PowerMonitor};
+use crate::sys::screentime::{ScreenTimeRange, ScreenTimeService};
+use crate::sys::shelf::{ShelfKind, ShelfStore};
+use crate::sys::stats::StatsWorker;
 use crate::sys::storage::{
     format_bytes, scan_drives, CacheCategory, StorageEvent, StorageService, StorageSnapshot,
 };
@@ -94,8 +98,9 @@ use crate::sys::weather::{now_unix_secs, WeatherLocation, WeatherService};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::io::Write;
-use std::os::windows::{ffi::OsStrExt, process::CommandExt};
+use std::os::windows::{ffi::{OsStrExt, OsStringExt}, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
@@ -105,7 +110,8 @@ use std::time::{Duration, Instant};
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, E_POINTER, HANDLE, HWND, LPARAM, LRESULT, POINT, POINTL,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmFlush,
@@ -116,8 +122,12 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, PAINTSTRUCT, RGN_OR,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
+};
+use windows::Win32::System::Ole::{
+    IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
+    ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -132,7 +142,12 @@ use windows::Win32::System::Power::{
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
-use windows::Win32::System::SystemServices::GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
+use windows::Win32::System::SystemServices::{
+    GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, MODIFIERKEYS_FLAGS,
+};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     CREATE_NO_WINDOW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -158,9 +173,10 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, SHEmptyRecycleBinW, ShellExecuteW, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SHERB_NOCONFIRMATION,
-    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SIGDN_FILESYSPATH,
+    DragQueryFileW, FileOpenDialog, IFileOpenDialog, SHEmptyRecycleBinW, ShellExecuteW,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, HDROP, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -224,6 +240,8 @@ static SCREEN_TOOL_DPI: AtomicU32 = AtomicU32::new(0x3F80_0000);
 static ALT_TAB_DPI: AtomicU32 = AtomicU32::new(0x3F80_0000);
 const CF_UNICODETEXT: u32 = 13;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_SESSION_UNLOCK: usize = 0x8;
 
 #[derive(Debug, Clone)]
 enum UiEvent {
@@ -236,6 +254,8 @@ enum UiEvent {
     DockWheel(f32, f32, i32),
     IslandMouseMove(f32, f32),
     IslandMouseLeave,
+    IslandMouseDown(f32, f32),
+    IslandCaptureLost,
     IslandClick(f32, f32),
     IslandWheel(i32),
     IslandChar(char),
@@ -343,6 +363,7 @@ enum UiEvent {
     DisplayChanged,
     WallpaperChanged,
     PowerStatusChanged,
+    SessionUnlocked,
     BrightnessChanged(u8),
     DeviceTopologyChanged,
     LockKeyPressed(LockKeyKind),
@@ -590,6 +611,275 @@ fn apply_island_hover_hide_delay(cfg: &mut AppConfig, ms: u32) -> bool {
     }
     cfg.island_hover_hide_delay_ms = ms.min(1500);
     true
+}
+
+fn island_work_area_geometry(
+    work: RECT,
+    dpi_scale: f32,
+    user_scale: f32,
+) -> (f32, u32, u32, i32, i32) {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let avail_w = (work_w - 16).max(320).min(work_w);
+    let avail_h = (work_h - 16).max(320).min(work_h);
+    let scale = fitted_popup_scale(
+        ISLAND_HOST_W,
+        ISLAND_HOST_H,
+        dpi_scale * user_scale,
+        avail_w,
+        avail_h,
+    );
+    let w_px = ((ISLAND_HOST_W as f32 * scale).round() as i32)
+        .clamp(1, work_w) as u32;
+    let h_px = ((ISLAND_HOST_H as f32 * scale).round() as i32)
+        .clamp(1, work_h) as u32;
+    let max_x = (work.right - w_px as i32).max(work.left);
+    let x = (work.left + (work_w - w_px as i32) / 2).clamp(work.left, max_x);
+    let max_y = (work.bottom - h_px as i32).max(work.top);
+    let y = work.top.clamp(work.top, max_y);
+    (scale, w_px, h_px, x, y)
+}
+
+fn should_sample_heavy_stats(
+    island_stats_open: bool,
+    stats_pop_visible: bool,
+    stats_pop_tab: Option<StatsTab>,
+) -> bool {
+    island_stats_open || (stats_pop_visible && stats_pop_tab == Some(StatsTab::Monitor))
+}
+
+fn apply_power_event_to_battery(bh: &mut BatteryHealth, ev: PowerEvent) {
+    bh.has_battery = true;
+    match ev {
+        PowerEvent::PluggedIn(pct) => {
+            bh.percent = pct.min(100);
+            bh.ac_online = true;
+            bh.charging = bh.percent < 100;
+        }
+        PowerEvent::Unplugged(pct) | PowerEvent::LowBattery(pct) => {
+            bh.percent = pct.min(100);
+            bh.ac_online = false;
+            bh.charging = false;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum IslandDragEvent {
+    DragEnter {
+        has_convertible: bool,
+        screen_pt: (i32, i32),
+    },
+    DragOver {
+        screen_pt: (i32, i32),
+    },
+    DragLeave,
+    Drop {
+        paths: Vec<PathBuf>,
+        has_convertible: bool,
+        screen_pt: (i32, i32),
+    },
+}
+
+struct IslandDropTargetGuard {
+    hwnd: HWND,
+}
+
+impl Drop for IslandDropTargetGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RevokeDragDrop(self.hwnd);
+            OleUninitialize();
+        }
+    }
+}
+
+#[windows::core::implement(windows::Win32::System::Ole::IDropTarget)]
+struct IslandDropTarget {
+    tx: mpsc::Sender<IslandDragEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    active: AtomicBool,
+}
+
+impl IslandDropTarget {
+    fn emit(&self, event: IslandDragEvent) -> bool {
+        if self.tx.send(event).is_err() {
+            return false;
+        }
+        (self.wake)();
+        true
+    }
+}
+
+const ISLAND_FILE_DROP_FORMAT: FORMATETC = FORMATETC {
+    cfFormat: CF_HDROP.0,
+    ptd: std::ptr::null_mut(),
+    dwAspect: DVASPECT_CONTENT.0,
+    lindex: -1,
+    tymed: TYMED_HGLOBAL.0 as u32,
+};
+
+fn island_allows_copy(effect: DROPEFFECT) -> bool {
+    effect.0 & DROPEFFECT_COPY.0 != 0
+}
+
+fn island_drop_effect(can_copy: bool) -> DROPEFFECT {
+    if can_copy {
+        DROPEFFECT_COPY
+    } else {
+        DROPEFFECT_NONE
+    }
+}
+
+fn island_drop_paths(data: &IDataObject) -> Vec<PathBuf> {
+    unsafe {
+        let Ok(mut medium) = data.GetData(&ISLAND_FILE_DROP_FORMAT) else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let hdrop = HDROP(medium.u.hGlobal.0);
+            if !hdrop.is_invalid() {
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                for index in 0..count {
+                    let required = DragQueryFileW(hdrop, index, None);
+                    if required == 0 || required == u32::MAX {
+                        continue;
+                    }
+                    let mut path = vec![0u16; required as usize + 1];
+                    let written = DragQueryFileW(hdrop, index, Some(&mut path));
+                    if written == required {
+                        paths.push(PathBuf::from(OsString::from_wide(
+                            &path[..written as usize],
+                        )));
+                    }
+                }
+            }
+        }
+        ReleaseStgMedium(&mut medium);
+        paths
+    }
+}
+
+impl IDropTarget_Impl for IslandDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        data: Option<&IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let effect = unsafe { effect.as_mut() }
+            .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+        let copy = island_allows_copy(*effect)
+            && data.is_some_and(|d| unsafe { d.QueryGetData(&ISLAND_FILE_DROP_FORMAT).is_ok() });
+        let has_convertible = if copy {
+            data.map(island_drop_paths)
+                .is_some_and(|paths| paths.iter().any(|p| is_convertible_file(p)))
+        } else {
+            false
+        };
+        let active = copy
+            && self.emit(IslandDragEvent::DragEnter {
+                has_convertible,
+                screen_pt: (pt.x, pt.y),
+            });
+        self.active.store(active, Ordering::Relaxed);
+        *effect = island_drop_effect(active);
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        _: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let effect = unsafe { effect.as_mut() }
+            .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+        let active = island_allows_copy(*effect) && self.active.load(Ordering::Relaxed);
+        if active {
+            let _ = self.emit(IslandDragEvent::DragOver {
+                screen_pt: (pt.x, pt.y),
+            });
+        }
+        *effect = island_drop_effect(active);
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        if self.active.swap(false, Ordering::Relaxed) {
+            self.emit(IslandDragEvent::DragLeave);
+        }
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        data: Option<&IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let effect = unsafe { effect.as_mut() }
+            .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+        let was_active = self.active.swap(false, Ordering::Relaxed);
+        let paths = if island_allows_copy(*effect) {
+            data.map_or_else(Vec::new, island_drop_paths)
+        } else {
+            Vec::new()
+        };
+        let has_convertible = paths.iter().any(|p| is_convertible_file(p));
+        let dropped = !paths.is_empty()
+            && self.emit(IslandDragEvent::Drop {
+                paths,
+                has_convertible,
+                screen_pt: (pt.x, pt.y),
+            });
+        if !dropped && was_active {
+            self.emit(IslandDragEvent::DragLeave);
+        }
+        *effect = island_drop_effect(dropped);
+        Ok(())
+    }
+}
+
+fn install_island_drop_target(
+    hwnd: HWND,
+    tx: mpsc::Sender<IslandDragEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> windows::core::Result<IslandDropTargetGuard> {
+    unsafe {
+        OleInitialize(None)?;
+        let target: IDropTarget = IslandDropTarget {
+            tx,
+            wake,
+            active: AtomicBool::new(false),
+        }
+        .into();
+        let result = RegisterDragDrop(hwnd, &target);
+        drop(target);
+        if let Err(error) = result {
+            OleUninitialize();
+            return Err(error);
+        }
+    }
+    Ok(IslandDropTargetGuard { hwnd })
+}
+
+fn screen_pt_to_island_dip(hwnd: HWND, screen_pt: (i32, i32), scale: f32) -> Option<(f32, f32)> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let mut pt = POINT {
+        x: screen_pt.0,
+        y: screen_pt.1,
+    };
+    if unsafe { ScreenToClient(hwnd, &mut pt).as_bool() } {
+        Some((pt.x as f32 / scale, pt.y as f32 / scale))
+    } else {
+        None
+    }
 }
 
 fn cursor_at_island_top_edge(
@@ -950,6 +1240,12 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             return LRESULT(1);
         }
+        WM_WTSSESSION_CHANGE => {
+            if wp.0 == WTS_SESSION_UNLOCK {
+                push_event(UiEvent::SessionUnlocked);
+            }
+            return LRESULT(0);
+        }
         WM_DEVICECHANGE => {
             if wp.0 == DBT_DEVNODES_CHANGED as usize
                 || wp.0 == DBT_DEVICEARRIVAL as usize
@@ -1002,7 +1298,8 @@ unsafe extern "system" fn island_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 let lx = pt.x as f32 / st.island_scale;
                 let ly = pt.y as f32 / st.island_scale;
                 if st.island_hidden {
-                    ly <= 5.0 && lx >= 60.0 && lx <= (ISLAND_HOST_W as f32 - 60.0)
+                    let cx = ISLAND_HOST_W as f32 * 0.5;
+                    ly <= 5.0 && lx >= (cx - 170.0) && lx <= (cx + 170.0)
                 } else {
                     lx >= st.island_hit_rect.0
                         && lx <= st.island_hit_rect.2
@@ -1031,10 +1328,18 @@ unsafe extern "system" fn island_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 MA_NOACTIVATE as isize
             });
         }
-        WM_LBUTTONDOWN => return LRESULT(0),
+        WM_LBUTTONDOWN => {
+            let (x, y) = unpack_xy_with_scale(lp, HIT_STATE.with(|h| h.borrow().island_scale));
+            push_event(UiEvent::IslandMouseDown(x, y));
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let (x, y) = unpack_xy_with_scale(lp, HIT_STATE.with(|h| h.borrow().island_scale));
             push_event(UiEvent::IslandClick(x, y));
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            push_event(UiEvent::IslandCaptureLost);
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
@@ -1996,6 +2301,25 @@ fn open_shelf_file(path: &str) {
     }
 }
 
+fn reveal_file_in_explorer(path: &Path) {
+    if path.exists() {
+        let arg = format!("/select,\"{}\"", path.display());
+        let wide_arg = wide_null(&arg);
+        unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                w!("open"),
+                w!("explorer.exe"),
+                PCWSTR(wide_arg.as_ptr()),
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+        open_shelf_file(&parent.to_string_lossy());
+    }
+}
+
 fn launch_system32_tool(exe_name: &str) -> bool {
     let mut stack_dir = [0u16; 260];
     let len = unsafe {
@@ -2553,6 +2877,14 @@ fn weather_to_saved_loc(loc: &WeatherLocation) -> SavedWeatherLocation {
     }
 }
 
+fn sync_island_slider_capture(island_hwnd: HWND, dragging: bool) {
+    if !dragging && unsafe { GetCapture() == island_hwnd } {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
 fn open_path_shell(path: &Path) {
     if path.as_os_str().is_empty() {
         return;
@@ -2604,6 +2936,173 @@ fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
         } else {
             Some(PathBuf::from(trimmed))
         }
+    }
+}
+
+fn pick_convert_files_dialog(owner: HWND) -> Vec<PathBuf> {
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let _com = ComGuard;
+
+    unsafe {
+        let Ok(dialog) =
+            CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+        else {
+            return Vec::new();
+        };
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(
+            opts | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_FILEMUSTEXIST,
+        );
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: w!("Images & PDF (*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.gif;*.tif;*.tiff;*.heic;*.heif;*.pdf)"),
+            pszSpec: w!("*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.gif;*.tif;*.tiff;*.heic;*.heif;*.pdf"),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetTitle(w!("Add Images or PDFs to Convert"));
+        if dialog.Show(owner).is_err() {
+            return Vec::new();
+        }
+        let Ok(results) = dialog.GetResults() else {
+            return Vec::new();
+        };
+        let count = results.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(item) = results.GetItemAt(i) {
+                if let Ok(raw) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    let path_str = raw.to_string().ok();
+                    CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
+                    if let Some(s) = path_str {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            out.push(PathBuf::from(trimmed));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn spawn_convert_files_picker(
+    owner: HWND,
+    slot: &mut Option<mpsc::Receiver<Vec<PathBuf>>>,
+) {
+    if slot.is_some() {
+        return;
+    }
+    let owner_raw = owner.0 as isize;
+    let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+    if std::thread::Builder::new()
+        .name("convert-files-picker".into())
+        .spawn(move || {
+            let owner_hwnd = HWND(owner_raw as *mut std::ffi::c_void);
+            let _ = tx.send(pick_convert_files_dialog(owner_hwnd));
+        })
+        .is_ok()
+    {
+        *slot = Some(rx);
+    }
+}
+
+fn poll_convert_files_picker_rx(
+    slot: &mut Option<mpsc::Receiver<Vec<PathBuf>>>,
+) -> Option<Vec<PathBuf>> {
+    match slot.as_ref()?.try_recv() {
+        Ok(picked) => {
+            *slot = None;
+            Some(picked)
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            *slot = None;
+            Some(Vec::new())
+        }
+        Err(mpsc::TryRecvError::Empty) => None,
+    }
+}
+
+fn pick_convert_output_dir_dialog(owner: HWND) -> Option<PathBuf> {
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .ok()?;
+    let _com = ComGuard;
+
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let _ = dialog.SetTitle(w!("Choose Converter Save Folder"));
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
+        let path_str = path_str?;
+        let trimmed = path_str.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+}
+
+fn spawn_convert_output_dir_picker(
+    owner: HWND,
+    slot: &mut Option<mpsc::Receiver<Option<PathBuf>>>,
+) {
+    if slot.is_some() {
+        return;
+    }
+    let owner_raw = owner.0 as isize;
+    let (tx, rx) = mpsc::channel::<Option<PathBuf>>();
+    if std::thread::Builder::new()
+        .name("convert-dir-picker".into())
+        .spawn(move || {
+            let owner_hwnd = HWND(owner_raw as *mut std::ffi::c_void);
+            let _ = tx.send(pick_convert_output_dir_dialog(owner_hwnd));
+        })
+        .is_ok()
+    {
+        *slot = Some(rx);
+    }
+}
+
+fn poll_convert_output_dir_picker_rx(
+    slot: &mut Option<mpsc::Receiver<Option<PathBuf>>>,
+) -> Option<Option<PathBuf>> {
+    match slot.as_ref()?.try_recv() {
+        Ok(picked) => {
+            *slot = None;
+            Some(picked)
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            *slot = None;
+            Some(None)
+        }
+        Err(mpsc::TryRecvError::Empty) => None,
     }
 }
 
@@ -4299,15 +4798,8 @@ fn main() {
     let mut tray_w_px = (TRAY_W as f32 * dpi_scale).round() as i32;
     let (mut audio_scale, mut audio_w_px, mut audio_h_px) =
         audio_popup_dimensions(mon.work, mon.bounds, &cfg, dpi_scale);
-    let mut island_scale = fitted_popup_scale(
-        ISLAND_HOST_W,
-        ISLAND_HOST_H,
-        dpi_scale * cfg.dynamic_island_scale,
-        avail_w,
-        avail_h,
-    );
-    let mut island_w_px = (ISLAND_HOST_W as f32 * island_scale).round() as u32;
-    let mut island_h_px = (ISLAND_HOST_H as f32 * island_scale).round() as u32;
+    let (mut island_scale, mut island_w_px, mut island_h_px, mut island_x, mut island_y) =
+        island_work_area_geometry(primary_mon.work, dpi_scale, cfg.dynamic_island_scale);
     let (mut settings_scale, settings_w_px, settings_h_px) =
         settings_dimensions(dpi_scale, mon.work);
     let mut clock_scale = fitted_popup_scale(CLOCK_W, CLOCK_H, dpi_scale, avail_w, avail_h);
@@ -4362,8 +4854,6 @@ fn main() {
         .unwrap_or_default()
     };
 
-    let mut island_x =
-        mon.bounds.left + (mon.bounds.right - mon.bounds.left - island_w_px as i32) / 2;
     let island_hwnd = unsafe {
         CreateWindowExW(
             noact_ex,
@@ -4371,7 +4861,7 @@ fn main() {
             w!("ChalzDock Island"),
             WS_POPUP,
             island_x,
-            mon.bounds.top,
+            island_y,
             island_w_px as i32,
             island_h_px as i32,
             None,
@@ -4383,8 +4873,20 @@ fn main() {
     };
 
     let mut shelf_store = ShelfStore::new();
-    let (drag_tx, drag_rx) = mpsc::channel::<ShelfDragEvent>();
-    let shelf_drop_guard = install_drop_target(island_hwnd, drag_tx, Arc::new(|| {}));
+    let (drag_tx, drag_rx) = mpsc::channel::<IslandDragEvent>();
+    let dock_wake_raw = dock_hwnd.0 as isize;
+    let shelf_drop_guard = install_island_drop_target(
+        island_hwnd,
+        drag_tx,
+        Arc::new(move || unsafe {
+            let _ = PostMessageW(
+                HWND(dock_wake_raw as *mut std::ffi::c_void),
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }),
+    );
     if let Err(err) = &shelf_drop_guard {
         eprintln!("Could not register the Shelf drop target: {err}");
     }
@@ -4663,7 +5165,7 @@ fn main() {
         island_hwnd,
         dynamic_island_effectively_visible(&cfg, suppressed_fullscreen),
         island_x,
-        mon.bounds.top,
+        island_y,
     );
     unsafe {
         let _ = RegisterHotKey(
@@ -4691,6 +5193,7 @@ fn main() {
     island_view.set_dnd_active(cfg.dnd_enabled);
     island_view.set_visibility_mode(cfg.island_visibility_mode);
     island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
+    island_view.sync_converter_and_ticker_config(&cfg);
     if cfg.global_shortcuts_enabled
         && !startup_shortcut_conflicts.is_empty()
         && island_hud_allowed(&cfg)
@@ -4721,6 +5224,8 @@ fn main() {
         };
         RawInputKeyboardGuard(ok)
     };
+    let wts_session_registered =
+        unsafe { WTSRegisterSessionNotification(dock_hwnd, NOTIFY_FOR_THIS_SESSION).is_ok() };
     // Popup DirectComposition swapchains are allocated lazily on first open & freed after 10s idle
     let mut settings_pop: LazyPopup<SettingsWindowView> = LazyPopup::default();
     let mut settings_visible = false;
@@ -4755,6 +5260,10 @@ fn main() {
     let mut screen_tool_overlay: Option<ScreenToolOverlay> = None;
     let mut folder_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>> = None;
     let mut icon_picker_rx: Option<PendingIconPicker> = None;
+    let mut convert_picker_rx: Option<mpsc::Receiver<Vec<PathBuf>>> = None;
+    let mut convert_dir_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>> = None;
+    let file_converter = FileConverter::new();
+    let mut last_converter_version: u64 = file_converter.version();
     let mut stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
     let mut weather_prev_fg: Option<HWND> = None;
 
@@ -4859,15 +5368,18 @@ fn main() {
     let mut startup_update_pending = cfg.auto_check_updates;
     let mut startup_gpu_trim_pending = true;
     let startup_time = Instant::now();
-    let mut stats_mon = StatsMonitor::new();
-    let mut stats_snap = stats_mon.sample(true);
+    let stats_worker = StatsWorker::new();
+    if cfg.dock_battery_enabled {
+        stats_worker.request_battery_basic();
+    }
+    let (mut stats_snap, mut last_stats_version) = stats_worker.snapshot_with_version();
     let storage_svc = StorageService::start();
     let mut storage_snap = StorageSnapshot::default();
     let mut pending_storage_scans = 0_usize;
     let mut power_mon = PowerMonitor::new();
     let mut last_dock_awake_sync = Instant::now();
     let mut last_dock_battery_sync = Instant::now();
-    let mut battery_health = power_mon.health();
+    let mut battery_health = BatteryHealth::default();
     let mut last_power_poll = Instant::now();
     let mut last_dock_stats = (
         stats_snap.cpu_pct,
@@ -4886,6 +5398,14 @@ fn main() {
     let mut last_media_version: u64 = u64::MAX;
     let ai_mgr = AiQuotaManager::start();
     let mut last_ai_version: u64 = 0;
+    let screen_time = ScreenTimeService::new(cfg.screen_time_enabled);
+    let mut last_screentime_version: u64 = 0;
+    let mut last_screentime_query: Option<(ScreenTimeRange, i32)> = None;
+    let ai_analytics = AiAnalyticsManager::new();
+    let mut last_ai_analytics_version: u64 = 0;
+    let mut last_ai_analytics_query: Option<(AiProvider, AiActivityRange)> = None;
+    let mut last_ai_analytics_poll: Option<Instant> = None;
+    let mut was_ai_page_open = false;
     let mut last_shelf_version: u64 = shelf_store.version();
     let mut weather_started = should_start_weather_service(
         cfg.dynamic_island_enabled,
@@ -4991,6 +5511,7 @@ fn main() {
                 &mut resume_pending_notif,
             );
             island_view.post_toast(ev.title, ev.subtitle, 3200);
+            island_view.refresh_ai_accounts_cache();
             ai_mgr.request_refresh(ev.provider);
             force_island_render = true;
         }
@@ -5044,35 +5565,63 @@ fn main() {
 
         while let Ok(ev) = drag_rx.try_recv() {
             match ev {
-                ShelfDragEvent::DragEnter => {
+                IslandDragEvent::DragEnter {
+                    has_convertible,
+                    screen_pt,
+                } => {
                     requeue_interrupted_notification(
                         island_view.has_notification_toast(),
                         &mut active_notif,
                         &mut pending_notifs,
                         &mut resume_pending_notif,
                     );
-                    island_view.expand_to_shelf_for_drag();
+                    let client_dip = screen_pt_to_island_dip(island_hwnd, screen_pt, island_scale);
+                    island_view.expand_to_shelf_for_drag(has_convertible, client_dip);
                 }
-                ShelfDragEvent::DragLeave => island_view.collapse_after_drag_leave_if_auto(),
-                ShelfDragEvent::Drop(paths) => {
-                    let added = shelf_store.push_files(&paths);
-                    island_view.finish_shelf_drop();
-                    if island_view.expanded {
-                        if island_view.current_page() != IslandPage::Shelf {
-                            island_view.select_shelf_page();
+                IslandDragEvent::DragOver { screen_pt } => {
+                    let client_dip = screen_pt_to_island_dip(island_hwnd, screen_pt, island_scale);
+                    if !island_view.update_drag_cursor(client_dip) {
+                        continue;
+                    }
+                }
+                IslandDragEvent::DragLeave => island_view.collapse_after_drag_leave_if_auto(),
+                IslandDragEvent::Drop {
+                    paths,
+                    has_convertible,
+                    screen_pt,
+                } => {
+                    let client_dip = screen_pt_to_island_dip(island_hwnd, screen_pt, island_scale);
+                    match island_view.resolve_file_drop(&paths, has_convertible, client_dip) {
+                        DropRoute::Convert(conv_paths) => {
+                            if !file_converter.snapshot_batch().working {
+                                file_converter.clear_batch();
+                                last_converter_version = file_converter.version();
+                                island_view.set_converter_batch(file_converter.snapshot_batch());
+                            }
+                            island_view.open_converter_with_files(conv_paths);
                         }
-                        if added > 0 {
-                            island_view.scroll_shelf(-(shelf_store.items().len() as isize));
+                        DropRoute::Shelf => {
+                            let added = shelf_store.push_files(&paths);
+                            island_view.finish_shelf_drop();
+                            if island_view.expanded {
+                                if island_view.current_page() != IslandPage::Shelf {
+                                    island_view.select_shelf_page();
+                                }
+                                if added > 0 {
+                                    island_view.scroll_shelf(-(shelf_store.items().len() as isize));
+                                }
+                            } else if added > 0 {
+                                requeue_interrupted_notification(
+                                    island_view.has_notification_toast(),
+                                    &mut active_notif,
+                                    &mut pending_notifs,
+                                    &mut resume_pending_notif,
+                                );
+                                let items = if added == 1 { "item" } else { "items" };
+                                island_view
+                                    .show_shelf_toast("Added to Shelf", &format!("{added} {items}"));
+                            }
                         }
-                    } else if added > 0 {
-                        requeue_interrupted_notification(
-                            island_view.has_notification_toast(),
-                            &mut active_notif,
-                            &mut pending_notifs,
-                            &mut resume_pending_notif,
-                        );
-                        let items = if added == 1 { "item" } else { "items" };
-                        island_view.show_shelf_toast("Added to Shelf", &format!("{added} {items}"));
                     }
                 }
             }
@@ -5455,14 +6004,19 @@ fn main() {
                                         if was_none {
                                             sync_all_popup_backdrops(&cfg, &popup_hwnds);
                                         }
-                                        stats_snap = stats_mon.sample(true);
-                                        battery_health = power_mon.health();
+                                        let on_monitor = sv.current_tab() == StatsTab::Monitor;
+                                        sv.set_processes(stats_snap.top_memory_apps.clone());
+                                        stats_worker.request_sample_with(
+                                            true,
+                                            on_monitor,
+                                            on_monitor,
+                                            on_monitor,
+                                        );
                                         if sv.current_tab() == StatsTab::Storage
                                             && storage_snap.drives.is_empty()
                                         {
                                             storage_snap.drives = scan_drives();
                                         }
-                                        sv.refresh_processes(true);
                                         sv.on_open();
                                         sv.visible = true;
                                         overlay_opened_at = Instant::now();
@@ -5924,8 +6478,32 @@ fn main() {
                     island_view.set_mouse(None);
                     force_island_render = true;
                 }
+                UiEvent::IslandMouseDown(x, y) => {
+                    if island_view.handle_mouse_down(x, y) {
+                        unsafe {
+                            SetCapture(island_hwnd);
+                        }
+                        force_island_render = true;
+                    }
+                }
+                UiEvent::IslandCaptureLost => {
+                    island_view.cancel_pointer_drag();
+                    sync_island_slider_capture(island_hwnd, island_view.is_slider_dragging());
+                    force_island_render = true;
+                }
                 UiEvent::IslandWheel(delta) => {
                     if island_view.on_wheel(delta) {
+                        if !island_view.expanded {
+                            match island_view.current_page() {
+                                IslandPage::Hub | IslandPage::ScreenTime => {
+                                    last_screentime_query = None;
+                                }
+                                IslandPage::Stats => {
+                                    stats_worker.request_sample(false, false);
+                                }
+                                _ => {}
+                            }
+                        }
                         force_island_render = true;
                     }
                 }
@@ -5938,18 +6516,61 @@ fn main() {
                     }
                 }
                 UiEvent::IslandClick(x, y) => {
-                    if let Some(act) = island_view.handle_click(x, y) {
+                    if island_view.handle_mouse_up(x, y) {
+                        sync_island_slider_capture(island_hwnd, island_view.is_slider_dragging());
+                        force_island_render = true;
+                    } else if let Some(act) = island_view.handle_click(x, y) {
                         match act {
                             IslandAction::ToggleExpand => {
                                 island_view.expanded = !island_view.expanded;
+                                if island_view.expanded {
+                                    match island_view.current_page() {
+                                        IslandPage::Hub | IslandPage::ScreenTime => {
+                                            last_screentime_query = None;
+                                        }
+                                        IslandPage::Ai => {
+                                            ai_analytics.request_refresh();
+                                            last_ai_analytics_poll = Some(Instant::now());
+                                            last_ai_analytics_query = None;
+                                        }
+                                        _ => {}
+                                    }
+                                } else {
+                                    ai_analytics.cancel_pending();
+                                    last_ai_analytics_poll = None;
+                                }
                             }
                             IslandAction::OpenAppSettings => {
+                                ai_analytics.cancel_pending();
+                                last_ai_analytics_poll = None;
                                 set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
                                 weather_svc.clear_search();
                                 last_weather_search_version = u64::MAX;
                                 push_event(UiEvent::OpenSettingsWindow);
                             }
-                            IslandAction::SelectPage(i) => island_view.select_page(i),
+                            IslandAction::SelectPage(i) => {
+                                let was_ai = island_view.current_page() == IslandPage::Ai;
+                                island_view.select_page(i);
+                                match island_view.current_page() {
+                                    IslandPage::Stats => {
+                                        stats_worker.request_sample_with(true, true, false, true);
+                                        last_stats_poll = Instant::now();
+                                    }
+                                    IslandPage::Hub | IslandPage::ScreenTime => {
+                                        last_screentime_query = None;
+                                    }
+                                    IslandPage::Ai => {
+                                        ai_analytics.request_refresh();
+                                        last_ai_analytics_poll = Some(Instant::now());
+                                        last_ai_analytics_query = None;
+                                    }
+                                    _ => {}
+                                }
+                                if was_ai && island_view.current_page() != IslandPage::Ai {
+                                    ai_analytics.cancel_pending();
+                                    last_ai_analytics_poll = None;
+                                }
+                            }
                             IslandAction::MediaToggle => {
                                 media_svc.send(MediaCommand::TogglePlayPause);
                             }
@@ -6024,14 +6645,17 @@ fn main() {
                             }
                             IslandAction::SelectAiAccount(prov, id) => {
                                 AiAccountStore::set_active_slot(prov, &id);
+                                island_view.refresh_ai_accounts_cache();
                                 ai_mgr.request_refresh(prov);
                             }
                             IslandAction::RemoveAiAccount(prov, id) => {
                                 AiAccountStore::remove_slot(prov, &id);
+                                island_view.refresh_ai_accounts_cache();
                                 ai_mgr.request_refresh(prov);
                             }
                             IslandAction::AddAiAccount(prov) => {
                                 if let Some(slot) = AiAccountStore::create_slot(prov) {
+                                    island_view.refresh_ai_accounts_cache();
                                     DynamicIslandView::trigger_ai_signin(prov, slot, auth_tx.clone());
                                 } else {
                                     requeue_interrupted_notification(
@@ -6051,17 +6675,33 @@ fn main() {
                                 }
                             }
                             IslandAction::SignInAiAccount(prov, slot) => {
+                                island_view.refresh_ai_accounts_cache();
                                 DynamicIslandView::trigger_ai_signin(prov, slot, auth_tx.clone());
                             }
                             IslandAction::ToggleAiBlur => {
                                 ai_blur_enabled = AiAccountStore::toggle_blur();
+                                island_view.refresh_ai_accounts_cache();
                                 settings_dirty = true;
                             }
-                            IslandAction::RefreshAi(prov) => {
-                                ai_mgr.request_refresh(prov);
+                            IslandAction::RefreshAi(_prov) => {
+                                island_view.refresh_ai_accounts_cache();
+                                for p in AiProvider::ALL {
+                                    ai_mgr.request_refresh(p);
+                                }
+                                ai_analytics.request_refresh();
+                                last_ai_analytics_poll = Some(Instant::now());
                             }
                             IslandAction::OpenAiDashboard(prov) => {
                                 DynamicIslandView::open_ai_dashboard(prov);
+                            }
+                            IslandAction::EnableScreenTime => {
+                                if !cfg.screen_time_enabled {
+                                    cfg.screen_time_enabled = true;
+                                    cfg.save();
+                                    screen_time.set_enabled(true);
+                                    last_screentime_query = None;
+                                    settings_dirty = true;
+                                }
                             }
                             IslandAction::TimerToggle => {
                                 island_view.timer_toggle();
@@ -6089,6 +6729,71 @@ fn main() {
                             }
                             IslandAction::RefreshWeather => {
                                 weather_svc.request_refresh();
+                            }
+                            IslandAction::SetWeatherFahrenheit(use_f) => {
+                                if cfg.weather_use_fahrenheit != use_f {
+                                    cfg.weather_use_fahrenheit = use_f;
+                                    cfg.save();
+                                    if cfg.widget_weather.on_dock() {
+                                        force_dock_render = true;
+                                    }
+                                }
+                            }
+                            IslandAction::OpenSystemMonitor => {
+                                if !stats_pop.is_visible(|v| v.visible) {
+                                    push_event(UiEvent::HotkeySystemMonitor);
+                                }
+                            }
+                            IslandAction::SubmitConvertBatch(req) => {
+                                file_converter.submit_batch(req);
+                                last_converter_version = file_converter.version();
+                                island_view.set_converter_batch(file_converter.snapshot_batch());
+                            }
+                            IslandAction::ClearConvertBatch => {
+                                file_converter.clear_batch();
+                                last_converter_version = file_converter.version();
+                                island_view.set_converter_batch(file_converter.snapshot_batch());
+                            }
+                            IslandAction::BrowseConvertFiles => {
+                                spawn_convert_files_picker(island_hwnd, &mut convert_picker_rx);
+                            }
+                            IslandAction::PickConvertOutputDir => {
+                                spawn_convert_output_dir_picker(
+                                    island_hwnd,
+                                    &mut convert_dir_picker_rx,
+                                );
+                            }
+                            IslandAction::RevealConvertedFile(path) => {
+                                reveal_file_in_explorer(&path);
+                            }
+                            IslandAction::SetTickerFont(font) => {
+                                if cfg.ticker_font != font {
+                                    cfg.ticker_font = font;
+                                    cfg.save();
+                                    island_view.sync_converter_and_ticker_config(&cfg);
+                                }
+                            }
+                            IslandAction::SetTickerMotion(motion) => {
+                                if cfg.ticker_motion != motion {
+                                    cfg.ticker_motion = motion;
+                                    cfg.save();
+                                    island_view.sync_converter_and_ticker_config(&cfg);
+                                }
+                            }
+                            IslandAction::SetTickerDefaultMins(mins) => {
+                                let clamped = mins.clamp(1, 240);
+                                if cfg.ticker_default_mins != clamped {
+                                    cfg.ticker_default_mins = clamped;
+                                    cfg.save();
+                                    island_view.sync_converter_and_ticker_config(&cfg);
+                                }
+                            }
+                            IslandAction::TickerInputFocusChanged(focused) => {
+                                set_island_keyboard_focus(island_hwnd, focused, &mut weather_prev_fg);
+                                HIT_STATE.with(|h| {
+                                    h.borrow_mut().island_keyboard_input_active =
+                                        island_view.is_keyboard_input_active();
+                                });
                             }
                             IslandAction::SearchWeatherLocations(q) => {
                                 weather_svc.search_locations(&q);
@@ -6166,6 +6871,23 @@ fn main() {
                                 shelf_store.remove(id);
                             }
                             IslandAction::ShelfClearAll => shelf_store.clear(),
+                            IslandAction::OpenNotificationsFromToast => {
+                                island_view.expanded = true;
+                                island_view.dismiss_toast();
+                                pending_notifs.clear();
+                                resume_pending_notif = false;
+                                if let Some(notif) = active_notif.take() {
+                                    if dock_badges.on_dismiss_notification(notif.id, &notif.app_name)
+                                        && sync_dock_badges(
+                                            &mut dock_view,
+                                            dock_badges.counts(),
+                                            cfg.dock_badges_enabled,
+                                        )
+                                    {
+                                        force_dock_render = true;
+                                    }
+                                }
+                            }
                             IslandAction::DismissToast => {
                                 island_view.expanded = false;
                                 island_view.dismiss_toast();
@@ -6298,7 +7020,8 @@ fn main() {
                                         weather_svc.clear_search();
                                     }
                                 }
-                                IslandAction::WebSearchFocusChanged(focused) => {
+                                IslandAction::WebSearchFocusChanged(focused)
+                                | IslandAction::TickerInputFocusChanged(focused) => {
                                     set_island_keyboard_focus(
                                         island_hwnd,
                                         focused,
@@ -6380,7 +7103,8 @@ fn main() {
                                         weather_svc.clear_search();
                                     }
                                 }
-                                IslandAction::WebSearchFocusChanged(focused) => {
+                                IslandAction::WebSearchFocusChanged(focused)
+                                | IslandAction::TickerInputFocusChanged(focused) => {
                                     set_island_keyboard_focus(
                                         island_hwnd,
                                         focused,
@@ -6416,6 +7140,7 @@ fn main() {
                     {
                         island_view.close_weather_search();
                         island_view.close_web_search();
+                        island_view.close_ticker_input();
                         set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
                         HIT_STATE.with(|h| h.borrow_mut().island_keyboard_input_active = false);
                         weather_svc.clear_search();
@@ -6427,6 +7152,9 @@ fn main() {
                     island_view.expanded = false;
                     island_view.close_weather_search();
                     island_view.close_web_search();
+                    island_view.close_ticker_input();
+                    island_view.cancel_pointer_drag();
+                    sync_island_slider_capture(island_hwnd, island_view.is_slider_dragging());
                     set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
                     HIT_STATE.with(|h| h.borrow_mut().island_keyboard_input_active = false);
                     weather_svc.clear_search();
@@ -6860,6 +7588,19 @@ fn main() {
                                 settings_dirty = true;
                             }
                         }
+                        SettingsAction::ToggleScreenTime => {
+                            cfg.screen_time_enabled = !cfg.screen_time_enabled;
+                            screen_time.set_enabled(cfg.screen_time_enabled);
+                            last_screentime_query = None;
+                            settings_dirty = true;
+                        }
+                        SettingsAction::ResetScreenTime => {
+                            // Confirm disk persistence asynchronously via `take_reset_result()`
+                            // before posting any success/error toast.
+                            screen_time.reset_all();
+                            last_screentime_version = 0;
+                            last_screentime_query = None;
+                        }
                         SettingsAction::ToggleStartWithWindows => {
                             if set_start_with_windows(!startup_enabled) {
                                 startup_enabled = !startup_enabled;
@@ -6869,6 +7610,7 @@ fn main() {
                         }
                         SettingsAction::ToggleAiBlur => {
                             ai_blur_enabled = AiAccountStore::toggle_blur();
+                            island_view.refresh_ai_accounts_cache();
                         }
                         SettingsAction::ToggleInterceptWinKey => {
                             let target = !cfg.intercept_win_key;
@@ -7104,7 +7846,7 @@ fn main() {
                         SettingsAction::ToggleDockBattery => {
                             cfg.dock_battery_enabled = !cfg.dock_battery_enabled;
                             if cfg.dock_battery_enabled {
-                                battery_health = power_mon.health();
+                                stats_worker.request_battery_basic();
                             }
                             settings_dirty = true;
                         }
@@ -7281,6 +8023,9 @@ fn main() {
                             );
                             island_view.set_visibility_mode(cfg.island_visibility_mode);
                             island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
+                            island_view.sync_converter_and_ticker_config(&cfg);
+                            screen_time.set_enabled(cfg.screen_time_enabled);
+                            last_screentime_query = None;
                             let _ = awake_ctrl.set_mode(AwakeMode::Off, Instant::now());
                             island_view.set_awake_active(false);
                             if let Some(av) = audio_pop.as_mut() {
@@ -7312,6 +8057,7 @@ fn main() {
                             );
                             AiAccountStore::set_blur_enabled(true);
                             ai_blur_enabled = AiAccountStore::is_blur_enabled();
+                            island_view.refresh_ai_accounts_cache();
                             prune_dead_win_key_hook(&mut win_key_hook);
                             if should_keep_win_key_hook(&cfg) && win_key_hook.is_none() {
                                 if let Some(hook) = WinKeyHook::start_with_all_options(
@@ -7549,7 +8295,7 @@ fn main() {
                             island_hwnd,
                             island_visible,
                             island_x,
-                            primary_mon.bounds.top,
+                            island_y,
                         );
                         last_island_rgn = None;
                         if island_visible {
@@ -8531,7 +9277,10 @@ fn main() {
                         }
                         StatsAction::SelectTab(tab) => {
                             sv.set_tab(tab);
-                            if tab == StatsTab::Storage && storage_snap.drives.is_empty() {
+                            if tab == StatsTab::Monitor {
+                                sv.set_processes(stats_snap.top_memory_apps.clone());
+                                stats_worker.request_sample_with(true, true, true, true);
+                            } else if tab == StatsTab::Storage && storage_snap.drives.is_empty() {
                                 storage_snap.drives = scan_drives();
                             }
                         }
@@ -9300,7 +10049,26 @@ fn main() {
                 UiEvent::PowerStatusChanged => {
                     last_power_poll = Instant::now();
                     if let Some(ev) = power_mon.poll() {
-                        battery_health = power_mon.health();
+                        apply_power_event_to_battery(&mut battery_health, ev);
+                        island_view.set_battery_health(battery_health);
+                        if cfg.dock_battery_enabled {
+                            force_dock_render = true;
+                        }
+                        if stats_pop.is_visible(|v| v.visible) {
+                            stats_dirty = true;
+                        }
+                        let monitor_open = stats_pop
+                            .as_mut()
+                            .is_some_and(|v| v.visible && v.current_tab() == StatsTab::Monitor);
+                        let island_stats_now =
+                            dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+                                && island_view.expanded
+                                && island_view.current_page() == IslandPage::Stats;
+                        if monitor_open || island_stats_now {
+                            stats_worker.request_sample_with(false, false, false, true);
+                        } else if cfg.dock_battery_enabled {
+                            stats_worker.request_battery_basic();
+                        }
                         if island_hud_allowed(&cfg) {
                             requeue_interrupted_notification(
                                 island_view.has_notification_toast(),
@@ -9312,6 +10080,9 @@ fn main() {
                             force_island_render = true;
                         }
                     }
+                }
+                UiEvent::SessionUnlocked => {
+                    screen_time.record_unlock();
                 }
                 UiEvent::BrightnessChanged(pct) => {
                     if audio_pop.is_visible(|v| v.visible) {
@@ -9609,14 +10380,19 @@ fn main() {
                             if was_none {
                                 sync_all_popup_backdrops(&cfg, &popup_hwnds);
                             }
-                            stats_snap = stats_mon.sample(true);
-                            battery_health = power_mon.health();
+                            let on_monitor = sv.current_tab() == StatsTab::Monitor;
+                            sv.set_processes(stats_snap.top_memory_apps.clone());
+                            stats_worker.request_sample_with(
+                                true,
+                                on_monitor,
+                                on_monitor,
+                                on_monitor,
+                            );
                             if sv.current_tab() == StatsTab::Storage
                                 && storage_snap.drives.is_empty()
                             {
                                 storage_snap.drives = scan_drives();
                             }
-                            sv.refresh_processes(true);
                             sv.on_open();
                             sv.visible = true;
                             overlay_opened_at = Instant::now();
@@ -10228,27 +11004,23 @@ fn main() {
         }
         if display_changed || cfg.dynamic_island_scale != previous_island_scale {
             let primary_dpi = primary_dpi_scale();
-            let avail_w = (primary_mon.bounds.right - primary_mon.bounds.left - 16).max(320);
-            let avail_h = (primary_mon.bounds.bottom - primary_mon.bounds.top - 16).max(320);
-            let scale = fitted_popup_scale(
-                ISLAND_HOST_W,
-                ISLAND_HOST_H,
-                primary_dpi * cfg.dynamic_island_scale,
-                avail_w,
-                avail_h,
+            let (scale, next_w_px, next_h_px, next_x, next_y) = island_work_area_geometry(
+                primary_mon.work,
+                primary_dpi,
+                cfg.dynamic_island_scale,
             );
             let resize = island_view.set_scale(&gfx, island_hwnd, scale);
             if resize.is_ok() {
                 island_scale = scale;
                 HIT_STATE.with(|h| h.borrow_mut().island_scale = island_scale);
             }
-            island_w_px = (ISLAND_HOST_W as f32 * island_scale).round() as u32;
-            island_h_px = (ISLAND_HOST_H as f32 * island_scale).round() as u32;
-            island_x = primary_mon.bounds.left
-                + (primary_mon.bounds.right - primary_mon.bounds.left - island_w_px as i32) / 2;
+            island_w_px = next_w_px;
+            island_h_px = next_h_px;
+            island_x = next_x;
+            island_y = next_y;
             let (target_ix, target_iy) =
                 if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
-                    (island_x, primary_mon.bounds.top)
+                    (island_x, island_y)
                 } else {
                     current_hidden_overlay_pos(island_w_px as i32, island_h_px as i32)
                 };
@@ -10723,8 +11495,24 @@ fn main() {
         }
 
         let stats_visible = stats_pop.is_visible(|v| v.visible);
+        let stats_pop_tab = stats_pop
+            .as_mut()
+            .filter(|v| v.visible)
+            .map(|v| v.current_tab());
+        let stats_monitor_visible = stats_visible && stats_pop_tab == Some(StatsTab::Monitor);
+        let island_stats_open = dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+            && island_view.expanded
+            && island_view.current_page() == IslandPage::Stats;
+        let island_hub_open = dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+            && island_view.expanded
+            && island_view.current_page() == IslandPage::Hub;
+        let sample_heavy_stats =
+            should_sample_heavy_stats(island_stats_open, stats_visible, stats_pop_tab);
+        let sample_top_mem = stats_monitor_visible;
+        let sample_battery_rate = island_stats_open || stats_monitor_visible;
         let clock_visible = clock_pop.is_visible(|v| v.visible);
-        let stats_interval = if stats_visible || clock_visible {
+        let stats_interval = if sample_heavy_stats || stats_visible || clock_visible || island_hub_open
+        {
             Duration::from_millis(1000)
         } else {
             Duration::from_millis(2500)
@@ -10732,32 +11520,60 @@ fn main() {
         if last_stats_poll.elapsed() >= stats_interval {
             last_stats_poll = Instant::now();
             stats_tick_count = stats_tick_count.wrapping_add(1);
-            if !dock_view.is_fully_hidden() || stats_visible || clock_visible {
-                let poll_gpu = stats_visible || stats_tick_count.is_multiple_of(2);
-                stats_snap = stats_mon.sample(poll_gpu);
-                let cur_dock_stats = (
-                    stats_snap.cpu_pct,
-                    stats_snap.ram_pct,
-                    stats_snap.gpu_pct,
-                    stats_snap.clock_text.clone(),
+            if sample_heavy_stats
+                || !dock_view.is_fully_hidden()
+                || clock_visible
+                || island_hub_open
+            {
+                let poll_gpu = sample_heavy_stats || stats_tick_count.is_multiple_of(2);
+                stats_worker.request_sample_with(
+                    poll_gpu,
+                    sample_heavy_stats,
+                    sample_top_mem,
+                    sample_battery_rate,
                 );
-                if !dock_view.is_fully_hidden() && cur_dock_stats != last_dock_stats {
-                    last_dock_stats = cur_dock_stats;
-                    force_dock_render = true;
-                }
             }
             if let Some(cv) = clock_pop.as_mut() {
                 if cv.visible {
                     cv.render(&cfg);
                 }
             }
-            if let Some(sv) = stats_pop.as_mut() {
-                if sv.visible {
-                    if sv.current_tab() == StatsTab::Monitor {
-                        sv.refresh_processes(false);
+            if stats_visible {
+                stats_dirty = true;
+            }
+        }
+        let stats_ver = stats_worker.version();
+        if stats_ver != last_stats_version {
+            let (next_snap, next_ver) = stats_worker.snapshot_with_version();
+            if let Some(bh) = next_snap.battery_health {
+                if bh != battery_health {
+                    battery_health = bh;
+                    if cfg.dock_battery_enabled {
+                        force_dock_render = true;
                     }
-                    stats_dirty = true;
                 }
+                island_view.set_battery_health(bh);
+            }
+            if let Some(sv) = stats_pop.as_mut() {
+                sv.set_processes(next_snap.top_memory_apps.clone());
+            }
+            stats_snap = next_snap;
+            last_stats_version = next_ver;
+            let cur_dock_stats = (
+                stats_snap.cpu_pct,
+                stats_snap.ram_pct,
+                stats_snap.gpu_pct,
+                stats_snap.clock_text.clone(),
+            );
+            if !dock_view.is_fully_hidden() && cur_dock_stats != last_dock_stats {
+                last_dock_stats = cur_dock_stats;
+                force_dock_render = true;
+            }
+            if island_stats_open || island_hub_open {
+                force_island_render = true;
+            }
+            if stats_visible {
+                stats_dirty = true;
             }
         }
 
@@ -10889,14 +11705,20 @@ fn main() {
 
         if last_power_poll.elapsed() >= Duration::from_millis(1500) {
             last_power_poll = Instant::now();
-            let ev = power_mon.poll();
-            if stats_visible || ev.is_some() {
-                battery_health = power_mon.health();
-                if ev.is_some() && cfg.dock_battery_enabled {
+            if let Some(ev) = power_mon.poll() {
+                apply_power_event_to_battery(&mut battery_health, ev);
+                island_view.set_battery_health(battery_health);
+                if cfg.dock_battery_enabled {
                     force_dock_render = true;
                 }
-            }
-            if let Some(ev) = ev {
+                if stats_visible {
+                    stats_dirty = true;
+                }
+                if sample_battery_rate {
+                    stats_worker.request_sample_with(false, false, false, true);
+                } else if cfg.dock_battery_enabled {
+                    stats_worker.request_battery_basic();
+                }
                 if island_hud_allowed(&cfg) {
                     requeue_interrupted_notification(
                         island_view.has_notification_toast(),
@@ -10912,11 +11734,7 @@ fn main() {
 
         if cfg.dock_battery_enabled && last_dock_battery_sync.elapsed() >= Duration::from_secs(30) {
             last_dock_battery_sync = Instant::now();
-            let refreshed = power_mon.health();
-            if refreshed != battery_health {
-                battery_health = refreshed;
-                force_dock_render = true;
-            }
+            stats_worker.request_battery_basic();
         }
 
         if last_fs_poll.elapsed() >= Duration::from_millis(400) {
@@ -10930,7 +11748,7 @@ fn main() {
                     island_hwnd,
                     dynamic_island_effectively_visible(&cfg, suppressed_fullscreen),
                     island_x,
-                    primary_mon.bounds.top,
+                    island_y,
                 );
                 last_island_rgn = None;
                 force_dock_render = true;
@@ -11011,7 +11829,7 @@ fn main() {
                 let cursor_dip = if island_effectively_visible && island_scale > 0.0 {
                     Some((
                         (pt.x - island_x) as f32 / island_scale,
-                        (pt.y - primary_mon.bounds.top) as f32 / island_scale,
+                        (pt.y - island_y) as f32 / island_scale,
                     ))
                 } else {
                     None
@@ -11020,7 +11838,7 @@ fn main() {
                 cursor_at_top_center = island_effectively_visible
                     && (cursor_at_island_top_edge(
                         pt,
-                        primary_mon.bounds,
+                        primary_mon.work,
                         cfg.dock_position,
                         island_x,
                         island_w_px,
@@ -11049,6 +11867,45 @@ fn main() {
                     rv.render(&gfx, &cfg);
                 }
             }
+        }
+
+        if let Some(paths) = poll_convert_files_picker_rx(&mut convert_picker_rx) {
+            if !paths.is_empty() {
+                if !file_converter.snapshot_batch().working {
+                    file_converter.clear_batch();
+                    last_converter_version = file_converter.version();
+                    island_view.set_converter_batch(file_converter.snapshot_batch());
+                }
+                island_view.add_converter_files(&paths);
+                force_island_render = true;
+            }
+        }
+
+        if let Some(Some(folder)) = poll_convert_output_dir_picker_rx(&mut convert_dir_picker_rx) {
+            match validate_local_output_dir(&folder) {
+                Ok(valid) => {
+                    cfg.converter_output_dir = Some(valid.to_string_lossy().into_owned());
+                    cfg.save();
+                    island_view.set_converter_output_dir(Some(valid));
+                }
+                Err(err) => {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_toast("Invalid Save Folder".into(), err, 3000);
+                }
+            }
+            force_island_render = true;
+        }
+
+        let conv_ver = file_converter.version();
+        if conv_ver != last_converter_version {
+            last_converter_version = conv_ver;
+            island_view.set_converter_batch(file_converter.snapshot_batch());
+            force_island_render = true;
         }
 
         if let Some(picked) = poll_folder_picker_rx(&mut folder_picker_rx) {
@@ -11374,11 +12231,107 @@ fn main() {
         let ai_ver = ai_mgr.version();
         if ai_ver != last_ai_version {
             last_ai_version = ai_ver;
+            island_view.refresh_ai_accounts_cache();
             if !island_view.is_fully_hidden() {
                 force_island_render = true;
             }
             if cfg.widget_ai.on_dock() {
                 force_dock_render = true;
+            }
+        }
+        // Drain confirmed Screen Time reset completions (announces success only after disk rename).
+        while let Some(reset_res) = screen_time.take_reset_result() {
+            last_screentime_version = 0;
+            last_screentime_query = None;
+            let st_query = island_view.screentime_query_key();
+            let view_data = screen_time.query(st_query.0, st_query.1);
+            let today_total = if st_query == (ScreenTimeRange::Day, 0) {
+                view_data.total_secs
+            } else {
+                screen_time.query(ScreenTimeRange::Day, 0).total_secs
+            };
+            island_view.set_screentime_data(view_data, today_total);
+            if island_hud_allowed(&cfg) {
+                requeue_interrupted_notification(
+                    island_view.has_notification_toast(),
+                    &mut active_notif,
+                    &mut pending_notifs,
+                    &mut resume_pending_notif,
+                );
+                match reset_res {
+                    Ok(()) => {
+                        island_view.post_toast(
+                            "Screen Time Cleared".into(),
+                            "Local history reset".into(),
+                            2200,
+                        );
+                    }
+                    Err(err_msg) => {
+                        island_view.post_toast(
+                            "Screen Time Reset Failed".into(),
+                            err_msg,
+                            3200,
+                        );
+                    }
+                }
+            }
+            force_island_render = true;
+        }
+        // Poll Screen Time only when the expanded Hub or Screen Time view is visible (zero idle work).
+        let island_effectively_vis =
+            dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+                && !island_view.is_fully_hidden();
+        if island_effectively_vis
+            && island_view.expanded
+            && matches!(
+                island_view.current_page(),
+                IslandPage::Hub | IslandPage::ScreenTime
+            )
+        {
+            let st_ver = screen_time.version();
+            let st_query = island_view.screentime_query_key();
+            if st_ver != last_screentime_version || last_screentime_query != Some(st_query) {
+                let view_data = screen_time.query(st_query.0, st_query.1);
+                let today_total = if st_query == (ScreenTimeRange::Day, 0) {
+                    view_data.total_secs
+                } else {
+                    screen_time.query(ScreenTimeRange::Day, 0).total_secs
+                };
+                island_view.set_screentime_data(view_data, today_total);
+                last_screentime_version = st_ver;
+                last_screentime_query = Some(st_query);
+                force_island_render = true;
+            }
+        }
+        // Refresh AI local CLI analytics only when AI Analytics page is open (max every 30s),
+        // and cancel any queued or in-flight scan immediately on collapse or navigating away.
+        let ai_page_open = island_effectively_vis
+            && island_view.expanded
+            && island_view.current_page() == IslandPage::Ai;
+        if was_ai_page_open && !ai_page_open {
+            ai_analytics.cancel_pending();
+            last_ai_analytics_poll = None;
+        }
+        was_ai_page_open = ai_page_open;
+        let ai_hub_open = island_effectively_vis
+            && island_view.expanded
+            && island_view.current_page() == IslandPage::Hub;
+        if ai_page_open
+            && last_ai_analytics_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            ai_analytics.request_refresh();
+            last_ai_analytics_poll = Some(Instant::now());
+        }
+        if ai_page_open || ai_hub_open {
+            let ana_ver = ai_analytics.version();
+            let ana_query = island_view.ai_analytics_query_key();
+            if ana_ver != last_ai_analytics_version || last_ai_analytics_query != Some(ana_query) {
+                let snap = ai_analytics.snapshot(ana_query.0, ana_query.1);
+                island_view.set_ai_analytics_snapshot(snap);
+                last_ai_analytics_version = ana_ver;
+                last_ai_analytics_query = Some(ana_query);
+                force_island_render = true;
             }
         }
         let shelf_ver = shelf_store.version();
@@ -11511,6 +12464,7 @@ fn main() {
         }
         island_view.set_visibility_mode(cfg.island_visibility_mode);
         island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
+        island_view.set_effectively_visible(island_effectively_visible);
         let (island_spring, island_wave, island_timer_tick) = island_view.tick(
             dt,
             &media_snap,
@@ -11518,6 +12472,7 @@ fn main() {
             dock_view.is_hidden,
             cursor_at_top_center,
         );
+        sync_island_slider_capture(island_hwnd, island_view.is_slider_dragging());
         if island_timer_tick && cfg.widget_timer.on_dock() {
             force_dock_render = true;
         }
@@ -11556,7 +12511,7 @@ fn main() {
 
         if dock_anim || force_dock_render {
             let (ai_provider, ai_label, ai_pct, ai_tooltip) = if cfg.widget_ai.on_dock() {
-                summarize_dock_ai_widget(&ai_mgr)
+                summarize_dock_ai_widget(&ai_mgr, |p| island_view.cached_active_slot_id(p))
             } else {
                 (None, "AI", None, String::new())
             };
@@ -11616,6 +12571,8 @@ fn main() {
                 &ai_mgr,
                 &weather_snap,
                 &shelf_store,
+                &stats_snap,
+                &battery_health,
                 &update_status,
             );
             force_island_render = false;
@@ -11882,7 +12839,7 @@ fn main() {
         if dock_anim
             || dock_view.is_animating()
             || dock_dragging
-            || island_spring
+            || (island_effectively_visible && island_spring)
             || start_anim
             || spot_anim
             || run_anim
@@ -11904,12 +12861,13 @@ fn main() {
         } else if live_glass_active
             || preview_timer_pending
             || clip_pending_deactivate
-            || island_view.has_pending_hide_grace()
+            || (island_effectively_visible && island_view.has_pending_hide_grace())
+            || island_view.is_drag_active()
         {
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
             }
-        } else if island_wave {
+        } else if island_effectively_visible && island_wave {
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, false, 55, QS_ALLINPUT);
             }
@@ -11949,6 +12907,13 @@ fn main() {
     if let Some(hwnd) = alt_tab_hwnd.take() {
         unsafe {
             let _ = DestroyWindow(hwnd);
+        }
+    }
+    stats_worker.shutdown_and_flush(Duration::from_millis(250));
+    screen_time.shutdown_and_flush(Duration::from_millis(250));
+    if wts_session_registered {
+        unsafe {
+            let _ = WTSUnRegisterSessionNotification(dock_hwnd);
         }
     }
     drop(preview_pop);
@@ -13140,17 +14105,18 @@ fn dispatch_quick_tool_action(
     }
 }
 
-fn summarize_dock_ai_widget(
+fn summarize_dock_ai_widget<'a>(
     ai_mgr: &AiQuotaManager,
+    active_slot_id: impl Fn(AiProvider) -> &'a str,
 ) -> (Option<AiProvider>, &'static str, Option<u8>, String) {
     let mut best_provider: Option<AiProvider> = None;
     let mut best_tag = "AI";
     let mut best_pct: Option<u8> = None;
     let mut tooltip_parts = Vec::new();
 
-    for provider in [AiProvider::Claude, AiProvider::Codex, AiProvider::Antigravity] {
-        let slot = AiAccountStore::get_active_slot(provider);
-        let state = ai_mgr.get_state(provider, &slot.id);
+    for provider in AiProvider::ALL {
+        let slot_id = active_slot_id(provider);
+        let state = ai_mgr.get_state(provider, slot_id);
         if state.windows.is_empty() || state.needs_sign_in {
             continue;
         }
@@ -13158,8 +14124,7 @@ fn summarize_dock_ai_widget(
         let rem_pct = ((1.0 - max_used).clamp(0.0, 1.0) * 100.0).round() as u8;
         let (tag, name) = match provider {
             AiProvider::Claude => ("CLD", "Claude"),
-            AiProvider::Codex => ("CDX", "Codex"),
-            AiProvider::Antigravity => ("AGY", "Antigravity"),
+            AiProvider::Codex => ("GPT", "ChatGPT"),
         };
         tooltip_parts.push(format!("{name} {rem_pct}%"));
         if best_pct.is_none_or(|cur| rem_pct < cur) {
@@ -16324,5 +17289,31 @@ mod tests {
             "notepad",
             "Notepad",
         ));
+    }
+
+    #[test]
+    fn island_work_area_geometry_clamps_to_work_area_and_top_taskbar() {
+        // Top-docked taskbar shifts work.top to 48 and shrinks height
+        let work = RECT {
+            left: 100,
+            top: 48,
+            right: 1100,
+            bottom: 648,
+        };
+        let (scale, w_px, h_px, x, y) = island_work_area_geometry(work, 1.5, 1.0);
+        assert!(scale > 0.0 && scale <= 1.5);
+        assert_eq!(y, work.top);
+        assert!(x >= work.left);
+        assert!(x + w_px as i32 <= work.right);
+        assert!(y + h_px as i32 <= work.bottom);
+    }
+
+    #[test]
+    fn heavy_stats_sampling_gates_on_monitor_tab_or_island_stats_only() {
+        assert!(!should_sample_heavy_stats(false, false, None));
+        assert!(!should_sample_heavy_stats(false, true, Some(StatsTab::Storage)));
+        assert!(should_sample_heavy_stats(false, true, Some(StatsTab::Monitor)));
+        assert!(should_sample_heavy_stats(true, false, None));
+        assert!(should_sample_heavy_stats(true, true, Some(StatsTab::Storage)));
     }
 }

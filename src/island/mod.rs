@@ -1,50 +1,80 @@
+mod ai_view;
+mod converter_view;
+mod screentime_view;
+mod stats_view;
+mod ticker_view;
+mod weather_view;
+
+pub use converter_view::{DropRoute, DropZone};
+
+use crate::ai::analytics::{AiActivityRange, ProviderAnalyticsSnapshot};
 use crate::ai::oauth::{start_sign_in, AuthToastEvent};
 use crate::ai::quota::AiQuotaManager;
-use crate::ai::store::{AccountSlot, AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
-use crate::config::{AppConfig, IslandVisibilityMode, WidgetPlacement};
+use crate::ai::store::{AccountSlot, AiAccountStore, AiProvider, DEFAULT_SLOT_ID};
+use crate::config::{AppConfig, IslandVisibilityMode, TickerFont, TickerMotion, WidgetPlacement};
 use crate::gfx::dcomp::{
     point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, GlassButtonStyle,
-    LiquidDropletParams, SurfaceRole, TextAlign,
+    SurfaceRole, TextAlign,
 };
 use crate::gfx::spring::Spring;
 use crate::shell::windows::launch_target;
 use crate::sys::audio::{AudioDeviceInfo, AudioState, MicUsageState};
+use crate::sys::converter::{
+    heic_encoder_available, ConvertBatchRequest, ConvertBatchSnapshot, ConvertFormat,
+    ConvertSizePreset,
+};
 use crate::sys::media::MediaSnapshot;
 use crate::sys::notifications::SystemNotification;
-use crate::sys::power::PowerEvent;
+use crate::sys::power::{BatteryHealth, PowerEvent};
+use crate::sys::screentime::{ScreenTimeRange, ScreenTimeViewData};
 use crate::sys::shelf::{ShelfKind, ShelfStore, MAX_SHELF_ITEMS};
+use crate::sys::stats::SystemSnapshot;
 use crate::sys::updater::UpdateStatus;
 pub use crate::sys::weather::{WeatherLocation, WeatherSearchState};
-use crate::sys::weather::{WeatherKind, WeatherSnapshot};
+use crate::sys::weather::{format_temp, WeatherKind, WeatherSnapshot};
+use ai_view::{format_hub_ai_subtitle, provider_tab_label, AI_EXPANDED_H};
+use converter_view::{
+    drop_zone_for_cursor, quality_pct_from_x, resolve_drop_route_at_point, ConverterUiState,
+    CONVERTER_EXPANDED_H, DRAG_OVERLAY_H, DRAG_OVERLAY_W,
+};
+use screentime_view::{
+    format_duration_short, format_hub_screentime_subtitle, MostUsedMode, ScreenTimeIconCache,
+    SCREENTIME_EXPANDED_H, SCREENTIME_VISIBLE_APPS,
+};
+use stats_view::{StatsMetric, STATS_EXPANDED_H};
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use ticker_view::{
+    format_ticker_countdown, ticker_idle_pill_target_size, TickerFonts, TickerUiState,
+    TICKER_EXPANDED_H,
+};
+use weather_view::WEATHER_EXPANDED_H;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1Factory1};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
-pub const ISLAND_HOST_W: u32 = 460;
-pub const ISLAND_HOST_H: u32 = 410;
+pub const ISLAND_HOST_W: u32 = 680;
+pub const ISLAND_HOST_H: u32 = 460;
 
 const IDLE_PILL_H: f32 = 30.0;
 const IDLE_PILL_TOP_Y: f32 = TOP_MARGIN;
 const COMPACT_W: f32 = 308.0;
 const COMPACT_H: f32 = 46.0;
 const EXPANDED_W: f32 = 436.0;
+const HUB_W: f32 = 600.0;
+const DETAIL_W: f32 = 660.0;
 
-const UPPER_TABS_TOP_OFFSET: f32 = 10.0;
-const UPPER_TABS_H: f32 = 32.0;
-const UPPER_HEADER_SIDE_PAD: f32 = 12.0;
-const UPPER_HEADER_GAP: f32 = 8.0;
-const UPPER_SETTINGS_BTN_SIZE: f32 = 32.0;
+const DETAIL_HEADER_TOP: f32 = 10.0;
+const DETAIL_HEADER_H: f32 = 32.0;
 const CONTENT_TOP_OFFSET: f32 = 50.0;
 
+const HUB_EXPANDED_H: f32 = 306.0;
 const MEDIA_EXPANDED_H: f32 = 198.0;
 const NOTIF_EXPANDED_H: f32 = 348.0;
 const SEARCH_EXPANDED_H: f32 = 214.0;
 const SHELF_EXPANDED_H: f32 = 324.0;
-const WEATHER_EXPANDED_H: f32 = 376.0;
-const AI_EXPANDED_H: f32 = 312.0;
 const TIMER_EXPANDED_H: f32 = 232.0;
 
 const MAX_NOTIF_HISTORY: usize = 25;
@@ -78,6 +108,7 @@ const TOP_MARGIN: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandPage {
+    Hub,
     Media,
     Notifications,
     Search,
@@ -85,10 +116,15 @@ pub enum IslandPage {
     Weather,
     Ai,
     Timer,
+    Stats,
+    Converter,
+    ScreenTime,
+    Ticker,
 }
 
 impl IslandPage {
-    pub const ALL: [IslandPage; 7] = [
+    pub const ALL: [IslandPage; 12] = [
+        IslandPage::Hub,
         IslandPage::Media,
         IslandPage::Notifications,
         IslandPage::Search,
@@ -96,9 +132,31 @@ impl IslandPage {
         IslandPage::Weather,
         IslandPage::Ai,
         IslandPage::Timer,
+        IslandPage::Stats,
+        IslandPage::Converter,
+        IslandPage::ScreenTime,
+        IslandPage::Ticker,
     ];
 
-    pub const SHELF_INDEX: usize = 3;
+    pub const HUB_INDEX: usize = 0;
+    pub const SHELF_INDEX: usize = 4;
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Hub => "ChalzDock",
+            Self::Media => "Media",
+            Self::Notifications => "Alerts",
+            Self::Search => "Search",
+            Self::Shelf => "Shelf",
+            Self::Weather => "Weather",
+            Self::Ai => "AI",
+            Self::Timer => "Timer",
+            Self::Stats => "Stats",
+            Self::Converter => "Convert",
+            Self::ScreenTime => "Screen Time",
+            Self::Ticker => "Ticker",
+        }
+    }
 }
 
 pub fn page_index_of(page: IslandPage) -> usize {
@@ -680,6 +738,17 @@ pub enum IslandAction {
     TimerReset,
     TimerSetPreset(u32),
     RefreshWeather,
+    SetWeatherFahrenheit(bool),
+    OpenSystemMonitor,
+    SubmitConvertBatch(ConvertBatchRequest),
+    ClearConvertBatch,
+    BrowseConvertFiles,
+    PickConvertOutputDir,
+    RevealConvertedFile(PathBuf),
+    SetTickerFont(TickerFont),
+    SetTickerMotion(TickerMotion),
+    SetTickerDefaultMins(u32),
+    TickerInputFocusChanged(bool),
     SearchWeatherLocations(String),
     SelectWeatherLocation(WeatherLocation),
     ResetWeatherLocationAuto,
@@ -693,10 +762,12 @@ pub enum IslandAction {
     ToggleAiBlur,
     RefreshAi(AiProvider),
     OpenAiDashboard(AiProvider),
+    EnableScreenTime,
     ShelfActivateItem(u64),
     ShelfRemoveItem(u64),
     ShelfClearAll,
     TriggerAppUpdate,
+    OpenNotificationsFromToast,
     DismissToast,
     NotificationHistoryDismissed {
         seq_id: u64,
@@ -717,6 +788,25 @@ enum HitTarget {
     RunRecentWebSearch(String),
     ToggleAudioOutputPicker,
     ToggleMicMute,
+    SelectStatsMetric(StatsMetric),
+    ConverterSetFormat(ConvertFormat),
+    ConverterQualityRail(D2D_RECT_F),
+    ConverterSetSize(ConvertSizePreset),
+    ConverterToggleStripMetadata,
+    ConverterAddFile(PathBuf),
+    ConverterRemoveAt(usize),
+    ConverterClear,
+    TickerApplyPreset(&'static str),
+    TickerClearDraft,
+    TickerSetTimerPreset(Option<u32>),
+    TickerStepMins(i32),
+    TickerShow,
+    TickerStop,
+    ScreenTimeSetRange(ScreenTimeRange),
+    ScreenTimeStepOffset(i32),
+    ScreenTimeSetMostUsedMode(MostUsedMode),
+    AiSetActivityRange(AiActivityRange),
+    AiToggleAccountBar,
 }
 
 struct HitBox {
@@ -908,13 +998,75 @@ impl FocusTimerState {
     }
 }
 
+struct CachedAiAccounts {
+    slots: HashMap<AiProvider, Vec<AccountSlot>>,
+    active: HashMap<AiProvider, AccountSlot>,
+    blur_on: bool,
+}
+
+impl CachedAiAccounts {
+    fn load() -> Self {
+        let mut slots = HashMap::new();
+        let mut active = HashMap::new();
+        for prov in AiProvider::ALL {
+            slots.insert(prov, AiAccountStore::get_slots(prov));
+            active.insert(prov, AiAccountStore::get_active_slot(prov));
+        }
+        let blur_on = AiAccountStore::is_blur_enabled();
+        Self {
+            slots,
+            active,
+            blur_on,
+        }
+    }
+
+    fn slots(&self, provider: AiProvider) -> &[AccountSlot] {
+        self.slots.get(&provider).map_or(&[], Vec::as_slice)
+    }
+
+    fn active_slot(&self, provider: AiProvider) -> AccountSlot {
+        self.active.get(&provider).cloned().unwrap_or_else(|| AccountSlot {
+            id: DEFAULT_SLOT_ID.to_string(),
+            label: "Acc 1".to_string(),
+            cred_dir: None,
+            is_default: true,
+        })
+    }
+
+    fn active_slot_id(&self, provider: AiProvider) -> &str {
+        self.active
+            .get(&provider)
+            .map_or(DEFAULT_SLOT_ID, |slot| slot.id.as_str())
+    }
+}
+
 pub struct DynamicIslandView {
     pub surface: CompositionSurface,
+    d2d_factory: ID2D1Factory1,
     pub host_w: f32,
     pub pill_rect: D2D_RECT_F,
     pub page_index: usize,
     pub expanded: bool,
     pub is_hidden: bool,
+    effectively_visible: bool,
+    stats_selected_metric: StatsMetric,
+    battery_health: BatteryHealth,
+    converter_ui: ConverterUiState,
+    ticker_ui: TickerUiState,
+    ticker_fonts: TickerFonts,
+    drag_drop_zone: DropZone,
+    drag_has_convertible: Option<bool>,
+    screentime_data: ScreenTimeViewData,
+    screentime_today_total_secs: u64,
+    screentime_range: ScreenTimeRange,
+    screentime_offset: i32,
+    screentime_most_used_mode: MostUsedMode,
+    screentime_scroll: usize,
+    screentime_icons: ScreenTimeIconCache,
+    ai_analytics_snap: ProviderAnalyticsSnapshot,
+    ai_activity_range: AiActivityRange,
+    ai_account_bar_open: bool,
+    ai_accounts_cache: CachedAiAccounts,
     visibility_mode: IslandVisibilityMode,
     hover_hide_delay_ms: u32,
     was_hovering_or_edge: bool,
@@ -979,11 +1131,16 @@ pub struct DynamicIslandView {
     fmt_title: IDWriteTextFormat,
     fmt_title_lg: IDWriteTextFormat,
     fmt_timer_hero: IDWriteTextFormat,
-    fmt_temp_hero: IDWriteTextFormat,
+    fmt_weather_hero: IDWriteTextFormat,
+    fmt_kpi: IDWriteTextFormat,
+    fmt_kpi_right: IDWriteTextFormat,
     fmt_sub: IDWriteTextFormat,
+    fmt_sub_right: IDWriteTextFormat,
+    fmt_sub_center: IDWriteTextFormat,
     fmt_tiny: IDWriteTextFormat,
     fmt_tiny_right: IDWriteTextFormat,
     fmt_tiny_center: IDWriteTextFormat,
+    fmt_micro: IDWriteTextFormat,
     fmt_center: IDWriteTextFormat,
     fmt_right: IDWriteTextFormat,
     fmt_idle_clock: IDWriteTextFormat,
@@ -1034,13 +1191,37 @@ impl DynamicIslandView {
                 TextAlign::Left,
                 false,
             )?,
-            fmt_temp_hero: gfx.create_text_format(
-                37.0,
-                FontWeight::SemiBold,
+            fmt_weather_hero: gfx.create_text_format(
+                48.0,
+                FontWeight::Normal,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_kpi: gfx.create_text_format(
+                22.0,
+                FontWeight::Bold,
+                TextAlign::Left,
+                false,
+            )?,
+            fmt_kpi_right: gfx.create_text_format(
+                20.0,
+                FontWeight::Bold,
                 TextAlign::Right,
                 false,
             )?,
             fmt_sub: gfx.create_text_format(11.0, FontWeight::Normal, TextAlign::Left, false)?,
+            fmt_sub_right: gfx.create_text_format(
+                11.0,
+                FontWeight::Normal,
+                TextAlign::Right,
+                false,
+            )?,
+            fmt_sub_center: gfx.create_text_format(
+                11.0,
+                FontWeight::Normal,
+                TextAlign::Center,
+                false,
+            )?,
             fmt_tiny: gfx.create_text_format(9.5, FontWeight::SemiBold, TextAlign::Left, false)?,
             fmt_tiny_right: gfx.create_text_format(
                 9.5,
@@ -1050,6 +1231,12 @@ impl DynamicIslandView {
             )?,
             fmt_tiny_center: gfx.create_text_format(
                 9.5,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
+            fmt_micro: gfx.create_text_format(
+                8.5,
                 FontWeight::SemiBold,
                 TextAlign::Center,
                 false,
@@ -1097,6 +1284,7 @@ impl DynamicIslandView {
                 false,
             )?,
             surface,
+            d2d_factory: gfx.d2d_factory.clone(),
             host_w: ISLAND_HOST_W as f32,
             pill_rect: rect_f(
                 (ISLAND_HOST_W as f32 - idle_w) * 0.5,
@@ -1104,9 +1292,28 @@ impl DynamicIslandView {
                 idle_w,
                 idle_h,
             ),
-            page_index: 0,
+            page_index: IslandPage::HUB_INDEX,
             expanded: false,
             is_hidden: false,
+            effectively_visible: true,
+            stats_selected_metric: StatsMetric::default(),
+            battery_health: BatteryHealth::default(),
+            converter_ui: ConverterUiState::new(heic_encoder_available()),
+            ticker_ui: TickerUiState::new(TickerFont::default(), TickerMotion::default(), 15),
+            ticker_fonts: TickerFonts::new(&gfx.dwrite)?,
+            drag_drop_zone: DropZone::Shelf,
+            drag_has_convertible: None,
+            screentime_data: ScreenTimeViewData::default(),
+            screentime_today_total_secs: 0,
+            screentime_range: ScreenTimeRange::Day,
+            screentime_offset: 0,
+            screentime_most_used_mode: MostUsedMode::Apps,
+            screentime_scroll: 0,
+            screentime_icons: ScreenTimeIconCache::new(),
+            ai_analytics_snap: ProviderAnalyticsSnapshot::default(),
+            ai_activity_range: AiActivityRange::OneDay,
+            ai_account_bar_open: false,
+            ai_accounts_cache: CachedAiAccounts::load(),
             dnd_active: false,
             awake_active: false,
             mic_usage: MicUsageState::default(),
@@ -1178,6 +1385,32 @@ impl DynamicIslandView {
         }
     }
 
+    pub fn set_effectively_visible(&mut self, visible: bool) {
+        if self.effectively_visible != visible {
+            self.effectively_visible = visible;
+            if visible {
+                self.render_dirty = true;
+            } else {
+                self.end_slider_drag(true);
+            }
+        }
+    }
+
+    pub fn is_slider_dragging(&self) -> bool {
+        self.converter_ui.dragging_quality
+    }
+
+    fn end_slider_drag(&mut self, suppress_click: bool) {
+        if suppress_click {
+            if self.converter_ui.cancel_slider_drag() {
+                self.render_dirty = true;
+            }
+        } else if self.converter_ui.dragging_quality {
+            self.converter_ui.dragging_quality = false;
+            self.render_dirty = true;
+        }
+    }
+
     pub fn set_visibility_mode(&mut self, mode: IslandVisibilityMode) {
         let changed = self.visibility_mode != mode;
         self.visibility_mode = mode;
@@ -1232,8 +1465,60 @@ impl DynamicIslandView {
         AiProvider::ALL[self.ai_provider_index % AiProvider::ALL.len()]
     }
 
+    pub fn screentime_query_key(&self) -> (ScreenTimeRange, i32) {
+        (self.screentime_range, self.screentime_offset)
+    }
+
+    pub fn set_screentime_data(&mut self, data: ScreenTimeViewData, today_total_secs: u64) {
+        let max_scroll = data.top_apps.len().saturating_sub(SCREENTIME_VISIBLE_APPS);
+        self.screentime_scroll = self.screentime_scroll.min(max_scroll);
+        self.screentime_data = data;
+        self.screentime_today_total_secs = today_total_secs;
+        self.render_dirty = true;
+    }
+
+    pub fn ai_analytics_query_key(&self) -> (AiProvider, AiActivityRange) {
+        (self.active_ai_provider(), self.ai_activity_range)
+    }
+
+    pub fn set_ai_analytics_snapshot(&mut self, snap: ProviderAnalyticsSnapshot) {
+        self.ai_analytics_snap = snap;
+        self.render_dirty = true;
+    }
+
+    pub fn refresh_ai_accounts_cache(&mut self) {
+        self.ai_accounts_cache = CachedAiAccounts::load();
+        self.render_dirty = true;
+    }
+
+    pub(super) fn cached_ai_slots(&self, provider: AiProvider) -> &[AccountSlot] {
+        self.ai_accounts_cache.slots(provider)
+    }
+
+    pub(super) fn cached_ai_active_slot(&self, provider: AiProvider) -> AccountSlot {
+        self.ai_accounts_cache.active_slot(provider)
+    }
+
+    pub fn cached_active_slot_id(&self, provider: AiProvider) -> &str {
+        self.ai_accounts_cache.active_slot_id(provider)
+    }
+
+    pub(super) fn cached_ai_blur(&self) -> bool {
+        self.ai_accounts_cache.blur_on
+    }
+
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) {
         self.mouse_pos = pos;
+        if self.converter_ui.dragging_quality {
+            if let (Some((mx, _)), Some(rail)) = (pos, self.converter_ui.last_quality_rail) {
+                if self
+                    .converter_ui
+                    .set_quality_pct(quality_pct_from_x(mx, rail))
+                {
+                    self.render_dirty = true;
+                }
+            }
+        }
         let hovering_pill = self
             .mouse_pos
             .map(|(mx, my)| point_in_rect(mx, my, self.pill_rect))
@@ -1248,6 +1533,50 @@ impl DynamicIslandView {
         } else {
             self.notif_hover_anchor = None;
         }
+    }
+
+    /// Starts quality slider dragging on `WM_LBUTTONDOWN`. Returns `true` when pointer capture
+    /// should be acquired by the Island window.
+    pub fn handle_mouse_down(&mut self, x: f32, y: f32) -> bool {
+        self.converter_ui.suppress_next_click = false;
+        if !self.expanded
+            || self.toast.is_some()
+            || self.drag_in_progress
+            || self.current_page() != IslandPage::Converter
+            || self.converter_ui.format == ConvertFormat::Png
+            || self.converter_ui.batch.working
+        {
+            return false;
+        }
+        for hit in self.hits.iter().rev() {
+            if point_in_rect(x, y, hit.rect) {
+                if let HitTarget::ConverterQualityRail(rail) = hit.target {
+                    self.converter_ui.dragging_quality = true;
+                    self.converter_ui.suppress_next_click = false;
+                    self.converter_ui.last_quality_rail = Some(rail);
+                    self.converter_ui
+                        .set_quality_pct(quality_pct_from_x(x, rail));
+                    self.render_dirty = true;
+                    return true;
+                }
+                break;
+            }
+        }
+        false
+    }
+
+    /// Finishes an active quality slider drag (or consumes a pending `WM_LBUTTONUP` after a
+    /// mid-drag cancellation). Returns `true` when the up event was consumed.
+    pub fn handle_mouse_up(&mut self, x: f32, _y: f32) -> bool {
+        let consumed = self.converter_ui.finish_or_consume_slider_up(x);
+        if consumed {
+            self.render_dirty = true;
+        }
+        consumed
+    }
+
+    pub fn cancel_pointer_drag(&mut self) {
+        self.end_slider_drag(true);
     }
 
     pub fn is_fully_hidden(&self) -> bool {
@@ -1288,7 +1617,9 @@ impl DynamicIslandView {
     fn post_hud_toast(&mut self, toast: IslandToast) {
         self.close_weather_search();
         self.close_web_search();
+        self.close_ticker_input();
         self.close_output_picker();
+        self.end_slider_drag(true);
         apply_hud_toast_state(
             &mut self.expanded,
             &mut self.web_search_focused,
@@ -1566,6 +1897,12 @@ impl DynamicIslandView {
             if page != IslandPage::Media {
                 self.close_output_picker();
             }
+            if page != IslandPage::Converter {
+                self.end_slider_drag(true);
+            }
+            if page != IslandPage::Ticker {
+                self.close_ticker_input();
+            }
             if page == IslandPage::Search && self.expanded {
                 self.focus_web_search();
             } else {
@@ -1590,15 +1927,23 @@ impl DynamicIslandView {
         self.expanded && self.current_page() == IslandPage::Search && self.web_search_focused
     }
 
-    /// Returns `true` when either the inline Weather city search OR the Instant Web Search
-    /// tab is actively accepting keyboard input.
+    /// Returns `true` when inline Weather city search, Instant Web Search, or Ticker message
+    /// input is actively accepting keyboard input.
     pub fn is_keyboard_input_active(&self) -> bool {
         is_keyboard_input_active_state(
             self.weather_search_open,
             self.expanded,
             self.current_page(),
             self.web_search_focused,
-        )
+        ) || (self.expanded
+            && self.current_page() == IslandPage::Ticker
+            && self.ticker_ui.input_focused)
+    }
+
+    pub fn close_ticker_input(&mut self) {
+        if self.ticker_ui.blur_input() {
+            self.render_dirty = true;
+        }
     }
 
     fn focus_web_search(&mut self) {
@@ -1689,6 +2034,13 @@ impl DynamicIslandView {
                 self.hits_dirty = true;
                 self.render_dirty = true;
             }
+        } else if self.expanded
+            && self.current_page() == IslandPage::Ticker
+            && self.ticker_ui.input_focused
+            && self.ticker_ui.on_char(ch)
+        {
+            self.hits_dirty = true;
+            self.render_dirty = true;
         }
         None
     }
@@ -1735,6 +2087,29 @@ impl DynamicIslandView {
             return action;
         }
 
+        if self.expanded
+            && self.current_page() == IslandPage::Ticker
+            && self.ticker_ui.input_focused
+        {
+            let (changed, submitted) = self.ticker_ui.on_key_down(vk, Instant::now());
+            if submitted {
+                self.expanded = false;
+                self.page_index = IslandPage::HUB_INDEX;
+                self.tab_lens_slot.target = self.page_index as f32;
+                self.hits.clear();
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                return Some(IslandAction::TickerInputFocusChanged(false));
+            }
+            if changed {
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                if !self.ticker_ui.input_focused {
+                    return Some(IslandAction::TickerInputFocusChanged(false));
+                }
+            }
+        }
+
         None
     }
 
@@ -1779,8 +2154,53 @@ impl DynamicIslandView {
                     self.render_dirty = true;
                     return true;
                 }
+                IslandPage::Converter if self.converter_ui.queue_max_scroll > 0.5 => {
+                    if self.converter_ui.scroll_queue(step_dir) {
+                        self.hits_dirty = true;
+                        self.render_dirty = true;
+                        return true;
+                    }
+                    return false;
+                }
+                IslandPage::ScreenTime
+                    if self.screentime_most_used_mode == MostUsedMode::Apps
+                        && self.screentime_data.top_apps.len() > SCREENTIME_VISIBLE_APPS =>
+                {
+                    let max_scroll = self
+                        .screentime_data
+                        .top_apps
+                        .len()
+                        .saturating_sub(SCREENTIME_VISIBLE_APPS);
+                    let next = if step_dir < 0 {
+                        self.screentime_scroll
+                            .saturating_sub(step_dir.unsigned_abs())
+                    } else {
+                        self.screentime_scroll.saturating_add(step_dir as usize)
+                    }
+                    .min(max_scroll);
+                    if next != self.screentime_scroll {
+                        self.screentime_scroll = next;
+                        self.render_dirty = true;
+                        return true;
+                    }
+                    return false;
+                }
                 _ => {}
             }
+        }
+
+        if !self.expanded && self.toast.is_none() {
+            let next_page = step_collapsed_page(
+                self.current_page(),
+                step_dir,
+                self.show_idle_media,
+                self.show_idle_weather,
+                self.show_idle_ai,
+                self.show_idle_timer,
+            );
+            self.select_page(page_index_of(next_page));
+            self.render_dirty = true;
+            return true;
         }
 
         self.move_page(step_dir);
@@ -1831,6 +2251,97 @@ impl DynamicIslandView {
         self.open_to_page(IslandPage::Timer);
     }
 
+    /// Expands the Dynamic Island to the Home Hub.
+    #[allow(dead_code)]
+    pub fn expand_to_hub(&mut self) {
+        self.open_to_page(IslandPage::Hub);
+    }
+
+    /// Expands the Dynamic Island directly to the System Stats view.
+    #[allow(dead_code)]
+    pub fn expand_to_stats(&mut self) {
+        self.open_to_page(IslandPage::Stats);
+    }
+
+    /// Expands the Dynamic Island directly to the File Converter view.
+    #[allow(dead_code)]
+    pub fn expand_to_converter(&mut self) {
+        self.open_to_page(IslandPage::Converter);
+    }
+
+    pub fn set_battery_health(&mut self, health: BatteryHealth) {
+        if self.battery_health != health {
+            self.battery_health = health;
+            if self.expanded && self.current_page() == IslandPage::Stats {
+                self.render_dirty = true;
+            }
+        }
+    }
+
+    pub fn sync_converter_and_ticker_config(&mut self, cfg: &AppConfig) {
+        self.converter_ui
+            .set_output_dir(cfg.converter_output_dir.as_deref().map(PathBuf::from));
+        self.ticker_ui.sync_from_config(cfg);
+        self.render_dirty = true;
+    }
+
+    pub fn set_converter_output_dir(&mut self, dir: Option<PathBuf>) {
+        self.converter_ui.set_output_dir(dir);
+        self.render_dirty = true;
+    }
+
+    pub fn set_converter_batch(&mut self, batch: ConvertBatchSnapshot) {
+        if self.converter_ui.batch != batch {
+            self.converter_ui.batch = batch;
+            self.hits_dirty = true;
+            self.render_dirty = true;
+        }
+    }
+
+    pub fn add_converter_files(&mut self, paths: &[PathBuf]) -> usize {
+        let added = self.converter_ui.add_files(paths);
+        if added > 0 {
+            self.hits_dirty = true;
+            self.render_dirty = true;
+        }
+        added
+    }
+
+    pub fn open_converter_with_files(&mut self, paths: Vec<PathBuf>) {
+        self.drag_in_progress = false;
+        self.auto_expanded_for_drag = false;
+        self.drag_has_convertible = None;
+        self.converter_ui.add_files(&paths);
+        self.open_to_page(IslandPage::Converter);
+    }
+
+    pub(super) fn drag_allows_convert(&self) -> bool {
+        self.drag_has_convertible.unwrap_or(false)
+    }
+
+    pub fn update_drag_cursor(&mut self, cursor_dip: Option<(f32, f32)>) -> bool {
+        if !self.drag_in_progress {
+            return false;
+        }
+        let next = drop_zone_for_cursor(self.pill_rect, cursor_dip, self.drag_allows_convert());
+        if next != self.drag_drop_zone {
+            self.drag_drop_zone = next;
+            self.render_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn resolve_file_drop(
+        &self,
+        paths: &[PathBuf],
+        has_convertible: bool,
+        drop_dip: Option<(f32, f32)>,
+    ) -> DropRoute {
+        resolve_drop_route_at_point(self.pill_rect, paths, has_convertible, drop_dip)
+    }
+
     /// Returns `(running, formatted_mmss, remaining_fraction)` for the Focus Timer.
     pub fn timer_status_snapshot(&self) -> (bool, String, f32) {
         let rem = self.timer.remaining_at(Instant::now());
@@ -1838,12 +2349,22 @@ impl DynamicIslandView {
         (self.timer.running, format_mmss(rem), frac)
     }
 
-    pub fn expand_to_shelf_for_drag(&mut self) {
+    pub fn expand_to_shelf_for_drag(
+        &mut self,
+        has_convertible: bool,
+        cursor_dip: Option<(f32, f32)>,
+    ) {
         self.drag_in_progress = true;
+        self.drag_has_convertible = Some(has_convertible);
+        let target_x0 = (self.host_w - DRAG_OVERLAY_W) * 0.5;
+        let target_rect = rect_f(target_x0, TOP_MARGIN, DRAG_OVERLAY_W, DRAG_OVERLAY_H);
+        self.drag_drop_zone = drop_zone_for_cursor(target_rect, cursor_dip, has_convertible);
         self.dismiss_toast();
         self.close_weather_search();
         self.close_web_search();
+        self.close_ticker_input();
         self.close_output_picker();
+        self.end_slider_drag(true);
         if apply_drag_enter(
             &mut self.expanded,
             &mut self.page_index,
@@ -1853,17 +2374,23 @@ impl DynamicIslandView {
             self.hits.clear();
             self.hits_dirty = true;
         }
+        self.render_dirty = true;
     }
 
     pub fn collapse_after_drag_leave_if_auto(&mut self) {
         self.drag_in_progress = false;
+        self.drag_drop_zone = DropZone::Shelf;
+        self.drag_has_convertible = None;
         if apply_drag_leave(&mut self.expanded, &mut self.auto_expanded_for_drag) {
             self.close_weather_search();
             self.close_web_search();
+            self.close_ticker_input();
             self.close_output_picker();
+            self.end_slider_drag(true);
             self.hits.clear();
             self.hits_dirty = true;
         }
+        self.render_dirty = true;
     }
 
     pub fn finish_shelf_drop(&mut self) {
@@ -2002,10 +2529,166 @@ impl DynamicIslandView {
                 &mut self.render_dirty,
             ),
             HitTarget::ToggleMicMute => Some(IslandAction::ToggleMicMute),
+            HitTarget::SelectStatsMetric(metric) => {
+                if self.stats_selected_metric != metric {
+                    self.stats_selected_metric = metric;
+                    self.render_dirty = true;
+                }
+                None
+            }
+            HitTarget::ConverterSetFormat(fmt) => {
+                if self.converter_ui.format != fmt {
+                    self.converter_ui.format = fmt;
+                    if fmt == ConvertFormat::Png {
+                        self.end_slider_drag(true);
+                    }
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                }
+                None
+            }
+            HitTarget::ConverterQualityRail(rail) => {
+                if self
+                    .converter_ui
+                    .set_quality_pct(quality_pct_from_x(x, rail))
+                {
+                    self.render_dirty = true;
+                }
+                None
+            }
+            HitTarget::ConverterSetSize(sz) => {
+                if self.converter_ui.size != sz {
+                    self.converter_ui.size = sz;
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                }
+                None
+            }
+            HitTarget::ConverterToggleStripMetadata => {
+                self.converter_ui.strip_metadata = !self.converter_ui.strip_metadata;
+                self.render_dirty = true;
+                None
+            }
+            HitTarget::ConverterAddFile(path) => {
+                self.converter_ui.add_files(&[path]);
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                None
+            }
+            HitTarget::ConverterRemoveAt(idx) => {
+                if self.converter_ui.remove_at(idx) {
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                }
+                None
+            }
+            HitTarget::ConverterClear => {
+                self.converter_ui.clear_all();
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                Some(IslandAction::ClearConvertBatch)
+            }
+            HitTarget::TickerApplyPreset(preset) => {
+                self.ticker_ui.draft_text = preset.to_string();
+                self.ticker_ui.caret_epoch = Instant::now();
+                self.ticker_ui.caret_on = true;
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                None
+            }
+            HitTarget::TickerClearDraft => {
+                self.ticker_ui.draft_text.clear();
+                self.ticker_ui.focus_input();
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                Some(IslandAction::TickerInputFocusChanged(true))
+            }
+            HitTarget::TickerSetTimerPreset(mins_opt) => {
+                let changed_mins = self.ticker_ui.set_timer_preset(mins_opt);
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                changed_mins.map(IslandAction::SetTickerDefaultMins)
+            }
+            HitTarget::TickerStepMins(delta) => {
+                let mins = self.ticker_ui.step_duration(delta);
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                Some(IslandAction::SetTickerDefaultMins(mins))
+            }
+            HitTarget::TickerShow => {
+                if self.ticker_ui.start_at(Instant::now()) {
+                    self.expanded = false;
+                    self.page_index = IslandPage::HUB_INDEX;
+                    self.tab_lens_slot.target = self.page_index as f32;
+                    self.hits.clear();
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                    return Some(IslandAction::TickerInputFocusChanged(false));
+                }
+                None
+            }
+            HitTarget::TickerStop => {
+                self.ticker_ui.stop();
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                None
+            }
+            HitTarget::ScreenTimeSetRange(range) => {
+                if self.screentime_range != range || self.screentime_offset != 0 {
+                    self.screentime_range = range;
+                    self.screentime_offset = 0;
+                    self.screentime_scroll = 0;
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                }
+                None
+            }
+            HitTarget::ScreenTimeStepOffset(delta) => {
+                let next = (self.screentime_offset + delta).min(0);
+                if next != self.screentime_offset {
+                    self.screentime_offset = next;
+                    self.screentime_scroll = 0;
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                }
+                None
+            }
+            HitTarget::ScreenTimeSetMostUsedMode(mode) => {
+                if self.screentime_most_used_mode != mode {
+                    self.screentime_most_used_mode = mode;
+                    self.screentime_scroll = 0;
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                }
+                None
+            }
+            HitTarget::AiSetActivityRange(range) => {
+                if self.ai_activity_range != range {
+                    self.ai_activity_range = range;
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                }
+                None
+            }
+            HitTarget::AiToggleAccountBar => {
+                self.ai_account_bar_open = !self.ai_account_bar_open;
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                None
+            }
             HitTarget::External(action) => {
                 match action {
                     IslandAction::DismissToast => {
                         self.dismiss_toast();
+                    }
+                    IslandAction::OpenNotificationsFromToast => {
+                        self.dismiss_toast();
+                        self.expanded = true;
+                        self.select_page(page_index_of(IslandPage::Notifications));
+                        self.mark_all_notifications_read();
+                        self.hits.clear();
+                        self.hits_dirty = true;
+                        self.render_dirty = true;
                     }
                     IslandAction::TriggerAppUpdate => {
                         self.dismiss_toast();
@@ -2015,21 +2698,44 @@ impl DynamicIslandView {
                         self.expanded = false;
                         self.close_weather_search();
                         self.close_web_search();
+                        self.close_ticker_input();
                         self.close_output_picker();
+                        self.end_slider_drag(true);
                         self.hits.clear();
                         self.hits_dirty = true;
                         self.render_dirty = true;
                     }
                     IslandAction::SelectPage(idx) => {
-                        let was_web_focused = self.is_web_search_active();
+                        let was_kb_focused = self.is_keyboard_input_active();
                         self.select_page(idx);
                         let now_web_focused = self.is_web_search_active();
-                        if now_web_focused && !was_web_focused {
+                        if now_web_focused && !was_kb_focused {
                             return Some(IslandAction::WebSearchFocusChanged(true));
                         }
-                        if was_web_focused && !now_web_focused {
+                        if was_kb_focused && !self.is_keyboard_input_active() {
                             return Some(IslandAction::WebSearchFocusChanged(false));
                         }
+                    }
+                    IslandAction::SetTickerFont(font) => {
+                        self.ticker_ui.font = font;
+                        self.render_dirty = true;
+                    }
+                    IslandAction::SetTickerMotion(motion) => {
+                        self.ticker_ui.motion = motion;
+                        self.ticker_ui.marquee_offset_dip = 0.0;
+                        self.render_dirty = true;
+                    }
+                    IslandAction::SetTickerDefaultMins(mins) => {
+                        self.ticker_ui.duration_mins = mins.clamp(1, 240);
+                        self.ticker_ui.untimed = false;
+                        self.render_dirty = true;
+                    }
+                    IslandAction::TickerInputFocusChanged(true) => {
+                        self.ticker_ui.focus_input();
+                        self.render_dirty = true;
+                    }
+                    IslandAction::TickerInputFocusChanged(false) => {
+                        self.close_ticker_input();
                     }
                     IslandAction::WebSearchFocusChanged(true) => {
                         self.focus_web_search();
@@ -2075,14 +2781,34 @@ impl DynamicIslandView {
                         if self.web_search_focused {
                             self.close_web_search();
                         }
+                        self.close_ticker_input();
                         self.close_output_picker();
+                        self.end_slider_drag(true);
+                        // Keep the active page selected so collapsing from AI / Weather /
+                        // Stats / Screen Time minimizes directly into that widget's compact pill.
                     }
                     IslandAction::ToggleExpand if !self.expanded => {
-                        if self.current_page() == IslandPage::Notifications {
+                        if self.ticker_ui.is_active()
+                            && self.toast.is_none()
+                            && !self.drag_in_progress
+                        {
+                            self.select_page(page_index_of(IslandPage::Ticker));
+                        } else if self.current_page() == IslandPage::Notifications {
                             self.mark_all_notifications_read();
                         } else if self.current_page() == IslandPage::Search {
                             self.focus_web_search();
                         }
+                    }
+                    IslandAction::OpenSystemMonitor => {
+                        self.expanded = false;
+                        self.close_weather_search();
+                        self.close_web_search();
+                        self.close_ticker_input();
+                        self.close_output_picker();
+                        self.end_slider_drag(true);
+                        self.hits.clear();
+                        self.hits_dirty = true;
+                        self.render_dirty = true;
                     }
                     _ => {}
                 }
@@ -2101,13 +2827,27 @@ impl DynamicIslandView {
             let (w, h) = toast_target_size(t);
             return (w, h, TOP_MARGIN);
         }
+        if self.drag_in_progress {
+            return (DRAG_OVERLAY_W, DRAG_OVERLAY_H, TOP_MARGIN);
+        }
         if self.expanded {
+            let page = self.current_page();
+            let w = expanded_width_for_page(page);
             let h = expanded_height_for_page(
-                self.current_page(),
+                page,
                 self.output_picker_open,
                 self.audio_outputs.len(),
             );
-            return (EXPANDED_W, h, TOP_MARGIN);
+            return (w, h, TOP_MARGIN);
+        }
+        if let Some(active_text) = self.ticker_ui.active_text.as_deref() {
+            if !active_text.is_empty() {
+                return ticker_idle_pill_target_size(
+                    active_text,
+                    self.ticker_ui.expires_at.is_some(),
+                    self.mouse_pos.is_some(),
+                );
+            }
         }
         if self.is_compact_timer_pill(media) {
             return (188.0, 38.0, TOP_MARGIN);
@@ -2129,6 +2869,11 @@ impl DynamicIslandView {
 
     fn compact_mode_is_idle_pill(&self, media: &MediaSnapshot) -> bool {
         let page = self.current_page();
+        let show_compact_media = if page == IslandPage::Hub {
+            media.is_playing
+        } else {
+            media.has_session
+        };
         let hidden_ai_or_shelf = self.toast.is_none()
             && !(self.timer.running && self.show_idle_timer)
             && ((page == IslandPage::Ai && !self.show_idle_ai)
@@ -2139,7 +2884,7 @@ impl DynamicIslandView {
                 self.timer.running,
                 self.show_idle_timer,
                 page,
-                media.has_session,
+                show_compact_media,
                 self.show_idle_media,
                 self.show_idle_weather,
             )
@@ -2147,6 +2892,11 @@ impl DynamicIslandView {
 
     fn compact_mode_is_timer_pill(&self, media: &MediaSnapshot) -> bool {
         let page = self.current_page();
+        let show_compact_media = if page == IslandPage::Hub {
+            media.is_playing
+        } else {
+            media.has_session
+        };
         let fallback_ai_or_shelf = self.toast.is_none()
             && self.show_idle_timer
             && self.timer.running
@@ -2158,7 +2908,7 @@ impl DynamicIslandView {
                 self.timer.running,
                 self.show_idle_timer,
                 page,
-                media.has_session,
+                show_compact_media,
                 self.show_idle_media,
                 self.show_idle_weather,
             )
@@ -2217,7 +2967,7 @@ impl DynamicIslandView {
             self.timer.running,
             self.mic_usage.active,
             self.is_drag_active(),
-        );
+        ) || self.ticker_ui.is_active();
         let want_hide = resolve_island_auto_hide(
             self.visibility_mode,
             dock_hidden,
@@ -2274,6 +3024,17 @@ impl DynamicIslandView {
         if !self.expanded || self.current_page() != IslandPage::Search || self.toast.is_some() {
             self.web_search_focused = false;
         }
+        if !self.expanded || self.current_page() != IslandPage::Ticker || self.toast.is_some() {
+            self.ticker_ui.blur_input();
+        }
+        if !self.expanded
+            || self.current_page() != IslandPage::Converter
+            || self.toast.is_some()
+            || self.converter_ui.batch.working
+            || self.converter_ui.format == ConvertFormat::Png
+        {
+            self.end_slider_drag(true);
+        }
         if !self.expanded || self.current_page() != IslandPage::Media || self.toast.is_some() {
             self.close_output_picker();
         }
@@ -2282,16 +3043,21 @@ impl DynamicIslandView {
             self.mark_all_notifications_read();
         }
 
-        // Smooth 5-bar waveform ticks at ~18fps when playing on Media page
-        let mut wave_active = false;
-        if self.hide_spring.value < 0.98
-            && media.is_playing
-            && self.current_page() == IslandPage::Media
-            && (self.expanded || self.show_idle_media)
-            && self.toast.is_none()
-        {
+        // Smooth 5-bar waveform ticks at ~18fps when live Now Playing waveform is visible
+        let wave_active = should_animate_media_waveform(
+            self.effectively_visible,
+            self.hide_spring.value < 0.98,
+            media.is_playing,
+            self.toast.is_none() && !self.drag_in_progress,
+            self.expanded,
+            self.current_page(),
+            self.show_idle_media,
+            self.ticker_ui.is_active(),
+            self.compact_mode_is_timer_pill(media),
+            self.compact_mode_is_idle_pill(media),
+        );
+        if wave_active {
             self.wave_phase += dt * 7.2;
-            wave_active = true;
         }
 
         let mut caret_redraw = false;
@@ -2316,8 +3082,44 @@ impl DynamicIslandView {
             }
         }
 
+        if self.converter_ui.poll_metadata() {
+            self.render_dirty = true;
+        }
+
+        // Subtle refractive prism shimmer only while batch conversion is actively running and visible
+        if self.effectively_visible
+            && self.hide_spring.value < 0.98
+            && !self.is_hidden
+            && self.expanded
+            && self.current_page() == IslandPage::Converter
+            && self.converter_ui.batch.working
+            && self.toast.is_none()
+            && !self.drag_in_progress
+        {
+            self.converter_ui.prism_phase += dt * 3.2;
+            animating = true;
+        }
+
+        // Ticker auto-expiry, 1-Hz countdown redraw, caret blink, and 60Hz Marquee (strictly gated)
+        let (ticker_anim, ticker_redraw) = self.ticker_ui.advance(
+            dt,
+            now,
+            self.expanded,
+            self.current_page() == IslandPage::Ticker,
+            self.effectively_visible,
+            self.is_hidden || self.hide_spring.value >= 0.98,
+            self.toast.is_some() || self.drag_in_progress,
+        );
+        if ticker_anim {
+            animating = true;
+        }
+
         let dirty = std::mem::take(&mut self.render_dirty);
-        (animating, wave_active, timer_redraw || caret_redraw || dirty)
+        (
+            animating,
+            wave_active,
+            timer_redraw || caret_redraw || ticker_redraw || dirty,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2330,6 +3132,8 @@ impl DynamicIslandView {
         ai: &AiQuotaManager,
         weather: &WeatherSnapshot,
         shelf: &ShelfStore,
+        stats: &SystemSnapshot,
+        battery: &BatteryHealth,
         update_status: &UpdateStatus,
     ) {
         self.set_visibility_mode(cfg.island_visibility_mode);
@@ -2357,6 +3161,17 @@ impl DynamicIslandView {
             self.render_dirty = true;
         }
         self.sync_shelf_bitmaps(gfx, shelf);
+        if self.expanded
+            && self.current_page() == IslandPage::ScreenTime
+            && self.screentime_icons.sync_for_rows(
+                gfx,
+                &self.surface.dc,
+                &self.screentime_data.top_apps,
+            )
+        {
+            self.render_dirty = true;
+        }
+        self.converter_ui.poll_metadata();
         self.shelf_len = shelf.items().len().min(ISLAND_SHELF_VISIBLE_MAX);
         let (_, _, _) = shelf_visible_range(self.shelf_len, self.shelf_scroll, SHELF_VISIBLE_ROWS);
         self.shelf_scroll = self
@@ -2416,18 +3231,23 @@ impl DynamicIslandView {
 
         if let Some(toast) = self.toast.clone() {
             self.draw_toast(cfg, &toast, x0, y0, w, h);
+        } else if self.drag_in_progress {
+            self.draw_drag_drop_overlay(cfg, x0, y0, w, h, 1.0);
         } else {
             let page = self.current_page();
             let (compact_alpha, expanded_alpha) = crossfade_alphas(self.expand_alpha.value);
 
             // Compact layer: fades out cleanly before expanded layer fades in
             if compact_alpha > 0.01 {
-                if self.compact_mode_is_timer_pill(media) {
+                if self.ticker_ui.is_active() {
+                    self.draw_ticker_idle_pill(cfg, x0, y0, w, h, compact_alpha);
+                } else if self.compact_mode_is_timer_pill(media) {
                     self.draw_compact_timer_pill(x0, y0, w, h, compact_alpha);
                 } else if self.compact_mode_is_idle_pill(media) {
                     self.draw_idle_pill(cfg, weather, x0, y0, w, h, compact_alpha);
                 } else if w > 210.0 {
                     self.draw_compact_header(
+                        cfg,
                         page,
                         x0,
                         y0,
@@ -2436,12 +3256,13 @@ impl DynamicIslandView {
                         ai,
                         weather,
                         shelf,
+                        stats,
                         compact_alpha,
                     );
                 }
             }
 
-            // Expanded layer: content strictly below upper GlassTabs (y0 + 50.0)
+            // Expanded layer: content strictly below top header bar (y0 + 50.0)
             if expanded_alpha > 0.01 {
                 let content_y = y0 + CONTENT_TOP_OFFSET;
                 let content_bounds = rect_f(
@@ -2452,6 +3273,18 @@ impl DynamicIslandView {
                 );
                 let content_clipped = self.surface.push_rounded_clip(content_bounds, 0.0);
                 match page {
+                    IslandPage::Hub => self.draw_expanded_hub_grid(
+                        cfg,
+                        x0,
+                        content_y,
+                        w,
+                        expanded_alpha,
+                        media,
+                        ai,
+                        weather,
+                        shelf,
+                        stats,
+                    ),
                     IslandPage::Media => self.draw_expanded_media(
                         x0,
                         content_y,
@@ -2479,7 +3312,7 @@ impl DynamicIslandView {
                         self.draw_expanded_shelf(cfg, x0, content_y, w, expanded_alpha, shelf);
                     }
                     IslandPage::Weather => {
-                        self.draw_expanded_weather(
+                        self.draw_expanded_weather_v2(
                             gfx,
                             cfg,
                             x0,
@@ -2495,12 +3328,47 @@ impl DynamicIslandView {
                     IslandPage::Timer => {
                         self.draw_expanded_timer(cfg, x0, content_y, w, expanded_alpha);
                     }
+                    IslandPage::Stats => {
+                        let effective_battery = if self.battery_health.has_battery
+                            || self.battery_health.ac_online
+                            || self.battery_health.rate_mw.is_some()
+                        {
+                            self.battery_health
+                        } else {
+                            *battery
+                        };
+                        self.draw_expanded_stats(
+                            cfg,
+                            x0,
+                            content_y,
+                            w,
+                            expanded_alpha,
+                            stats,
+                            &effective_battery,
+                        );
+                    }
+                    IslandPage::Converter => {
+                        self.draw_expanded_converter(
+                            cfg,
+                            x0,
+                            content_y,
+                            w,
+                            expanded_alpha,
+                            shelf,
+                        );
+                    }
+                    IslandPage::ScreenTime => {
+                        self.draw_expanded_screentime(cfg, x0, content_y, w, expanded_alpha);
+                    }
+                    IslandPage::Ticker => {
+                        self.draw_expanded_ticker(cfg, x0, content_y, w, expanded_alpha);
+                    }
                 }
                 if content_clipped {
                     self.surface.pop_rounded_clip();
                 }
 
-                // Clamp expanded content hitboxes strictly below the upper GlassTabs
+                // Clamp expanded content hitboxes strictly below the top header
                 self.hits.retain_mut(|hit| {
                     if let Some(clamped) = clip_hit_rect(hit.rect, content_bounds) {
                         hit.rect = clamped;
@@ -2510,23 +3378,26 @@ impl DynamicIslandView {
                     }
                 });
 
-                // Pop outer pill clip before drawing Upper GlassTabs when expanded enough
-                // so `draw_liquid_lens_over_surface` runs with clip_depth == 0 (live HLSL refraction!)
                 let nav_hit_start = self.hits.len();
-                let draw_unclipped_tabs = clipped && expanded_alpha >= 0.35 && w >= EXPANDED_W * 0.88;
-                if draw_unclipped_tabs {
+                let draw_unclipped_hdr = clipped && expanded_alpha >= 0.35 && w >= EXPANDED_W * 0.88;
+                if draw_unclipped_hdr {
                     self.surface.pop_rounded_clip();
                     clipped = false;
                 }
-                self.draw_upper_glass_tabs(
-                    cfg,
-                    x0,
-                    y0,
-                    w,
-                    expanded_alpha,
-                    weather,
-                    self.update_available,
-                );
+                if page == IslandPage::Hub {
+                    self.draw_hub_header(cfg, x0, y0, w, expanded_alpha, self.update_available);
+                } else {
+                    self.draw_unified_detail_header(
+                        cfg,
+                        page,
+                        x0,
+                        y0,
+                        w,
+                        expanded_alpha,
+                        weather,
+                        self.update_available,
+                    );
+                }
 
                 if !self.expanded || expanded_alpha < 0.25 {
                     self.hits.clear();
@@ -3452,6 +4323,11 @@ impl DynamicIslandView {
                 rect: self.pill_rect,
                 target: HitTarget::External(IslandAction::TriggerAppUpdate),
             });
+        } else {
+            self.hits.push(HitBox {
+                rect: self.pill_rect,
+                target: HitTarget::External(IslandAction::OpenNotificationsFromToast),
+            });
         }
 
         let avatar_y = y0 + (h - 34.0) * 0.5;
@@ -3493,7 +4369,7 @@ impl DynamicIslandView {
         }
 
         let text_x = x0 + 57.0;
-        let action_reserve = if toast.is_update_notif { 36.0 } else { 0.0 };
+        let action_reserve = if toast.is_update_notif { 36.0 } else { 32.0 };
         let text_w = (w - 75.0 - action_reserve).max(0.0);
         let has_body = !toast.subtitle.trim().is_empty();
         let line1_y = if has_body {
@@ -3556,6 +4432,38 @@ impl DynamicIslandView {
                 0.95,
                 (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, 0.96 * alpha),
             );
+        } else if !toast.is_update_notif && w > 220.0 {
+            let btn_sz = 24.0;
+            let btn_r = rect_f(
+                x0 + w - 12.0 - btn_sz,
+                y0 + (h - btn_sz) * 0.5,
+                btn_sz,
+                btn_sz,
+            );
+            let close_hov = self
+                .mouse_pos
+                .map(|(mx, my)| point_in_rect(mx, my, btn_r))
+                .unwrap_or(false);
+            self.surface.fill_rounded_rect(
+                btn_r,
+                btn_sz * 0.5,
+                (1.0, 1.0, 1.0, if close_hov { 0.16 } else { 0.08 } * alpha),
+            );
+            let bcx = (btn_r.left + btn_r.right) * 0.5;
+            let bcy = (btn_r.top + btn_r.bottom) * 0.5;
+            let cc = if close_hov {
+                (0.96, 0.97, 0.99, 0.95 * alpha)
+            } else {
+                (0.75, 0.78, 0.84, 0.85 * alpha)
+            };
+            self.surface
+                .draw_line(bcx - 3.6, bcy - 3.6, bcx + 3.6, bcy + 3.6, 1.3, cc);
+            self.surface
+                .draw_line(bcx + 3.6, bcy - 3.6, bcx - 3.6, bcy + 3.6, 1.3, cc);
+            self.hits.push(HitBox {
+                rect: btn_r,
+                target: HitTarget::External(IslandAction::DismissToast),
+            });
         }
     }
 
@@ -3899,7 +4807,7 @@ impl DynamicIslandView {
                 let icon_cx = x_div + 17.0;
                 self.draw_weather_icon(icon_cx, mid_y, 0.56, weather.kind, wa);
 
-                let temp_str = format!("{}°", weather.temp_c);
+                let temp_str = format_temp(weather.temp_c, cfg.weather_use_fahrenheit);
                 let temp_x = icon_cx + 9.0;
                 let temp_w = ((x0 + w - right_pad) - temp_x).max(0.0);
                 let temp_col = if weather.error.is_some() {
@@ -3978,6 +4886,7 @@ impl DynamicIslandView {
     #[allow(clippy::too_many_arguments)]
     fn draw_compact_header(
         &self,
+        cfg: &AppConfig,
         page: IslandPage,
         x0: f32,
         y0: f32,
@@ -3986,6 +4895,7 @@ impl DynamicIslandView {
         ai: &AiQuotaManager,
         weather: &WeatherSnapshot,
         shelf: &ShelfStore,
+        stats: &SystemSnapshot,
         alpha: f32,
     ) {
         let h = COMPACT_H;
@@ -3993,7 +4903,7 @@ impl DynamicIslandView {
         let a = alpha.clamp(0.0, 1.0);
 
         match page {
-            IslandPage::Media => {
+            IslandPage::Hub | IslandPage::Media => {
                 let art_r = rect_f(x0 + 13.0, mid_y - 14.0, 28.0, 28.0);
                 if let Some(bmp) = &self.art_bmp {
                     self.surface.draw_bitmap_rounded(bmp, art_r, 7.0, a);
@@ -4132,18 +5042,19 @@ impl DynamicIslandView {
                 let stale = weather.is_hourly_stale(now_unix);
                 let offline = weather.error.is_some();
                 let (right_txt, right_col) = if weather.has_data {
+                    let temp_lbl = format_temp(weather.temp_c, cfg.weather_use_fahrenheit);
                     if offline {
                         (
-                            format!("{}° · Offline", weather.temp_c),
+                            format!("{temp_lbl} · Offline"),
                             (0.95, 0.74, 0.34, 0.88 * a),
                         )
                     } else if stale {
                         (
-                            format!("{}° · Cached", weather.temp_c),
+                            format!("{temp_lbl} · Cached"),
                             (0.70, 0.74, 0.82, 0.86 * a),
                         )
                     } else {
-                        (format!("{}°", weather.temp_c), (0.96, 0.97, 1.0, 0.96 * a))
+                        (temp_lbl, (0.96, 0.97, 1.0, 0.96 * a))
                     }
                 } else if weather.loading {
                     ("···".to_string(), (0.76, 0.80, 0.88, 0.88 * a))
@@ -4172,13 +5083,13 @@ impl DynamicIslandView {
                     self.draw_sparkle_icon(x0 + 24.0, mid_y, 0.95, (0.94, 0.96, 1.0, a));
                 }
                 self.surface.draw_text(
-                    prov.short_name(),
+                    provider_tab_label(prov),
                     &self.fmt_title,
                     rect_f(x0 + 42.0, y0, 115.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
                 );
 
-                let slot = AiAccountStore::get_active_slot(prov);
+                let slot = self.cached_ai_active_slot(prov);
                 let st = ai.get_state(prov, &slot.id);
                 if let Some(first) = st.windows.first() {
                     let pct = (first.used * 100.0).round() as i32;
@@ -4239,157 +5150,109 @@ impl DynamicIslandView {
                     col,
                 );
             }
+            IslandPage::Stats => {
+                self.draw_stats_pulse_icon(x0 + 24.0, mid_y, 0.95, (0.28, 0.66, 1.0, 0.95 * a));
+                self.surface.draw_text(
+                    "System Stats",
+                    &self.fmt_title,
+                    rect_f(x0 + 44.0, y0, 120.0, h),
+                    (0.97, 0.98, 1.0, 0.98 * a),
+                );
+                self.surface.draw_text(
+                    &format!("{}% · {}%", stats.cpu_pct, stats.ram_pct),
+                    &self.fmt_right,
+                    rect_f(x0 + w - 108.0, y0, 92.0, h),
+                    (0.76, 0.82, 0.92, 0.90 * a),
+                );
+            }
+            IslandPage::Converter => {
+                self.draw_convert_icon(x0 + 24.0, mid_y, 0.95, (0.88, 0.92, 0.98, 0.95 * a));
+                self.surface.draw_text(
+                    "Convert",
+                    &self.fmt_title,
+                    rect_f(x0 + 44.0, y0, 120.0, h),
+                    (0.97, 0.98, 1.0, 0.98 * a),
+                );
+                self.surface.draw_text(
+                    "JPG · PNG · PDF",
+                    &self.fmt_right,
+                    rect_f(x0 + w - 122.0, y0, 106.0, h),
+                    (0.72, 0.76, 0.84, 0.88 * a),
+                );
+            }
+            IslandPage::ScreenTime => {
+                self.draw_hourglass_icon(
+                    x0 + 24.0,
+                    mid_y,
+                    0.95,
+                    (6.0 / 255.0, 182.0 / 255.0, 212.0 / 255.0, 0.95 * a),
+                );
+                self.surface.draw_text(
+                    "Screen Time",
+                    &self.fmt_title,
+                    rect_f(x0 + 44.0, y0, 120.0, h),
+                    (0.97, 0.98, 1.0, 0.98 * a),
+                );
+                let right_lbl = if !cfg.screen_time_enabled {
+                    "Paused".to_string()
+                } else {
+                    format_duration_short(self.screentime_today_total_secs)
+                };
+                self.surface.draw_text(
+                    &right_lbl,
+                    &self.fmt_right,
+                    rect_f(x0 + w - 108.0, y0, 92.0, h),
+                    (0.76, 0.82, 0.92, 0.90 * a),
+                );
+            }
+            IslandPage::Ticker => {
+                self.draw_ticker_icon(x0 + 24.0, mid_y, 0.95, (0.94, 0.96, 1.0, 0.95 * a));
+                self.surface.draw_text(
+                    "Ticker",
+                    &self.fmt_title,
+                    rect_f(x0 + 44.0, y0, 110.0, h),
+                    (0.97, 0.98, 1.0, 0.98 * a),
+                );
+                let right_lbl = if self.ticker_ui.is_active() {
+                    self.ticker_ui
+                        .remaining_secs_at(Instant::now())
+                        .map(format_ticker_countdown)
+                        .unwrap_or_else(|| "Active".to_string())
+                } else {
+                    "Idle banner".to_string()
+                };
+                self.surface.draw_text(
+                    &right_lbl,
+                    &self.fmt_right,
+                    rect_f(x0 + w - 118.0, y0, 102.0, h),
+                    (0.76, 0.82, 0.92, 0.90 * a),
+                );
+            }
         }
     }
 
-    /// Upper `GlassTabs` navigation bar (`y0 + 10.0 .. y0 + 42.0`, `32px` tall) with a live HLSL
-    /// refractive traveling lens while gliding and a luminous `LightGlass` pill at rest.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_upper_glass_tabs(
+    fn draw_back_chevron_icon(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        self.surface
+            .draw_line(cx + 2.2, cy - 4.4, cx - 2.4, cy, 1.6, col);
+        self.surface
+            .draw_line(cx - 2.4, cy, cx + 2.2, cy + 4.4, 1.6, col);
+    }
+
+    fn draw_header_settings_button(
         &mut self,
         cfg: &AppConfig,
-        x0: f32,
-        y0: f32,
-        w: f32,
-        alpha: f32,
-        weather: &WeatherSnapshot,
+        gear_r: D2D_RECT_F,
+        a: f32,
         update_available: bool,
     ) {
-        let a = alpha.clamp(0.0, 1.0);
-        let track_r = upper_tabs_track_rect(x0, y0, w);
-        if track_r.right - track_r.left < 60.0 {
-            return;
-        }
-        let unread_count = self.unread_notification_count();
-
-        // Smoked recessed glass track capsule
-        self.surface.fill_rounded_rect(
-            track_r,
-            16.0,
-            (14.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.34 * a),
-        );
-        self.surface
-            .stroke_rounded_rect(track_r, 16.0, 0.85, (1.0, 1.0, 1.0, 0.10 * a));
-        let lip_l = track_r.left + 12.0;
-        let lip_r = track_r.right - 12.0;
-        if lip_r > lip_l {
-            self.surface.draw_line(
-                lip_l,
-                track_r.top + 0.85,
-                lip_r,
-                track_r.top + 0.85,
-                0.8,
-                (1.0, 1.0, 1.0, 0.14 * a),
-            );
-        }
-
-        let inner_x = track_r.left + 3.0;
-        let inner_w = (track_r.right - track_r.left - 6.0).max(7.0);
-        let slot_w = inner_w / IslandPage::ALL.len() as f32;
-        let slot_h = UPPER_TABS_H - 6.0;
-        let slot_y = track_r.top + 3.0;
-
-        let glide_disp = (self.tab_lens_slot.value - self.tab_lens_slot.target).abs();
-        let glide_vel = self.tab_lens_slot.velocity.abs();
-        let gliding_t = (glide_disp * 2.4 + glide_vel * 0.045).clamp(0.0, 1.0);
-        let lens_x = inner_x + self.tab_lens_slot.value.clamp(0.0, (IslandPage::ALL.len() - 1) as f32) * slot_w;
-        let lens_r = rect_f(lens_x, slot_y, slot_w, slot_h);
-        let lens_hov = self
-            .mouse_pos
-            .is_some_and(|(mx, my)| point_in_rect(mx, my, lens_r));
-
-        // 1. Draw hover fills + all inactive icons first so the traveling HLSL lens refracts them!
-        for (i, &page) in IslandPage::ALL.iter().enumerate() {
-            let slot_r = upper_tab_slot_rect(x0, y0, w, i);
-            let active = i == self.page_index;
-            let hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, slot_r));
-
-            if !active && hov {
-                self.surface
-                    .fill_rounded_rect(slot_r, 13.0, (1.0, 1.0, 1.0, 0.09 * a));
-            }
-
-            // Draw inactive icons (and active icon softly underneath while lens is gliding)
-            if !active || gliding_t > 0.04 {
-                let icx = (slot_r.left + slot_r.right) * 0.5;
-                let icy = (slot_r.top + slot_r.bottom) * 0.5;
-                let icon_a = if hov { 0.92 * a } else { 0.68 * a };
-                let ic = (0.96, 0.97, 1.0, icon_a);
-                self.draw_upper_tab_icon(page, icx, icy, ic, false, weather, unread_count);
-            }
-
-            self.hits.push(HitBox {
-                rect: slot_r,
-                target: HitTarget::External(IslandAction::SelectPage(i)),
-            });
-        }
-
-        // 2. Luminous LightGlass resting capsule (fades smoothly into refracting lens while gliding)
-        let rest_alpha = a * (1.0 - gliding_t * 0.78);
-        if rest_alpha > 0.02 {
-            self.surface.draw_glass_button_capsule(
-                cfg,
-                lens_r,
-                13.0,
-                GlassButtonStyle::LightGlass,
-                if lens_hov { 0.7 } else { 0.0 },
-                0.0,
-                rest_alpha,
-            );
-        }
-
-        // 3. Live HLSL refractive traveling lens while gliding between tabs
-        if gliding_t > 0.03 {
-            let stretch = (gliding_t * 3.5).min(3.5);
-            let refract_r = D2D_RECT_F {
-                left: (lens_r.left - stretch).max(track_r.left + 1.0),
-                top: lens_r.top - 1.0,
-                right: (lens_r.right + stretch).min(track_r.right - 1.0),
-                bottom: lens_r.bottom + 1.0,
-            };
-            self.surface.draw_liquid_lens_over_surface(
-                cfg,
-                LiquidDropletParams {
-                    rect: refract_r,
-                    radius: 14.0,
-                    opacity: a * (0.45 + 0.55 * gliding_t),
-                    accent_rgb: (0.86, 0.92, 1.0),
-                    accent_strength: 0.24,
-                    sheer_center: 0.88,
-                },
-            );
-        }
-
-        // 4. Crisp #14161B dark active icon on top of the luminous LightGlass pill
-        let active_page = self.current_page();
-        let active_slot = upper_tab_slot_rect(x0, y0, w, self.page_index);
-        let acx = (active_slot.left + active_slot.right) * 0.5;
-        let acy = (active_slot.top + active_slot.bottom) * 0.5;
-        let dark_t = (1.0 - gliding_t * 0.85).clamp(0.0, 1.0);
-        let ink_r = (20.0 / 255.0) * dark_t + 0.96 * (1.0 - dark_t);
-        let ink_g = (22.0 / 255.0) * dark_t + 0.97 * (1.0 - dark_t);
-        let ink_b = (27.0 / 255.0) * dark_t + 1.00 * (1.0 - dark_t);
-        self.draw_upper_tab_icon(
-            active_page,
-            acx,
-            acy,
-            (ink_r, ink_g, ink_b, a * 0.98),
-            dark_t > 0.5,
-            weather,
-            unread_count,
-        );
-
-        // 5. Crisp 32x32 circular icon-only ChalzDock Settings quick-access gear button
-        let gear_r = upper_settings_button_rect(x0, y0, w);
         let gear_hov = self
             .mouse_pos
             .is_some_and(|(mx, my)| point_in_rect(mx, my, gear_r));
+        let rad = (gear_r.right - gear_r.left) * 0.5;
         self.surface.draw_glass_button_capsule(
             cfg,
             gear_r,
-            UPPER_SETTINGS_BTN_SIZE * 0.5,
+            rad,
             GlassButtonStyle::DarkGlass,
             if gear_hov { 1.0 } else { 0.0 },
             0.0,
@@ -4400,21 +5263,390 @@ impl DynamicIslandView {
         let gear_col = if gear_hov {
             (0.98, 0.99, 1.0, 0.98 * a)
         } else {
-            (0.90, 0.91, 0.94, 0.88 * a)
+            (0.88, 0.90, 0.94, 0.90 * a)
         };
         self.draw_settings_gear_icon(gcx, gcy, gear_col);
         if update_available {
-            let dot_x = gear_r.right - 5.5;
-            let dot_y = gear_r.top + 5.5;
+            let dot_x = gear_r.right - 4.5;
+            let dot_y = gear_r.top + 4.5;
             self.surface
-                .fill_ellipse(dot_x, dot_y, 4.6, 4.6, (0.04, 0.05, 0.08, 0.72 * a));
+                .fill_ellipse(dot_x, dot_y, 4.2, 4.2, (0.04, 0.05, 0.08, 0.72 * a));
             self.surface
-                .fill_ellipse(dot_x, dot_y, 3.0, 3.0, (0.92, 0.93, 0.96, 0.98 * a));
+                .fill_ellipse(dot_x, dot_y, 2.7, 2.7, (0.92, 0.93, 0.96, 0.98 * a));
         }
         self.hits.push(HitBox {
             rect: gear_r,
             target: HitTarget::External(IslandAction::OpenAppSettings),
         });
+    }
+
+    /// Home Hub top bar: subtle clock/title + live mini status pills + icon-only Settings gear.
+    fn draw_hub_header(
+        &mut self,
+        cfg: &AppConfig,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        alpha: f32,
+        update_available: bool,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let clock_str = format_idle_clock(st.wHour, st.wMinute, false);
+        let header_y = y0 + DETAIL_HEADER_TOP;
+        let pad = 14.0;
+
+        self.surface.draw_text_themed(
+            cfg,
+            "ChalzDock",
+            &self.fmt_title_lg,
+            rect_f(x0 + pad, header_y + 5.0, 88.0, 22.0),
+            (0.96, 0.97, 1.0, 0.96 * a),
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            &format!("·  {clock_str}"),
+            &self.fmt_sub,
+            rect_f(x0 + pad + 86.0, header_y + 8.0, 86.0, 18.0),
+            (0.66, 0.70, 0.78, 0.88 * a),
+        );
+
+        let gear_r = detail_header_settings_rect(x0, y0, w);
+        let mut pill_right = gear_r.left - 8.0;
+
+        if self.timer.running {
+            let timer_str = format_mmss(self.timer.remaining as f64);
+            let pill_w = 56.0;
+            let pill_r = rect_f(pill_right - pill_w, header_y + 4.0, pill_w, 24.0);
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, pill_r));
+            self.surface.fill_rounded_rect(
+                pill_r,
+                12.0,
+                (0.96, 0.68, 0.18, if hov { 0.28 } else { 0.18 } * a),
+            );
+            self.surface
+                .stroke_rounded_rect(pill_r, 12.0, 0.8, (0.98, 0.74, 0.28, 0.42 * a));
+            self.surface.draw_text_themed(
+                cfg,
+                &timer_str,
+                &self.fmt_tiny_center,
+                pill_r,
+                (0.99, 0.84, 0.46, 0.98 * a),
+            );
+            self.hits.push(HitBox {
+                rect: pill_r,
+                target: HitTarget::External(IslandAction::SelectPage(page_index_of(
+                    IslandPage::Timer,
+                ))),
+            });
+            pill_right = pill_r.left - 6.0;
+        }
+
+        let unread = self.unread_notification_count();
+        if unread > 0 {
+            let lbl = format!("{unread} new");
+            let pill_w = 54.0;
+            let pill_r = rect_f(pill_right - pill_w, header_y + 4.0, pill_w, 24.0);
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, pill_r));
+            self.surface.fill_rounded_rect(
+                pill_r,
+                12.0,
+                (0.96, 0.34, 0.36, if hov { 0.28 } else { 0.18 } * a),
+            );
+            self.surface
+                .stroke_rounded_rect(pill_r, 12.0, 0.8, (1.0, 0.44, 0.44, 0.42 * a));
+            self.surface.draw_text_themed(
+                cfg,
+                &lbl,
+                &self.fmt_tiny_center,
+                pill_r,
+                (1.0, 0.74, 0.74, 0.98 * a),
+            );
+            self.hits.push(HitBox {
+                rect: pill_r,
+                target: HitTarget::External(IslandAction::SelectPage(page_index_of(
+                    IslandPage::Notifications,
+                ))),
+            });
+        }
+
+        self.draw_header_settings_button(cfg, gear_r, a, update_available);
+    }
+
+    /// Home Hub 5x2 Bento tile grid (`600 x 246 DIP`) for all 10 modules.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_hub_grid(
+        &mut self,
+        cfg: &AppConfig,
+        x0: f32,
+        content_y: f32,
+        w: f32,
+        alpha: f32,
+        media: &MediaSnapshot,
+        ai: &AiQuotaManager,
+        weather: &WeatherSnapshot,
+        shelf: &ShelfStore,
+        stats: &SystemSnapshot,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        let tiles = hub_tile_rects(x0, content_y, w);
+        let unread = self.unread_notification_count();
+
+        let media_sub = if media.has_session && !media.title.is_empty() {
+            media.title.clone()
+        } else {
+            "Idle".to_string()
+        };
+        let weather_sub = if weather.has_data {
+            format!(
+                "{} \u{00B7} {}",
+                format_temp(weather.temp_c, cfg.weather_use_fahrenheit),
+                weather.condition
+            )
+        } else if weather.loading {
+            "Updating...".to_string()
+        } else {
+            "Offline".to_string()
+        };
+        let stats_sub = format!("{}% CPU \u{00B7} {}%", stats.cpu_pct, stats.ram_pct);
+        let screentime_sub =
+            format_hub_screentime_subtitle(cfg.screen_time_enabled, self.screentime_today_total_secs);
+        let prov = self.active_ai_provider();
+        let ai_slot = self.cached_ai_active_slot(prov);
+        let ai_st = ai.get_state(prov, &ai_slot.id);
+        let ai_sub = format_hub_ai_subtitle(
+            prov,
+            &self.ai_analytics_snap,
+            ai_st.windows.first().map(|w| w.used),
+            ai_st.needs_sign_in,
+        );
+        let convert_sub = if self.converter_ui.batch.working {
+            format!(
+                "{}/{}...",
+                (self.converter_ui.batch.current_index + 1).min(self.converter_ui.batch.total.max(1)),
+                self.converter_ui.batch.total.max(1)
+            )
+        } else if self.converter_ui.batch.total_saved_bytes() > 0 {
+            "Saved".to_string()
+        } else if !self.converter_ui.queue.is_empty() {
+            format!("{} queued", self.converter_ui.queue.len())
+        } else {
+            "IMG \u{00B7} PDF".to_string()
+        };
+        let shelf_count = shelf.items().len();
+        let shelf_sub = if shelf_count == 0 {
+            "Drop or copy".to_string()
+        } else if shelf_count == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{shelf_count} items")
+        };
+        let timer_sub = if self.timer.running {
+            format_mmss(self.timer.remaining as f64)
+        } else {
+            "Focus".to_string()
+        };
+        let alerts_sub = if unread > 0 {
+            format!("{unread} unread")
+        } else if self.notif_history.is_empty() {
+            "Clear".to_string()
+        } else {
+            format!("{} recent", self.notif_history.len())
+        };
+        let ticker_sub = if let Some(active) = self.ticker_ui.active_text.as_deref() {
+            if let Some(secs) = self.ticker_ui.remaining_secs_at(Instant::now()) {
+                format!("{active} \u{00B7} {}", format_ticker_countdown(secs))
+            } else {
+                active.to_string()
+            }
+        } else {
+            "Idle pill banner".to_string()
+        };
+
+        let entries: [(IslandPage, &str, String); 11] = [
+            (IslandPage::Media, "Media", media_sub),
+            (IslandPage::Weather, "Weather", weather_sub),
+            (IslandPage::Stats, "Stats", stats_sub),
+            (IslandPage::ScreenTime, "Screen Time", screentime_sub),
+            (IslandPage::Ai, "AI", ai_sub),
+            (IslandPage::Converter, "Convert", convert_sub),
+            (IslandPage::Shelf, "Shelf", shelf_sub),
+            (IslandPage::Timer, "Timer", timer_sub),
+            (IslandPage::Notifications, "Alerts", alerts_sub),
+            (IslandPage::Search, "Search", "Web & URLs".to_string()),
+            (IslandPage::Ticker, "Ticker", ticker_sub),
+        ];
+
+        for (tile_r, (target_page, title, subtitle)) in tiles.iter().zip(entries.iter()) {
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, *tile_r));
+            let fill = if cfg.is_liquid_glass() {
+                (
+                    16.0 / 255.0,
+                    18.0 / 255.0,
+                    24.0 / 255.0,
+                    if hov { 0.44 } else { 0.30 } * a,
+                )
+            } else {
+                (
+                    22.0 / 255.0,
+                    23.0 / 255.0,
+                    28.0 / 255.0,
+                    if hov { 0.88 } else { 0.68 } * a,
+                )
+            };
+            self.surface.fill_rounded_rect(*tile_r, 13.0, fill);
+            self.surface.stroke_rounded_rect(
+                *tile_r,
+                13.0,
+                0.9,
+                (1.0, 1.0, 1.0, if hov { 0.18 } else { 0.08 } * a),
+            );
+            if hov {
+                self.surface.draw_line(
+                    tile_r.left + 10.0,
+                    tile_r.top + 0.9,
+                    tile_r.right - 10.0,
+                    tile_r.top + 0.9,
+                    0.85,
+                    (1.0, 1.0, 1.0, 0.20 * a),
+                );
+            }
+
+            let icon_box = rect_f(tile_r.left + 10.0, tile_r.top + 8.0, 26.0, 26.0);
+            self.surface.fill_rounded_rect(
+                icon_box,
+                8.0,
+                (1.0, 1.0, 1.0, if hov { 0.12 } else { 0.07 } * a),
+            );
+            let icx = (icon_box.left + icon_box.right) * 0.5;
+            let icy = (icon_box.top + icon_box.bottom) * 0.5;
+            let ic = if hov {
+                (0.98, 0.99, 1.0, 0.98 * a)
+            } else {
+                (0.90, 0.92, 0.96, 0.92 * a)
+            };
+            self.draw_module_icon(*target_page, icx, icy, ic, weather, unread);
+
+            let tx = tile_r.left + 10.0;
+            let tw = (tile_r.right - 10.0 - tx).max(40.0);
+            self.surface.draw_text_themed(
+                cfg,
+                title,
+                &self.fmt_title,
+                rect_f(tx, tile_r.top + 38.0, tw, 16.0),
+                (0.96, 0.97, 0.99, 0.98 * a),
+            );
+            self.surface.draw_text_themed(
+                cfg,
+                subtitle,
+                &self.fmt_tiny,
+                rect_f(tx, tile_r.top + 55.0, tw, 14.0),
+                (0.64, 0.68, 0.76, 0.88 * a),
+            );
+
+            self.hits.push(HitBox {
+                rect: *tile_r,
+                target: HitTarget::External(IslandAction::SelectPage(page_index_of(*target_page))),
+            });
+        }
+    }
+
+    /// Unified Detail Header shown on every non-Hub expanded page:
+    /// Left: icon-only `<` Back button + module glyph + module title (or Claude/ChatGPT switcher on AI).
+    /// Right: module-specific compact controls + icon-only Settings gear.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_unified_detail_header(
+        &mut self,
+        cfg: &AppConfig,
+        page: IslandPage,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        alpha: f32,
+        weather: &WeatherSnapshot,
+        update_available: bool,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        let back_r = detail_header_back_rect(x0, y0);
+        let back_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, back_r));
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            back_r,
+            14.0,
+            GlassButtonStyle::DarkGlass,
+            if back_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+        self.draw_back_chevron_icon(
+            (back_r.left + back_r.right) * 0.5,
+            (back_r.top + back_r.bottom) * 0.5,
+            if back_hov {
+                (0.98, 0.99, 1.0, a)
+            } else {
+                (0.88, 0.90, 0.95, 0.92 * a)
+            },
+        );
+        self.hits.push(HitBox {
+            rect: back_r,
+            target: HitTarget::External(IslandAction::SelectPage(IslandPage::HUB_INDEX)),
+        });
+
+        if page == IslandPage::Ai {
+            self.draw_ai_header_controls(cfg, x0, y0, w, a);
+        } else {
+            let mid_y = (back_r.top + back_r.bottom) * 0.5;
+            let icon_cx = back_r.right + 16.0;
+            let unread = self.unread_notification_count();
+            self.draw_module_icon(
+                page,
+                icon_cx,
+                mid_y,
+                (0.94, 0.96, 1.0, 0.95 * a),
+                weather,
+                unread,
+            );
+
+            self.surface.draw_text_themed(
+                cfg,
+                page.title(),
+                &self.fmt_title_lg,
+                rect_f(icon_cx + 15.0, y0 + DETAIL_HEADER_TOP + 5.0, 130.0, 22.0),
+                (0.97, 0.98, 1.0, 0.98 * a),
+            );
+
+            // Module-specific right-side header controls
+            match page {
+                IslandPage::Weather => {
+                    self.draw_weather_header_right(cfg, x0, y0, w, a, weather);
+                }
+                IslandPage::Stats => {
+                    self.draw_stats_header_right(cfg, x0, y0, w, a);
+                }
+                IslandPage::Converter => {
+                    self.draw_converter_header_right(cfg, x0, y0, w, a);
+                }
+                IslandPage::ScreenTime => {
+                    self.draw_screentime_header_right(cfg, x0, y0, w, a);
+                }
+                IslandPage::Ticker => {
+                    self.draw_ticker_header_right(cfg, x0, y0, w, a);
+                }
+                _ => {}
+            }
+        }
+
+        // Rightmost icon-only Settings gear button
+        let gear_r = detail_header_settings_rect(x0, y0, w);
+        self.draw_header_settings_button(cfg, gear_r, a, update_available);
     }
 
     fn draw_settings_gear_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
@@ -4436,17 +5668,23 @@ impl DynamicIslandView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_upper_tab_icon(
+    fn draw_module_icon(
         &self,
         page: IslandPage,
         icx: f32,
         icy: f32,
         ic: (f32, f32, f32, f32),
-        on_light_pill: bool,
         weather: &WeatherSnapshot,
         unread_count: usize,
     ) {
         match page {
+            IslandPage::Hub => {
+                // Crisp 2x2 grid icon
+                for (dx, dy) in [(-3.4, -3.4), (1.0, -3.4), (-3.4, 1.0), (1.0, 1.0)] {
+                    self.surface
+                        .fill_rounded_rect(rect_f(icx + dx, icy + dy, 3.0, 3.0), 0.8, ic);
+                }
+            }
             IslandPage::Media => {
                 // Crisp beamed eighth-note vector icon
                 self.surface
@@ -4475,31 +5713,19 @@ impl DynamicIslandView {
                 self.draw_shelf_tray_icon(icx, icy, 0.96, ic);
             }
             IslandPage::Weather => {
-                if on_light_pill {
-                    // Monochrome crisp sun + cloud glyph for high contrast on LightGlass
-                    let sx = icx + 2.6;
-                    let sy = icy - 2.6;
-                    self.surface.fill_ellipse(sx, sy, 2.6, 2.6, (0.86, 0.56, 0.08, ic.3));
-                    self.draw_cloud_shape(icx - 0.8, icy + 1.6, 0.56, ic);
+                let kind = if weather.has_data {
+                    weather.kind
                 } else {
-                    let kind = if weather.has_data {
-                        weather.kind
-                    } else {
-                        WeatherKind::PartlyCloudyDay
-                    };
-                    self.draw_weather_icon(icx, icy, 0.54, kind, ic.3);
-                }
+                    WeatherKind::PartlyCloudyDay
+                };
+                self.draw_weather_icon(icx, icy, 0.72, kind, ic.3);
             }
             IslandPage::Ai => {
                 self.draw_sparkle_icon(icx, icy, 0.96, ic);
             }
             IslandPage::Timer => {
                 let tc = if self.timer.running {
-                    if on_light_pill {
-                        (0.82, 0.46, 0.04, ic.3)
-                    } else {
-                        (0.98, 0.72, 0.24, ic.3)
-                    }
+                    (0.98, 0.72, 0.24, ic.3)
                 } else {
                     ic
                 };
@@ -4510,6 +5736,23 @@ impl DynamicIslandView {
                     .draw_line(icx, icy + 0.5, icx + 2.4, icy + 1.5, 1.3, tc);
                 self.surface
                     .draw_line(icx - 1.9, icy - 6.0, icx + 1.9, icy - 6.0, 1.4, tc);
+            }
+            IslandPage::Stats => {
+                self.draw_stats_pulse_icon(icx, icy, 0.96, (0.28, 0.66, 1.0, ic.3));
+            }
+            IslandPage::Converter => {
+                self.draw_convert_icon(icx, icy, 0.96, ic);
+            }
+            IslandPage::ScreenTime => {
+                self.draw_hourglass_icon(
+                    icx,
+                    icy,
+                    0.96,
+                    (6.0 / 255.0, 182.0 / 255.0, 212.0 / 255.0, ic.3),
+                );
+            }
+            IslandPage::Ticker => {
+                self.draw_ticker_icon(icx, icy, 0.96, ic);
             }
         }
     }
@@ -6065,104 +7308,6 @@ impl DynamicIslandView {
             .draw_line(cx + half, cy - half, cx - half, cy + half, 1.45, col);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_weather_header_actions(
-        &mut self,
-        cfg: &AppConfig,
-        x0: f32,
-        content_y: f32,
-        w: f32,
-        alpha: f32,
-        is_custom: bool,
-        include_refresh: bool,
-    ) {
-        let (auto_opt, search_r, ref_r) =
-            weather_header_button_rects(x0, content_y, w, is_custom);
-
-        if let Some(auto_r) = auto_opt {
-            let auto_hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, auto_r));
-            self.surface.draw_glass_button_capsule(
-                cfg,
-                auto_r,
-                12.0,
-                GlassButtonStyle::DarkGlass,
-                if auto_hov { 1.0 } else { 0.0 },
-                0.0,
-                alpha,
-            );
-            let a_col = if auto_hov {
-                (0.98, 0.99, 1.0, alpha)
-            } else {
-                (0.84, 0.87, 0.92, 0.90 * alpha)
-            };
-            self.draw_crosshair_icon(auto_r.left + 12.0, auto_r.top + 12.0, 0.88, a_col);
-            self.hits.push(HitBox {
-                rect: auto_r,
-                target: HitTarget::External(IslandAction::ResetWeatherLocationAuto),
-            });
-        }
-
-        let search_hov = self
-            .mouse_pos
-            .is_some_and(|(mx, my)| point_in_rect(mx, my, search_r));
-        self.surface.draw_glass_button_capsule(
-            cfg,
-            search_r,
-            12.0,
-            if self.weather_search_open {
-                GlassButtonStyle::LightGlass
-            } else {
-                GlassButtonStyle::DarkGlass
-            },
-            if search_hov { 1.0 } else { 0.0 },
-            0.0,
-            alpha,
-        );
-        let s_col = if self.weather_search_open {
-            (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, alpha)
-        } else if search_hov {
-            (0.98, 0.99, 1.0, alpha)
-        } else {
-            (0.84, 0.87, 0.92, 0.90 * alpha)
-        };
-        self.draw_search_icon(search_r.left + 12.0, search_r.top + 12.0, 0.88, s_col);
-        self.hits.push(HitBox {
-            rect: search_r,
-            target: HitTarget::External(IslandAction::WeatherSearchFocusChanged(
-                !self.weather_search_open,
-            )),
-        });
-
-        if include_refresh {
-            let ref_hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, ref_r));
-            self.surface.draw_glass_button_capsule(
-                cfg,
-                ref_r,
-                12.0,
-                GlassButtonStyle::DarkGlass,
-                if ref_hov { 1.0 } else { 0.0 },
-                0.0,
-                alpha,
-            );
-            let rcx = ref_r.left + 12.0;
-            let rcy = ref_r.top + 12.0;
-            let r_col = if ref_hov {
-                (0.98, 0.99, 1.0, alpha)
-            } else {
-                (0.84, 0.87, 0.92, 0.90 * alpha)
-            };
-            self.draw_refresh_icon(rcx, rcy, 4.8, r_col);
-            self.hits.push(HitBox {
-                rect: ref_r,
-                target: HitTarget::External(IslandAction::RefreshWeather),
-            });
-        }
-    }
-
     fn draw_refresh_icon(&self, cx: f32, cy: f32, radius: f32, color: (f32, f32, f32, f32)) {
         self.surface
             .draw_arc(cx, cy, radius, -50.0, 275.0, 1.4, color);
@@ -6175,649 +7320,6 @@ impl DynamicIslandView {
             (tip_x + 0.8 * scale, tip_y - 2.3 * scale),
             color,
         );
-    }
-
-    fn draw_weather_search_panel(
-        &mut self,
-        gfx: &GfxContext,
-        x0: f32,
-        content_y: f32,
-        w: f32,
-        alpha: f32,
-        weather: &WeatherSnapshot,
-    ) {
-        let (input_r, clear_r, list_y) = weather_search_layout_rects(x0, content_y, w);
-
-        self.surface.fill_rounded_rect(
-            input_r,
-            12.0,
-            (12.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0, 0.36 * alpha),
-        );
-        self.surface
-            .stroke_rounded_rect(input_r, 12.0, 0.95, (1.0, 1.0, 1.0, 0.16 * alpha));
-
-        self.draw_search_icon(
-            input_r.left + 16.0,
-            input_r.top + (input_r.bottom - input_r.top) * 0.5,
-            0.85,
-            (0.68, 0.72, 0.78, 0.90 * alpha),
-        );
-
-        let text_left = input_r.left + 32.0;
-        let text_w = (clear_r.left - 8.0 - text_left).max(24.0);
-        let text_r = rect_f(text_left, input_r.top + 8.0, text_w, 18.0);
-        let caret_top = input_r.top + 9.0;
-        let caret_bot = input_r.bottom - 9.0;
-
-        if self.weather_search_query.is_empty() {
-            self.surface.draw_text(
-                "Search city...",
-                &self.fmt_title,
-                text_r,
-                (0.62, 0.66, 0.72, 0.74 * alpha),
-            );
-            if self.weather_search_caret_on {
-                self.surface.draw_line(
-                    text_r.left + 0.5,
-                    caret_top,
-                    text_r.left + 0.5,
-                    caret_bot,
-                    1.5,
-                    (0.92, 0.94, 0.98, 0.92 * alpha),
-                );
-            }
-        } else {
-            self.surface.draw_text(
-                &self.weather_search_query,
-                &self.fmt_title,
-                text_r,
-                (0.96, 0.97, 0.99, alpha),
-            );
-            if self.weather_search_caret_on {
-                let measured_w = measure_text_width_with_trailing(
-                    gfx,
-                    &self.weather_search_query,
-                    &self.fmt_title,
-                );
-                let caret_x = (text_r.left + measured_w + 1.5).min(text_r.right - 1.5);
-                self.surface.draw_line(
-                    caret_x,
-                    caret_top,
-                    caret_x,
-                    caret_bot,
-                    1.5,
-                    (0.92, 0.94, 0.98, 0.95 * alpha),
-                );
-            }
-        }
-
-        self.hits.push(HitBox {
-            rect: input_r,
-            target: HitTarget::External(IslandAction::WeatherSearchFocusChanged(true)),
-        });
-
-        let clear_hov = self
-            .mouse_pos
-            .is_some_and(|(mx, my)| point_in_rect(mx, my, clear_r));
-        let ccx = (clear_r.left + clear_r.right) * 0.5;
-        let ccy = (clear_r.top + clear_r.bottom) * 0.5;
-        self.surface.fill_ellipse(
-            ccx,
-            ccy,
-            10.5,
-            10.5,
-            (1.0, 1.0, 1.0, if clear_hov { 0.16 } else { 0.06 } * alpha),
-        );
-        self.draw_close_x_icon(
-            ccx,
-            ccy,
-            3.5,
-            if clear_hov {
-                (0.96, 0.97, 0.99, alpha)
-            } else {
-                (0.70, 0.74, 0.80, 0.90 * alpha)
-            },
-        );
-        let clear_action = if self.weather_search_query.is_empty() {
-            IslandAction::WeatherSearchFocusChanged(false)
-        } else {
-            IslandAction::SearchWeatherLocations(String::new())
-        };
-        self.hits.push(HitBox {
-            rect: clear_r,
-            target: HitTarget::External(clear_action),
-        });
-
-        let trimmed = self.weather_search_query.trim();
-        let pad = 16.0;
-        let strip_w = w - pad * 2.0;
-
-        if trimmed.is_empty() {
-            if weather.is_custom_location {
-                let auto_row = weather_search_row_rect(x0, content_y, w, 0);
-                let hov = self
-                    .mouse_pos
-                    .is_some_and(|(mx, my)| point_in_rect(mx, my, auto_row));
-                self.draw_glass_plate(auto_row, 11.0, alpha, if hov { 0.34 } else { 0.22 });
-                self.draw_crosshair_icon(
-                    auto_row.left + 17.0,
-                    auto_row.top + WEATHER_SEARCH_ROW_H * 0.5,
-                    0.88,
-                    if hov {
-                        (0.96, 0.97, 0.99, alpha)
-                    } else {
-                        (0.84, 0.86, 0.90, 0.92 * alpha)
-                    },
-                );
-                self.surface.draw_text(
-                    "Use Automatic Location",
-                    &self.fmt_title,
-                    rect_f(
-                        auto_row.left + 32.0,
-                        auto_row.top + 9.0,
-                        strip_w - 44.0,
-                        18.0,
-                    ),
-                    (0.92, 0.94, 0.97, alpha),
-                );
-                self.hits.push(HitBox {
-                    rect: auto_row,
-                    target: HitTarget::External(IslandAction::ResetWeatherLocationAuto),
-                });
-
-                self.surface.draw_text(
-                    "Type a city name",
-                    &self.fmt_center,
-                    rect_f(x0 + pad, auto_row.bottom + 24.0, strip_w, 20.0),
-                    (0.64, 0.68, 0.74, 0.78 * alpha),
-                );
-            } else {
-                self.surface.draw_text(
-                    "Type a city name",
-                    &self.fmt_center,
-                    rect_f(x0 + pad, list_y + 42.0, strip_w, 20.0),
-                    (0.64, 0.68, 0.74, 0.78 * alpha),
-                );
-            }
-            return;
-        }
-
-        if trimmed.chars().count() < 2 {
-            self.surface.draw_text(
-                "Type a city name",
-                &self.fmt_center,
-                rect_f(x0 + pad, list_y + 42.0, strip_w, 20.0),
-                (0.64, 0.68, 0.74, 0.78 * alpha),
-            );
-            return;
-        }
-
-        if self.weather_search_loading || self.weather_search_results.is_empty() {
-            let helper = if self.weather_search_loading {
-                "Searching cities..."
-            } else if let Some(ref err) = self.weather_search_error {
-                if err.is_empty() {
-                    "Search unavailable"
-                } else {
-                    err.as_str()
-                }
-            } else {
-                "No matching cities"
-            };
-            self.surface.draw_text(
-                helper,
-                &self.fmt_center,
-                rect_f(x0 + pad, list_y + 42.0, strip_w, 20.0),
-                (0.66, 0.70, 0.78, 0.84 * alpha),
-            );
-            return;
-        }
-
-        let visible_results: Vec<WeatherLocation> =
-            self.weather_search_results.iter().take(5).cloned().collect();
-        for (i, loc) in visible_results.into_iter().enumerate() {
-            let row_r = weather_search_row_rect(x0, content_y, w, i);
-            let hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, row_r));
-            let selected = i == self.weather_search_selected;
-            let active = selected || hov;
-
-            self.draw_glass_plate(
-                row_r,
-                11.0,
-                alpha,
-                if active { 0.34 } else { 0.18 },
-            );
-
-            let pin_col = if active {
-                (0.94, 0.96, 1.0, 0.96 * alpha)
-            } else {
-                (0.66, 0.70, 0.76, 0.84 * alpha)
-            };
-            self.draw_map_pin_icon(
-                row_r.left + 15.0,
-                row_r.top + WEATHER_SEARCH_ROW_H * 0.5 - 1.0,
-                0.80,
-                pin_col,
-            );
-
-            let sub = loc.subtitle();
-            if sub.is_empty() {
-                self.surface.draw_text(
-                    &loc.city,
-                    &self.fmt_title,
-                    rect_f(row_r.left + 29.0, row_r.top + 9.0, strip_w - 40.0, 18.0),
-                    (0.96, 0.97, 0.99, alpha),
-                );
-            } else {
-                self.surface.draw_text(
-                    &loc.city,
-                    &self.fmt_title,
-                    rect_f(row_r.left + 29.0, row_r.top + 3.0, strip_w - 40.0, 16.0),
-                    (0.96, 0.97, 0.99, alpha),
-                );
-                self.surface.draw_text(
-                    &sub,
-                    &self.fmt_sub,
-                    rect_f(row_r.left + 29.0, row_r.top + 19.0, strip_w - 40.0, 14.0),
-                    (0.66, 0.70, 0.76, 0.90 * alpha),
-                );
-            }
-
-            self.hits.push(HitBox {
-                rect: row_r,
-                target: HitTarget::External(IslandAction::SelectWeatherLocation(loc)),
-            });
-        }
-    }
-
-    /// Tab 4: Weather + Inline City Search.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_expanded_weather(
-        &mut self,
-        gfx: &GfxContext,
-        cfg: &AppConfig,
-        x0: f32,
-        content_y: f32,
-        w: f32,
-        alpha: f32,
-        weather: &WeatherSnapshot,
-    ) {
-        let pad = 16.0;
-
-        if !weather.has_data {
-            if self.weather_search_open {
-                let header_title = if weather.city.is_empty() {
-                    "Weather"
-                } else {
-                    weather.city.as_str()
-                };
-                if weather.is_custom_location {
-                    self.draw_map_pin_icon(
-                        x0 + pad + 5.0,
-                        content_y + 15.0,
-                        1.0,
-                        (0.84, 0.86, 0.90, 0.92 * alpha),
-                    );
-                }
-                let title_x = if weather.is_custom_location {
-                    x0 + pad + 15.0
-                } else {
-                    x0 + pad
-                };
-                self.surface.draw_text(
-                    header_title,
-                    &self.fmt_title_lg,
-                    rect_f(title_x, content_y + 4.0, 220.0, 22.0),
-                    (0.96, 0.97, 0.99, alpha),
-                );
-                self.surface.draw_text(
-                    "Choose a city or switch to Auto",
-                    &self.fmt_sub,
-                    rect_f(x0 + pad, content_y + 30.0, 240.0, 18.0),
-                    (0.64, 0.68, 0.74, 0.88 * alpha),
-                );
-                self.draw_weather_header_actions(
-                    cfg,
-                    x0,
-                    content_y,
-                    w,
-                    alpha,
-                    weather.is_custom_location,
-                    true,
-                );
-                self.draw_weather_search_panel(gfx, x0, content_y, w, alpha, weather);
-                return;
-            }
-
-            self.draw_weather_header_actions(
-                cfg,
-                x0,
-                content_y,
-                w,
-                alpha,
-                weather.is_custom_location,
-                !weather.loading,
-            );
-
-            if weather.loading {
-                self.draw_weather_icon(
-                    x0 + w * 0.5,
-                    content_y + 72.0,
-                    1.5,
-                    WeatherKind::PartlyCloudyDay,
-                    alpha,
-                );
-                self.surface.draw_text(
-                    "Detecting local weather...",
-                    &self.fmt_center,
-                    rect_f(x0 + 24.0, content_y + 110.0, w - 48.0, 22.0),
-                    (0.76, 0.80, 0.88, 0.92 * alpha),
-                );
-                return;
-            }
-
-            self.draw_weather_icon(
-                x0 + w * 0.5,
-                content_y + 64.0,
-                1.35,
-                WeatherKind::Cloudy,
-                alpha * 0.85,
-            );
-            let err_txt = weather
-                .error
-                .as_deref()
-                .unwrap_or("Unable to load local weather");
-            self.surface.draw_text(
-                err_txt,
-                &self.fmt_center,
-                rect_f(x0 + 24.0, content_y + 98.0, w - 48.0, 20.0),
-                (0.74, 0.78, 0.86, 0.92 * alpha),
-            );
-            let retry_r = rect_f(x0 + (w - 30.0) * 0.5, content_y + 128.0, 30.0, 30.0);
-            let hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, retry_r));
-            self.surface.draw_glass_button_capsule(
-                cfg,
-                retry_r,
-                15.0,
-                GlassButtonStyle::DarkGlass,
-                if hov { 1.0 } else { 0.0 },
-                0.0,
-                alpha,
-            );
-            let r_col = if hov {
-                (0.98, 0.99, 1.0, alpha)
-            } else {
-                (0.88, 0.91, 0.96, 0.94 * alpha)
-            };
-            self.draw_refresh_icon(retry_r.left + 15.0, retry_r.top + 15.0, 5.4, r_col);
-            self.hits.push(HitBox {
-                rect: retry_r,
-                target: HitTarget::External(IslandAction::RefreshWeather),
-            });
-            return;
-        }
-
-        let is_custom = weather.is_custom_location;
-        if is_custom {
-            self.draw_map_pin_icon(
-                x0 + pad + 5.0,
-                content_y + 15.0,
-                1.0,
-                (0.84, 0.86, 0.90, 0.92 * alpha),
-            );
-        }
-
-        let city = if weather.city.is_empty() {
-            "Local Weather"
-        } else {
-            weather.city.as_str()
-        };
-        let (city_x, city_w, sub_w, hero_icon_cx, hero_icon_scale, temp_r) =
-            weather_header_hero_geometry(x0, content_y, w, is_custom);
-        self.surface.draw_text(
-            city,
-            &self.fmt_title_lg,
-            rect_f(city_x, content_y + 4.0, city_w, 22.0),
-            (0.98, 0.99, 1.0, alpha),
-        );
-
-        let now_unix = crate::sys::weather::now_unix_secs();
-        let today_iso = if now_unix > 0 {
-            crate::sys::weather::forecast_today_iso(now_unix, weather.utc_offset_secs)
-        } else {
-            let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-            format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
-        };
-        let daily_rows = crate::sys::weather::visible_daily_forecasts(&weather.daily, &today_iso, 5);
-        let (hero_high, hero_low) = daily_rows
-            .first()
-            .filter(|(d, _)| d.iso_date == today_iso)
-            .map(|(d, _)| (d.high_c, d.low_c))
-            .unwrap_or((weather.high_c, weather.low_c));
-
-        let sub_line = format!(
-            "{}  ·  H:{}°  L:{}°",
-            weather.condition, hero_high, hero_low
-        );
-        self.surface.draw_text(
-            &sub_line,
-            &self.fmt_sub,
-            rect_f(x0 + pad, content_y + 30.0, sub_w, 18.0),
-            (0.70, 0.74, 0.82, 0.90 * alpha),
-        );
-
-        self.draw_weather_icon(
-            hero_icon_cx,
-            content_y + 30.0,
-            hero_icon_scale,
-            weather.kind,
-            alpha,
-        );
-        self.surface.draw_text(
-            &format!("{}°", weather.temp_c),
-            &self.fmt_temp_hero,
-            temp_r,
-            (0.98, 0.99, 1.0, alpha),
-        );
-
-        self.draw_weather_header_actions(cfg, x0, content_y, w, alpha, is_custom, true);
-
-        if self.weather_search_open {
-            self.draw_weather_search_panel(gfx, x0, content_y, w, alpha, weather);
-            return;
-        }
-
-        // Airy smoked glass 5-Hour Forecast Band
-        let strip_w = w - pad * 2.0;
-        let band_r = rect_f(x0 + pad, content_y + 62.0, strip_w, 66.0);
-        self.draw_glass_plate(band_r, 14.0, alpha, 0.20);
-
-        if weather.is_hourly_stale(now_unix) || weather.hourly.is_empty() {
-            self.surface.draw_text(
-                "Forecast outdated · Tap ↻ to refresh",
-                &self.fmt_center,
-                band_r,
-                (0.70, 0.74, 0.82, 0.88 * alpha),
-            );
-            self.hits.push(HitBox {
-                rect: band_r,
-                target: HitTarget::External(IslandAction::RefreshWeather),
-            });
-        } else {
-            let col_w = strip_w / 5.0;
-            for (i, slot) in weather.hourly.iter().take(5).enumerate() {
-                let col_x = band_r.left + i as f32 * col_w;
-                let col_cx = col_x + col_w * 0.5;
-                let is_now = i == 0;
-
-                self.surface.draw_text(
-                    &slot.label,
-                    &self.fmt_tiny_center,
-                    rect_f(col_x, band_r.top + 6.0, col_w, 14.0),
-                    if is_now {
-                        (0.96, 0.97, 1.0, 0.96 * alpha)
-                    } else {
-                        (0.68, 0.72, 0.80, 0.84 * alpha)
-                    },
-                );
-                self.draw_weather_icon(col_cx, band_r.top + 32.0, 0.65, slot.kind, alpha);
-                self.surface.draw_text(
-                    &format!("{}°", slot.temp_c),
-                    &self.fmt_center,
-                    rect_f(col_x, band_r.top + 46.0, col_w, 16.0),
-                    (0.96, 0.97, 1.0, 0.95 * alpha),
-                );
-            }
-        }
-
-        // 5-Day Forecast Rows
-        if !daily_rows.is_empty() {
-            let week_min = daily_rows.iter().map(|(d, _)| d.low_c).min().unwrap_or(0);
-            let week_max = daily_rows.iter().map(|(d, _)| d.high_c).max().unwrap_or(1);
-            let list_y = content_y + 136.0;
-            let row_h = 29.0f32;
-            let bar_x = x0 + pad + 132.0;
-            let bar_w = (x0 + w - pad - 44.0) - bar_x;
-
-            for (i, (day, day_label)) in daily_rows.iter().enumerate() {
-                let ry = list_y + i as f32 * row_h;
-                let rmid = ry + row_h * 0.5;
-                if i > 0 {
-                    self.surface.draw_line(
-                        x0 + pad,
-                        ry,
-                        x0 + w - pad,
-                        ry,
-                        1.0,
-                        (1.0, 1.0, 1.0, 0.055 * alpha),
-                    );
-                }
-
-                self.surface.draw_text(
-                    day_label,
-                    &self.fmt_title,
-                    rect_f(x0 + pad, ry, 52.0, row_h),
-                    if day_label == "Today" {
-                        (0.98, 0.99, 1.0, alpha)
-                    } else {
-                        (0.76, 0.80, 0.88, 0.92 * alpha)
-                    },
-                );
-
-                self.draw_weather_icon(x0 + pad + 69.0, rmid, 0.60, day.kind, alpha);
-
-                self.surface.draw_text(
-                    &format!("{}°", day.low_c),
-                    &self.fmt_right,
-                    rect_f(x0 + pad + 88.0, ry, 34.0, row_h),
-                    (0.66, 0.70, 0.78, 0.88 * alpha),
-                );
-
-                let track_y = rmid - 2.25;
-                self.surface.fill_rounded_rect(
-                    rect_f(bar_x, track_y, bar_w, 4.5),
-                    2.25,
-                    (1.0, 1.0, 1.0, 0.10 * alpha),
-                );
-                let (f_start, f_end) =
-                    temp_range_bar_fraction(day.low_c, day.high_c, week_min, week_max);
-                let seg_x = bar_x + f_start * bar_w;
-                let seg_w = ((f_end - f_start) * bar_w)
-                    .max(10.0)
-                    .min((bar_w - (seg_x - bar_x)).max(4.0));
-                self.surface.fill_rounded_rect(
-                    rect_f(seg_x, track_y, seg_w, 4.5),
-                    2.25,
-                    (0.46, 0.76, 0.98, 0.92 * alpha),
-                );
-                if seg_w > 12.0 {
-                    let warm_x = seg_x + seg_w * 0.42;
-                    let warm_w = seg_w - (warm_x - seg_x);
-                    self.surface.fill_rounded_rect(
-                        rect_f(warm_x, track_y, warm_w, 4.5),
-                        2.25,
-                        (0.98, 0.74, 0.28, 0.94 * alpha),
-                    );
-                }
-
-                self.surface.draw_text(
-                    &format!("{}°", day.high_c),
-                    &self.fmt_right,
-                    rect_f(x0 + w - pad - 36.0, ry, 36.0, row_h),
-                    (0.98, 0.99, 1.0, 0.98 * alpha),
-                );
-            }
-        }
-
-        // Metadata footer line
-        let fy = content_y + 290.0;
-        let fmid = fy + 9.0;
-        let meta_col = (0.66, 0.70, 0.78, 0.86 * alpha);
-        let glyph_col = (0.64, 0.76, 0.92, 0.86 * alpha);
-
-        let tx = x0 + pad + 3.5;
-        self.surface
-            .draw_line(tx, fmid - 4.8, tx, fmid + 1.4, 1.5, glyph_col);
-        self.surface
-            .fill_ellipse(tx, fmid + 2.4, 2.3, 2.3, glyph_col);
-        self.surface.draw_text(
-            &format!("{}°", weather.feels_like_c),
-            &self.fmt_sub,
-            rect_f(tx + 7.0, fy, 30.0, 18.0),
-            meta_col,
-        );
-        self.surface
-            .fill_ellipse(tx + 38.0, fmid, 1.3, 1.3, (1.0, 1.0, 1.0, 0.28 * alpha));
-
-        let dx = tx + 50.0;
-        self.surface.fill_triangle(
-            (dx, fmid - 4.8),
-            (dx - 3.0, fmid + 1.0),
-            (dx + 3.0, fmid + 1.0),
-            glyph_col,
-        );
-        self.surface
-            .fill_ellipse(dx, fmid + 1.4, 3.0, 2.8, glyph_col);
-        self.surface.draw_text(
-            &format!("{}%", weather.humidity_pct),
-            &self.fmt_sub,
-            rect_f(dx + 7.5, fy, 34.0, 18.0),
-            meta_col,
-        );
-        self.surface
-            .fill_ellipse(dx + 45.0, fmid, 1.3, 1.3, (1.0, 1.0, 1.0, 0.28 * alpha));
-
-        let wx = dx + 56.0;
-        self.surface
-            .draw_line(wx, fmid - 2.6, wx + 8.5, fmid - 2.6, 1.25, glyph_col);
-        self.surface
-            .draw_line(wx + 1.5, fmid + 0.6, wx + 11.0, fmid + 0.6, 1.25, glyph_col);
-        self.surface
-            .draw_line(wx, fmid + 3.6, wx + 7.0, fmid + 3.6, 1.25, glyph_col);
-        self.surface.draw_text(
-            &format!("{} km/h", weather.wind_kmh),
-            &self.fmt_sub,
-            rect_f(wx + 15.0, fy, 64.0, 18.0),
-            meta_col,
-        );
-
-        if let Some(fresh) = weather.freshness_label(now_unix) {
-            let fresh_col = if weather.error.is_some() {
-                (0.96, 0.74, 0.34, 0.88 * alpha)
-            } else {
-                (0.64, 0.68, 0.76, 0.82 * alpha)
-            };
-            self.surface.draw_text(
-                &fresh,
-                &self.fmt_right,
-                rect_f(x0 + w - pad - 156.0, fy, 156.0, 18.0),
-                fresh_col,
-            );
-        }
     }
 
     fn draw_cloud_shape(&self, cx: f32, cy: f32, scale: f32, rgba: (f32, f32, f32, f32)) {
@@ -7023,503 +7525,6 @@ impl DynamicIslandView {
                     rain_blue,
                 );
             }
-        }
-    }
-
-    /// Tab 5: Consolidated AI Quota Tab (Provider switcher + multi-account + blur + quota plate).
-    fn draw_expanded_ai(
-        &mut self,
-        cfg: &AppConfig,
-        x0: f32,
-        content_y: f32,
-        w: f32,
-        alpha: f32,
-        ai: &AiQuotaManager,
-    ) {
-        let a = alpha.clamp(0.0, 1.0);
-        let pad = 16.0;
-        let inner_w = w - pad * 2.0;
-        let provider = self.active_ai_provider();
-        let slots = AiAccountStore::get_slots(provider);
-        let active = AiAccountStore::get_active_slot(provider);
-        let blur_on = AiAccountStore::is_blur_enabled();
-        let state = ai.get_state(provider, &active.id);
-
-        // Top row: sleek 3-provider pill switcher on left + status dot + icon-only Refresh & Dashboard
-        let seg_w = inner_w - 72.0;
-        let seg_r = rect_f(x0 + pad, content_y + 2.0, seg_w, 28.0);
-        self.draw_glass_plate(seg_r, 14.0, a, 0.24);
-        let pill_w = (seg_w - 6.0) / AiProvider::ALL.len() as f32;
-        for (idx, prov) in AiProvider::ALL.into_iter().enumerate() {
-            let pr = rect_f(seg_r.left + 3.0 + idx as f32 * pill_w, seg_r.top + 3.0, pill_w, 22.0);
-            let is_sel = idx == self.ai_provider_index % AiProvider::ALL.len();
-            let hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, pr));
-            if is_sel {
-                self.surface.draw_glass_button_capsule(
-                    cfg,
-                    pr,
-                    11.0,
-                    GlassButtonStyle::LightGlass,
-                    if hov { 0.5 } else { 0.0 },
-                    0.0,
-                    a,
-                );
-            } else if hov {
-                self.surface
-                    .fill_rounded_rect(pr, 11.0, (1.0, 1.0, 1.0, 0.08 * a));
-            }
-            if let Some(bmp) = self.ai_logos.get(&prov) {
-                self.surface
-                    .draw_bitmap(bmp, rect_f(pr.left + 7.0, pr.top + 4.0, 14.0, 14.0), a);
-            }
-            let lbl = match prov {
-                AiProvider::Antigravity => "Antigravity",
-                AiProvider::Codex => "Codex",
-                AiProvider::Claude => "Claude",
-            };
-            self.surface.draw_text(
-                lbl,
-                &self.fmt_tiny,
-                rect_f(pr.left + 24.0, pr.top, (pill_w - 28.0).max(20.0), 22.0),
-                if is_sel {
-                    (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a)
-                } else {
-                    (0.84, 0.88, 0.94, if hov { 0.98 } else { 0.78 } * a)
-                },
-            );
-            self.hits.push(HitBox {
-                rect: pr,
-                target: HitTarget::SelectAiProvider(idx),
-            });
-        }
-
-        // Right-aligned icon-only Refresh + Dashboard buttons
-        let healthy_live = !state.windows.is_empty() && !state.stale && !state.needs_sign_in;
-        let status_col = if healthy_live {
-            (0.32, 0.85, 0.56, a)
-        } else {
-            (0.95, 0.72, 0.28, a)
-        };
-        self.surface
-            .fill_ellipse(x0 + w - pad - 62.0, content_y + 16.0, 3.0, 3.0, status_col);
-
-        let ref_btn = rect_f(x0 + w - pad - 54.0, content_y + 3.0, 24.0, 24.0);
-        let ref_hov = self
-            .mouse_pos
-            .is_some_and(|(mx, my)| point_in_rect(mx, my, ref_btn));
-        self.surface.draw_glass_button_capsule(
-            cfg,
-            ref_btn,
-            12.0,
-            GlassButtonStyle::DarkGlass,
-            if ref_hov { 1.0 } else { 0.0 },
-            0.0,
-            a,
-        );
-        let rcx = ref_btn.left + 12.0;
-        let rcy = ref_btn.top + 12.0;
-        let r_col = (0.90, 0.92, 0.97, a);
-        self.draw_refresh_icon(rcx, rcy, 4.6, r_col);
-        self.hits.push(HitBox {
-            rect: ref_btn,
-            target: HitTarget::External(IslandAction::RefreshAi(provider)),
-        });
-
-        let dash_btn = rect_f(x0 + w - pad - 24.0, content_y + 3.0, 24.0, 24.0);
-        let dash_hov = self
-            .mouse_pos
-            .is_some_and(|(mx, my)| point_in_rect(mx, my, dash_btn));
-        self.surface.draw_glass_button_capsule(
-            cfg,
-            dash_btn,
-            12.0,
-            GlassButtonStyle::DarkGlass,
-            if dash_hov { 1.0 } else { 0.0 },
-            0.0,
-            a,
-        );
-        let dcx = dash_btn.left + 12.0;
-        let dcy = dash_btn.top + 12.0;
-        self.surface
-            .draw_line(dcx - 4.2, dcy - 2.2, dcx - 4.2, dcy + 4.2, 1.3, r_col);
-        self.surface
-            .draw_line(dcx - 4.2, dcy + 4.2, dcx + 2.2, dcy + 4.2, 1.3, r_col);
-        self.surface
-            .draw_line(dcx - 1.0, dcy + 1.0, dcx + 4.2, dcy - 4.2, 1.4, r_col);
-        self.surface
-            .draw_line(dcx + 0.6, dcy - 4.2, dcx + 4.2, dcy - 4.2, 1.35, r_col);
-        self.surface
-            .draw_line(dcx + 4.2, dcy - 4.2, dcx + 4.2, dcy - 0.6, 1.35, r_col);
-        self.hits.push(HitBox {
-            rect: dash_btn,
-            target: HitTarget::External(IslandAction::OpenAiDashboard(provider)),
-        });
-
-        // Account switcher bar
-        let mut cx = x0 + pad;
-        let cy = content_y + 38.0;
-        let chip_h = 24.0;
-        let strip_max_w = (inner_w - 58.0).max(60.0);
-        let (win_start, win_end) = visible_account_window(&slots, &active.id, strip_max_w);
-
-        if win_start > 0 {
-            let prev_r = rect_f(cx, cy, 20.0, chip_h);
-            let prev_hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, prev_r));
-            self.surface.fill_rounded_rect(
-                prev_r,
-                8.0,
-                (1.0, 1.0, 1.0, if prev_hov { 0.16 } else { 0.07 } * a),
-            );
-            let pcx = prev_r.left + 10.0;
-            let pcy = prev_r.top + 12.0;
-            let cc = (0.86, 0.90, 0.96, a);
-            self.surface
-                .draw_line(pcx + 2.0, pcy - 3.6, pcx - 1.8, pcy, 1.4, cc);
-            self.surface
-                .draw_line(pcx - 1.8, pcy, pcx + 2.0, pcy + 3.6, 1.4, cc);
-            self.hits.push(HitBox {
-                rect: prev_r,
-                target: HitTarget::External(IslandAction::SelectAiAccount(
-                    provider,
-                    slots[win_start - 1].id.clone(),
-                )),
-            });
-            cx += 24.0;
-        }
-
-        for slot in &slots[win_start..win_end] {
-            let is_act = slot.id.eq_ignore_ascii_case(&active.id);
-            let chip_w = account_chip_base_width(slot);
-            let r = rect_f(cx, cy, chip_w, chip_h);
-            let hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, r));
-            if is_act {
-                self.surface.draw_glass_button_capsule(
-                    cfg,
-                    r,
-                    10.0,
-                    GlassButtonStyle::DarkGlass,
-                    if hov { 1.0 } else { 0.4 },
-                    0.0,
-                    a,
-                );
-            } else {
-                self.draw_glass_plate(r, 10.0, a, if hov { 0.28 } else { 0.16 });
-            }
-
-            let txt_col = if is_act {
-                (0.98, 0.99, 1.0, a)
-            } else {
-                (0.74, 0.78, 0.84, a)
-            };
-            if blur_on && slot.is_sensitive_label() {
-                self.surface
-                    .draw_blurred_text(&slot.label, &self.fmt_center, r, txt_col, 3.6);
-            } else {
-                self.surface.draw_text(&slot.label, &self.fmt_center, r, txt_col);
-            }
-            self.hits.push(HitBox {
-                rect: r,
-                target: HitTarget::External(IslandAction::SelectAiAccount(
-                    provider,
-                    slot.id.clone(),
-                )),
-            });
-            cx += chip_w + 5.0;
-
-            if !slot.is_default && is_act {
-                let del_r = rect_f(cx, cy + 1.0, 22.0, 22.0);
-                let del_hov = self
-                    .mouse_pos
-                    .is_some_and(|(mx, my)| point_in_rect(mx, my, del_r));
-                let xcx = del_r.left + 11.0;
-                let xcy = del_r.top + 11.0;
-                self.surface.fill_ellipse(
-                    xcx,
-                    xcy,
-                    10.5,
-                    10.5,
-                    (1.0, 1.0, 1.0, if del_hov { 0.18 } else { 0.08 } * a),
-                );
-                self.draw_close_x_icon(xcx, xcy, 3.2, (0.88, 0.90, 0.95, a));
-                self.hits.push(HitBox {
-                    rect: del_r,
-                    target: HitTarget::External(IslandAction::RemoveAiAccount(
-                        provider,
-                        slot.id.clone(),
-                    )),
-                });
-                cx += 26.0;
-            }
-        }
-
-        if win_end < slots.len() {
-            let next_r = rect_f(cx, cy, 20.0, chip_h);
-            let next_hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, next_r));
-            self.surface.fill_rounded_rect(
-                next_r,
-                8.0,
-                (1.0, 1.0, 1.0, if next_hov { 0.16 } else { 0.07 } * a),
-            );
-            let ncx = next_r.left + 10.0;
-            let ncy = next_r.top + 12.0;
-            let cc = (0.86, 0.90, 0.96, a);
-            self.surface
-                .draw_line(ncx - 2.0, ncy - 3.6, ncx + 1.8, ncy, 1.4, cc);
-            self.surface
-                .draw_line(ncx + 1.8, ncy, ncx - 2.0, ncy + 3.6, 1.4, cc);
-            self.hits.push(HitBox {
-                rect: next_r,
-                target: HitTarget::External(IslandAction::SelectAiAccount(
-                    provider,
-                    slots[win_end].id.clone(),
-                )),
-            });
-        }
-
-        // Right-anchored icon-only + Add button
-        let at_limit = slots.len() >= MAX_SLOTS_PER_PROVIDER;
-        let add_r = rect_f(x0 + w - pad - 53.0, cy, 24.0, 24.0);
-        let add_hov = !at_limit
-            && self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, add_r));
-        let acx = add_r.left + 12.0;
-        let acy = add_r.top + 12.0;
-        if at_limit {
-            self.surface
-                .fill_ellipse(acx, acy, 12.0, 12.0, (1.0, 1.0, 1.0, 0.04 * a));
-        } else {
-            self.surface.draw_glass_button_capsule(
-                cfg,
-                add_r,
-                12.0,
-                GlassButtonStyle::DarkGlass,
-                if add_hov { 1.0 } else { 0.0 },
-                0.0,
-                a,
-            );
-        }
-        let ac_col = (0.90, 0.92, 0.96, if at_limit { 0.28 } else { 1.0 } * a);
-        self.surface
-            .draw_line(acx - 4.0, acy, acx + 4.0, acy, 1.5, ac_col);
-        self.surface
-            .draw_line(acx, acy - 4.0, acx, acy + 4.0, 1.5, ac_col);
-        if !at_limit {
-            self.hits.push(HitBox {
-                rect: add_r,
-                target: HitTarget::External(IslandAction::AddAiAccount(provider)),
-            });
-        }
-
-        // Right-anchored icon-only Eye blur toggle button
-        let eye_r = rect_f(x0 + w - pad - 24.0, cy, 24.0, 24.0);
-        let eye_hov = self
-            .mouse_pos
-            .is_some_and(|(mx, my)| point_in_rect(mx, my, eye_r));
-        self.surface.draw_glass_button_capsule(
-            cfg,
-            eye_r,
-            12.0,
-            if blur_on {
-                GlassButtonStyle::LightGlass
-            } else {
-                GlassButtonStyle::DarkGlass
-            },
-            if eye_hov { 1.0 } else { 0.0 },
-            0.0,
-            a,
-        );
-        let ecx = eye_r.left + 12.0;
-        let ecy = eye_r.top + 12.0;
-        let ec_col = if blur_on {
-            (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a)
-        } else {
-            (0.95, 0.96, 0.99, a)
-        };
-        self.surface
-            .stroke_ellipse(ecx, ecy, 5.4, 3.3, 1.35, ec_col);
-        self.surface.fill_ellipse(ecx, ecy, 1.6, 1.6, ec_col);
-        if blur_on {
-            self.surface
-                .draw_line(ecx - 4.6, ecy + 4.2, ecx + 4.6, ecy - 4.2, 1.45, ec_col);
-        }
-        self.hits.push(HitBox {
-            rect: eye_r,
-            target: HitTarget::External(IslandAction::ToggleAiBlur),
-        });
-
-        // Quota Body Plate (airy smoked glass plate)
-        let plate_r = rect_f(x0 + pad, content_y + 70.0, inner_w, 162.0);
-        self.draw_glass_plate(plate_r, 14.0, a, 0.20);
-
-        let inner_x = plate_r.left + 14.0;
-        let inner_bw = inner_w - 28.0;
-        let mut by = plate_r.top + 12.0;
-
-        if state.needs_sign_in {
-            let msg = state
-                .error_message
-                .as_deref()
-                .unwrap_or("Sign in to track quota for this account.");
-            self.surface.draw_text(
-                msg,
-                &self.fmt_sub,
-                rect_f(inner_x, by + 10.0, inner_bw, 22.0),
-                (0.74, 0.78, 0.84, a),
-            );
-            let safe_lbl = if blur_on && active.is_sensitive_label() {
-                "Account"
-            } else {
-                &active.label
-            };
-            let btn = rect_f(inner_x, by + 42.0, 140.0, 32.0);
-            let btn_hov = self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, btn));
-            self.surface.draw_glass_button_capsule(
-                cfg,
-                btn,
-                16.0,
-                GlassButtonStyle::LightGlass,
-                if btn_hov { 1.0 } else { 0.0 },
-                0.0,
-                a,
-            );
-            self.surface.draw_text(
-                &format!("Sign in ({safe_lbl})"),
-                &self.fmt_center,
-                btn,
-                (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a),
-            );
-            self.hits.push(HitBox {
-                rect: btn,
-                target: HitTarget::External(IslandAction::SignInAiAccount(provider, active)),
-            });
-        } else if state.windows.is_empty() {
-            let msg = if state.loading {
-                format!("Syncing {} quota...", provider.display_name())
-            } else {
-                state
-                    .error_message
-                    .clone()
-                    .unwrap_or_else(|| "Waiting for network connection...".into())
-            };
-            self.surface.draw_text(
-                &msg,
-                &self.fmt_sub,
-                rect_f(inner_x, by + 10.0, inner_bw, 20.0),
-                (0.74, 0.78, 0.84, a),
-            );
-            if !state.loading {
-                let retry_btn = rect_f(inner_x, by + 40.0, 30.0, 30.0);
-                let r_hov = self
-                    .mouse_pos
-                    .is_some_and(|(mx, my)| point_in_rect(mx, my, retry_btn));
-                self.surface.draw_glass_button_capsule(
-                    cfg,
-                    retry_btn,
-                    15.0,
-                    GlassButtonStyle::DarkGlass,
-                    if r_hov { 1.0 } else { 0.0 },
-                    0.0,
-                    a,
-                );
-                let r_col = if r_hov {
-                    (0.98, 0.99, 1.0, a)
-                } else {
-                    (0.88, 0.91, 0.96, 0.94 * a)
-                };
-                self.draw_refresh_icon(retry_btn.left + 15.0, retry_btn.top + 15.0, 5.4, r_col);
-                self.hits.push(HitBox {
-                    rect: retry_btn,
-                    target: HitTarget::External(IslandAction::RefreshAi(provider)),
-                });
-            }
-        } else {
-            let max_content_y = plate_r.bottom - 8.0;
-            let mut last_group: Option<&str> = None;
-            for win in state.windows.iter().take(3) {
-                let needs_group_hdr = win
-                    .group
-                    .as_deref()
-                    .map(|g| last_group != Some(g))
-                    .unwrap_or(false);
-                let has_reset = !win.reset_text.is_empty();
-                let needed_h = (if needs_group_hdr { 14.0 } else { 0.0 })
-                    + if has_reset { 38.0 } else { 26.0 };
-                if by + needed_h > max_content_y {
-                    break;
-                }
-                if let Some(ref g) = win.group {
-                    if needs_group_hdr {
-                        last_group = Some(g.as_str());
-                        self.surface.draw_text(
-                            g,
-                            &self.fmt_tiny,
-                            rect_f(inner_x, by, inner_bw, 13.0),
-                            (0.68, 0.72, 0.78, a),
-                        );
-                        by += 13.5;
-                    }
-                }
-                self.surface.draw_text(
-                    &win.label,
-                    &self.fmt_title,
-                    rect_f(inner_x, by, inner_bw - 60.0, 15.0),
-                    (0.96, 0.97, 0.99, a),
-                );
-                self.surface.draw_text(
-                    &format!("{}%", (win.used * 100.0).round() as i32),
-                    &self.fmt_right,
-                    rect_f(inner_x + inner_bw - 56.0, by, 56.0, 15.0),
-                    (0.96, 0.97, 0.99, a),
-                );
-                self.surface.fill_rounded_rect(
-                    rect_f(inner_x, by + 18.0, inner_bw, 4.5),
-                    2.25,
-                    (1.0, 1.0, 1.0, 0.14 * a),
-                );
-                let col = usage_color(win.used);
-                self.surface.fill_rounded_rect(
-                    rect_f(inner_x, by + 18.0, (inner_bw * win.used).max(2.0), 4.5),
-                    2.25,
-                    (col.0, col.1, col.2, a),
-                );
-                if has_reset {
-                    self.surface.draw_text(
-                        &win.reset_text,
-                        &self.fmt_tiny,
-                        rect_f(inner_x, by + 24.0, inner_bw, 13.0),
-                        (0.62, 0.66, 0.72, a),
-                    );
-                    by += 39.0;
-                } else {
-                    by += 29.0;
-                }
-            }
-        }
-
-        // Quiet footer timestamp
-        if !state.updated_label.is_empty() {
-            let foot = if state.stale {
-                format!("Cached {} • retrying", state.updated_label)
-            } else {
-                format!("Updated {}", state.updated_label)
-            };
-            self.surface.draw_text(
-                &foot,
-                &self.fmt_tiny,
-                rect_f(x0 + pad + 2.0, plate_r.bottom + 6.0, inner_w, 16.0),
-                (0.58, 0.62, 0.68, a),
-            );
         }
     }
 
@@ -7792,12 +7797,30 @@ fn is_duplicate_notification(
     }
 }
 
+fn expanded_width_for_page(page: IslandPage) -> f32 {
+    match page {
+        IslandPage::Hub => HUB_W,
+        IslandPage::Weather
+        | IslandPage::Stats
+        | IslandPage::Converter
+        | IslandPage::ScreenTime
+        | IslandPage::Ai
+        | IslandPage::Ticker => DETAIL_W,
+        IslandPage::Media
+        | IslandPage::Notifications
+        | IslandPage::Search
+        | IslandPage::Shelf
+        | IslandPage::Timer => EXPANDED_W,
+    }
+}
+
 fn expanded_height_for_page(
     page: IslandPage,
     output_picker_open: bool,
     output_count: usize,
 ) -> f32 {
     let base = match page {
+        IslandPage::Hub => HUB_EXPANDED_H,
         IslandPage::Media => MEDIA_EXPANDED_H,
         IslandPage::Notifications => NOTIF_EXPANDED_H,
         IslandPage::Search => SEARCH_EXPANDED_H,
@@ -7805,6 +7828,10 @@ fn expanded_height_for_page(
         IslandPage::Weather => WEATHER_EXPANDED_H,
         IslandPage::Ai => AI_EXPANDED_H,
         IslandPage::Timer => TIMER_EXPANDED_H,
+        IslandPage::Stats => STATS_EXPANDED_H,
+        IslandPage::Converter => CONVERTER_EXPANDED_H,
+        IslandPage::ScreenTime => SCREENTIME_EXPANDED_H,
+        IslandPage::Ticker => TICKER_EXPANDED_H,
     };
     if page == IslandPage::Media && output_picker_open {
         let rows = output_count.clamp(1, 4) as f32;
@@ -7896,35 +7923,36 @@ fn close_output_picker_state(
     }
 }
 
-fn upper_settings_button_rect(x0: f32, y0: f32, w: f32) -> D2D_RECT_F {
-    rect_f(
-        x0 + w - UPPER_HEADER_SIDE_PAD - UPPER_SETTINGS_BTN_SIZE,
-        y0 + UPPER_TABS_TOP_OFFSET,
-        UPPER_SETTINGS_BTN_SIZE,
-        UPPER_SETTINGS_BTN_SIZE,
-    )
+fn detail_header_back_rect(x0: f32, y0: f32) -> D2D_RECT_F {
+    let btn_sz = 28.0;
+    let cy = y0 + DETAIL_HEADER_TOP + (DETAIL_HEADER_H - btn_sz) * 0.5;
+    rect_f(x0 + 14.0, cy, btn_sz, btn_sz)
 }
 
-fn upper_tabs_track_rect(x0: f32, y0: f32, w: f32) -> D2D_RECT_F {
-    let gear_left = x0 + w - UPPER_HEADER_SIDE_PAD - UPPER_SETTINGS_BTN_SIZE;
-    let left = x0 + UPPER_HEADER_SIDE_PAD;
-    let right = gear_left - UPPER_HEADER_GAP;
-    rect_f(
-        left,
-        y0 + UPPER_TABS_TOP_OFFSET,
-        (right - left).max(0.0),
-        UPPER_TABS_H,
-    )
+fn detail_header_settings_rect(x0: f32, y0: f32, w: f32) -> D2D_RECT_F {
+    let btn_sz = 28.0;
+    let cy = y0 + DETAIL_HEADER_TOP + (DETAIL_HEADER_H - btn_sz) * 0.5;
+    rect_f(x0 + w - 14.0 - btn_sz, cy, btn_sz, btn_sz)
 }
 
-fn upper_tab_slot_rect(x0: f32, y0: f32, w: f32, idx: usize) -> D2D_RECT_F {
-    let track_r = upper_tabs_track_rect(x0, y0, w);
-    let inner_x = track_r.left + 3.0;
-    let inner_w = (track_r.right - track_r.left - 6.0).max(7.0);
-    let slot_w = inner_w / IslandPage::ALL.len() as f32;
-    let slot_h = UPPER_TABS_H - 6.0;
-    let slot_y = track_r.top + 3.0;
-    rect_f(inner_x + idx as f32 * slot_w, slot_y, slot_w, slot_h)
+fn hub_tile_rects(x0: f32, content_y: f32, w: f32) -> [D2D_RECT_F; 11] {
+    let pad = 14.0;
+    let gap = 8.0;
+    let inner_x = x0 + pad;
+    let inner_w = (w - pad * 2.0).max(260.0);
+    let col_w = (inner_w - gap * 3.0) / 4.0;
+    let row_h = 74.0;
+    let top_y = content_y + 4.0;
+    std::array::from_fn(|idx| {
+        let col = (idx % 4) as f32;
+        let row = (idx / 4) as f32;
+        rect_f(
+            inner_x + col * (col_w + gap),
+            top_y + row * (row_h + gap),
+            col_w,
+            row_h,
+        )
+    })
 }
 
 fn push_recent_web_search(recent: &mut VecDeque<String>, query: &str) {
@@ -8152,6 +8180,85 @@ fn idle_pill_shows_weather(weather_has_data: bool, widget_weather: WidgetPlaceme
     weather_has_data && widget_weather.on_island()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_animate_media_waveform(
+    effectively_visible: bool,
+    unhidden: bool,
+    media_is_playing: bool,
+    unblocked: bool,
+    expanded: bool,
+    page: IslandPage,
+    show_idle_media: bool,
+    ticker_active: bool,
+    compact_timer_pill: bool,
+    compact_idle_pill: bool,
+) -> bool {
+    if !effectively_visible || !unhidden || !media_is_playing || !unblocked {
+        return false;
+    }
+    if expanded {
+        page == IslandPage::Media
+    } else {
+        show_idle_media
+            && !ticker_active
+            && !compact_timer_pill
+            && !compact_idle_pill
+            && matches!(page, IslandPage::Hub | IslandPage::Media)
+    }
+}
+
+fn collapsed_cycle_pages(
+    show_idle_media: bool,
+    show_idle_weather: bool,
+    show_idle_ai: bool,
+    show_idle_timer: bool,
+) -> Vec<IslandPage> {
+    let mut pages = vec![IslandPage::Hub];
+    if show_idle_media {
+        pages.push(IslandPage::Media);
+    }
+    if show_idle_weather {
+        pages.push(IslandPage::Weather);
+    }
+    if show_idle_ai {
+        pages.push(IslandPage::Ai);
+    }
+    pages.push(IslandPage::Stats);
+    pages.push(IslandPage::ScreenTime);
+    if show_idle_timer {
+        pages.push(IslandPage::Timer);
+    }
+    pages
+}
+
+fn step_collapsed_page(
+    current: IslandPage,
+    step_dir: isize,
+    show_idle_media: bool,
+    show_idle_weather: bool,
+    show_idle_ai: bool,
+    show_idle_timer: bool,
+) -> IslandPage {
+    let pages = collapsed_cycle_pages(
+        show_idle_media,
+        show_idle_weather,
+        show_idle_ai,
+        show_idle_timer,
+    );
+    let len = pages.len() as isize;
+    if len == 0 {
+        return IslandPage::Hub;
+    }
+    if let Some(pos) = pages.iter().position(|&p| p == current) {
+        let next = (pos as isize + step_dir).rem_euclid(len) as usize;
+        pages[next]
+    } else if step_dir >= 0 {
+        pages[0]
+    } else {
+        pages[pages.len() - 1]
+    }
+}
+
 fn compact_mode_shows_idle_pill(
     has_toast: bool,
     timer_running: bool,
@@ -8163,7 +8270,8 @@ fn compact_mode_shows_idle_pill(
 ) -> bool {
     !has_toast
         && !(timer_running && show_idle_timer)
-        && ((page == IslandPage::Media && !(media_has_session && show_idle_media))
+        && ((matches!(page, IslandPage::Hub | IslandPage::Media)
+            && !(media_has_session && show_idle_media))
             || (page == IslandPage::Weather && !show_idle_weather)
             || (page == IslandPage::Timer && !show_idle_timer))
 }
@@ -8181,7 +8289,8 @@ fn compact_mode_shows_timer_pill(
         && show_idle_timer
         && timer_running
         && (page == IslandPage::Timer
-            || (page == IslandPage::Media && !(media_has_session && show_idle_media))
+            || (matches!(page, IslandPage::Hub | IslandPage::Media)
+                && !(media_has_session && show_idle_media))
             || (page == IslandPage::Weather && !show_idle_weather))
 }
 
@@ -8482,68 +8591,6 @@ fn measure_text_width_with_trailing(
     }
 }
 
-fn weather_header_button_rects(
-    x0: f32,
-    content_y: f32,
-    w: f32,
-    is_custom: bool,
-) -> (Option<D2D_RECT_F>, D2D_RECT_F, D2D_RECT_F) {
-    let ref_r = rect_f(x0 + w - 16.0 - 24.0, content_y + 4.0, 24.0, 24.0);
-    let search_r = rect_f(ref_r.left - 6.0 - 24.0, content_y + 4.0, 24.0, 24.0);
-    let auto_r = if is_custom {
-        Some(rect_f(
-            search_r.left - 6.0 - 24.0,
-            content_y + 4.0,
-            24.0,
-            24.0,
-        ))
-    } else {
-        None
-    };
-    (auto_r, search_r, ref_r)
-}
-
-fn weather_header_hero_geometry(
-    x0: f32,
-    content_y: f32,
-    w: f32,
-    is_custom: bool,
-) -> (f32, f32, f32, f32, f32, D2D_RECT_F) {
-    let pad = 16.0;
-    let (auto_opt, search_r, _) = weather_header_button_rects(x0, content_y, w, is_custom);
-    let buttons_left = auto_opt.map(|r| r.left).unwrap_or(search_r.left);
-    let temp_w = if is_custom { 66.0 } else { 72.0 };
-    let temp_r = rect_f(buttons_left - 8.0 - temp_w, content_y + 6.0, temp_w, 48.0);
-    let hero_icon_scale = if is_custom { 1.28 } else { 1.44 };
-    let hero_icon_cx = temp_r.left - if is_custom { 16.0 } else { 18.0 };
-    let left_limit = hero_icon_cx - if is_custom { 22.0 } else { 24.0 };
-    let city_x = if is_custom { x0 + pad + 15.0 } else { x0 + pad };
-    let city_w = (left_limit - city_x).max(60.0);
-    let sub_w = (left_limit - (x0 + pad)).max(80.0);
-    (city_x, city_w, sub_w, hero_icon_cx, hero_icon_scale, temp_r)
-}
-
-fn weather_search_layout_rects(
-    x0: f32,
-    content_y: f32,
-    w: f32,
-) -> (D2D_RECT_F, D2D_RECT_F, f32) {
-    let pad = 16.0;
-    let strip_w = (w - pad * 2.0).max(80.0);
-    let input_r = rect_f(x0 + pad, content_y + 62.0, strip_w, 34.0);
-    let clear_r = rect_f(input_r.right - 29.0, input_r.top + 6.0, 22.0, 22.0);
-    let list_y = input_r.bottom + 8.0;
-    (input_r, clear_r, list_y)
-}
-
-fn weather_search_row_rect(x0: f32, content_y: f32, w: f32, idx: usize) -> D2D_RECT_F {
-    let pad = 16.0;
-    let strip_w = (w - pad * 2.0).max(80.0);
-    let (_, _, list_y) = weather_search_layout_rects(x0, content_y, w);
-    let ry = list_y + idx as f32 * (WEATHER_SEARCH_ROW_H + WEATHER_SEARCH_ROW_GAP);
-    rect_f(x0 + pad, ry, strip_w, WEATHER_SEARCH_ROW_H)
-}
-
 fn weather_search_can_select(loading: bool, results: &[WeatherLocation]) -> bool {
     !loading && !results.is_empty()
 }
@@ -8741,106 +8788,208 @@ mod tests {
     }
 
     #[test]
-    fn page_order_and_indices_match_7_tab_upper_spec() {
-        assert_eq!(IslandPage::ALL.len(), 7);
-        assert_eq!(page_index_of(IslandPage::Media), 0);
-        assert_eq!(page_index_of(IslandPage::Notifications), 1);
-        assert_eq!(page_index_of(IslandPage::Search), 2);
-        assert_eq!(page_index_of(IslandPage::Shelf), 3);
-        assert_eq!(IslandPage::SHELF_INDEX, 3);
-        assert_eq!(page_index_of(IslandPage::Weather), 4);
-        assert_eq!(page_index_of(IslandPage::Ai), 5);
-        assert_eq!(page_index_of(IslandPage::Timer), 6);
+    fn page_order_and_indices_match_12_page_hub_and_detail_spec() {
+        assert_eq!(IslandPage::ALL.len(), 12);
+        assert_eq!(page_index_of(IslandPage::Hub), 0);
+        assert_eq!(IslandPage::HUB_INDEX, 0);
+        assert_eq!(page_index_of(IslandPage::Media), 1);
+        assert_eq!(page_index_of(IslandPage::Notifications), 2);
+        assert_eq!(page_index_of(IslandPage::Search), 3);
+        assert_eq!(page_index_of(IslandPage::Shelf), 4);
+        assert_eq!(IslandPage::SHELF_INDEX, 4);
+        assert_eq!(page_index_of(IslandPage::Weather), 5);
+        assert_eq!(page_index_of(IslandPage::Ai), 6);
+        assert_eq!(page_index_of(IslandPage::Timer), 7);
+        assert_eq!(page_index_of(IslandPage::Stats), 8);
+        assert_eq!(page_index_of(IslandPage::Converter), 9);
+        assert_eq!(page_index_of(IslandPage::ScreenTime), 10);
+        assert_eq!(page_index_of(IslandPage::Ticker), 11);
     }
 
     #[test]
-    fn upper_tab_bar_bounds_and_hit_testing_cover_all_7_pages_inside_top_header() {
-        let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
-        let y0 = TOP_MARGIN;
-        let track_r = upper_tabs_track_rect(x0, y0, EXPANDED_W);
+    fn media_waveform_animates_on_collapsed_hub_pill_and_gates_when_hidden_or_overridden() {
+        // Collapsed on default Home Hub with playing media -> animates compact Now Playing bars
+        assert!(should_animate_media_waveform(
+            true,
+            true,
+            true,
+            true,
+            false,
+            IslandPage::Hub,
+            true,
+            false,
+            false,
+            false
+        ));
+        // Expanded Media page -> animates
+        assert!(should_animate_media_waveform(
+            true,
+            true,
+            true,
+            true,
+            true,
+            IslandPage::Media,
+            false,
+            false,
+            false,
+            false
+        ));
+        // Expanded Hub grid does not draw waveform -> false
+        assert!(!should_animate_media_waveform(
+            true,
+            true,
+            true,
+            true,
+            true,
+            IslandPage::Hub,
+            true,
+            false,
+            false,
+            false
+        ));
+        // Active Ticker pill, hidden/suppressed window, or show_idle_media=false -> false
+        assert!(!should_animate_media_waveform(
+            true,
+            true,
+            true,
+            true,
+            false,
+            IslandPage::Hub,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_animate_media_waveform(
+            false,
+            true,
+            true,
+            true,
+            false,
+            IslandPage::Hub,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_animate_media_waveform(
+            true,
+            true,
+            true,
+            true,
+            false,
+            IslandPage::Hub,
+            false,
+            false,
+            false,
+            false
+        ));
+    }
 
-        // Strictly inside top y0..y0+46
-        let gear_r = upper_settings_button_rect(x0, y0, EXPANDED_W);
-        assert!(track_r.top >= y0 + 10.0);
-        assert!(track_r.bottom <= y0 + 46.0);
-        assert!(track_r.left >= x0 + UPPER_HEADER_SIDE_PAD);
-        assert!(track_r.right <= gear_r.left - UPPER_HEADER_GAP + 0.01);
-
-        let pill = rect_f(x0, y0, EXPANDED_W, MEDIA_EXPANDED_H);
-        let mut hits = Vec::new();
-        let mut prev_right = track_r.left;
-        for i in 0..IslandPage::ALL.len() {
-            let slot_r = upper_tab_slot_rect(x0, y0, EXPANDED_W, i);
-            assert!(slot_r.top >= track_r.top && slot_r.bottom <= track_r.bottom);
-            assert!(slot_r.left >= prev_right - 0.01);
-            assert!(slot_r.right <= track_r.right + 0.01);
-            prev_right = slot_r.right;
-            hits.push(HitBox {
-                rect: slot_r,
-                target: HitTarget::External(IslandAction::SelectPage(i)),
-            });
+    #[test]
+    fn hub_tiles_and_detail_back_navigation_fit_and_hit_test_cleanly() {
+        // Every page width & height fits inside ISLAND_HOST_W x ISLAND_HOST_H
+        for page in IslandPage::ALL {
+            let w = expanded_width_for_page(page);
+            let h = expanded_target_height(page);
+            assert!(
+                w <= ISLAND_HOST_W as f32,
+                "page {page:?} width ({w}) must fit inside ISLAND_HOST_W ({ISLAND_HOST_W})"
+            );
+            assert!(
+                TOP_MARGIN + h <= ISLAND_HOST_H as f32,
+                "page {page:?} height ({h}) + TOP_MARGIN must fit inside ISLAND_HOST_H ({ISLAND_HOST_H})"
+            );
         }
 
-        // Every one of the 7 tabs is clickable in the upper bar
-        for i in 0..IslandPage::ALL.len() {
-            let slot_r = upper_tab_slot_rect(x0, y0, EXPANDED_W, i);
-            let cx = (slot_r.left + slot_r.right) * 0.5;
-            let cy = (slot_r.top + slot_r.bottom) * 0.5;
-            assert!(cy < y0 + 46.0);
+        // Hub 4x3 grid (11 tiles) fits inside HUB_W x HUB_EXPANDED_H without overlap
+        let x0 = (ISLAND_HOST_W as f32 - HUB_W) * 0.5;
+        let y0 = TOP_MARGIN;
+        let content_y = y0 + CONTENT_TOP_OFFSET;
+        let tiles = hub_tile_rects(x0, content_y, HUB_W);
+        let pill = rect_f(x0, y0, HUB_W, HUB_EXPANDED_H);
+        let targets = [
+            IslandPage::Media,
+            IslandPage::Weather,
+            IslandPage::Stats,
+            IslandPage::ScreenTime,
+            IslandPage::Ai,
+            IslandPage::Converter,
+            IslandPage::Shelf,
+            IslandPage::Timer,
+            IslandPage::Notifications,
+            IslandPage::Search,
+            IslandPage::Ticker,
+        ];
+        let mut hits = Vec::new();
+        for (i, r) in tiles.iter().enumerate() {
+            assert!(r.left >= x0 + 12.0 && r.right <= x0 + HUB_W - 12.0);
+            assert!(r.top >= content_y && r.bottom <= pill.bottom - 8.0);
+            for (j, other) in tiles.iter().enumerate() {
+                if i != j {
+                    let overlaps = r.left < other.right
+                        && r.right > other.left
+                        && r.top < other.bottom
+                        && r.bottom > other.top;
+                    assert!(!overlaps, "hub tile {i} overlaps tile {j}");
+                }
+            }
+            hits.push(HitBox {
+                rect: *r,
+                target: HitTarget::External(IslandAction::SelectPage(page_index_of(targets[i]))),
+            });
+        }
+        for (i, r) in tiles.iter().enumerate() {
+            let cx = (r.left + r.right) * 0.5;
+            let cy = (r.top + r.bottom) * 0.5;
             assert!(matches!(
                 resolve_island_click(cx, cy, true, false, false, pill, &hits),
-                Some(HitTarget::External(IslandAction::SelectPage(idx))) if idx == i
+                Some(HitTarget::External(IslandAction::SelectPage(idx)))
+                    if idx == page_index_of(targets[i])
             ));
         }
-    }
 
-    #[test]
-    fn upper_settings_gear_button_bounds_no_overlap_and_emits_open_app_settings() {
-        let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
-        let y0 = TOP_MARGIN;
-        let track_r = upper_tabs_track_rect(x0, y0, EXPANDED_W);
-        let gear_r = upper_settings_button_rect(x0, y0, EXPANDED_W);
+        // Detail header < back and gear buttons sit inside header and route cleanly
+        let dx0 = (ISLAND_HOST_W as f32 - DETAIL_W) * 0.5;
+        let back_r = detail_header_back_rect(dx0, y0);
+        let gear_r = detail_header_settings_rect(dx0, y0, DETAIL_W);
+        assert!(back_r.right < gear_r.left);
+        assert!(back_r.top >= y0 + DETAIL_HEADER_TOP && back_r.bottom <= y0 + CONTENT_TOP_OFFSET);
+        assert!(gear_r.top >= y0 + DETAIL_HEADER_TOP && gear_r.bottom <= y0 + CONTENT_TOP_OFFSET);
 
-        // 32x32 circular button strictly inside upper header (x0..x0+w, y0..y0+46)
-        assert!((gear_r.right - gear_r.left - 32.0).abs() < 0.01);
-        assert!((gear_r.bottom - gear_r.top - 32.0).abs() < 0.01);
-        assert!((gear_r.left - (x0 + EXPANDED_W - 12.0 - 32.0)).abs() < 0.01);
-        assert!(gear_r.left >= x0 && gear_r.right <= x0 + EXPANDED_W);
-        assert!(gear_r.top >= y0 + 10.0 && gear_r.bottom <= y0 + 46.0);
-
-        // Clean 8px gap between 7-tab GlassTabs bar (x0+12 .. gear_left-8) and gear button
-        assert!((track_r.left - (x0 + 12.0)).abs() < 0.01);
-        assert!((track_r.right - (gear_r.left - 8.0)).abs() < 0.01);
-        assert!(track_r.right < gear_r.left);
-
-        // Must not overlap any of the 7 tab rects
-        let mut hits = Vec::new();
-        for i in 0..IslandPage::ALL.len() {
-            let slot_r = upper_tab_slot_rect(x0, y0, EXPANDED_W, i);
-            let overlaps = slot_r.left < gear_r.right
-                && slot_r.right > gear_r.left
-                && slot_r.top < gear_r.bottom
-                && slot_r.bottom > gear_r.top;
-            assert!(
-                !overlaps,
-                "Settings gear rect must not overlap tab slot {i}"
-            );
-            hits.push(HitBox {
-                rect: slot_r,
-                target: HitTarget::External(IslandAction::SelectPage(i)),
-            });
-        }
-        hits.push(HitBox {
-            rect: gear_r,
-            target: HitTarget::External(IslandAction::OpenAppSettings),
-        });
-
-        // Clicking gear button emits IslandAction::OpenAppSettings
-        let pill = rect_f(x0, y0, EXPANDED_W, MEDIA_EXPANDED_H);
-        let gcx = (gear_r.left + gear_r.right) * 0.5;
-        let gcy = (gear_r.top + gear_r.bottom) * 0.5;
+        let detail_pill = rect_f(dx0, y0, DETAIL_W, STATS_EXPANDED_H);
+        let hdr_hits = vec![
+            HitBox {
+                rect: back_r,
+                target: HitTarget::External(IslandAction::SelectPage(IslandPage::HUB_INDEX)),
+            },
+            HitBox {
+                rect: gear_r,
+                target: HitTarget::External(IslandAction::OpenAppSettings),
+            },
+        ];
         assert!(matches!(
-            resolve_island_click(gcx, gcy, true, false, false, pill, &hits),
+            resolve_island_click(
+                (back_r.left + back_r.right) * 0.5,
+                (back_r.top + back_r.bottom) * 0.5,
+                true,
+                false,
+                false,
+                detail_pill,
+                &hdr_hits,
+            ),
+            Some(HitTarget::External(IslandAction::SelectPage(0)))
+        ));
+        assert!(matches!(
+            resolve_island_click(
+                (gear_r.left + gear_r.right) * 0.5,
+                (gear_r.top + gear_r.bottom) * 0.5,
+                true,
+                false,
+                false,
+                detail_pill,
+                &hdr_hits,
+            ),
             Some(HitTarget::External(IslandAction::OpenAppSettings))
         ));
     }
@@ -9214,46 +9363,6 @@ mod tests {
         assert_eq!(clamped_scroll, 3);
         assert_eq!(vis_start, 3);
         assert_eq!(vis_end, 8);
-    }
-
-    #[test]
-    fn weather_search_layout_and_header_buttons_never_overlap_or_clip_under_upper_tabs() {
-        let x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
-        let y0 = TOP_MARGIN;
-        let content_y = y0 + CONTENT_TOP_OFFSET;
-        let pill_bottom = y0 + WEATHER_EXPANDED_H;
-
-        for is_custom in [false, true] {
-            let (auto_opt, search_r, ref_r) =
-                weather_header_button_rects(x0, content_y, EXPANDED_W, is_custom);
-            assert_eq!(auto_opt.is_some(), is_custom);
-            assert!(search_r.right < ref_r.left);
-            assert!(search_r.top >= content_y);
-            if let Some(auto_r) = auto_opt {
-                assert!(auto_r.right < search_r.left);
-            }
-            let (city_x, city_w, _sub_w, hero_icon_cx, _scale, temp_r) =
-                weather_header_hero_geometry(x0, content_y, EXPANDED_W, is_custom);
-            let leftmost_btn = auto_opt.map(|r| r.left).unwrap_or(search_r.left);
-            assert!(temp_r.right < leftmost_btn);
-            assert!(hero_icon_cx < temp_r.left);
-            assert!(city_x + city_w < hero_icon_cx);
-        }
-
-        let (input_r, clear_r, list_y) = weather_search_layout_rects(x0, content_y, EXPANDED_W);
-        assert!(input_r.top >= content_y + 60.0);
-        assert!(clear_r.left > input_r.left && clear_r.right < input_r.right);
-        assert!(list_y > input_r.bottom);
-
-        for idx in 0..5 {
-            let row_r = weather_search_row_rect(x0, content_y, EXPANDED_W, idx);
-            assert_eq!(row_r.bottom - row_r.top, WEATHER_SEARCH_ROW_H);
-            assert!(
-                row_r.bottom <= pill_bottom - 10.0,
-                "row {idx} bottom ({}) must fit inside pill ({pill_bottom})",
-                row_r.bottom
-            );
-        }
     }
 
     #[test]
@@ -11135,6 +11244,51 @@ mod tests {
             rising_pill,
             settled_pill,
             Some((160.0, 45.0)),
+        ));
+    }
+
+    #[test]
+    fn collapsed_scroll_cycle_visits_enabled_widgets_and_hub_uses_idle_pill_when_paused() {
+        // Full cycle with all glanceable widgets enabled
+        assert_eq!(
+            collapsed_cycle_pages(true, true, true, true),
+            vec![
+                IslandPage::Hub,
+                IslandPage::Media,
+                IslandPage::Weather,
+                IslandPage::Ai,
+                IslandPage::Stats,
+                IslandPage::ScreenTime,
+                IslandPage::Timer,
+            ]
+        );
+        // Stepping forward and wrapping backward skips disabled Weather/AI/Timer cleanly
+        let next = step_collapsed_page(IslandPage::Hub, 1, true, false, false, false);
+        assert_eq!(next, IslandPage::Media);
+        let next2 = step_collapsed_page(next, 1, true, false, false, false);
+        assert_eq!(next2, IslandPage::Stats);
+        let prev = step_collapsed_page(IslandPage::Hub, -1, true, false, false, false);
+        assert_eq!(prev, IslandPage::ScreenTime);
+
+        // Hub shows Idle Pill when media is paused (show_compact_media = false),
+        // and compact Music pill only when media is actively playing (show_compact_media = true).
+        assert!(compact_mode_shows_idle_pill(
+            false,
+            false,
+            true,
+            IslandPage::Hub,
+            false,
+            true,
+            true,
+        ));
+        assert!(!compact_mode_shows_idle_pill(
+            false,
+            false,
+            true,
+            IslandPage::Hub,
+            true,
+            true,
+            true,
         ));
     }
 }

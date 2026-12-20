@@ -1,7 +1,10 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, BATTERY_STATUS, BATTERY_UNKNOWN_RATE, BATTERY_WAIT_STATUS,
+    IOCTL_BATTERY_QUERY_STATUS, SYSTEM_POWER_STATUS,
+};
 
 const IOCTL_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -26,6 +29,8 @@ pub struct BatteryHealth {
     pub health_pct: Option<u8>,
     pub cycle_count: Option<u32>,
     pub life_secs: Option<u32>,
+    /// Signed milliwatts. Negative means discharging.
+    pub rate_mw: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +54,7 @@ pub struct PowerMonitor {
     low_notified: bool,
     cached_ioctl: Option<BatteryIoctlInfo>,
     last_ioctl_at: Option<Instant>,
+    rate_sources: Vec<RateSource>,
 }
 
 impl PowerMonitor {
@@ -59,6 +65,7 @@ impl PowerMonitor {
             last: cur,
             cached_ioctl: None,
             last_ioctl_at: None,
+            rate_sources: Vec::new(),
         }
     }
 
@@ -86,6 +93,7 @@ impl PowerMonitor {
         ev
     }
 
+    /// Normal UI polls reuse capacity data and never query live battery rate.
     pub fn health(&mut self) -> BatteryHealth {
         let Some((status, life_secs)) = read_power_status() else {
             return BatteryHealth::default();
@@ -103,7 +111,8 @@ impl PowerMonitor {
             .map(|t| t.elapsed() >= IOCTL_CACHE_TTL)
             .unwrap_or(true);
         if needs_refresh {
-            self.cached_ioctl = query_battery_ioctl();
+            self.rate_sources.clear();
+            self.cached_ioctl = query_battery_ioctl(&mut self.rate_sources);
             self.last_ioctl_at = Some(Instant::now());
         }
 
@@ -136,7 +145,22 @@ impl PowerMonitor {
             health_pct: compute_health_pct(full_charge_mwh, design_capacity_mwh),
             cycle_count,
             life_secs,
+            rate_mw: None,
         }
+    }
+
+    /// Worker only. A driver can block even when the status timeout is zero.
+    #[allow(dead_code)]
+    pub fn health_with_rate(&mut self) -> BatteryHealth {
+        let mut health = self.health();
+        if health.has_battery && !self.rate_sources.is_empty() {
+            health.rate_mw = self
+                .rate_sources
+                .iter()
+                .map(RateSource::read_mw)
+                .try_fold(0i32, |sum, rate| sum.checked_add(rate?));
+        }
+        health
     }
 }
 
@@ -378,7 +402,63 @@ fn aggregate_battery_packs(packs: &[BatteryIoctlInfo]) -> Option<BatteryIoctlInf
     })
 }
 
-fn query_battery_ioctl() -> Option<BatteryIoctlInfo> {
+// Cache device identities with the capacity query. Only the stats worker reads live rates.
+struct RateSource {
+    path: Vec<u16>,
+    tag: u32,
+    relative: bool,
+}
+
+impl RateSource {
+    fn read_mw(&self) -> Option<i32> {
+        if self.relative {
+            return None; // Relative capacity units cannot be converted to watts.
+        }
+        let handle = unsafe {
+            CreateFileW(
+                self.path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle.is_null() || handle == -1isize as *mut c_void {
+            return None;
+        }
+        let _guard = HandleGuard(handle);
+        let wait = BATTERY_WAIT_STATUS {
+            BatteryTag: self.tag,
+            ..Default::default()
+        };
+        let mut status = BATTERY_STATUS::default();
+        let mut returned = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_BATTERY_QUERY_STATUS,
+                std::ptr::from_ref(&wait).cast(),
+                std::mem::size_of_val(&wait) as u32,
+                std::ptr::from_mut(&mut status).cast(),
+                std::mem::size_of_val(&status) as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 || (returned as usize) < std::mem::size_of_val(&status) {
+            return None;
+        }
+        signed_rate(status.Rate)
+    }
+}
+
+fn signed_rate(rate: i32) -> Option<i32> {
+    (rate != BATTERY_UNKNOWN_RATE as i32).then_some(rate)
+}
+
+fn query_battery_ioctl(rate_sources: &mut Vec<RateSource>) -> Option<BatteryIoctlInfo> {
     let invalid = -1isize as *mut c_void;
     let dev_info = unsafe {
         SetupDiGetClassDevsW(
@@ -514,6 +594,19 @@ fn query_battery_ioctl() -> Option<BatteryIoctlInfo> {
             )
         };
         if ok_info != 0 && (bytes_returned as usize) >= std::mem::size_of::<BatteryInformation>() {
+            if info.capabilities & (BATTERY_SYSTEM_BATTERY | BATTERY_IS_SHORT_TERM)
+                == BATTERY_SYSTEM_BATTERY
+            {
+                let len = (detail_buf.len() * 4 - 4) / 2;
+                let path = unsafe { std::slice::from_raw_parts(path_ptr, len) };
+                if let Some(end) = path.iter().position(|&c| c == 0) {
+                    rate_sources.push(RateSource {
+                        path: path[..=end].to_vec(),
+                        tag,
+                        relative: info.capabilities & BATTERY_CAPACITY_RELATIVE != 0,
+                    });
+                }
+            }
             if let Some(pack) = parse_battery_information(&info) {
                 packs.push(pack);
             }
@@ -526,6 +619,22 @@ fn query_battery_ioctl() -> Option<BatteryIoctlInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_lightweight_health_omits_rate_even_after_a_worker_poll() {
+        let mut monitor = PowerMonitor::new();
+        assert_eq!(monitor.health().rate_mw, None);
+        let _ = monitor.health_with_rate();
+        assert_eq!(monitor.health().rate_mw, None);
+    }
+
+    #[test]
+    fn battery_rate_keeps_charge_and_discharge_signs_and_omits_unknown() {
+        assert_eq!(signed_rate(i32::MIN), None);
+        assert_eq!(signed_rate(-8500), Some(-8500));
+        assert_eq!(signed_rate(0), Some(0));
+        assert_eq!(signed_rate(14200), Some(14200));
+    }
 
     #[test]
     fn compute_health_pct_handles_normal_full_clamped_and_zero() {

@@ -1,3 +1,5 @@
+#[allow(dead_code)] // Wave B2 dashboard integration
+pub mod analytics;
 pub mod oauth;
 pub mod quota;
 pub mod store;

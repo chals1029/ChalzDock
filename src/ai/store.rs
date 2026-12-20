@@ -25,17 +25,15 @@ pub fn can_add_extra_slot(extra_count: usize) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AiProvider {
-    Antigravity,
-    Codex,
     Claude,
+    Codex,
 }
 
 impl AiProvider {
-    pub const ALL: [AiProvider; 3] = [AiProvider::Antigravity, AiProvider::Codex, AiProvider::Claude];
+    pub const ALL: [AiProvider; 2] = [AiProvider::Claude, AiProvider::Codex];
 
     pub fn key(self) -> &'static str {
         match self {
-            AiProvider::Antigravity => "Antigravity",
             AiProvider::Codex => "Codex",
             AiProvider::Claude => "Claude",
         }
@@ -43,23 +41,13 @@ impl AiProvider {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            AiProvider::Antigravity => "Antigravity",
-            AiProvider::Codex => "Codex",
+            AiProvider::Codex => "ChatGPT",
             AiProvider::Claude => "Claude Code",
-        }
-    }
-
-    pub fn short_name(self) -> &'static str {
-        match self {
-            AiProvider::Antigravity => "Antigravity",
-            AiProvider::Codex => "Codex",
-            AiProvider::Claude => "Claude",
         }
     }
 
     pub fn dashboard_url(self) -> &'static str {
         match self {
-            AiProvider::Antigravity => "https://antigravity.google/docs",
             AiProvider::Codex => "https://chatgpt.com/codex/settings/usage",
             AiProvider::Claude => "https://claude.ai/settings/usage",
         }
@@ -67,7 +55,6 @@ impl AiProvider {
 
     pub fn icon_png_bytes(self) -> &'static [u8] {
         match self {
-            AiProvider::Antigravity => include_bytes!("../../assets/ai_icons/antigravity.png"),
             AiProvider::Codex => include_bytes!("../../assets/ai_icons/chatgpt.png"),
             AiProvider::Claude => include_bytes!("../../assets/ai_icons/claude.png"),
         }
@@ -141,6 +128,18 @@ impl AiAccountStore {
             let trimmed = raw.trim_start_matches('\u{feff}');
             if let Ok(parsed) = serde_json::from_str::<StoreData>(trimmed) {
                 return parsed;
+            }
+            // A retired provider may use a different slot schema. Keep the
+            // shared store untouched on read and recover the supported slots.
+            if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                for key in ["Providers", "Active"] {
+                    if let Some(map) = json.get_mut(key).and_then(|v| v.as_object_mut()) {
+                        map.retain(|name, _| AiProvider::ALL.iter().any(|p| p.key() == name));
+                    }
+                }
+                if let Ok(parsed) = serde_json::from_value(json) {
+                    return parsed;
+                }
             }
         }
         StoreData::default()
@@ -277,9 +276,6 @@ impl AiAccountStore {
         let label = format!("Acc {}", list.len() + 2);
         let dir = Self::slot_dir_in_root(root, provider, &id);
         let _ = fs::create_dir_all(&dir);
-        if provider == AiProvider::Antigravity {
-            let _ = fs::create_dir_all(dir.join(".gemini"));
-        }
         list.push(StoredSlot {
             id: id.clone(),
             label: label.clone(),
@@ -355,7 +351,6 @@ impl AiAccountStore {
     pub fn credential_file_path(provider: AiProvider, slot: &AccountSlot) -> PathBuf {
         if let Some(dir) = &slot.cred_dir {
             return match provider {
-                AiProvider::Antigravity => dir.join(".gemini").join("oauth_creds.json"),
                 AiProvider::Codex => dir.join("auth.json"),
                 AiProvider::Claude => dir.join(".credentials.json"),
             };
@@ -364,7 +359,6 @@ impl AiAccountStore {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         match provider {
-            AiProvider::Antigravity => home.join(".gemini").join("oauth_creds.json"),
             AiProvider::Codex => home.join(".codex").join("auth.json"),
             AiProvider::Claude => home.join(".claude").join(".credentials.json"),
         }
@@ -394,6 +388,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn existing_codex_slot_survives_provider_changes() {
+        let root = TempRoot::new();
+        fs::write(root.0.join("accounts.json"), r#"{
+            "Providers":{"Retired":{"obsolete":true},
+                         "Codex":[{"Id":"abc","Label":"Existing"}]},
+            "Active":{"Retired":"legacy","Codex":"abc"}
+        }"#).unwrap();
+        let provider = AiProvider::Codex;
+        let slots = AiAccountStore::get_slots_in_root(&root.0, provider);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[1].cred_dir, Some(root.0.join("Codex").join("abc")));
+        assert_eq!(AiAccountStore::load_data_from(&root.0).active[provider.key()], "abc");
+        assert_eq!(provider.display_name(), "ChatGPT");
     }
 
     #[test]

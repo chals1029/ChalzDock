@@ -12,25 +12,9 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const ANTIGRAVITY_CLIENT_ID: &str =
-    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
-fn antigravity_client_secret() -> Option<String> {
-    if let Some(secret) = option_env!("ANTIGRAVITY_CLIENT_SECRET") {
-        let trimmed = secret.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    std::env::var("ANTIGRAVITY_CLIENT_SECRET")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-const ANTIGRAVITY_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode openid";
 const CLAUDE_SCOPES: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins";
 
 #[derive(Debug, Clone)]
@@ -46,112 +30,8 @@ pub fn start_sign_in(
     on_done: std::sync::mpsc::Sender<AuthToastEvent>,
 ) {
     thread::spawn(move || match provider {
-        AiProvider::Antigravity => run_antigravity_pkce(slot, on_done),
         AiProvider::Claude => run_claude_pkce(slot, on_done),
         AiProvider::Codex => run_codex_login(slot, on_done),
-    });
-}
-
-fn run_antigravity_pkce(slot: AccountSlot, on_done: std::sync::mpsc::Sender<AuthToastEvent>) {
-    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
-        return;
-    };
-    let Ok(addr) = listener.local_addr() else {
-        return;
-    };
-    let Some(client_secret) = antigravity_client_secret() else {
-        let _ = on_done.send(AuthToastEvent {
-            title: "Antigravity OAuth Not Configured".into(),
-            subtitle: "Set ANTIGRAVITY_CLIENT_SECRET before building or launching".into(),
-            provider: AiProvider::Antigravity,
-        });
-        return;
-    };
-
-    let redirect_uri = format!("http://localhost:{}/auth/callback", addr.port());
-    let (verifier, challenge, state) = gen_pkce();
-
-    let auth_url = format!(
-        "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id={}&code_challenge={}&code_challenge_method=S256&prompt={}&redirect_uri={}&response_type=code&scope={}&state={}",
-        url_encode(ANTIGRAVITY_CLIENT_ID),
-        url_encode(&challenge),
-        url_encode("select_account consent"),
-        url_encode(&redirect_uri),
-        url_encode(ANTIGRAVITY_SCOPES),
-        url_encode(&state),
-    );
-    open_browser(&auth_url);
-
-    let Some((code, ret_state)) = wait_loopback_code(&listener, "/auth/callback", "Antigravity Connected") else {
-        return;
-    };
-    if ret_state != state {
-        return;
-    }
-
-    let form = format!(
-        "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&client_secret={}&code_verifier={}",
-        url_encode(&code),
-        url_encode(&redirect_uri),
-        url_encode(ANTIGRAVITY_CLIENT_ID),
-        url_encode(&client_secret),
-        url_encode(&verifier),
-    );
-    let Ok(resp) = winhttp::request(
-        "POST",
-        "https://oauth2.googleapis.com/token",
-        &[("Content-Type", "application/x-www-form-urlencoded")],
-        Some(form.as_bytes()),
-    ) else {
-        return;
-    };
-    if resp.status < 200 || resp.status >= 300 {
-        return;
-    }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.body) else {
-        return;
-    };
-    let Some(access) = v.get("access_token").and_then(|x| x.as_str()) else {
-        return;
-    };
-    let refresh = v
-        .get("refresh_token")
-        .and_then(|x| x.as_str())
-        .unwrap_or("");
-    let expires_in = v.get("expires_in").and_then(|x| x.as_i64()).unwrap_or(3599);
-    let expiry_ms = now_ms() + expires_in * 1000;
-    let email = v
-        .get("id_token")
-        .and_then(|x| x.as_str())
-        .and_then(extract_jwt_email)
-        .or_else(|| fetch_google_email(access));
-
-    let path = AiAccountStore::credential_file_path(AiProvider::Antigravity, &slot);
-    if let Some(p) = path.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    let payload = json!({
-        "access_token": access,
-        "refresh_token": refresh,
-        "expiry_date": expiry_ms,
-        "token_type": "Bearer",
-        "email": email,
-    });
-    let _ = fs::write(&path, serde_json::to_string_pretty(&payload).unwrap_or_default());
-
-    if let Some(ref em) = email {
-        AiAccountStore::update_slot_label_from_email(AiProvider::Antigravity, &slot.id, em);
-    }
-
-    let sub = if AiAccountStore::is_blur_enabled() {
-        "Account signed in".to_string()
-    } else {
-        email.unwrap_or_else(|| "Account signed in".to_string())
-    };
-    let _ = on_done.send(AuthToastEvent {
-        title: "Antigravity Connected".into(),
-        subtitle: sub,
-        provider: AiProvider::Antigravity,
     });
 }
 
@@ -263,54 +143,6 @@ fn run_codex_login(slot: AccountSlot, on_done: std::sync::mpsc::Sender<AuthToast
     }
 }
 
-pub fn refresh_antigravity_token(
-    file_path: Option<&std::path::Path>,
-    refresh_token: &str,
-) -> Option<(String, String)> {
-    let client_secret = antigravity_client_secret()?;
-    let form = format!(
-        "grant_type=refresh_token&refresh_token={}&client_id={}&client_secret={}",
-        url_encode(refresh_token),
-        url_encode(ANTIGRAVITY_CLIENT_ID),
-        url_encode(&client_secret),
-    );
-    let resp = winhttp::request(
-        "POST",
-        "https://oauth2.googleapis.com/token",
-        &[("Content-Type", "application/x-www-form-urlencoded")],
-        Some(form.as_bytes()),
-    )
-    .ok()?;
-    if resp.status < 200 || resp.status >= 300 {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_str(&resp.body).ok()?;
-    let new_access = v.get("access_token")?.as_str()?.to_string();
-    let new_refresh = v
-        .get("refresh_token")
-        .and_then(|x| x.as_str())
-        .unwrap_or(refresh_token)
-        .to_string();
-    let expires_in = v.get("expires_in").and_then(|x| x.as_i64()).unwrap_or(3599);
-    let expiry_ms = now_ms() + expires_in * 1000;
-
-    if let Some(path) = file_path {
-        let existing_email = fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|j| j.get("email").and_then(|e| e.as_str()).map(str::to_string));
-        let payload = json!({
-            "access_token": new_access,
-            "refresh_token": new_refresh,
-            "expiry_date": expiry_ms,
-            "token_type": "Bearer",
-            "email": existing_email,
-        });
-        let _ = fs::write(path, serde_json::to_string_pretty(&payload).unwrap_or_default());
-    }
-    Some((new_access, new_refresh))
-}
-
 pub fn refresh_claude_token(
     file_path: Option<&std::path::Path>,
     refresh_token: &str,
@@ -399,19 +231,6 @@ pub fn refresh_codex_token(
         }
     }
     Some(new_access)
-}
-
-fn fetch_google_email(access_token: &str) -> Option<String> {
-    let auth = format!("Bearer {access_token}");
-    let resp = winhttp::request(
-        "GET",
-        "https://openidconnect.googleapis.com/v1/userinfo",
-        &[("Authorization", &auth)],
-        None,
-    )
-    .ok()?;
-    let v: serde_json::Value = serde_json::from_str(&resp.body).ok()?;
-    v.get("email")?.as_str().map(str::to_string)
 }
 
 fn fetch_claude_profile(access_token: &str) -> (Option<String>, Option<String>) {

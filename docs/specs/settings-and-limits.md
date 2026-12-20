@@ -45,7 +45,7 @@
    - Add `AppConfig::clamped(&self)` / helper clamping all numeric ranges safely on load.
    - Add unit test for default + deserializing legacy `config.json` without `dynamic_island_scale`.
 3. **`assets/chalzdock-settings-icon.png` & `assets/chalzdock-settings.ico`** (Image Generator / Build Asset):
-   - Generate crisp icon modeled on `D:\ChalzBot\landing\assets\chalz-settings-bot.svg`: dark squircle, subtle Chalz mascot holding a large bright platinum gear in foreground so gear reads first at small sizes; convert to multi-size `.ico` for Start Menu shortcut and embed PNG via `include_bytes!` for Settings header.
+   - Generate crisp icon following the Chalz mascot-gear design language: dark squircle, subtle Chalz mascot holding a large bright platinum gear in foreground so gear reads first at small sizes; convert to multi-size `.ico` for Start Menu shortcut and embed PNG via `include_bytes!` for Settings header.
 4. **`src/overlays/settings_popup.rs`** & **`src/overlays/mod.rs`** (UI — Antigravity only):
    - New `SettingsWindowView` (`SETTINGS_W = 580`, `SETTINGS_H = 420`) rendered with Direct2D smoked glass (`draw_smoked_glass` + optional DWM acrylic via `enable_acrylic_backdrop`), inset grouped cards, WCAG-compliant text/icon contrast.
    - Header (`48px`, draggable via `WM_NCHITTEST` / custom drag delta): embedded mascot-gear icon, `"ChalzDock Settings"` title, close `×`.

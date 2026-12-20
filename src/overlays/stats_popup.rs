@@ -5,10 +5,9 @@ use crate::gfx::dcomp::{
 };
 use crate::gfx::spring::Spring;
 use crate::sys::power::BatteryHealth;
-use crate::sys::stats::{sample_top_processes, ProcessMemoryRow, SystemSnapshot};
+use crate::sys::stats::{ProcessMemoryRow, SystemSnapshot};
 use crate::sys::storage::{format_bytes, CacheCategory, StorageSnapshot};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -234,7 +233,6 @@ pub struct StatsPopupView {
     pub h: f32,
     tab: StatsTab,
     top_procs: Vec<ProcessMemoryRow>,
-    last_proc_sample: Instant,
     mouse_pos: Option<(f32, f32)>,
     pressed_action: Option<StatsAction>,
     hits: Vec<(D2D_RECT_F, StatsAction)>,
@@ -317,7 +315,6 @@ impl StatsPopupView {
             h: STATS_H as f32,
             tab: StatsTab::default(),
             top_procs: Vec::new(),
-            last_proc_sample: Instant::now() - Duration::from_secs(10),
             mouse_pos: None,
             pressed_action: None,
             hits: Vec::new(),
@@ -450,11 +447,8 @@ impl StatsPopupView {
         self.tab
     }
 
-    pub fn refresh_processes(&mut self, force: bool) {
-        if force || self.last_proc_sample.elapsed() >= Duration::from_secs(2) {
-            self.last_proc_sample = Instant::now();
-            self.top_procs = sample_top_processes(5);
-        }
+    pub fn set_processes(&mut self, procs: Vec<ProcessMemoryRow>) {
+        self.top_procs = procs;
     }
 
     pub fn step_animations(&mut self, dt: f32) -> bool {

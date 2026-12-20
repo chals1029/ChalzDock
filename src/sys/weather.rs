@@ -115,6 +115,8 @@ pub struct HourlyForecast {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DailyForecast {
     #[serde(default)]
+    pub precip_prob_pct: u8,
+    #[serde(default)]
     pub iso_date: String, // "YYYY-MM-DD"
     pub label: String,    // "Today", "Sun", "Mon", ...
     pub low_c: i32,
@@ -132,6 +134,10 @@ pub struct WeatherSnapshot {
     pub low_c: i32,
     pub humidity_pct: u8,
     pub wind_kmh: u16,
+    #[serde(default)]
+    pub uv_index: f32,
+    #[serde(default)]
+    pub sunrise_label: String,
     pub condition: String,
     pub kind: WeatherKind,
     pub is_day: bool,
@@ -161,6 +167,8 @@ impl Default for WeatherSnapshot {
             low_c: 0,
             humidity_pct: 0,
             wind_kmh: 0,
+            uv_index: 0.0,
+            sunrise_label: String::new(),
             condition: String::new(),
             kind: WeatherKind::ClearDay,
             is_day: true,
@@ -624,7 +632,7 @@ fn fetch_live_weather(custom: Option<&WeatherLocation>) -> Result<WeatherSnapsho
         None => (fetch_location()?, false),
     };
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=6",
+        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day,uv_index&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,precipitation_probability_max&timezone=auto&forecast_days=7",
         loc.lat, loc.lon
     );
     let resp = winhttp::request("GET", &url, &[], None)?;
@@ -855,6 +863,34 @@ pub fn map_wmo_code(code: u16, is_day: bool) -> (WeatherKind, &'static str) {
     }
 }
 
+pub fn format_temp(temp_c: i32, use_fahrenheit: bool) -> String {
+    if use_fahrenheit {
+        format!("{}°", (f64::from(temp_c) * 1.8 + 32.0).round() as i64)
+    } else {
+        format!("{temp_c}°")
+    }
+}
+
+pub fn uv_category(uv: f32) -> &'static str {
+    match uv {
+        ..3.0 => "Low",
+        ..6.0 => "Moderate",
+        ..8.0 => "High",
+        ..11.0 => "Very High",
+        _ => "Extreme",
+    }
+}
+
+fn sunrise_time(iso: &str) -> Option<String> {
+    let (hour, minute) = iso.split_once('T')?.1.split_once(':')?;
+    let (h, m) = (hour.parse::<u8>().ok()?, minute.parse::<u8>().ok()?);
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let suffix = if h < 12 { "AM" } else { "PM" };
+    Some(format!("{}:{m:02} {suffix}", (h + 11) % 12 + 1))
+}
+
 pub fn format_short_hour(iso_time: &str) -> String {
     let hour_part = iso_time
         .split('T')
@@ -986,6 +1022,11 @@ pub fn parse_open_meteo_payload(
     let (kind, condition_label) = map_wmo_code(wmo, is_day);
 
     let daily = v.get("daily");
+    let uv_index = current["uv_index"].as_f64().unwrap_or_default().max(0.0) as f32;
+    let sunrise_label = v["daily"]["sunrise"][0]
+        .as_str()
+        .and_then(sunrise_time)
+        .unwrap_or_default();
     let high_c = daily
         .and_then(|d| d.get("temperature_2m_max"))
         .and_then(|a| a.as_array())
@@ -1070,7 +1111,7 @@ pub fn parse_open_meteo_payload(
         let codes = d.get("weather_code").and_then(|x| x.as_array());
 
         if let (Some(times), Some(mins), Some(maxs)) = (times, mins, maxs) {
-            let count = times.len().min(mins.len()).min(maxs.len()).min(6);
+            let count = times.len().min(mins.len()).min(maxs.len()).min(7);
             for idx in 0..count {
                 let date_str = times[idx].as_str().unwrap_or("");
                 let d_low = mins[idx]
@@ -1093,6 +1134,11 @@ pub fn parse_open_meteo_payload(
                     short_weekday_from_iso(date_str).to_string()
                 };
                 daily_out.push(DailyForecast {
+                    precip_prob_pct: d["precipitation_probability_max"][idx]
+                        .as_f64()
+                        .unwrap_or_default()
+                        .round()
+                        .clamp(0.0, 100.0) as u8,
                     iso_date,
                     label,
                     low_c: d_low,
@@ -1112,6 +1158,8 @@ pub fn parse_open_meteo_payload(
         low_c,
         humidity_pct,
         wind_kmh,
+        uv_index,
+        sunrise_label,
         condition: condition_label.to_string(),
         kind,
         is_day,
@@ -1130,6 +1178,34 @@ pub fn parse_open_meteo_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_uv_sunrise_and_daily_rain_chance() {
+        let body = r#"{
+            "current":{"temperature_2m":13,"uv_index":4.5},
+            "daily":{"time":["2026-12-20","2026-12-21","2026-12-22"],
+                "temperature_2m_min":[12,13,14],"temperature_2m_max":[14,15,16],
+                "sunrise":["2026-12-20T06:42"],"precipitation_probability_max":[73,101,null]}
+        }"#;
+        let snap = parse_open_meteo_payload(body, "", "", 0).unwrap();
+        assert_eq!(snap.uv_index, 4.5);
+        assert_eq!(snap.sunrise_label, "6:42 AM");
+        let chances: Vec<_> = snap.daily.iter().map(|d| d.precip_prob_pct).collect();
+        assert_eq!(chances, [73, 100, 0]);
+        assert_eq!(sunrise_time("2026-12-20T12:05").as_deref(), Some("12:05 PM"));
+        assert_eq!(sunrise_time("2026-12-20T24:00"), None);
+    }
+
+    #[test]
+    fn temperature_units_and_uv_bands() {
+        assert_eq!(format_temp(13, false), "13°");
+        assert_eq!(format_temp(13, true), "55°");
+        assert_eq!(format_temp(-40, true), "-40°");
+        assert_eq!(
+            [2.9, 3.0, 6.0, 8.0, 11.0].map(uv_category),
+            ["Low", "Moderate", "High", "Very High", "Extreme"]
+        );
+    }
 
     #[test]
     fn maps_wmo_codes_for_day_and_night() {
@@ -1338,10 +1414,11 @@ mod tests {
         let snap = parse_open_meteo_payload(payload, "Taipei", "Taipei City", 1795876500)
             .expect("payload should parse");
 
-        assert_eq!(snap.daily.len(), 6);
+        assert_eq!(snap.daily.len(), 7);
         assert_eq!(
             snap.daily[0],
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-28".to_string(),
                 label: "Today".to_string(),
                 low_c: 14,
@@ -1352,6 +1429,7 @@ mod tests {
         assert_eq!(
             snap.daily[1],
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-29".to_string(),
                 label: "Sun".to_string(),
                 low_c: 15,
@@ -1389,6 +1467,12 @@ mod tests {
         let cached: WeatherSnapshot =
             serde_json::from_str(old_cache_json).expect("old cache without daily should deserialize");
         assert!(cached.daily.is_empty());
+        assert_eq!(cached.uv_index, 0.0);
+        assert!(cached.sunrise_label.is_empty());
+        let mut day = serde_json::to_value(&snap.daily[0]).unwrap();
+        day.as_object_mut().unwrap().remove("precip_prob_pct");
+        let legacy_day = serde_json::from_value::<DailyForecast>(day).unwrap();
+        assert_eq!(legacy_day.precip_prob_pct, 0);
         assert_eq!(cached.city, "Taipei");
     }
 
@@ -1396,6 +1480,7 @@ mod tests {
     fn midnight_rollover_filters_past_days_and_promotes_new_today() {
         let daily = vec![
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-28".to_string(),
                 label: "Today".to_string(),
                 low_c: 14,
@@ -1403,6 +1488,7 @@ mod tests {
                 kind: WeatherKind::PartlyCloudyDay,
             },
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-29".to_string(),
                 label: "Sun".to_string(),
                 low_c: 15,
@@ -1410,6 +1496,7 @@ mod tests {
                 kind: WeatherKind::ClearDay,
             },
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-30".to_string(),
                 label: "Mon".to_string(),
                 low_c: 13,
@@ -1428,6 +1515,7 @@ mod tests {
 
         // Legacy cached entries without iso_date fall back to stored label
         let legacy = DailyForecast {
+            precip_prob_pct: 0,
             iso_date: String::new(),
             label: "Today".to_string(),
             low_c: 14,
@@ -1635,6 +1723,7 @@ mod tests {
                 kind: WeatherKind::ClearDay,
             });
             guard.daily.push(DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-12-09".into(),
                 label: "Today".into(),
                 low_c: 26,

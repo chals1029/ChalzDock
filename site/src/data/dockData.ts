@@ -1,14 +1,14 @@
 export type IslandTabId = 'music' | 'shelf' | 'ai' | 'timer' | 'weather';
 
 export const WINDOWS_RELEASE = {
-  version: 'v1.6.0',
-  sizeLabel: '3.36 MiB',
-  sizeBytes: '3,518,976 B',
-  sha256: '3D90314F8BEB622690A142B1813D7026D1FD82CA45BFEE4F169AA7E611800B70',
+  version: 'v1.7.0',
+  sizeLabel: '3.75 MiB',
+  sizeBytes: 'Pending CI',
+  sha256: 'Pending CI',
   downloadUrl: '/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
-  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.6.0',
+  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.7.0',
   releasesUrl: 'https://github.com/chals1029/ChalzDock/releases',
 } as const;
 
@@ -81,7 +81,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '3.36 MiB single EXE (3,518,976 B)',
+    chalz: '3.75 MiB single EXE (zero deps)',
     wpf: 'App + .NET runtime',
     electron: 'App + Chromium bundle',
   },
@@ -138,7 +138,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '3.21 MiB Single EXE',
+    badge: '3.75 MiB Single EXE',
     file: 'src/main.rs',
     role: 'Branches early into --watchdog or initializes the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',

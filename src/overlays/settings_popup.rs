@@ -159,6 +159,8 @@ pub enum SettingsAction {
     SetIslandOpacity(f32),
     SetIslandVisibilityMode(IslandVisibilityMode),
     SetIslandHoverHideDelayMs(u32),
+    ToggleScreenTime,
+    ResetScreenTime,
     ToggleStartWithWindows,
     ToggleAiBlur,
     ToggleAltTab3D,
@@ -404,6 +406,7 @@ enum RowIcon {
     HideFullscreen,
     Notifications,
     SuppressToasts,
+    ScreenTime,
     IslandSize,
     Presets,
     Startup,
@@ -2393,8 +2396,91 @@ impl SettingsWindowView {
             hide_delay_interactive,
             hide_delay_dim,
         );
+        self.draw_row_divider(cfg, geom.screentime_row_y);
 
-        // SIZE card (y: 356..436, Size slider 38px + Presets segmented row 42px)
+        // Row 5: Screen Time toggle + icon-only Reset button (Active Project Rule #2: icon-only)
+        {
+            let sy = geom.screentime_row_y;
+            let scy = sy + island_row_h * 0.5;
+            let (row_hit, reset_r, switch_x) = island_screentime_control_rects(sy, island_row_h);
+            let reset_hov = self.is_hovered(reset_r);
+            let row_hov = !reset_hov && self.is_hovered(row_hit);
+            if row_hov {
+                self.surface.fill_rounded_rect(
+                    row_hit,
+                    8.5,
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.045 }),
+                );
+            }
+            self.draw_row_icon(
+                RowIcon::ScreenTime,
+                CONTENT_X + 14.0,
+                scy - 7.5,
+                if tokens.is_liquid {
+                    tokens.text_secondary
+                } else {
+                    ICON_GLYPH
+                },
+            );
+            self.surface.draw_text_themed(
+                cfg,
+                "Screen Time",
+                &self.fmt_label,
+                rect_f(CONTENT_X + 38.0, sy, 180.0, island_row_h),
+                tokens.text_primary,
+            );
+
+            // Icon-only Reset history button (never text "Reset")
+            let btn_fill = if reset_hov {
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.12 })
+            } else {
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.09 } else { 0.05 })
+            };
+            self.surface.fill_rounded_rect(reset_r, 7.0, btn_fill);
+            self.surface.stroke_rounded_rect(
+                reset_r,
+                7.0,
+                0.85,
+                (1.0, 1.0, 1.0, if reset_hov { 0.22 } else { 0.09 }),
+            );
+            let r_col = if reset_hov {
+                tokens.text_primary
+            } else if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                ICON_GLYPH
+            };
+            self.draw_row_icon(
+                RowIcon::Reset,
+                reset_r.left + (reset_r.right - reset_r.left - 15.0) * 0.5,
+                reset_r.top + (reset_r.bottom - reset_r.top - 15.0) * 0.5,
+                r_col,
+            );
+
+            self.draw_pill_switch(
+                cfg,
+                "Screen Time",
+                switch_x,
+                scy - 10.0,
+                cfg.screen_time_enabled,
+                1.0,
+            );
+
+            // Push row toggle first, then icon-only Reset so rev() lookup isolates Reset cleanly
+            self.hits.push((
+                row_hit,
+                HitTarget::Toggle {
+                    key: "Screen Time",
+                    action: SettingsAction::ToggleScreenTime,
+                },
+            ));
+            self.hits.push((
+                reset_r,
+                HitTarget::Action(SettingsAction::ResetScreenTime),
+            ));
+        }
+
+        // SIZE card (Size slider + Presets segmented row)
         self.draw_section_label(cfg, "SIZE", geom.size_label_y);
         self.draw_card(
             cfg,
@@ -6014,6 +6100,19 @@ impl SettingsWindowView {
                 self.surface
                     .draw_line(x + 12.2, y + 4.7, x + 9.0, y + 5.5, 1.35, col);
             }
+            RowIcon::ScreenTime => {
+                // Crisp 16px monochrome hourglass vector glyph
+                self.surface
+                    .draw_line(x + 3.4, y + 2.5, x + 11.6, y + 2.5, 1.35, col);
+                self.surface
+                    .draw_line(x + 3.4, y + 12.5, x + 11.6, y + 12.5, 1.35, col);
+                self.surface
+                    .draw_line(x + 4.2, y + 2.7, x + 10.8, y + 12.3, 1.3, col);
+                self.surface
+                    .draw_line(x + 10.8, y + 2.7, x + 4.2, y + 12.3, 1.3, col);
+                self.surface
+                    .fill_ellipse(x + 7.5, y + 10.4, 1.1, 0.9, col);
+            }
             RowIcon::LiquidLens => {
                 // Crisp monochrome convex glass droplet lens + upper specular reflection arc
                 self.surface
@@ -6505,6 +6604,7 @@ struct IslandTabGeometry {
     behavior_card_h: f32,
     visibility_row_y: f32,
     hide_delay_row_y: f32,
+    screentime_row_y: f32,
     size_label_y: f32,
     size_card_y: f32,
     size_card_h: f32,
@@ -6519,17 +6619,18 @@ impl IslandTabGeometry {
 }
 
 fn island_tab_geometry() -> IslandTabGeometry {
-    let row_h = 38.0;
-    let preset_row_h = 42.0;
-    let behavior_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
-    let behavior_card_y = behavior_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
-    let behavior_card_h = 4.0 * row_h; // 152.0
-    let visibility_row_y = behavior_card_y + 2.0 * row_h; // 246.0
-    let hide_delay_row_y = behavior_card_y + 3.0 * row_h; // 284.0
-    let size_label_y = behavior_card_y + behavior_card_h + GROUP_GAP; // 336.0
-    let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 356.0
-    let size_card_h = row_h + preset_row_h; // 80.0
-    let presets_row_y = size_card_y + row_h; // 394.0
+    let row_h = 34.0;
+    let preset_row_h = 38.0;
+    let behavior_label_y = PREVIEW_Y + PREVIEW_H + 10.0; // 146.0
+    let behavior_card_y = behavior_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 166.0
+    let behavior_card_h = 5.0 * row_h; // 170.0 (166..336)
+    let visibility_row_y = behavior_card_y + 2.0 * row_h; // 234.0
+    let hide_delay_row_y = behavior_card_y + 3.0 * row_h; // 268.0
+    let screentime_row_y = behavior_card_y + 4.0 * row_h; // 302.0
+    let size_label_y = behavior_card_y + behavior_card_h + 12.0; // 348.0
+    let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 368.0
+    let size_card_h = row_h + preset_row_h; // 72.0 (368..440)
+    let presets_row_y = size_card_y + row_h; // 402.0
     IslandTabGeometry {
         row_h,
         preset_row_h,
@@ -6538,6 +6639,7 @@ fn island_tab_geometry() -> IslandTabGeometry {
         behavior_card_h,
         visibility_row_y,
         hide_delay_row_y,
+        screentime_row_y,
         size_label_y,
         size_card_y,
         size_card_h,
@@ -6545,9 +6647,22 @@ fn island_tab_geometry() -> IslandTabGeometry {
     }
 }
 
+fn island_screentime_control_rects(y: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F, f32) {
+    let row_hit = rect_f(CONTENT_X + 3.0, y + 3.0, CONTENT_W - 6.0, h - 6.0);
+    let switch_x = CONTENT_X + CONTENT_W - 14.0 - 36.0;
+    let btn_sz = 24.0;
+    let reset_r = rect_f(
+        switch_x - 10.0 - btn_sz,
+        y + (h - btn_sz) * 0.5,
+        btn_sz,
+        btn_sz,
+    );
+    (row_hit, reset_r, switch_x)
+}
+
 fn island_visibility_trough_rect(y: f32, h: f32) -> D2D_RECT_F {
     let trough_w = 304.0;
-    let trough_h = 26.0;
+    let trough_h = 24.0;
     let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
     let trough_y = y + h * 0.5 - trough_h * 0.5;
     rect_f(trough_x, trough_y, trough_w, trough_h)
@@ -7161,14 +7276,13 @@ mod tests {
         assert!(dock_geom.stacks_bottom <= max_bottom);
         assert!(SETTINGS_H as f32 - dock_geom.stacks_bottom >= 8.0);
 
-        // Island tab: Preview (60..136) + BEHAVIOR (3x38) + SIZE (38 + 42)
-        let island_row_h = 38.0;
-        let island_card1_bottom =
-            PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 3.0 * island_row_h;
-        let island_card2_bottom =
-            island_card1_bottom + GROUP_GAP + group_header_span + island_row_h + 42.0;
-        assert!(island_card2_bottom <= 462.0);
-        assert!(island_card2_bottom <= max_bottom);
+        // Island tab: Preview (60..136) + BEHAVIOR (5x34) + SIZE (34 + 38)
+        let island_geom = island_tab_geometry();
+        assert!(island_geom.behavior_label_y > PREVIEW_Y + PREVIEW_H);
+        assert!(island_geom.behavior_card_y + island_geom.behavior_card_h < island_geom.size_label_y);
+        assert!(island_geom.bottom_y() <= 462.0);
+        assert!(island_geom.bottom_y() <= max_bottom);
+        assert!(SETTINGS_H as f32 - island_geom.bottom_y() >= 8.0);
 
         // Themes tab: THEME PRESETS (56..222) + GLASS TUNING (234..454, 5x40)
         const {
@@ -7991,21 +8105,57 @@ mod tests {
                 );
             }
         }
+        let (st_row_hit, st_reset_r, _) =
+            island_screentime_control_rects(geom.screentime_row_y, geom.row_h);
+        if point_in_rect(lx, ly, st_reset_r) {
+            return Some(SettingsAction::ResetScreenTime);
+        }
+        if point_in_rect(lx, ly, st_row_hit) {
+            return Some(SettingsAction::ToggleScreenTime);
+        }
         None
     }
 
     #[test]
     fn island_tab_visibility_layout_and_hit_testing() {
         let geom = island_tab_geometry();
-        assert_eq!(geom.behavior_card_y, 170.0);
-        assert_eq!(geom.behavior_card_h, 152.0);
-        assert_eq!(geom.visibility_row_y, 246.0);
-        assert_eq!(geom.hide_delay_row_y, 284.0);
-        assert_eq!(geom.size_card_y, 356.0);
-        assert_eq!(geom.bottom_y(), 436.0);
+        assert_eq!(geom.behavior_card_y, 166.0);
+        assert_eq!(geom.behavior_card_h, 170.0);
+        assert_eq!(geom.visibility_row_y, 234.0);
+        assert_eq!(geom.hide_delay_row_y, 268.0);
+        assert_eq!(geom.screentime_row_y, 302.0);
+        assert_eq!(geom.size_card_y, 368.0);
+        assert_eq!(geom.bottom_y(), 440.0);
         assert!(geom.bottom_y() <= 462.0);
         assert!(geom.behavior_card_y + geom.behavior_card_h < geom.size_label_y);
         assert!(geom.size_label_y + SECTION_LABEL_H < geom.size_card_y);
+
+        // Screen Time toggle + icon-only Reset bounds fit cleanly without overlapping label or switch
+        let (st_row_hit, st_reset_r, st_switch_x) =
+            island_screentime_control_rects(geom.screentime_row_y, geom.row_h);
+        assert!(st_reset_r.left >= CONTENT_X + 38.0 + 180.0);
+        assert!(st_reset_r.right + 6.0 <= st_switch_x);
+        assert!(st_reset_r.top >= geom.screentime_row_y);
+        assert!(st_reset_r.bottom <= geom.screentime_row_y + geom.row_h);
+        assert_eq!(st_reset_r.right - st_reset_r.left, 24.0);
+        assert_eq!(st_reset_r.bottom - st_reset_r.top, 24.0);
+        let default_cfg = AppConfig::default();
+        assert_eq!(
+            island_tab_action_at(
+                &default_cfg,
+                (st_reset_r.left + st_reset_r.right) * 0.5,
+                (st_reset_r.top + st_reset_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::ResetScreenTime)
+        );
+        assert_eq!(
+            island_tab_action_at(&default_cfg, st_switch_x + 18.0, geom.screentime_row_y + geom.row_h * 0.5),
+            Some(SettingsAction::ToggleScreenTime)
+        );
+        assert_eq!(
+            island_tab_action_at(&default_cfg, st_row_hit.left + 40.0, geom.screentime_row_y + geom.row_h * 0.5),
+            Some(SettingsAction::ToggleScreenTime)
+        );
 
         // Visibility trough fits cleanly without overlapping the "Visibility" label or card right edge
         let trough = island_visibility_trough_rect(geom.visibility_row_y, geom.row_h);

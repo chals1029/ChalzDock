@@ -12,7 +12,7 @@ use crate::shell::windows::DockAppItem;
 use crate::sys::audio::AudioState;
 use crate::sys::media::MediaSnapshot;
 use crate::sys::stats::SystemSnapshot;
-use crate::sys::weather::{WeatherKind, WeatherSnapshot};
+use crate::sys::weather::{format_temp, WeatherKind, WeatherSnapshot};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
@@ -2462,7 +2462,7 @@ impl DockView {
                     0.09,
                 );
                 let w_tip = if loaded {
-                    format!("{} · {}° · {}", weather.city, weather.temp_c, weather.condition)
+                    format_dock_weather_tooltip(weather, cfg.weather_use_fahrenheit)
                 } else {
                     "Weather".to_string()
                 };
@@ -2482,12 +2482,16 @@ impl DockView {
                 }
 
                 let temp_str = if loaded {
-                    format!("{}°", weather.temp_c)
+                    format_temp(weather.temp_c, cfg.weather_use_fahrenheit)
                 } else {
                     "--°".to_string()
                 };
                 let hilo_str = if loaded {
-                    format!("{}°/{}°", weather.high_c, weather.low_c)
+                    format_dock_weather_hilo(
+                        weather.high_c,
+                        weather.low_c,
+                        cfg.weather_use_fahrenheit,
+                    )
                 } else {
                     "--/--".to_string()
                 };
@@ -3660,7 +3664,7 @@ impl DockView {
                 let w_hit = rect_f(hit_x_left, cy, hit_x_w, VERT_WEATHER_SLOT);
                 let loaded = weather.has_data && !weather.city.trim().is_empty();
                 let w_tip = if loaded {
-                    format!("{} · {}° · {}", weather.city, weather.temp_c, weather.condition)
+                    format_dock_weather_tooltip(weather, cfg.weather_use_fahrenheit)
                 } else {
                     "Weather".to_string()
                 };
@@ -3691,7 +3695,7 @@ impl DockView {
                     self.draw_weather_glyph(mid_x, cy + 11.5, 0.62, w_kind, 1.0);
                 }
                 let temp_str = if loaded {
-                    format!("{}°", weather.temp_c)
+                    format_temp(weather.temp_c, cfg.weather_use_fahrenheit)
                 } else {
                     "--°".to_string()
                 };
@@ -5331,8 +5335,7 @@ fn ai_quota_ring_color(pct: Option<u8>) -> (f32, f32, f32, f32) {
 fn ai_provider_short_label(provider: Option<AiProvider>, fallback: &str) -> &str {
     match provider {
         Some(AiProvider::Claude) => "Claude",
-        Some(AiProvider::Codex) => "Codex",
-        Some(AiProvider::Antigravity) => "AGY",
+        Some(AiProvider::Codex) => "GPT",
         None => {
             if fallback.trim().is_empty() {
                 "AI"
@@ -6263,6 +6266,23 @@ fn any_maximized_app_on_monitor(items: &[DockAppItem], bounds: RECT) -> bool {
         }
     }
     false
+}
+
+fn format_dock_weather_tooltip(weather: &WeatherSnapshot, use_fahrenheit: bool) -> String {
+    format!(
+        "{} · {} · {}",
+        weather.city,
+        format_temp(weather.temp_c, use_fahrenheit),
+        weather.condition
+    )
+}
+
+fn format_dock_weather_hilo(high_c: i32, low_c: i32, use_fahrenheit: bool) -> String {
+    format!(
+        "{}/{}",
+        format_temp(high_c, use_fahrenheit),
+        format_temp(low_c, use_fahrenheit)
+    )
 }
 
 #[cfg(test)]
@@ -7521,5 +7541,30 @@ mod tests {
         let v_w = pill_v.right - pill_v.left;
         let v_h = pill_v.bottom - pill_v.top;
         assert!((v_w - v_h).abs() < 0.01);
+    }
+
+    #[test]
+    fn dock_weather_formatting_respects_celsius_and_fahrenheit() {
+        let snap = WeatherSnapshot {
+            city: "New Delhi".into(),
+            condition: "Clear".into(),
+            temp_c: 20,
+            high_c: 25,
+            low_c: 10,
+            has_data: true,
+            ..Default::default()
+        };
+        assert_eq!(format_dock_weather_tooltip(&snap, false), "New Delhi · 20° · Clear");
+        assert_eq!(format_dock_weather_tooltip(&snap, true), "New Delhi · 68° · Clear");
+        assert_eq!(format_dock_weather_hilo(25, 10, false), "25°/10°");
+        assert_eq!(format_dock_weather_hilo(25, 10, true), "77°/50°");
+    }
+
+    #[test]
+    fn dock_ai_provider_short_label_uses_gpt_for_codex() {
+        assert_eq!(ai_provider_short_label(Some(AiProvider::Claude), ""), "Claude");
+        assert_eq!(ai_provider_short_label(Some(AiProvider::Codex), ""), "GPT");
+        assert_eq!(ai_provider_short_label(None, ""), "AI");
+        assert_eq!(ai_provider_short_label(None, "Custom"), "Custom");
     }
 }

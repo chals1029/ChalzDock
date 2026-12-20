@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "chalz-dock"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Hardware-accelerated macOS-inspired Dock and Dynamic Island for Windows 10/11 in pure Rust"
@@ -27,6 +27,7 @@ windows-core = "0.58"
 version = "0.58"
 features = [
     "implement",
+    "Data_Pdf",
     "Devices_Bluetooth",
     "Devices_Enumeration",
     "Devices_Radios",
@@ -59,6 +60,7 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinHttp",
@@ -77,13 +79,16 @@ features = [
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_System_WinRT_Pdf",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

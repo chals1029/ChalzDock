@@ -20,6 +20,53 @@ pub enum ThemePreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TickerFont {
+    #[default]
+    CleanSans,
+    Mono,
+    Editorial,
+    DotMatrix,
+}
+
+impl TickerFont {
+    pub const ALL: [Self; 4] = [
+        Self::CleanSans,
+        Self::Mono,
+        Self::Editorial,
+        Self::DotMatrix,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CleanSans => "Clean Sans",
+            Self::Mono => "Mono",
+            Self::Editorial => "Editorial",
+            Self::DotMatrix => "Dot Matrix",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TickerMotion {
+    #[default]
+    Marquee,
+    Static,
+}
+
+impl TickerMotion {
+    pub const ALL: [Self; 2] = [Self::Marquee, Self::Static];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Marquee => "Marquee",
+            Self::Static => "Static",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IslandVisibilityMode {
     #[default]
     FollowDock,
@@ -388,6 +435,10 @@ const fn default_island_hover_hide_delay_ms() -> u32 {
     450
 }
 
+const fn default_ticker_default_mins() -> u32 {
+    15
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -416,6 +467,14 @@ pub struct AppConfig {
     pub island_visibility_mode: IslandVisibilityMode,
     #[serde(default = "default_island_hover_hide_delay_ms")]
     pub island_hover_hide_delay_ms: u32,
+    #[serde(default)]
+    pub converter_output_dir: Option<String>,
+    #[serde(default)]
+    pub ticker_font: TickerFont,
+    #[serde(default)]
+    pub ticker_motion: TickerMotion,
+    #[serde(default = "default_ticker_default_mins")]
+    pub ticker_default_mins: u32,
     pub island_notifications_enabled: bool,
     pub island_suppress_native_toasts: bool,
     #[serde(default)]
@@ -479,6 +538,10 @@ pub struct AppConfig {
     pub window_preview_enabled: bool,
     #[serde(default)]
     pub weather_location: Option<SavedWeatherLocation>,
+    #[serde(default)]
+    pub weather_use_fahrenheit: bool,
+    #[serde(default = "default_true")]
+    pub screen_time_enabled: bool,
     #[serde(default = "default_dock_stacks")]
     pub dock_stacks: Vec<DockStackConfig>,
 }
@@ -505,6 +568,10 @@ impl Default for AppConfig {
             dynamic_island_scale: 1.0,
             island_visibility_mode: IslandVisibilityMode::FollowDock,
             island_hover_hide_delay_ms: 450,
+            converter_output_dir: None,
+            ticker_font: TickerFont::default(),
+            ticker_motion: TickerMotion::default(),
+            ticker_default_mins: default_ticker_default_mins(),
             island_notifications_enabled: true,
             island_suppress_native_toasts: true,
             dnd_enabled: false,
@@ -539,6 +606,8 @@ impl Default for AppConfig {
             launch_animation_enabled: true,
             window_preview_enabled: true,
             weather_location: None,
+            weather_use_fahrenheit: false,
+            screen_time_enabled: true,
             dock_stacks: default_dock_stacks(),
         }
     }
@@ -604,6 +673,7 @@ impl AppConfig {
             1.25,
         );
         self.island_hover_hide_delay_ms = self.island_hover_hide_delay_ms.clamp(0, 1500);
+        self.ticker_default_mins = self.ticker_default_mins.clamp(1, 240);
         self.glass_tint = clamp_finite(self.glass_tint, defaults.glass_tint, 0.50, 1.35);
         self.glass_refraction =
             clamp_finite(self.glass_refraction, defaults.glass_refraction, 0.0, 2.0);
@@ -709,6 +779,66 @@ fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_configs_get_converter_and_ticker_defaults() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        for cfg in [legacy, AppConfig::default()] {
+            assert_eq!(cfg.converter_output_dir, None);
+            assert_eq!(cfg.ticker_font, TickerFont::CleanSans);
+            assert_eq!(cfg.ticker_motion, TickerMotion::Marquee);
+            assert_eq!(cfg.ticker_default_mins, 15);
+        }
+    }
+
+    #[test]
+    fn converter_and_ticker_preferences_round_trip() {
+        let cfg = AppConfig {
+            converter_output_dir: Some(r"D:\Exports".into()),
+            ticker_font: TickerFont::DotMatrix,
+            ticker_motion: TickerMotion::Static,
+            ticker_default_mins: 37,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["ticker_font"], "dot_matrix");
+        assert_eq!(json["ticker_motion"], "static");
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.converter_output_dir, cfg.converter_output_dir);
+        assert_eq!(restored.ticker_font, cfg.ticker_font);
+        assert_eq!(restored.ticker_motion, cfg.ticker_motion);
+        assert_eq!(restored.ticker_default_mins, 37);
+    }
+
+    #[test]
+    fn ticker_duration_is_clamped_to_four_hours() {
+        for (mins, expected) in [(0, 1), (1, 1), (120, 120), (240, 240), (999, 240)] {
+            let mut cfg = AppConfig {
+                ticker_default_mins: mins,
+                ..Default::default()
+            };
+            cfg.clamp_in_place();
+            assert_eq!(cfg.ticker_default_mins, expected);
+        }
+    }
+
+    #[test]
+    fn weather_units_and_screen_time_default_on_legacy_json_and_round_trip() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        for config in [legacy, AppConfig::default()] {
+            assert!(!config.weather_use_fahrenheit);
+            assert!(config.screen_time_enabled);
+        }
+        let custom = AppConfig {
+            weather_use_fahrenheit: true,
+            screen_time_enabled: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(restored.weather_use_fahrenheit);
+        assert!(!restored.screen_time_enabled);
+    }
 
     #[test]
     fn legacy_json_defaults_keyboard_shortcuts() {

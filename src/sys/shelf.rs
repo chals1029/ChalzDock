@@ -116,6 +116,7 @@ fn matches_filter(item: &ShelfItem, filter: ClipboardFilter, query: &str) -> boo
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum ShelfDragEvent {
     DragEnter,
@@ -944,6 +945,7 @@ impl ChannelMask {
     }
 }
 
+#[allow(dead_code)]
 pub struct DropTargetGuard {
     hwnd: HWND,
 }
@@ -958,6 +960,7 @@ impl Drop for DropTargetGuard {
 }
 
 /// Installs the target on the window's message-loop thread. Drop the guard before destroying it.
+#[allow(dead_code)]
 pub fn install_drop_target(
     hwnd: HWND,
     tx: Sender<ShelfDragEvent>,

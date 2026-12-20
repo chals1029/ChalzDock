@@ -1,6 +1,4 @@
-use crate::ai::oauth::{
-    extract_jwt_email, now_ms, refresh_antigravity_token, refresh_claude_token, refresh_codex_token,
-};
+use crate::ai::oauth::{extract_jwt_email, now_ms, refresh_claude_token, refresh_codex_token};
 use crate::ai::store::{AccountSlot, AiAccountStore, AiProvider};
 use crate::ai::winhttp;
 use serde::{Deserialize, Serialize};
@@ -50,7 +48,6 @@ fn quota_cache_path() -> PathBuf {
 
 fn cache_key(prov: AiProvider, slot_id: &str) -> String {
     let p = match prov {
-        AiProvider::Antigravity => "antigravity",
         AiProvider::Codex => "codex",
         AiProvider::Claude => "claude",
     };
@@ -58,26 +55,32 @@ fn cache_key(prov: AiProvider, slot_id: &str) -> String {
 }
 
 fn load_quota_cache() -> HashMap<(AiProvider, String), ProviderUsageState> {
-    let mut out = HashMap::new();
     let Ok(raw) = fs::read_to_string(quota_cache_path()) else {
-        return out;
+        return HashMap::new();
     };
-    let Ok(map) = serde_json::from_str::<HashMap<String, CachedQuotaEntry>>(&raw) else {
+    parse_quota_cache(&raw)
+}
+
+fn parse_quota_cache(raw: &str) -> HashMap<(AiProvider, String), ProviderUsageState> {
+    let mut out = HashMap::new();
+    let Ok(map) = serde_json::from_str::<HashMap<String, Value>>(raw) else {
         return out;
     };
     for (k, entry) in map {
-        if entry.windows.is_empty() {
-            continue;
-        }
         let Some((p_str, slot_id)) = k.split_once(':') else {
             continue;
         };
         let prov = match p_str {
-            "antigravity" => AiProvider::Antigravity,
             "codex" => AiProvider::Codex,
             "claude" => AiProvider::Claude,
             _ => continue,
         };
+        let Ok(entry) = serde_json::from_value::<CachedQuotaEntry>(entry) else {
+            continue;
+        };
+        if entry.windows.is_empty() {
+            continue;
+        }
         out.insert(
             (prov, slot_id.to_string()),
             ProviderUsageState {
@@ -245,169 +248,8 @@ impl AiQuotaManager {
 
 fn fetch_provider_usage(provider: AiProvider, slot: &AccountSlot) -> ProviderUsageState {
     match provider {
-        AiProvider::Antigravity => fetch_antigravity(slot),
         AiProvider::Codex => fetch_codex(slot),
         AiProvider::Claude => fetch_claude(slot),
-    }
-}
-
-fn fetch_antigravity(slot: &AccountSlot) -> ProviderUsageState {
-    let path = AiAccountStore::credential_file_path(AiProvider::Antigravity, slot);
-    let mut cred_json = fs::read_to_string(&path).ok();
-    let mut from_file = cred_json.is_some();
-
-    // Default slot can also borrow Windows Credential Manager (`gemini:antigravity`) or antigravity-acp token
-    if cred_json.is_none() && slot.is_default {
-        cred_json = read_keyring("gemini:antigravity").or_else(|| {
-            let acp = std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)?
-                .join(".gemini")
-                .join("antigravity-acp")
-                .join("antigravity-oauth-token");
-            fs::read_to_string(acp).ok()
-        });
-        from_file = false;
-    }
-
-    let Some(raw) = cred_json else {
-        return ProviderUsageState {
-            needs_sign_in: true,
-            error_message: Some("Sign in with Google to track quota for this account.".into()),
-            ..Default::default()
-        };
-    };
-
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-        return ProviderUsageState {
-            needs_sign_in: true,
-            error_message: Some("Sign in with Google to track quota for this account.".into()),
-            ..Default::default()
-        };
-    };
-
-    let auth = v.get("token").unwrap_or(&v);
-    let mut token = auth
-        .get("access_token")
-        .or_else(|| auth.get("accessToken"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let refresh = auth
-        .get("refresh_token")
-        .or_else(|| auth.get("refreshToken"))
-        .and_then(|x| x.as_str())
-        .map(str::to_string);
-    let expired = auth
-        .get("expiry_date")
-        .and_then(|x| x.as_i64())
-        .map(|ms| ms <= now_ms() + 120_000)
-        .unwrap_or(false);
-
-    if let Some(em) = v
-        .get("email")
-        .or_else(|| v.get("id_token_email"))
-        .and_then(|x| x.as_str())
-    {
-        AiAccountStore::update_slot_label_from_email(AiProvider::Antigravity, &slot.id, em);
-    }
-
-    if (token.is_empty() || expired) && refresh.is_some() {
-        let save_path = if from_file { Some(path.as_path()) } else { None };
-        if let Some((new_t, _)) = refresh_antigravity_token(save_path, refresh.as_deref().unwrap()) {
-            token = new_t;
-        }
-    }
-    if token.is_empty() {
-        return ProviderUsageState {
-            needs_sign_in: true,
-            error_message: Some("Sign in with Google to track quota for this account.".into()),
-            ..Default::default()
-        };
-    }
-
-    let bearer = format!("Bearer {token}");
-    let mut project = String::new();
-    let mut plan: Option<String> = None;
-    let mut host = "https://daily-cloudcode-pa.googleapis.com";
-
-    for candidate in [
-        "https://daily-cloudcode-pa.googleapis.com",
-        "https://cloudcode-pa.googleapis.com",
-    ] {
-        if let Ok(r) = winhttp::request(
-            "POST",
-            &format!("{candidate}/v1internal:loadCodeAssist"),
-            &[
-                ("Authorization", &bearer),
-                ("Content-Type", "application/json"),
-                ("User-Agent", "antigravity/acp/zeron"),
-            ],
-            Some(br#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#),
-        ) {
-            if r.status == 401 {
-                if let Some(ref rt) = refresh {
-                    let save_path = if from_file { Some(path.as_path()) } else { None };
-                    if let Some((new_t, _)) = refresh_antigravity_token(save_path, rt) {
-                        token = new_t;
-                        break;
-                    }
-                }
-                return ProviderUsageState {
-                    needs_sign_in: true,
-                    error_message: Some("Session expired — sign in again.".into()),
-                    ..Default::default()
-                };
-            }
-            if r.status >= 200 && r.status < 300 {
-                host = candidate;
-                if let Ok(j) = serde_json::from_str::<Value>(&r.body) {
-                    if let Some(p) = j.get("cloudaicompanionProject").and_then(|x| x.as_str()) {
-                        project = p.to_string();
-                    }
-                    plan = j
-                        .get("paidTier")
-                        .and_then(|t| t.get("name").or_else(|| t.get("id")))
-                        .or_else(|| j.get("currentTier").and_then(|t| t.get("name").or_else(|| t.get("id"))))
-                        .and_then(|x| x.as_str())
-                        .map(str::to_string);
-                }
-                break;
-            }
-        }
-    }
-
-    let bearer = format!("Bearer {token}");
-    let body = if project.is_empty() {
-        "{}".to_string()
-    } else {
-        serde_json::json!({ "project": project }).to_string()
-    };
-
-    if let Ok(r) = winhttp::request(
-        "POST",
-        &format!("{host}/v1internal:retrieveUserQuotaSummary"),
-        &[
-            ("Authorization", &bearer),
-            ("Content-Type", "application/json"),
-            ("User-Agent", "antigravity/acp/zeron"),
-        ],
-        Some(body.as_bytes()),
-    ) {
-        if r.status >= 200 && r.status < 300 {
-            if let Some(windows) = parse_antigravity_quota(&r.body) {
-                return ProviderUsageState {
-                    plan,
-                    windows,
-                    updated_label: crate::sys::stats::format_local_clock(),
-                    ..Default::default()
-                };
-            }
-        }
-    }
-
-    ProviderUsageState {
-        error_message: Some("Quota temporarily unavailable".into()),
-        ..Default::default()
     }
 }
 
@@ -611,54 +453,28 @@ fn fetch_claude(slot: &AccountSlot) -> ProviderUsageState {
     }
 }
 
-pub fn parse_antigravity_quota(json: &str) -> Option<Vec<QuotaWindow>> {
-    let v: Value = serde_json::from_str(json).ok()?;
-    let groups = v
-        .get("groups")
-        .or_else(|| v.get("quotaSummary").and_then(|q| q.get("groups")))?
-        .as_array()?;
-    let mut out = Vec::new();
-    for g in groups {
-        let gname = g
-            .get("displayName")
-            .or_else(|| g.get("name"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("Models")
-            .to_string();
-        let Some(buckets) = g.get("buckets").and_then(|x| x.as_array()) else {
-            continue;
-        };
-        for b in buckets {
-            let rem = b
-                .get("remainingFraction")
-                .or_else(|| b.get("remaining_fraction"))
-                .and_then(|x| x.as_f64())
-                .unwrap_or(1.0);
-            let used = (1.0 - rem).clamp(0.0, 1.0) as f32;
-            let win_id = b
-                .get("window")
-                .or_else(|| b.get("bucketId"))
-                .or_else(|| b.get("displayName"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
-            let is_5h = win_id.to_ascii_lowercase().contains("5h")
-                || win_id.to_ascii_lowercase().contains("session");
-            let label = if is_5h { "Session (5 h)" } else { "Weekly" }.to_string();
-            let reset = b
-                .get("resetTime")
-                .or_else(|| b.get("reset_time"))
-                .and_then(|x| x.as_str())
-                .map(|s| format!("Resets {}", &s[..s.len().min(16)].replace('T', " ")))
-                .unwrap_or_default();
-            out.push(QuotaWindow {
-                group: Some(gname.clone()),
-                label,
-                used,
-                reset_text: reset,
-            });
-        }
+fn codex_window_label(win: &Value, default_label: &str) -> String {
+    let secs = win
+        .get("limit_window_seconds")
+        .and_then(|x| {
+            x.as_u64()
+                .or_else(|| x.as_f64().filter(|f| *f > 0.0 && f.is_finite()).map(|f| f.round() as u64))
+        })
+        .filter(|&s| s > 0);
+    let Some(secs) = secs else {
+        return default_label.to_string();
+    };
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3_600;
+    if secs == 7 * DAY {
+        "Weekly".to_string()
+    } else if secs >= DAY && secs.is_multiple_of(DAY) {
+        format!("{}d", secs / DAY)
+    } else if secs >= HOUR {
+        format!("{}h", secs / HOUR)
+    } else {
+        format!("{}m", (secs / 60).max(1))
     }
-    if out.is_empty() { None } else { Some(out) }
 }
 
 pub fn parse_codex_quota(json: &str) -> Option<(Option<String>, Vec<QuotaWindow>)> {
@@ -684,7 +500,7 @@ pub fn parse_codex_quota(json: &str) -> Option<(Option<String>, Vec<QuotaWindow>
             .unwrap_or_default();
         out.push(QuotaWindow {
             group: None,
-            label: default_lbl.to_string(),
+            label: codex_window_label(w, default_lbl),
             used: (pct / 100.0).clamp(0.0, 1.0) as f32,
             reset_text: reset,
         });
@@ -707,7 +523,7 @@ pub fn parse_claude_quota(json: &str) -> Option<Vec<QuotaWindow>> {
         let reset = w
             .get("resets_at")
             .and_then(|x| x.as_str())
-            .map(|s| format!("Resets {}", &s[..s.len().min(16)].replace('T', " ")))
+            .map(|s| format!("Resets {}", s.chars().take(16).collect::<String>().replace('T', " ")))
             .unwrap_or_default();
         out.push(QuotaWindow {
             group: None,
@@ -761,12 +577,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_antigravity_codex_and_claude_payloads() {
-        let agy = r#"{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"5h","remainingFraction":0.8},{"window":"7d","remainingFraction":0.5}]}]}"#;
-        let aw = parse_antigravity_quota(agy).unwrap();
-        assert_eq!(aw.len(), 2);
-        assert!((aw[0].used - 0.2).abs() < 1e-4);
+    fn unsupported_cache_entries_do_not_invalidate_codex() {
+        let states = parse_quota_cache(r#"{
+            "retired:default": {"obsolete":true},
+            "codex:default":{"plan":"plus","updated_label":"now",
+                "windows":[{"label":"Session","used":0.5,"reset_text":"soon"}]}
+        }"#);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[&(AiProvider::Codex, "default".into())].plan.as_deref(), Some("plus"));
+    }
 
+    #[test]
+    fn parses_codex_and_claude_payloads() {
         let cdx = r#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":12,"reset_after_seconds":3600},"secondary_window":{"used_percent":45}}}"#;
         let (plan, cw) = parse_codex_quota(cdx).unwrap();
         assert_eq!(plan.as_deref(), Some("plus"));
@@ -777,5 +599,33 @@ mod tests {
         let lw = parse_claude_quota(cld).unwrap();
         assert_eq!(lw.len(), 2);
         assert!((lw[1].used - 0.60).abs() < 1e-4);
+    }
+
+    #[test]
+    fn codex_quota_derives_window_labels_from_limit_window_seconds() {
+        // Weekly-only primary window (604800s = 7d) must label as "Weekly", NOT "5h"
+        let weekly_primary = r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":30,"limit_window_seconds":604800,"reset_after_seconds":86400}}}"#;
+        let (_, wins) = parse_codex_quota(weekly_primary).unwrap();
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].label, "Weekly");
+        assert!(!wins[0].label.contains("5h"));
+
+        // 5-hour primary (18000s) + 7-day secondary (604800s)
+        let dual = r#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":15,"limit_window_seconds":18000},"secondary_window":{"used_percent":40,"limit_window_seconds":604800}}}"#;
+        let (_, wins) = parse_codex_quota(dual).unwrap();
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].label, "5h");
+        assert_eq!(wins[1].label, "Weekly");
+
+        // 14-day, 15-hour, 1-day, and 15-minute custom windows must keep exact durations
+        let custom = r#"{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":1209600},"secondary_window":{"used_percent":20,"limit_window_seconds":54000}}}"#;
+        let (_, wins) = parse_codex_quota(custom).unwrap();
+        assert_eq!(wins[0].label, "14d");
+        assert_eq!(wins[1].label, "15h");
+
+        let custom2 = r#"{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":86400},"secondary_window":{"used_percent":20,"limit_window_seconds":900}}}"#;
+        let (_, wins2) = parse_codex_quota(custom2).unwrap();
+        assert_eq!(wins2[0].label, "1d");
+        assert_eq!(wins2[1].label, "15m");
     }
 }

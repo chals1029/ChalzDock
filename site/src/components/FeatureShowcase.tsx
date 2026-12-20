@@ -90,8 +90,8 @@ const SHOWCASE_PANELS: ShowcasePanel[] = [
         label: 'Show AI Quota',
         icon: Sparkles,
         src: '/screens/island_ai.png',
-        alt: 'ChalzDock Dynamic Island AI Quota tracking Antigravity, Codex, and Claude usage',
-        caption: 'Live Antigravity, Codex, and Claude usage rings in one compact view.',
+        alt: 'ChalzDock Dynamic Island AI Analytics tracking Claude and ChatGPT usage',
+        caption: 'Live Claude and ChatGPT session analytics, activity charts, and quota bars.',
       },
     ],
   },
@@ -171,7 +171,7 @@ export function FeatureShowcase() {
               Every daily tool built into one bar.
             </h2>
             <p className="mt-1.5 text-sm text-zinc-400">
-              Real Direct2D captures from ChalzDock&apos;s core modules and v1.6.0 desktop tools.
+              Real Direct2D captures from ChalzDock&apos;s core modules and v1.7.0 Dynamic Island hub.
             </p>
           </div>
         </div>
@@ -261,14 +261,14 @@ export function FeatureShowcase() {
           })}
         </div>
 
-        {/* v1.6.0 Capabilities Grid (Hairline Grid, Zero Nested Cards) */}
+        {/* v1.7.0 Capabilities Grid (Hairline Grid, Zero Nested Cards) */}
         <div className="mt-16">
           <div className="mb-5 flex flex-wrap items-baseline justify-between gap-2">
             <h3 className="text-lg font-semibold tracking-[-0.02em] text-zinc-100">
-              Windows v1.6.0 Capabilities
+              Windows v1.7.0 Capabilities
             </h3>
             <span className="font-mono-tabular text-[11px] text-zinc-400">
-              D3D11 HLSL Liquid Glass · 539/539 Tests
+              D3D11 HLSL Liquid Glass · 625/625 Tests
             </span>
           </div>
 
