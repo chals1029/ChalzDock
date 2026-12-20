@@ -1,55 +1,11 @@
-import { useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { Check, Copy, Download, Github } from 'lucide-react';
+import { Download, Github } from 'lucide-react';
 import { WINDOWS_RELEASE } from '../data/dockData';
 import { SPRING_MASCOT } from '../lib/motionTokens';
 import { MagneticButton } from './MotionPrimitives';
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand fallback
-    }
-  }
-
-  let input: HTMLTextAreaElement | null = null;
-  try {
-    input = document.createElement('textarea');
-    input.value = text;
-    input.setAttribute('readonly', '');
-    input.style.position = 'fixed';
-    input.style.opacity = '0';
-    input.style.pointerEvents = 'none';
-    document.body.appendChild(input);
-    input.focus();
-    input.select();
-    const ok = document.execCommand('copy');
-    return ok === true;
-  } catch {
-    return false;
-  } finally {
-    if (input && input.parentNode) {
-      input.parentNode.removeChild(input);
-    }
-  }
-}
-
 export function FooterCta() {
   const reduceMotion = useReducedMotion() ?? false;
-  const [copiedSha, setCopiedSha] = useState(false);
-
-  const handleCopySha = async () => {
-    const copied = await copyTextToClipboard(WINDOWS_RELEASE.sha256);
-    if (copied) {
-      setCopiedSha(true);
-      window.setTimeout(() => setCopiedSha(false), 1800);
-    } else {
-      setCopiedSha(false);
-    }
-  };
 
   return (
     <footer className="border-t border-white/[0.08] pb-12 pt-20 sm:pt-24">
@@ -93,26 +49,6 @@ export function FooterCta() {
               <Github className="h-4 w-4" />
               <span>Release Notes</span>
             </a>
-          </div>
-
-          <p className="font-mono-tabular mt-5 text-xs text-[#9EA3B0]">
-            {WINDOWS_RELEASE.version} · {WINDOWS_RELEASE.sizeLabel} ({WINDOWS_RELEASE.sizeBytes}) ·
-            GPL-3.0 Unsigned
-          </p>
-
-          <div className="mt-2.5 flex max-w-full flex-wrap items-center justify-center gap-2 rounded-full border border-white/[0.08] bg-[#0E1015] px-3.5 py-1.5">
-            <code className="font-mono-tabular break-all text-[11px] text-[#C4C7D0]">
-              SHA-256: {WINDOWS_RELEASE.sha256}
-            </code>
-            <button
-              type="button"
-              onClick={handleCopySha}
-              aria-label={copiedSha ? 'SHA-256 copied' : 'Copy full SHA-256 checksum'}
-              title="Copy SHA-256"
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[#9EA3B0] transition-[background-color,color,transform] duration-150 hover:bg-white/10 hover:text-[#F4F4F5] motion-safe:active:scale-95"
-            >
-              {copiedSha ? <Check className="h-3.5 w-3.5 text-[#E4E4E7]" /> : <Copy className="h-3.5 w-3.5" />}
-            </button>
           </div>
         </div>
 
