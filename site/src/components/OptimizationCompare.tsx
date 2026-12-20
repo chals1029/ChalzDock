@@ -58,73 +58,23 @@ export function OptimizationCompare() {
     >
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         {/* Header */}
-        <div className="mb-12 flex flex-col items-start justify-between gap-6 lg:flex-row lg:items-end">
-          <div className="flex items-start gap-4">
-            <motion.img
-              src="/brand/scan.png"
-              alt="ChalzDock Optimization emblem"
-              width={48}
-              height={48}
-              whileHover={reduceMotion ? undefined : { rotate: 6, scale: 1.05 }}
-              transition={SPRING_MASCOT}
-              className="mt-0.5 h-12 w-12 shrink-0 rounded-[13px] shadow-[0_12px_30px_rgba(0,0,0,0.62)]"
-            />
-            <div>
-              <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.14em] text-[#9EA3B0]">
-                Optimization
-              </p>
-              <h2 className="mt-1.5 text-2xl font-bold tracking-[-0.03em] text-[#F4F4F5] sm:text-4xl">
-                Built like a native GPU engine.
-              </h2>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div
-              role="group"
-              aria-label="Benchmark state"
-              className="inline-flex rounded-full border border-white/[0.1] bg-[#0E1015] p-1"
-            >
-              {(['idle', 'active'] as const).map((m) => {
-                const selected = mode === m;
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => {
-                      setMode(m);
-                      setRaceRun((c) => c + 1);
-                    }}
-                    className={`relative rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ${
-                      selected ? 'text-[#08090B]' : 'text-[#9EA3B0] hover:text-[#F4F4F5]'
-                    }`}
-                  >
-                    {selected && (
-                      <motion.span
-                        layoutId="benchmark-mode-pill"
-                        transition={reduceMotion ? REDUCED_INSTANT : SPRING_NODE}
-                        aria-hidden="true"
-                        className="absolute inset-0 rounded-full bg-[#E4E4E7]"
-                      />
-                    )}
-                    <span className="relative z-10">
-                      {m === 'idle' ? 'Cold Idle' : 'Popups Active'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setRaceRun((c) => c + 1)}
-              aria-label="Replay benchmark animation"
-              title="Replay"
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/[0.1] bg-[#0E1015] text-[#D4D4D8] transition-[border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:text-white motion-safe:active:scale-95"
-            >
-              <RotateCcw className="h-4 w-4" />
-            </button>
+        <div className="mb-10 flex items-start gap-4">
+          <motion.img
+            src="/brand/scan.png"
+            alt="ChalzDock Optimization emblem"
+            width={48}
+            height={48}
+            whileHover={reduceMotion ? undefined : { rotate: 6, scale: 1.05 }}
+            transition={SPRING_MASCOT}
+            className="mt-0.5 h-12 w-12 shrink-0 rounded-[13px] shadow-[0_12px_30px_rgba(0,0,0,0.62)]"
+          />
+          <div>
+            <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.14em] text-[#9EA3B0]">
+              Optimization
+            </p>
+            <h2 className="mt-1.5 text-2xl font-bold tracking-[-0.03em] text-[#F4F4F5] sm:text-4xl">
+              Built like a native GPU engine.
+            </h2>
           </div>
         </div>
 
@@ -179,18 +129,68 @@ export function OptimizationCompare() {
 
         {/* Memory Footprint Comparison Lanes */}
         <div className="mt-12 divide-y divide-white/[0.08]">
-          {rows.map((row) => (
-            <div key={row.label} className="pb-8 pt-2">
-              <div className="mb-5 flex flex-wrap items-baseline justify-between gap-3">
+          <div className="pb-8 pt-2">
+            <div className="mb-6 flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
+              <div>
                 <h3 className="text-sm font-semibold tracking-[-0.01em] text-[#F4F4F5]">
-                  {row.label}
+                  {rows[0]?.label}
                 </h3>
-                <span className="font-mono-tabular text-[11px] text-[#9EA3B0]">
+                <p className="font-mono-tabular mt-0.5 text-[11px] text-[#9EA3B0]">
                   PrivateMemorySize64 · Lower = lighter
-                </span>
+                </p>
               </div>
 
-              <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  role="group"
+                  aria-label="Benchmark state"
+                  className="inline-flex rounded-full border border-white/[0.1] bg-[#0E1015] p-1"
+                >
+                  {(['idle', 'active'] as const).map((m) => {
+                    const selected = mode === m;
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setMode(m);
+                          setRaceRun((c) => c + 1);
+                        }}
+                        className={`relative rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                          selected ? 'text-[#08090B]' : 'text-[#9EA3B0] hover:text-[#F4F4F5]'
+                        }`}
+                      >
+                        {selected && (
+                          <motion.span
+                            layoutId="benchmark-mode-pill"
+                            transition={reduceMotion ? REDUCED_INSTANT : SPRING_NODE}
+                            aria-hidden="true"
+                            className="absolute inset-0 rounded-full bg-[#E4E4E7]"
+                          />
+                        )}
+                        <span className="relative z-10">
+                          {m === 'idle' ? 'Cold Idle' : 'Popups Active'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setRaceRun((c) => c + 1)}
+                  aria-label="Replay benchmark animation"
+                  title="Replay"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/[0.1] bg-[#0E1015] text-[#D4D4D8] transition-[border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:text-white motion-safe:active:scale-95"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {rows.map((row) => (
+              <div key={row.label} className="space-y-4">
                 {/* ChalzDock Lane */}
                 <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 sm:grid-cols-[175px_1fr_210px]">
                   <span className="flex items-center gap-2 text-xs font-semibold text-[#F4F4F5]">
@@ -308,8 +308,8 @@ export function OptimizationCompare() {
                   </span>
                 </div>
               </div>
-            </div>
-          ))}
+            ))}
+          </div>
 
           {/* Packaging & Runtime Spec Rows */}
           {specRows.map((spec) => {

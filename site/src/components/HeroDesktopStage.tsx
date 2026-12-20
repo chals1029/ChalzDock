@@ -27,12 +27,6 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
       suffix: '+',
       href: WINDOWS_RELEASE.releasesUrl,
     },
-    {
-      label: 'Releases',
-      value: stats.releases,
-      suffix: '',
-      href: WINDOWS_RELEASE.releasesUrl,
-    },
   ] as const;
 
   return (
@@ -124,29 +118,38 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
           aria-label="Live GitHub metrics"
           className="mx-auto mt-10 grid max-w-xl grid-cols-3 border-y border-white/[0.08]"
         >
-          {communityMetrics.map((metric, idx) => {
-            const isLast = idx === communityMetrics.length - 1;
-            return (
-              <a
-                key={metric.label}
-                href={metric.href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={`group flex flex-col items-center justify-center px-3 py-3.5 transition-colors duration-150 hover:bg-white/[0.025] ${
-                  !isLast ? 'border-r border-white/[0.08]' : ''
-                }`}
-              >
-                <NumberTicker
-                  value={metric.value}
-                  suffix={metric.suffix}
-                  className="text-lg font-semibold tracking-[-0.02em] text-[#F4F4F5] sm:text-xl"
-                />
-                <span className="mt-0.5 text-[11px] font-medium text-[#8F96A3] transition-colors duration-150 group-hover:text-[#D4D4D8]">
-                  {metric.label}
-                </span>
-              </a>
-            );
-          })}
+          {communityMetrics.map((metric) => (
+            <a
+              key={metric.label}
+              href={metric.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="group flex flex-col items-center justify-center border-r border-white/[0.08] px-3 py-3.5 transition-colors duration-150 hover:bg-white/[0.025]"
+            >
+              <NumberTicker
+                value={metric.value}
+                suffix={metric.suffix}
+                className="text-lg font-semibold tracking-[-0.02em] text-[#F4F4F5] sm:text-xl"
+              />
+              <span className="mt-0.5 text-[11px] font-medium text-[#8F96A3] transition-colors duration-150 group-hover:text-[#D4D4D8]">
+                {metric.label}
+              </span>
+            </a>
+          ))}
+
+          <a
+            href={WINDOWS_RELEASE.releaseUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="group flex flex-col items-center justify-center px-3 py-3.5 transition-colors duration-150 hover:bg-white/[0.025]"
+          >
+            <span className="font-mono-tabular text-lg font-semibold tracking-[-0.02em] text-[#F4F4F5] sm:text-xl">
+              {WINDOWS_RELEASE.version}
+            </span>
+            <span className="mt-0.5 text-[11px] font-medium text-[#8F96A3] transition-colors duration-150 group-hover:text-[#D4D4D8]">
+              Version
+            </span>
+          </a>
         </motion.div>
       </div>
     </section>
