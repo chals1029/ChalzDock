@@ -1,7 +1,13 @@
-import { useState } from 'react';
-import { motion, useReducedMotion } from 'motion/react';
+import { useRef, useState } from 'react';
+import { motion, useInView, useReducedMotion } from 'motion/react';
 import { ARCH_SCHEMATIC_NODES, type ArchNodeId } from '../data/dockData';
-import { REDUCED_INSTANT, SPRING_MASCOT, SPRING_NODE } from '../lib/motionTokens';
+import {
+  EASE_OUT_STRONG,
+  REDUCED_INSTANT,
+  SPRING_MASCOT,
+  SPRING_NODE,
+} from '../lib/motionTokens';
+import { BorderBeam } from './MotionPrimitives';
 
 interface SvgNodePlacement<T extends string> {
   id: T;
@@ -25,9 +31,35 @@ const WIN_SVG_NODES: SvgNodePlacement<ArchNodeId>[] = [
   { id: 'media', x: 714, y: 256, w: 148, h: 50, sub: 'GSMTC · Clipboard' },
 ];
 
+const WATCHDOG_PATH = 'M 164 142 C 204 142, 206 52, 248 52 L 540 52';
+const MAIN_PIPELINE_PATH = 'M 164 153 L 684 153';
+const WORKER_PATHS = [
+  { id: 'worker-stats', d: 'M 299 256 L 299 182', pulseClass: 'arch-pulse-worker-stats' },
+  {
+    id: 'worker-conv',
+    d: 'M 461 256 C 461 215, 515 215, 515 182',
+    pulseClass: 'arch-pulse-worker-conv',
+  },
+  {
+    id: 'worker-mon',
+    d: 'M 623 256 C 623 215, 565 215, 565 182',
+    pulseClass: 'arch-pulse-worker-mon',
+  },
+  {
+    id: 'worker-media',
+    d: 'M 788 256 C 788 215, 773 215, 773 182',
+    pulseClass: 'arch-pulse-worker-media',
+  },
+] as const;
+
+// Non-uniform wave delays capped under 240ms
+const NODE_DELAYS = [0, 0.035, 0.068, 0.098, 0.125, 0.15, 0.172, 0.192, 0.21, 0.226] as const;
+
 export function ArchitectureFlow() {
   const [selectedWinId, setSelectedWinId] = useState<ArchNodeId>('dcomp');
   const reduceMotion = useReducedMotion() ?? false;
+  const schematicRef = useRef<HTMLDivElement | null>(null);
+  const schematicInView = useInView(schematicRef, { once: true, amount: 0.2 });
 
   const activeNode =
     ARCH_SCHEMATIC_NODES.find((node) => node.id === selectedWinId) ?? ARCH_SCHEMATIC_NODES[0];
@@ -59,80 +91,115 @@ export function ArchitectureFlow() {
           </div>
         </div>
 
-        {/* Desktop Visual Packet Schematic */}
-        <div className="studio-stage hidden w-full overflow-hidden rounded-[20px] px-4 py-5 md:block">
-          <svg viewBox="0 0 880 326" className="h-auto w-full select-none" aria-hidden="true">
+        {/* Desktop Visual Packet Schematic with Composite-Only Platinum Signal Pulses */}
+        <div
+          ref={schematicRef}
+          className="studio-stage relative hidden w-full overflow-hidden rounded-[20px] px-4 py-5 md:block"
+        >
+          <BorderBeam duration={9.5} />
+
+          <svg viewBox="0 0 880 326" className="relative z-10 h-auto w-full select-none" aria-hidden="true">
             <defs>
-              <filter id="platinum-glow-win" x="-40%" y="-40%" width="180%" height="180%">
-                <feGaussianBlur stdDeviation="3" result="blur" />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
+              <linearGradient
+                id="platinum-pulse-trail"
+                gradientUnits="userSpaceOnUse"
+                x1="-34"
+                y1="0"
+                x2="4"
+                y2="0"
+              >
+                <stop offset="0%" stopColor="rgba(228,228,231,0)" />
+                <stop offset="72%" stopColor="rgba(228,228,231,0.58)" />
+                <stop offset="100%" stopColor="rgba(244,244,245,0.96)" />
+              </linearGradient>
+              <linearGradient
+                id="platinum-pulse-vertical"
+                gradientUnits="userSpaceOnUse"
+                x1="0"
+                y1="20"
+                x2="0"
+                y2="-3"
+              >
+                <stop offset="0%" stopColor="rgba(228,228,231,0)" />
+                <stop offset="75%" stopColor="rgba(228,228,231,0.52)" />
+                <stop offset="100%" stopColor="rgba(244,244,245,0.9)" />
+              </linearGradient>
             </defs>
 
+            {/* Static base conduits */}
             <path
-              d="M 164 142 C 204 142, 206 52, 248 52 L 540 52"
+              d={WATCHDOG_PATH}
               fill="none"
               stroke="rgba(255,255,255,0.14)"
               strokeWidth="1.5"
               strokeDasharray="4 4"
             />
             <path
-              d="M 164 153 L 684 153"
+              d={MAIN_PIPELINE_PATH}
               fill="none"
-              stroke="rgba(255,255,255,0.2)"
+              stroke="rgba(255,255,255,0.18)"
               strokeWidth="1.75"
             />
-            <path d="M 299 256 L 299 182" fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth="1.25" />
-            <path
-              d="M 461 256 C 461 215, 515 215, 515 182"
-              fill="none"
-              stroke="rgba(255,255,255,0.12)"
-              strokeWidth="1.25"
-            />
-            <path
-              d="M 623 256 C 623 215, 565 215, 565 182"
-              fill="none"
-              stroke="rgba(255,255,255,0.12)"
-              strokeWidth="1.25"
-            />
-            <path
-              d="M 788 256 C 788 215, 773 215, 773 182"
-              fill="none"
-              stroke="rgba(255,255,255,0.12)"
-              strokeWidth="1.25"
-            />
+            {WORKER_PATHS.map((wp) => (
+              <path
+                key={wp.id}
+                d={wp.d}
+                fill="none"
+                stroke="rgba(255,255,255,0.12)"
+                strokeWidth="1.25"
+              />
+            ))}
 
+            {/* Composite-only transform + opacity platinum signal pulses */}
             {!reduceMotion && (
               <>
-                <motion.circle
-                  r="3.2"
-                  fill="#E4E4E7"
-                  filter="url(#platinum-glow-win)"
-                  animate={{ cx: [164, 404, 632, 684] }}
-                  transition={{ duration: 2.0, repeat: Infinity, ease: 'linear' }}
-                  cy={153}
-                />
-                <motion.circle
-                  r="2.4"
-                  fill="#A1A5B2"
-                  animate={{ cy: [256, 184], opacity: [0.2, 0.9, 0.2] }}
-                  transition={{ duration: 1.8, repeat: Infinity, ease: 'linear' }}
-                  cx={299}
-                />
+                <g className="arch-pulse-main">
+                  <rect x="-34" y="-1.5" width="38" height="3" rx="1.5" fill="url(#platinum-pulse-trail)" />
+                  <circle cx="0" cy="0" r="5" fill="rgba(228,228,231,0.22)" />
+                  <circle cx="0" cy="0" r="2.2" fill="#F4F4F5" />
+                </g>
+
+                <g className="arch-pulse-watchdog">
+                  <circle cx="0" cy="0" r="4.5" fill="rgba(228,228,231,0.2)" />
+                  <circle cx="0" cy="0" r="2" fill="#E4E4E7" />
+                </g>
+
+                {WORKER_PATHS.map((wp) => (
+                  <g key={`${wp.id}-pulse`} className={wp.pulseClass}>
+                    <rect
+                      x="-1.25"
+                      y="-3"
+                      width="2.5"
+                      height="23"
+                      rx="1.25"
+                      fill="url(#platinum-pulse-vertical)"
+                    />
+                    <circle cx="0" cy="0" r="4" fill="rgba(228,228,231,0.18)" />
+                    <circle cx="0" cy="0" r="1.8" fill="#E4E4E7" />
+                  </g>
+                ))}
               </>
             )}
 
-            {WIN_SVG_NODES.map((placement) => {
+            {WIN_SVG_NODES.map((placement, idx) => {
               const meta = ARCH_SCHEMATIC_NODES.find((n) => n.id === placement.id)!;
               const isSelected = selectedWinId === placement.id;
 
               return (
-                <g
+                <motion.g
                   key={placement.id}
                   onClick={() => setSelectedWinId(placement.id)}
+                  initial={reduceMotion ? false : { opacity: 0, y: 8 }}
+                  animate={schematicInView || reduceMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 8 }}
+                  transition={
+                    reduceMotion
+                      ? REDUCED_INSTANT
+                      : {
+                          duration: 0.38,
+                          delay: NODE_DELAYS[idx] ?? 0.22,
+                          ease: EASE_OUT_STRONG,
+                        }
+                  }
                   className="cursor-pointer"
                 >
                   <rect
@@ -178,7 +245,7 @@ export function ArchitectureFlow() {
                   >
                     {placement.sub}
                   </text>
-                </g>
+                </motion.g>
               );
             })}
           </svg>
@@ -190,14 +257,26 @@ export function ArchitectureFlow() {
           aria-label="Windows architecture modules"
           className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5"
         >
-          {ARCH_SCHEMATIC_NODES.map((node) => {
+          {ARCH_SCHEMATIC_NODES.map((node, idx) => {
             const isSelected = selectedWinId === node.id;
             return (
-              <button
+              <motion.button
                 key={node.id}
                 type="button"
                 aria-pressed={isSelected}
                 onClick={() => setSelectedWinId(node.id)}
+                initial={reduceMotion ? false : { opacity: 0, y: 8 }}
+                whileInView={{ opacity: 1, y: 0 }}
+                viewport={{ once: true, amount: 0.2 }}
+                transition={
+                  reduceMotion
+                    ? REDUCED_INSTANT
+                    : {
+                        duration: 0.36,
+                        delay: NODE_DELAYS[idx] ?? 0.22,
+                        ease: EASE_OUT_STRONG,
+                      }
+                }
                 className={`relative flex flex-col items-start rounded-xl border p-3.5 text-left transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-safe:active:scale-[0.98] ${
                   isSelected
                     ? 'border-[#E4E4E7]/55 bg-[#151821]'
@@ -218,7 +297,7 @@ export function ArchitectureFlow() {
                 <span className="font-mono-tabular relative z-10 mt-1 text-[11px] leading-snug text-[#9EA3B0]">
                   {node.badge}
                 </span>
-              </button>
+              </motion.button>
             );
           })}
         </div>

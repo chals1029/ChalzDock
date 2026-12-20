@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Download } from 'lucide-react';
+import { Download, Star } from 'lucide-react';
 import { WINDOWS_RELEASE } from '../data/dockData';
+import type { GitHubStats } from '../hooks/useGitHubStats';
+import { ScrollProgressBeam } from './MotionPrimitives';
 
 const NAV_LINKS = [
   { href: '#island', label: 'Island', external: false },
@@ -9,7 +11,11 @@ const NAV_LINKS = [
   { href: WINDOWS_RELEASE.repoUrl, label: 'GitHub', external: true },
 ] as const;
 
-export function Navbar() {
+export interface NavbarProps {
+  stats: GitHubStats;
+}
+
+export function Navbar({ stats }: NavbarProps) {
   const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
@@ -29,6 +35,8 @@ export function Navbar() {
           : 'border-transparent bg-transparent'
       }`}
     >
+      <ScrollProgressBeam className="absolute inset-x-0 top-0 z-50" />
+
       <nav
         aria-label="Primary Navigation"
         className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6"
@@ -62,6 +70,18 @@ export function Navbar() {
               {link.label}
             </a>
           ))}
+
+          <a
+            href={WINDOWS_RELEASE.repoUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`ChalzDock has ${stats.stars} GitHub stars — view repository`}
+            title={stats.live ? 'Live GitHub Stars' : 'GitHub Stars'}
+            className="font-mono-tabular ml-0.5 inline-flex items-center gap-1.5 rounded-full border border-white/[0.11] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#E4E4E7] transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.09] hover:text-white motion-safe:active:scale-[0.97]"
+          >
+            <Star className="h-3 w-3 shrink-0 fill-[#E4E4E7] text-[#E4E4E7]" aria-hidden="true" />
+            <span>{stats.stars.toLocaleString('en-US')}</span>
+          </a>
         </div>
 
         <a

@@ -3,6 +3,7 @@ import { motion, useReducedMotion } from 'motion/react';
 import { Check, Copy, Download, Github } from 'lucide-react';
 import { WINDOWS_RELEASE } from '../data/dockData';
 import { SPRING_MASCOT } from '../lib/motionTokens';
+import { MagneticButton } from './MotionPrimitives';
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -14,8 +15,9 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
     }
   }
 
+  let input: HTMLTextAreaElement | null = null;
   try {
-    const input = document.createElement('textarea');
+    input = document.createElement('textarea');
     input.value = text;
     input.setAttribute('readonly', '');
     input.style.position = 'fixed';
@@ -25,10 +27,13 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
     input.focus();
     input.select();
     const ok = document.execCommand('copy');
-    document.body.removeChild(input);
     return ok === true;
   } catch {
     return false;
+  } finally {
+    if (input && input.parentNode) {
+      input.parentNode.removeChild(input);
+    }
   }
 }
 
@@ -70,14 +75,16 @@ export function FooterCta() {
           </p>
 
           <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5">
-            <a
-              href={WINDOWS_RELEASE.downloadUrl}
-              download={WINDOWS_RELEASE.fileName}
-              className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_32px_rgba(0,0,0,0.65)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
-            >
-              <Download className="h-4 w-4 stroke-[2.3]" />
-              <span>Download {WINDOWS_RELEASE.version}</span>
-            </a>
+            <MagneticButton>
+              <a
+                href={WINDOWS_RELEASE.downloadUrl}
+                download={WINDOWS_RELEASE.fileName}
+                className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_32px_rgba(0,0,0,0.65)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
+              >
+                <Download className="h-4 w-4 stroke-[2.3]" />
+                <span>Download {WINDOWS_RELEASE.version}</span>
+              </a>
+            </MagneticButton>
 
             <a
               href={WINDOWS_RELEASE.releaseUrl}

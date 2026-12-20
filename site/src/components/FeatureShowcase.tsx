@@ -1,5 +1,19 @@
-import { useCallback, useRef, useState, type KeyboardEvent } from 'react';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import {
+  useCallback,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+} from 'react';
+import {
+  AnimatePresence,
+  motion,
+  useMotionValue,
+  useReducedMotion,
+  useScroll,
+  useSpring,
+  useTransform,
+} from 'motion/react';
 import {
   Activity,
   ChevronLeft,
@@ -17,7 +31,8 @@ import {
   ISLAND_STUDIO_MODULES,
   type IslandModuleId,
 } from '../data/dockData';
-import { EASE_OUT_STRONG, REDUCED_INSTANT } from '../lib/motionTokens';
+import { EASE_OUT_STRONG, REDUCED_INSTANT, SPRING_NODE } from '../lib/motionTokens';
+import { BorderBeam, SpotlightCard } from './MotionPrimitives';
 
 const MODULE_ICONS: Record<IslandModuleId, LucideIcon> = {
   hub: LayoutGrid,
@@ -29,27 +44,66 @@ const MODULE_ICONS: Record<IslandModuleId, LucideIcon> = {
   ticker: Megaphone,
 };
 
+const MAX_TILT_DEG = 4;
+
+const studioImageVariants = {
+  enter: (dir: number) => ({
+    opacity: 0,
+    x: dir * 18,
+    scale: 0.985,
+  }),
+  center: {
+    opacity: 1,
+    x: 0,
+    scale: 1,
+  },
+  exit: (dir: number) => ({
+    opacity: 0,
+    x: dir * -14,
+    scale: 0.985,
+  }),
+};
+
 export function FeatureShowcase() {
   const reduceMotion = useReducedMotion() ?? false;
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [[activeIndex, direction], setActiveState] = useState<[number, number]>([0, 1]);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const dockStripRef = useRef<HTMLDivElement | null>(null);
+
+  // Interactive 3D tilt MotionValues (zero React re-renders on pointermove)
+  const rawTiltX = useMotionValue(0);
+  const rawTiltY = useMotionValue(0);
+  const tiltRotateX = useSpring(rawTiltX, { stiffness: 240, damping: 24, mass: 0.4 });
+  const tiltRotateY = useSpring(rawTiltY, { stiffness: 240, damping: 24, mass: 0.4 });
+
+  // Scroll-linked subtle parallax for the Liquid Glass Dock Showcase strip
+  const { scrollYProgress: dockScrollProgress } = useScroll({
+    target: dockStripRef,
+    offset: ['start end', 'end start'],
+  });
+  const rawDockParallaxY = useTransform(dockScrollProgress, [0, 1], [10, -10]);
+  const dockParallaxY = useSpring(rawDockParallaxY, { stiffness: 180, damping: 28, mass: 0.35 });
 
   const total = ISLAND_STUDIO_MODULES.length;
   const current = ISLAND_STUDIO_MODULES[activeIndex];
 
   const selectTab = useCallback((nextIndex: number, moveFocus = false) => {
-    setActiveIndex(nextIndex);
+    setActiveState(([prevIdx]) => {
+      if (prevIdx === nextIndex) return [prevIdx, 1];
+      return [nextIndex, nextIndex > prevIdx ? 1 : -1];
+    });
     if (moveFocus) {
       tabRefs.current[nextIndex]?.focus();
     }
   }, []);
 
   const goPrev = useCallback(() => {
-    setActiveIndex((prev) => (prev - 1 + total) % total);
+    setActiveState(([prev]) => [(prev - 1 + total) % total, -1]);
   }, [total]);
 
   const goNext = useCallback(() => {
-    setActiveIndex((prev) => (prev + 1) % total);
+    setActiveState(([prev]) => [(prev + 1) % total, 1]);
   }, [total]);
 
   const handleTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -66,6 +120,27 @@ export function FeatureShowcase() {
       e.preventDefault();
       selectTab(total - 1, true);
     }
+  };
+
+  const handleStagePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (reduceMotion || e.pointerType !== 'mouse') return;
+    const el = stageRef.current;
+    if (!el) return;
+
+    const rect = el.getBoundingClientRect();
+    const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+
+    const clampedY = Math.max(-1, Math.min(1, nx)) * MAX_TILT_DEG;
+    const clampedX = Math.max(-1, Math.min(1, -ny)) * MAX_TILT_DEG;
+
+    rawTiltX.set(clampedX);
+    rawTiltY.set(clampedY);
+  };
+
+  const resetStageTilt = () => {
+    rawTiltX.set(0);
+    rawTiltY.set(0);
   };
 
   return (
@@ -119,7 +194,7 @@ export function FeatureShowcase() {
           </div>
         </div>
 
-        {/* Module Selector Rail */}
+        {/* Module Selector Rail (WAI-ARIA Tablist with Spring Sliding Pill) */}
         <div
           role="tablist"
           aria-label="Dynamic Island v1.7.0 modules"
@@ -142,14 +217,22 @@ export function FeatureShowcase() {
                 aria-selected={selected}
                 aria-controls={selected ? 'island-studio-panel' : undefined}
                 onClick={() => selectTab(idx)}
-                className={`inline-flex items-center gap-2 rounded-full px-3.5 py-2 text-xs font-medium transition-[background-color,color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-safe:active:scale-[0.97] ${
+                className={`relative inline-flex items-center gap-2 rounded-full px-3.5 py-2 text-xs font-medium transition-colors duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-safe:active:scale-[0.97] ${
                   selected
-                    ? 'bg-[#E4E4E7] text-[#08090B] shadow-[0_6px_18px_rgba(0,0,0,0.35)]'
+                    ? 'text-[#08090B]'
                     : 'border border-transparent bg-white/[0.02] text-[#9EA3B0] hover:border-white/[0.08] hover:bg-white/[0.05] hover:text-[#F4F4F5]'
                 }`}
               >
-                <Icon className="h-3.5 w-3.5 shrink-0" />
-                <span>{mod.tabLabel}</span>
+                {selected && (
+                  <motion.span
+                    layoutId="studio-tab-pill"
+                    transition={reduceMotion ? REDUCED_INSTANT : SPRING_NODE}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-full bg-[#E4E4E7] shadow-[0_6px_18px_rgba(0,0,0,0.35)]"
+                  />
+                )}
+                <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
+                <span className="relative z-10">{mod.tabLabel}</span>
               </button>
             );
           })}
@@ -162,24 +245,48 @@ export function FeatureShowcase() {
           aria-labelledby={`island-tab-${current.id}`}
           className="mt-8 grid grid-cols-1 items-center gap-8 lg:grid-cols-12 lg:gap-10"
         >
-          {/* Left (7 cols): Crisp Real Capture on Dark Studio Plinth */}
-          <div className="studio-stage relative flex min-h-[300px] items-center justify-center overflow-hidden rounded-[22px] p-5 sm:min-h-[410px] sm:p-8 lg:col-span-7">
-            <AnimatePresence mode="wait">
-              <motion.img
-                key={current.src}
-                src={current.src}
-                alt={current.alt}
-                width={current.width}
-                height={current.height}
-                initial={reduceMotion ? false : { opacity: 0, scale: 0.98 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={reduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
-                transition={
-                  reduceMotion ? REDUCED_INSTANT : { duration: 0.2, ease: EASE_OUT_STRONG }
-                }
-                className="max-h-[380px] w-auto max-w-full rounded-[16px] border border-white/[0.12] object-contain shadow-[0_26px_70px_rgba(0,0,0,0.78)]"
-              />
-            </AnimatePresence>
+          {/* Left (7 cols): Interactive 3D Tilt Stage with BorderBeam + Directional Crossfade */}
+          <div
+            ref={stageRef}
+            onPointerMove={handleStagePointerMove}
+            onPointerLeave={resetStageTilt}
+            onPointerCancel={resetStageTilt}
+            style={reduceMotion ? undefined : { perspective: 1100 }}
+            className="lg:col-span-7"
+          >
+            <motion.div
+              style={
+                reduceMotion
+                  ? undefined
+                  : {
+                      rotateX: tiltRotateX,
+                      rotateY: tiltRotateY,
+                      transformStyle: 'preserve-3d',
+                    }
+              }
+              className="studio-stage relative flex min-h-[300px] items-center justify-center overflow-hidden rounded-[22px] p-5 sm:min-h-[410px] sm:p-8"
+            >
+              <BorderBeam duration={8.5} />
+
+              <AnimatePresence mode="wait" custom={direction}>
+                <motion.img
+                  key={current.src}
+                  custom={direction}
+                  variants={studioImageVariants}
+                  initial={reduceMotion ? false : 'enter'}
+                  animate="center"
+                  exit={reduceMotion ? { opacity: 0 } : 'exit'}
+                  transition={
+                    reduceMotion ? REDUCED_INSTANT : { duration: 0.22, ease: EASE_OUT_STRONG }
+                  }
+                  src={current.src}
+                  alt={current.alt}
+                  width={current.width}
+                  height={current.height}
+                  className="relative z-10 max-h-[380px] w-auto max-w-full rounded-[16px] border border-white/[0.12] object-contain shadow-[0_26px_70px_rgba(0,0,0,0.78)]"
+                />
+              </AnimatePresence>
+            </motion.div>
           </div>
 
           {/* Right (5 cols): Editorial Module Specification */}
@@ -223,7 +330,7 @@ export function FeatureShowcase() {
         </div>
 
         {/* Liquid Glass Dock Bar Showcase Strip */}
-        <div className="mt-16 border-t border-white/[0.08] pt-14">
+        <div ref={dockStripRef} className="mt-16 border-t border-white/[0.08] pt-14">
           <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-end">
             <div className="flex items-center gap-3.5">
               <img
@@ -247,15 +354,20 @@ export function FeatureShowcase() {
             </span>
           </div>
 
-          <div className="studio-stage mt-6 overflow-hidden rounded-[18px] p-3 sm:p-4">
-            <img
-              src="/screens/v170_dock_bar.png"
-              alt="ChalzDock v1.7.0 full-width Liquid Glass Dock Bar running live on Windows 11"
-              width={1366}
-              height={96}
-              className="block h-auto w-full rounded-[12px] border border-white/[0.09]"
-            />
-          </div>
+          <SpotlightCard
+            spotSize={360}
+            className="studio-stage mt-6 rounded-[18px] p-3 sm:p-4"
+          >
+            <motion.div style={reduceMotion ? undefined : { y: dockParallaxY }}>
+              <img
+                src="/screens/v170_dock_bar.png"
+                alt="ChalzDock v1.7.0 full-width Liquid Glass Dock Bar running live on Windows 11"
+                width={1366}
+                height={96}
+                className="block h-auto w-full rounded-[12px] border border-white/[0.09]"
+              />
+            </motion.div>
+          </SpotlightCard>
 
           <div className="mt-6 grid grid-cols-1 border-y border-white/[0.08] sm:grid-cols-2 lg:grid-cols-3">
             {DOCK_BAR_CALLOUTS.map((item, idx) => {

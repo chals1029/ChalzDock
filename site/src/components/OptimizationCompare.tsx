@@ -9,12 +9,15 @@ import {
   OPTIMIZATION_PILLARS,
 } from '../data/dockData';
 import {
+  EASE_OUT_STRONG,
   RACE_ELECTRON_TRANSITION,
   RACE_WPF_TRANSITION,
   REDUCED_INSTANT,
   SPRING_MASCOT,
+  SPRING_NODE,
   SPRING_RACE,
 } from '../lib/motionTokens';
+import { NumberTicker, SpotlightCard } from './MotionPrimitives';
 
 const VERIFICATION_ITEMS = [
   { label: '625/625 passing Rust tests', ok: true },
@@ -22,6 +25,26 @@ const VERIFICATION_ITEMS = [
   { label: '10s LazyPopup swapchain reap', ok: true },
   { label: 'Zero Electron, WebView2, or .NET', ok: false },
 ] as const;
+
+// Non-uniform wave delays (shrinking gaps, capped well under 300ms)
+const PILLAR_DELAYS = [0, 0.045, 0.085, 0.12, 0.15, 0.175] as const;
+
+function renderPillarMetric(id: string, fallback: string) {
+  switch (id) {
+    case 'single-exe':
+      return <NumberTicker value={3.75} decimals={2} suffix=" MiB" formatLocale={false} />;
+    case 'adaptive-pacing':
+      return <NumberTicker value={150} suffix="ms ↔ VSync" formatLocale={false} />;
+    case 'lazy-reap':
+      return <NumberTicker value={10} suffix="s Reap" formatLocale={false} />;
+    case 'off-thread':
+      return <NumberTicker value={5} suffix=" Workers" formatLocale={false} />;
+    case 'watchdog-tests':
+      return <NumberTicker value={625} suffix=" / 625" formatLocale={false} />;
+    default:
+      return fallback;
+  }
+}
 
 export function OptimizationCompare() {
   const [mode, setMode] = useState<'idle' | 'active'>('idle');
@@ -72,24 +95,35 @@ export function OptimizationCompare() {
               aria-label="Benchmark state"
               className="inline-flex rounded-full border border-white/[0.1] bg-[#0E1015] p-1"
             >
-              {(['idle', 'active'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  aria-pressed={mode === m}
-                  onClick={() => {
-                    setMode(m);
-                    setRaceRun((c) => c + 1);
-                  }}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ${
-                    mode === m
-                      ? 'bg-[#E4E4E7] text-[#08090B]'
-                      : 'text-[#9EA3B0] hover:text-[#F4F4F5]'
-                  }`}
-                >
-                  {m === 'idle' ? 'Cold Idle' : 'Popups Active'}
-                </button>
-              ))}
+              {(['idle', 'active'] as const).map((m) => {
+                const selected = mode === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      setMode(m);
+                      setRaceRun((c) => c + 1);
+                    }}
+                    className={`relative rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+                      selected ? 'text-[#08090B]' : 'text-[#9EA3B0] hover:text-[#F4F4F5]'
+                    }`}
+                  >
+                    {selected && (
+                      <motion.span
+                        layoutId="benchmark-mode-pill"
+                        transition={reduceMotion ? REDUCED_INSTANT : SPRING_NODE}
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-full bg-[#E4E4E7]"
+                      />
+                    )}
+                    <span className="relative z-10">
+                      {m === 'idle' ? 'Cold Idle' : 'Popups Active'}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
             <button
@@ -104,36 +138,51 @@ export function OptimizationCompare() {
           </div>
         </div>
 
-        {/* 6-Pillar Deep Optimization Hairline Grid */}
+        {/* 6-Pillar Deep Optimization Hairline Grid with SpotlightCard & NumberTicker */}
         <div className="grid grid-cols-1 border-y border-white/[0.08] sm:grid-cols-2 lg:grid-cols-3">
           {OPTIMIZATION_PILLARS.map((pillar, idx) => {
             const isBottomRowLg = idx >= 3;
             const isRightColLg = idx % 3 === 2;
             const isRightColSm = idx % 2 === 1;
+            const cellBorders = `${
+              !isBottomRowLg
+                ? 'border-b border-white/[0.08]'
+                : 'border-b border-white/[0.08] lg:border-b-0'
+            } ${!isRightColLg ? 'lg:border-r lg:border-white/[0.08]' : ''} ${
+              !isRightColSm ? 'sm:border-r sm:border-white/[0.08] lg:border-r-0' : ''
+            }`;
+
             return (
-              <div
-                key={pillar.id}
-                className={`p-5 sm:p-6 ${
-                  !isBottomRowLg
-                    ? 'border-b border-white/[0.08]'
-                    : 'border-b border-white/[0.08] lg:border-b-0'
-                } ${!isRightColLg ? 'lg:border-r lg:border-white/[0.08]' : ''} ${
-                  !isRightColSm ? 'sm:border-r sm:border-white/[0.08] lg:border-r-0' : ''
-                }`}
-              >
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="font-mono-tabular text-lg font-semibold tracking-[-0.02em] text-[#F4F4F5]">
-                    {pillar.metric}
-                  </span>
-                  <code className="font-mono-tabular text-[10px] text-[#7D8494]">
-                    {pillar.source}
-                  </code>
-                </div>
-                <h3 className="mt-2.5 text-sm font-semibold tracking-[-0.01em] text-[#E4E4E7]">
-                  {pillar.title}
-                </h3>
-                <p className="mt-1.5 text-xs leading-relaxed text-[#9EA3B0]">{pillar.detail}</p>
-              </div>
+              <SpotlightCard key={pillar.id} spotSize={260} className={cellBorders}>
+                <motion.div
+                  initial={reduceMotion ? false : { opacity: 0, y: 12 }}
+                  whileInView={{ opacity: 1, y: 0 }}
+                  viewport={{ once: true, amount: 0.25 }}
+                  transition={
+                    reduceMotion
+                      ? REDUCED_INSTANT
+                      : {
+                          duration: 0.42,
+                          delay: PILLAR_DELAYS[idx] ?? 0.175,
+                          ease: EASE_OUT_STRONG,
+                        }
+                  }
+                  className="p-5 sm:p-6"
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-mono-tabular text-lg font-semibold tracking-[-0.02em] text-[#F4F4F5]">
+                      {renderPillarMetric(pillar.id, pillar.metric)}
+                    </span>
+                    <code className="font-mono-tabular text-[10px] text-[#7D8494]">
+                      {pillar.source}
+                    </code>
+                  </div>
+                  <h3 className="mt-2.5 text-sm font-semibold tracking-[-0.01em] text-[#E4E4E7]">
+                    {pillar.title}
+                  </h3>
+                  <p className="mt-1.5 text-xs leading-relaxed text-[#9EA3B0]">{pillar.detail}</p>
+                </motion.div>
+              </SpotlightCard>
             );
           })}
         </div>
@@ -166,7 +215,7 @@ export function OptimizationCompare() {
                       initial={reduceMotion ? false : { scaleX: 0 }}
                       animate={{ scaleX: activeRun ? row.chalzPct / 100 : 0 }}
                       transition={reduceMotion ? REDUCED_INSTANT : SPRING_RACE}
-                      className="h-full w-full rounded-full bg-[#E4E4E7] shadow-[0_0_16px_rgba(228,228,231,0.28)]"
+                      className="h-full w-full origin-left rounded-full bg-[#E4E4E7] shadow-[0_0_16px_rgba(228,228,231,0.28)]"
                     />
 
                     <div
@@ -210,7 +259,7 @@ export function OptimizationCompare() {
                       initial={reduceMotion ? false : { scaleX: 0 }}
                       animate={{ scaleX: activeRun ? row.winShellPct / 100 : 0 }}
                       transition={reduceMotion ? REDUCED_INSTANT : RACE_WPF_TRANSITION}
-                      className="h-full w-full rounded-full bg-[#A1A5B2]/65"
+                      className="h-full w-full origin-left rounded-full bg-[#A1A5B2]/65"
                     />
                   </div>
 
@@ -237,7 +286,7 @@ export function OptimizationCompare() {
                       initial={reduceMotion ? false : { scaleX: 0 }}
                       animate={{ scaleX: activeRun ? row.wpfPct / 100 : 0 }}
                       transition={reduceMotion ? REDUCED_INSTANT : RACE_WPF_TRANSITION}
-                      className="h-full w-full rounded-full bg-zinc-500/75"
+                      className="h-full w-full origin-left rounded-full bg-zinc-500/75"
                     />
                   </div>
 
@@ -260,7 +309,7 @@ export function OptimizationCompare() {
                       initial={reduceMotion ? false : { scaleX: 0 }}
                       animate={{ scaleX: activeRun ? row.electronPct / 100 : 0 }}
                       transition={reduceMotion ? REDUCED_INSTANT : RACE_ELECTRON_TRANSITION}
-                      className="h-full w-full rounded-full bg-zinc-700"
+                      className="h-full w-full origin-left rounded-full bg-zinc-700"
                     />
                   </div>
 

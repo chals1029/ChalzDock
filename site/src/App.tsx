@@ -6,14 +6,17 @@ import { OptimizationCompare } from './components/OptimizationCompare';
 import { ArchitectureFlow } from './components/ArchitectureFlow';
 import { DesktopSuite } from './components/DesktopSuite';
 import { FooterCta } from './components/FooterCta';
+import { useGitHubStats } from './hooks/useGitHubStats';
 
 export function App() {
+  const githubStats = useGitHubStats();
+
   return (
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen overflow-x-clip bg-[#08090B] text-[#F4F4F5]">
-        <Navbar />
+        <Navbar stats={githubStats} />
         <main>
-          <HeroDesktopStage />
+          <HeroDesktopStage stats={githubStats} />
           <FeatureShowcase />
           <OptimizationCompare />
           <ArchitectureFlow />
