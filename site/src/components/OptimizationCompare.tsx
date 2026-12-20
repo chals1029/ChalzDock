@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { motion, useInView, useReducedMotion } from 'motion/react';
-import { Check, Gauge, Package, RotateCcw, X } from 'lucide-react';
+import { Gauge, Package, RotateCcw } from 'lucide-react';
 import {
   ARCH_SPEC_ROWS_ACTIVE,
   ARCH_SPEC_ROWS_IDLE,
@@ -19,13 +19,6 @@ import {
 } from '../lib/motionTokens';
 import { NumberTicker, SpotlightCard } from './MotionPrimitives';
 
-const VERIFICATION_ITEMS = [
-  { label: '625/625 passing Rust tests', ok: true },
-  { label: 'Build-time HLSL .cso shaders', ok: true },
-  { label: '10s LazyPopup swapchain reap', ok: true },
-  { label: 'Zero Electron, WebView2, or .NET', ok: false },
-] as const;
-
 // Non-uniform wave delays (shrinking gaps, capped well under 300ms)
 const PILLAR_DELAYS = [0, 0.045, 0.085, 0.12, 0.15, 0.175] as const;
 
@@ -39,8 +32,8 @@ function renderPillarMetric(id: string, fallback: string) {
       return <NumberTicker value={10} suffix="s Reap" formatLocale={false} />;
     case 'off-thread':
       return <NumberTicker value={5} suffix=" Workers" formatLocale={false} />;
-    case 'watchdog-tests':
-      return <NumberTicker value={625} suffix=" / 625" formatLocale={false} />;
+    case 'watchdog':
+      return <NumberTicker value={2.3} decimals={1} prefix="~" suffix=" MB" formatLocale={false} />;
     default:
       return fallback;
   }
@@ -78,14 +71,11 @@ export function OptimizationCompare() {
             />
             <div>
               <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.14em] text-[#9EA3B0]">
-                Systems Engineering &amp; Benchmarks
+                Optimization
               </p>
               <h2 className="mt-1.5 text-2xl font-bold tracking-[-0.03em] text-[#F4F4F5] sm:text-4xl">
-                Built like a native Windows GPU engine.
+                Built like a native GPU engine.
               </h2>
-              <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#9EA3B0]">
-                Every frame, swapchain, and worker thread is engineered to leave your CPU and GPU untouched during real work and fullscreen games.
-              </p>
             </div>
           </div>
 
@@ -368,37 +358,19 @@ export function OptimizationCompare() {
           })}
         </div>
 
-        {/* Inline Verification Strip */}
-        <div className="mt-8 grid grid-cols-1 gap-x-6 gap-y-3 border-t border-white/[0.08] pt-6 text-xs sm:grid-cols-2 lg:grid-cols-4">
-          {VERIFICATION_ITEMS.map((item) => (
-            <div key={item.label} className="flex items-center gap-2 text-[#D4D4D8]">
-              {item.ok ? (
-                <Check className="h-4 w-4 shrink-0 text-[#E4E4E7]" />
-              ) : (
-                <X className="h-4 w-4 shrink-0 text-[#7D8494]" />
-              )}
-              <span className="font-medium leading-snug">{item.label}</span>
-            </div>
-          ))}
-        </div>
-
-        <p className="mt-5 text-xs leading-relaxed text-[#8A909E]">
-          Memory bars reflect measured Win11{' '}
+        <p className="mt-8 border-t border-white/[0.08] pt-5 text-xs leading-relaxed text-[#8A909E]">
+          Bars reflect measured Win11{' '}
           <span className="font-mono-tabular text-[#C4C7D0]">v0.1.0</span>{' '}
-          <span className="font-mono-tabular text-[#C4C7D0]">PrivateMemorySize64</span> samples (
+          <span className="font-mono-tabular text-[#C4C7D0]">PrivateMemorySize64</span> (
           <span className="font-mono-tabular text-[#C4C7D0]">35.9 MB</span> cold idle /{' '}
-          <span className="font-mono-tabular text-[#C4C7D0]">51.6 MB</span> active popups); current{' '}
-          <span className="font-mono-tabular text-[#C4C7D0]">v1.7.0</span> with native D3D11 HLSL
-          Liquid Glass runs <span className="font-mono-tabular text-[#C4C7D0]">~52–64 MB</span> cold
-          idle and <span className="font-mono-tabular text-[#C4C7D0]">~2.3 MB</span>{' '}
-          <span className="font-mono-tabular text-[#C4C7D0]">--watchdog</span>. Windows 11 Shell UI
-          combines measured{' '}
-          <span className="font-mono-tabular text-[#C4C7D0]">StartMenuExperienceHost</span> (139.1
-          MB) + <span className="font-mono-tabular text-[#C4C7D0]">SearchHost</span> (52.4 MB) +{' '}
-          <span className="font-mono-tabular text-[#C4C7D0]">ShellExperienceHost</span> (48.2 MB)
-          private memory (<span className="font-mono-tabular text-[#C4C7D0]">explorer.exe</span>{' '}
-          runs underneath). WPF and Electron figures represent typical illustrative architecture
-          tiers rather than third-party benchmark runs.
+          <span className="font-mono-tabular text-[#C4C7D0]">51.6 MB</span> active) and measured
+          Win11 Shell UI (<span className="font-mono-tabular text-[#C4C7D0]">239.7 MB</span>{' '}
+          combined hosts). Current{' '}
+          <span className="font-mono-tabular text-[#C4C7D0]">v1.7.0</span> runs{' '}
+          <span className="font-mono-tabular text-[#C4C7D0]">~52–64 MB</span> cold idle plus{' '}
+          <span className="font-mono-tabular text-[#C4C7D0]">~2.3 MB</span>{' '}
+          <span className="font-mono-tabular text-[#C4C7D0]">--watchdog</span>; WPF and Electron
+          bars are illustrative architecture baselines.
         </p>
       </div>
     </section>

@@ -9,8 +9,6 @@ import {
 } from 'motion/react';
 import {
   Activity,
-  Check,
-  Copy,
   Download,
   Github,
   LayoutGrid,
@@ -34,7 +32,6 @@ type HeroPreviewId = 'hub' | 'ai' | 'stats';
 interface HeroPreviewItem {
   id: HeroPreviewId;
   label: string;
-  caption: string;
   src: string;
   width: number;
   height: number;
@@ -46,7 +43,6 @@ const HERO_PREVIEWS: HeroPreviewItem[] = [
   {
     id: 'hub',
     label: 'Home Hub',
-    caption: 'v1.7.0 Live Capture · 600 × 306 DIP Bento Home Hub',
     src: '/screens/v170_island_hub.png',
     width: 508,
     height: 273,
@@ -56,7 +52,6 @@ const HERO_PREVIEWS: HeroPreviewItem[] = [
   {
     id: 'ai',
     label: 'Codex 7D AI',
-    caption: 'v1.7.0 Live Capture · ChatGPT / Codex 7D (161.5M tokens · 1,421 tool calls)',
     src: '/screens/v170_island_ai.png',
     width: 556,
     height: 370,
@@ -66,7 +61,6 @@ const HERO_PREVIEWS: HeroPreviewItem[] = [
   {
     id: 'stats',
     label: 'System Stats',
-    caption: 'v1.7.0 Live Capture · Off-Thread CPU/RAM Rings, Battery & Peak Hours',
     src: '/screens/v170_island_stats.png',
     width: 556,
     height: 377,
@@ -75,38 +69,6 @@ const HERO_PREVIEWS: HeroPreviewItem[] = [
   },
 ];
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand fallback
-    }
-  }
-
-  let input: HTMLTextAreaElement | null = null;
-  try {
-    input = document.createElement('textarea');
-    input.value = text;
-    input.setAttribute('readonly', '');
-    input.style.position = 'fixed';
-    input.style.opacity = '0';
-    input.style.pointerEvents = 'none';
-    document.body.appendChild(input);
-    input.focus();
-    input.select();
-    const ok = document.execCommand('copy');
-    return ok === true;
-  } catch {
-    return false;
-  } finally {
-    if (input && input.parentNode) {
-      input.parentNode.removeChild(input);
-    }
-  }
-}
-
 export interface HeroDesktopStageProps {
   stats: GitHubStats;
 }
@@ -114,7 +76,6 @@ export interface HeroDesktopStageProps {
 export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
   const prefersReduced = useReducedMotion() ?? false;
   const [previewId, setPreviewId] = useState<HeroPreviewId>('hub');
-  const [copiedSha, setCopiedSha] = useState(false);
 
   const stagePerspectiveRef = useRef<HTMLDivElement | null>(null);
   const { scrollYProgress } = useScroll({
@@ -128,44 +89,24 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
 
   const activePreview = HERO_PREVIEWS.find((item) => item.id === previewId) ?? HERO_PREVIEWS[0];
 
-  const handleCopySha = async () => {
-    const copied = await copyTextToClipboard(WINDOWS_RELEASE.sha256);
-    if (copied) {
-      setCopiedSha(true);
-      window.setTimeout(() => setCopiedSha(false), 1800);
-    } else {
-      setCopiedSha(false);
-    }
-  };
-
   const communityMetrics = [
     {
-      label: 'GitHub Stars',
+      label: 'Stars',
       value: stats.stars,
       suffix: '',
       href: WINDOWS_RELEASE.repoUrl,
-      external: true,
     },
     {
-      label: 'Release Downloads',
+      label: 'Downloads',
       value: stats.downloads,
       suffix: '+',
       href: WINDOWS_RELEASE.releasesUrl,
-      external: true,
     },
     {
-      label: 'Shipped Releases',
+      label: 'Releases',
       value: stats.releases,
       suffix: '',
       href: WINDOWS_RELEASE.releasesUrl,
-      external: true,
-    },
-    {
-      label: 'Verified Unit Tests',
-      value: 625,
-      suffix: '',
-      href: '#optimization',
-      external: false,
     },
   ] as const;
 
@@ -185,14 +126,14 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
         >
           <span className="h-1.5 w-1.5 rounded-full bg-[#E4E4E7]" />
           <span className="font-mono-tabular text-[11px] font-medium tracking-wide text-[#C4C7D0]">
-            Windows 10 &amp; 11 · {WINDOWS_RELEASE.version} · 625/625 Tests
+            Windows 10 &amp; 11 · {WINDOWS_RELEASE.version}
           </span>
         </motion.div>
 
         {/* Lead: Choreographed word-by-word blur reveal */}
         <BlurTextReveal
           as="h1"
-          text="One of the most advanced Windows docks ever built."
+          text="The native Liquid Glass dock for Windows."
           baseDelay={0.04}
           staggerMs={42}
           className="text-balance font-bold leading-[0.98] tracking-[-0.04em] text-[#F4F4F5]"
@@ -208,13 +149,12 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
               ? REDUCED_INSTANT
               : { duration: 0.42, delay: 0.2, ease: HERO_REVEAL_EASE }
           }
-          className="mx-auto mt-5 max-w-2xl text-pretty text-[15px] leading-relaxed text-[#9EA3B0] sm:text-[17px]"
+          className="mx-auto mt-5 max-w-xl text-pretty text-[15px] leading-relaxed text-[#9EA3B0] sm:text-[17px]"
         >
-          <span className="font-medium text-[#E4E4E7]">{WINDOWS_RELEASE.sizeLabel} single Rust EXE</span>{' '}
-          · Direct3D 11 HLSL Liquid Glass · 11-Module Dynamic Island · Zero Electron or .NET.
+          {WINDOWS_RELEASE.sizeLabel} Rust EXE · Direct3D 11 · Dynamic Island
         </motion.p>
 
-        {/* Support: Primary CTAs + Copyable SHA-256 Pill */}
+        {/* Support: Minimal Primary CTAs */}
         <motion.div
           initial={prefersReduced ? false : { opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
@@ -223,55 +163,31 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
               ? REDUCED_INSTANT
               : { duration: 0.42, delay: 0.28, ease: HERO_REVEAL_EASE }
           }
-          className="mt-7 flex flex-col items-center gap-3.5"
+          className="mt-7 flex flex-wrap items-center justify-center gap-2.5"
         >
-          <div className="flex flex-wrap items-center justify-center gap-2.5">
-            <MagneticButton>
-              <a
-                href={WINDOWS_RELEASE.downloadUrl}
-                download={WINDOWS_RELEASE.fileName}
-                className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_34px_rgba(228,228,231,0.14)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
-              >
-                <Download className="h-4 w-4 stroke-[2.3]" />
-                <span>Download for Windows</span>
-                <span className="font-mono-tabular text-xs font-medium text-[#08090B]/70">
-                  {WINDOWS_RELEASE.version} · {WINDOWS_RELEASE.sizeLabel}
-                </span>
-              </a>
-            </MagneticButton>
-
+          <MagneticButton>
             <a
-              href={WINDOWS_RELEASE.repoUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.03] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.07] motion-safe:active:scale-[0.97]"
+              href={WINDOWS_RELEASE.downloadUrl}
+              download={WINDOWS_RELEASE.fileName}
+              className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_34px_rgba(228,228,231,0.14)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
             >
-              <Github className="h-4 w-4" />
-              <span>GitHub (GPL-3.0)</span>
+              <Download className="h-4 w-4 stroke-[2.3]" />
+              <span>Download for Windows</span>
             </a>
-          </div>
+          </MagneticButton>
 
-          <button
-            type="button"
-            onClick={handleCopySha}
-            aria-label={copiedSha ? 'SHA-256 copied to clipboard' : 'Copy SHA-256 checksum'}
-            title={`Copy full SHA-256: ${WINDOWS_RELEASE.sha256}`}
-            className="font-mono-tabular inline-flex items-center gap-2 rounded-full border border-white/[0.08] bg-[#0E1015] px-3 py-1 text-[11px] text-[#9EA3B0] transition-[border-color,color,background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/20 hover:bg-[#14171E] hover:text-[#F4F4F5] motion-safe:active:scale-[0.97]"
+          <a
+            href={WINDOWS_RELEASE.repoUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.03] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.07] motion-safe:active:scale-[0.97]"
           >
-            <span className="text-[#717786]">SHA-256</span>
-            <span className="text-[#D4D4D8]">{WINDOWS_RELEASE.sha256Short}</span>
-            {copiedSha ? (
-              <span className="inline-flex items-center gap-1 text-[#E4E4E7]">
-                <Check className="h-3 w-3" />
-                Copied
-              </span>
-            ) : (
-              <Copy className="h-3 w-3 text-[#8F96A3]" />
-            )}
-          </button>
+            <Github className="h-4 w-4" />
+            <span>GitHub</span>
+          </a>
         </motion.div>
 
-        {/* Live Community & Engineering Stats Strip */}
+        {/* Live GitHub Stats Strip (3-Column Centered) */}
         <motion.div
           initial={prefersReduced ? false : { opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
@@ -280,26 +196,20 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
               ? REDUCED_INSTANT
               : { duration: 0.42, delay: 0.34, ease: HERO_REVEAL_EASE }
           }
-          aria-label="Live community and engineering metrics"
-          className="mx-auto mt-9 grid max-w-3xl grid-cols-2 border-y border-white/[0.08] sm:grid-cols-4"
+          aria-label="Live GitHub metrics"
+          className="mx-auto mt-9 grid max-w-xl grid-cols-3 border-y border-white/[0.08]"
         >
           {communityMetrics.map((metric, idx) => {
-            const isTopRowMobile = idx < 2;
-            const isRightColMobile = idx % 2 === 1;
-            const isLastColDesktop = idx === communityMetrics.length - 1;
-            const cellClass = `group flex flex-col items-center justify-center px-3 py-3.5 transition-colors duration-150 hover:bg-white/[0.025] ${
-              isTopRowMobile ? 'border-b border-white/[0.08] sm:border-b-0' : ''
-            } ${!isRightColMobile ? 'border-r border-white/[0.08]' : ''} ${
-              !isLastColDesktop ? 'sm:border-r sm:border-white/[0.08]' : 'sm:border-r-0'
-            }`;
-
+            const isLast = idx === communityMetrics.length - 1;
             return (
               <a
                 key={metric.label}
                 href={metric.href}
-                target={metric.external ? '_blank' : undefined}
-                rel={metric.external ? 'noopener noreferrer' : undefined}
-                className={cellClass}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`group flex flex-col items-center justify-center px-3 py-3.5 transition-colors duration-150 hover:bg-white/[0.025] ${
+                  !isLast ? 'border-r border-white/[0.08]' : ''
+                }`}
               >
                 <NumberTicker
                   value={metric.value}
@@ -354,7 +264,7 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
                 className="h-5 w-5 rounded-[5px]"
               />
               <span className="font-mono-tabular text-[11px] font-medium text-[#C4C7D0]">
-                {activePreview.caption}
+                ChalzDock {WINDOWS_RELEASE.version}
               </span>
             </div>
 

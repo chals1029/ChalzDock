@@ -86,7 +86,7 @@ export function ArchitectureFlow() {
               Direct to the Windows GPU.
             </h2>
             <p className="mt-1.5 text-sm text-[#9EA3B0]">
-              Single-EXE Win32, Direct3D 11 HLSL, Direct2D, and DirectComposition process tree. Select any node to inspect its Rust module.
+              Select any node to inspect its Rust module.
             </p>
           </div>
         </div>

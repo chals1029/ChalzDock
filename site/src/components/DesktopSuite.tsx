@@ -46,28 +46,22 @@ export function DesktopSuite() {
   return (
     <section id="features" className="scroll-mt-16 border-t border-white/[0.08] py-20 sm:py-24">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
-        <div className="mb-10 flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-end">
-          <div className="flex items-start gap-4">
-            <img
-              src="/brand/appearance.png"
-              alt="ChalzDock Desktop Suite emblem"
-              width={48}
-              height={48}
-              className="mt-0.5 h-12 w-12 shrink-0 rounded-[13px] shadow-[0_12px_30px_rgba(0,0,0,0.62)]"
-            />
-            <div>
-              <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.14em] text-[#9EA3B0]">
-                Complete v1.7.0 Desktop Suite
-              </p>
-              <h2 className="mt-1.5 text-2xl font-bold tracking-[-0.03em] text-[#F4F4F5] sm:text-4xl">
-                Every Windows power tool, keyboard-ready.
-              </h2>
-            </div>
+        <div className="mb-10 flex items-start gap-4">
+          <img
+            src="/brand/appearance.png"
+            alt="ChalzDock Desktop Suite emblem"
+            width={48}
+            height={48}
+            className="mt-0.5 h-12 w-12 shrink-0 rounded-[13px] shadow-[0_12px_30px_rgba(0,0,0,0.62)]"
+          />
+          <div>
+            <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.14em] text-[#9EA3B0]">
+              Desktop Suite
+            </p>
+            <h2 className="mt-1.5 text-2xl font-bold tracking-[-0.03em] text-[#F4F4F5] sm:text-4xl">
+              12 built-in power tools.
+            </h2>
           </div>
-
-          <span className="font-mono-tabular text-[11px] text-[#9EA3B0]">
-            12 Integrated Tools · Zero Background Electron Apps
-          </span>
         </div>
 
         {/* Hairline-Divided Capability & Shortcut Index with SpotlightCard Sheen */}

@@ -161,10 +161,10 @@ export function FeatureShowcase() {
             />
             <div>
               <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.14em] text-[#9EA3B0]">
-                Dynamic Island v1.7.0 Studio
+                Dynamic Island
               </p>
               <h2 className="mt-1.5 text-2xl font-bold tracking-[-0.03em] text-[#F4F4F5] sm:text-4xl">
-                Seven native modules, one glass surface.
+                Dynamic Island, built native.
               </h2>
             </div>
           </div>
@@ -308,9 +308,7 @@ export function FeatureShowcase() {
               {current.title}
             </h3>
 
-            <p className="font-mono-tabular mt-2 text-xs text-[#E4E4E7]/85">{current.eyebrow}</p>
-
-            <p className="mt-4 text-sm leading-relaxed text-[#9EA3B0]">{current.summary}</p>
+            <p className="mt-3 text-sm leading-relaxed text-[#9EA3B0]">{current.summary}</p>
 
             <ul className="mt-6 space-y-3 border-t border-white/[0.08] pt-5">
               {current.highlights.map((line) => (
@@ -345,12 +343,12 @@ export function FeatureShowcase() {
                   Liquid Glass Dock Bar
                 </h3>
                 <p className="mt-0.5 text-xs text-[#9EA3B0]">
-                  Start, Spotlight, pinned &amp; active apps, Control Center, live CPU/RAM/GPU, Clock, Tray, Stacks, and Recycle Bin.
+                  Apps, Control Center, telemetry, tray, and stacks on one swapchain.
                 </p>
               </div>
             </div>
             <span className="font-mono-tabular text-[11px] text-[#9EA3B0]">
-              Single DirectComposition Swapchain · Native DPI
+              Native DPI · DirectComposition
             </span>
           </div>
 

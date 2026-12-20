@@ -90,7 +90,7 @@ export function Navbar({ stats }: NavbarProps) {
           className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#E4E4E7] px-3.5 py-1.5 text-xs font-semibold text-[#08090B] shadow-[0_8px_24px_rgba(0,0,0,0.42)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
         >
           <Download className="h-3.5 w-3.5 shrink-0 stroke-[2.25]" />
-          <span className="whitespace-nowrap">Download {WINDOWS_RELEASE.version}</span>
+          <span className="whitespace-nowrap">Download</span>
         </a>
       </nav>
     </header>

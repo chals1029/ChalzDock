@@ -66,12 +66,10 @@ export function FooterCta() {
           />
 
           <h2 className="text-balance text-2xl font-bold tracking-[-0.03em] text-[#F4F4F5] sm:text-4xl">
-            Replace your taskbar with native Rust glass.
+            Native Rust glass for Windows.
           </h2>
           <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#9EA3B0]">
-            One <code className="font-mono-tabular text-[#E4E4E7]">ChalzDock.exe</code> binary with{' '}
-            <code className="font-mono-tabular text-[#E4E4E7]">--watchdog</code> crash guard,
-            Direct3D 11 HLSL Liquid Glass, and 11 native Dynamic Island modules.
+            Single {WINDOWS_RELEASE.sizeLabel} executable. Zero Electron or .NET.
           </p>
 
           <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5">
