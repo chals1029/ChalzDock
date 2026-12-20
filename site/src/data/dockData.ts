@@ -3,8 +3,8 @@ export type IslandTabId = 'music' | 'shelf' | 'ai' | 'timer' | 'weather';
 export const WINDOWS_RELEASE = {
   version: 'v1.7.0',
   sizeLabel: '3.75 MiB',
-  sizeBytes: 'Pending CI',
-  sha256: 'Pending CI',
+  sizeBytes: '3,934,208 B',
+  sha256: 'F530AF294A2BAE5C033518D704979917E6010FB02A5A8DF0F90B7E6C1172EC36',
   downloadUrl: '/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
@@ -81,7 +81,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '3.75 MiB single EXE (zero deps)',
+    chalz: '3.75 MiB single EXE (3,934,208 B)',
     wpf: 'App + .NET runtime',
     electron: 'App + Chromium bundle',
   },
