@@ -42,7 +42,7 @@ export interface IslandStudioModule {
 export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
   {
     id: 'hub',
-    tabLabel: 'Home Hub',
+    tabLabel: 'Hub',
     title: '12-Module Bento Home Hub',
     eyebrow: '12 Modules · QR Drop',
     summary:
@@ -99,7 +99,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
   },
   {
     id: 'ticker',
-    tabLabel: 'Message Ticker',
+    tabLabel: 'Ticker',
     title: 'Idle Pill Message Ticker',
     eyebrow: '10 Vector Icons · 5 Moods',
     summary:
@@ -118,7 +118,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
   },
   {
     id: 'ai',
-    tabLabel: 'Codex & Claude AI',
+    tabLabel: 'AI',
     title: 'Codex & Claude CLI Telemetry',
     eyebrow: 'Codex 7D · Local CLI',
     summary:
@@ -137,7 +137,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
   },
   {
     id: 'weather',
-    tabLabel: 'Atmospheric Weather',
+    tabLabel: 'Weather',
     title: 'Atmospheric Sky & Forecast',
     eyebrow: 'Live Sky · °C / °F',
     summary:
@@ -156,7 +156,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
   },
   {
     id: 'stats',
-    tabLabel: 'System Stats',
+    tabLabel: 'Stats',
     title: 'Hardware Telemetry & Peak Hours',
     eyebrow: 'PDH · DXGI · ACPI',
     summary:
@@ -175,7 +175,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
   },
   {
     id: 'converter',
-    tabLabel: 'Glass Prism Converter',
+    tabLabel: 'Convert',
     title: 'Offline Batch File Converter',
     eyebrow: 'JPG · PNG · HEIC · PDF',
     summary:

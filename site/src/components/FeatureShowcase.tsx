@@ -48,12 +48,12 @@ const MODULE_ICONS: Record<IslandModuleId, LucideIcon> = {
   screentime: Clock,
 };
 
-const MAX_TILT_DEG = 4;
+const MAX_TILT_DEG = 3;
 
 const studioImageVariants = {
   enter: (dir: number) => ({
     opacity: 0,
-    x: dir * 18,
+    x: dir * 16,
     scale: 0.985,
   }),
   center: {
@@ -63,9 +63,24 @@ const studioImageVariants = {
   },
   exit: (dir: number) => ({
     opacity: 0,
-    x: dir * -14,
+    x: dir * -12,
     scale: 0.985,
   }),
+};
+
+const studioSpecVariants = {
+  enter: {
+    opacity: 0,
+    y: 6,
+  },
+  center: {
+    opacity: 1,
+    y: 0,
+  },
+  exit: {
+    opacity: 0,
+    y: -4,
+  },
 };
 
 export function FeatureShowcase() {
@@ -78,8 +93,8 @@ export function FeatureShowcase() {
   // Interactive 3D tilt MotionValues (zero React re-renders on pointermove)
   const rawTiltX = useMotionValue(0);
   const rawTiltY = useMotionValue(0);
-  const tiltRotateX = useSpring(rawTiltX, { stiffness: 240, damping: 24, mass: 0.4 });
-  const tiltRotateY = useSpring(rawTiltY, { stiffness: 240, damping: 24, mass: 0.4 });
+  const tiltRotateX = useSpring(rawTiltX, { stiffness: 240, damping: 26, mass: 0.4 });
+  const tiltRotateY = useSpring(rawTiltY, { stiffness: 240, damping: 26, mass: 0.4 });
 
   // Scroll-linked subtle parallax for the Liquid Glass Dock Showcase strip
   const { scrollYProgress: dockScrollProgress } = useScroll({
@@ -92,23 +107,42 @@ export function FeatureShowcase() {
   const total = ISLAND_STUDIO_MODULES.length;
   const current = ISLAND_STUDIO_MODULES[activeIndex];
 
-  const selectTab = useCallback((nextIndex: number, moveFocus = false) => {
-    setActiveState(([prevIdx]) => {
-      if (prevIdx === nextIndex) return [prevIdx, 1];
-      return [nextIndex, nextIndex > prevIdx ? 1 : -1];
-    });
-    if (moveFocus) {
-      tabRefs.current[nextIndex]?.focus();
-    }
-  }, []);
+  const scrollTabIntoView = useCallback(
+    (index: number) => {
+      tabRefs.current[index]?.scrollIntoView({
+        behavior: reduceMotion ? 'auto' : 'smooth',
+        block: 'nearest',
+        inline: 'nearest',
+      });
+    },
+    [reduceMotion]
+  );
+
+  const selectTab = useCallback(
+    (nextIndex: number, moveFocus = false) => {
+      setActiveState(([prevIdx]) => {
+        if (prevIdx === nextIndex) return [prevIdx, 1];
+        return [nextIndex, nextIndex > prevIdx ? 1 : -1];
+      });
+      if (moveFocus) {
+        tabRefs.current[nextIndex]?.focus();
+      }
+      scrollTabIntoView(nextIndex);
+    },
+    [scrollTabIntoView]
+  );
 
   const goPrev = useCallback(() => {
-    setActiveState(([prev]) => [(prev - 1 + total) % total, -1]);
-  }, [total]);
+    const nextIdx = (activeIndex - 1 + total) % total;
+    setActiveState([nextIdx, -1]);
+    scrollTabIntoView(nextIdx);
+  }, [activeIndex, total, scrollTabIntoView]);
 
   const goNext = useCallback(() => {
-    setActiveState(([prev]) => [(prev + 1) % total, 1]);
-  }, [total]);
+    const nextIdx = (activeIndex + 1) % total;
+    setActiveState([nextIdx, 1]);
+    scrollTabIntoView(nextIdx);
+  }, [activeIndex, total, scrollTabIntoView]);
 
   const handleTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'ArrowLeft') {
@@ -184,7 +218,7 @@ export function FeatureShowcase() {
               title="Previous (Left Arrow)"
               className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[var(--rim-control)] bg-[var(--bg-surface)] text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-surface-hover)] motion-safe:active:scale-95"
             >
-              <ChevronLeft className="h-4 w-4" />
+              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
             </button>
             <button
               type="button"
@@ -193,71 +227,89 @@ export function FeatureShowcase() {
               title="Next (Right Arrow)"
               className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[var(--rim-control)] bg-[var(--bg-surface)] text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-surface-hover)] motion-safe:active:scale-95"
             >
-              <ChevronRight className="h-4 w-4" />
+              <ChevronRight className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
         </div>
 
-        {/* Module Selector Rail (WAI-ARIA Tablist with Spring Sliding Pill) */}
-        <div
-          role="tablist"
-          aria-label="Dynamic Island v1.9.0 modules"
-          onKeyDown={handleTabKeyDown}
-          className="mt-8 flex flex-wrap items-center gap-1.5 border-y border-[var(--rim-hairline)] py-3"
-        >
-          {ISLAND_STUDIO_MODULES.map((mod, idx) => {
-            const Icon = MODULE_ICONS[mod.id];
-            const selected = idx === activeIndex;
-            return (
-              <button
-                key={mod.id}
-                ref={(el) => {
-                  tabRefs.current[idx] = el;
-                }}
-                id={`island-tab-${mod.id}`}
-                role="tab"
-                type="button"
-                tabIndex={selected ? 0 : -1}
-                aria-selected={selected}
-                aria-controls={selected ? 'island-studio-panel' : undefined}
-                onClick={() => selectTab(idx)}
-                className={`relative inline-flex items-center gap-2 rounded-full px-3.5 py-2 text-xs font-medium transition-colors duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-safe:active:scale-[0.97] ${
-                  selected
-                    ? 'text-[var(--tab-pill-ink)]'
-                    : 'border border-transparent bg-[var(--bg-row-hover)] text-[var(--ink-muted)] hover:border-[var(--rim-hairline)] hover:bg-[var(--bg-pill-hover)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                {selected && (
-                  <motion.span
-                    layoutId="studio-tab-pill"
-                    transition={reduceMotion ? REDUCED_INSTANT : SPRING_NODE}
-                    aria-hidden="true"
-                    className="absolute inset-0 rounded-full bg-[var(--tab-pill-bg)] shadow-[var(--tab-pill-shadow)]"
-                  />
-                )}
-                <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
-                <span className="relative z-10">{mod.tabLabel}</span>
-              </button>
-            );
-          })}
+        {/* Single-Row Compact Segmented Glass Rail (WAI-ARIA Tablist + Spring Sliding Pill) */}
+        <div className="mt-8">
+          <div
+            role="tablist"
+            aria-label="Dynamic Island v1.9.0 modules"
+            onKeyDown={handleTabKeyDown}
+            className="flex flex-nowrap items-center gap-1 overflow-x-auto rounded-full border border-[var(--rim-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--stage-rail-shadow)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden lg:justify-between"
+          >
+            {ISLAND_STUDIO_MODULES.map((mod, idx) => {
+              const Icon = MODULE_ICONS[mod.id];
+              const selected = idx === activeIndex;
+              return (
+                <button
+                  key={mod.id}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
+                  id={`island-tab-${mod.id}`}
+                  role="tab"
+                  type="button"
+                  tabIndex={selected ? 0 : -1}
+                  aria-selected={selected}
+                  aria-controls="island-studio-panel"
+                  onClick={() => selectTab(idx)}
+                  className={`relative inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-3.5 py-2 text-xs font-medium transition-[color,background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-safe:active:scale-[0.97] ${
+                    selected
+                      ? 'text-[var(--tab-pill-ink)]'
+                      : 'text-[var(--ink-muted)] hover:bg-[var(--bg-pill-hover)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  {selected && (
+                    <motion.span
+                      layoutId="studio-tab-pill"
+                      transition={reduceMotion ? REDUCED_INSTANT : SPRING_NODE}
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-full bg-[var(--tab-pill-bg)] shadow-[var(--tab-pill-shadow)]"
+                    />
+                  )}
+                  <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="relative z-10">{mod.tabLabel}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {/* Museum-Grade Split Studio Stage */}
+        {/* Unified Full-Width Architectural Liquid Glass Showcase Frame */}
         <div
           id="island-studio-panel"
           role="tabpanel"
+          tabIndex={0}
           aria-labelledby={`island-tab-${current.id}`}
-          className="mt-8 grid grid-cols-1 items-center gap-8 lg:grid-cols-12 lg:gap-10"
+          className="relative mt-6 overflow-hidden rounded-[24px] border border-[var(--rim-subtle)] bg-[var(--stage-footer-bg)] shadow-[var(--shadow-unified-stage)]"
         >
-          {/* Left (7 cols): Interactive 3D Tilt Stage with BorderBeam + Directional Crossfade */}
+          <BorderBeam duration={9} />
+
+          {/* Top Visual Stage: Monumental Studio Well + Ambient Spotlight + 3D Pointer Tilt */}
           <div
             ref={stageRef}
             onPointerMove={handleStagePointerMove}
             onPointerLeave={resetStageTilt}
             onPointerCancel={resetStageTilt}
             style={reduceMotion ? undefined : { perspective: 1100 }}
-            className="lg:col-span-7"
+            className="relative flex min-h-[270px] flex-col items-center justify-between gap-4 overflow-hidden px-4 pb-5 pt-4 [background:var(--stage-surface-bg)] sm:min-h-[420px] sm:px-7 sm:pb-7 sm:pt-5 lg:min-h-[436px]"
           >
+            {/* Theme-aware radial studio spotlight behind capture */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 [background:var(--stage-ambient-glow)]"
+            />
+
+            {/* Normal-flow top-right capability badge (never overlaps screenshots at 200% text zoom) */}
+            <div className="relative z-20 flex w-full justify-end">
+              <span className="font-mono-tabular rounded-full border border-[var(--rim-control)] bg-[var(--stage-badge-bg)] px-3 py-1 text-[11px] font-medium text-[var(--ink-badge)] shadow-[var(--shadow-glass-btn)] backdrop-blur-md">
+                {current.badge}
+              </span>
+            </div>
+
             <motion.div
               style={
                 reduceMotion
@@ -268,10 +320,8 @@ export function FeatureShowcase() {
                       transformStyle: 'preserve-3d',
                     }
               }
-              className="studio-stage relative flex min-h-[300px] items-center justify-center overflow-hidden rounded-[22px] p-5 sm:min-h-[410px] sm:p-8"
+              className="relative z-10 flex w-full flex-1 items-center justify-center"
             >
-              <BorderBeam duration={8.5} />
-
               <AnimatePresence mode="wait" custom={direction}>
                 <motion.img
                   key={current.src}
@@ -287,47 +337,57 @@ export function FeatureShowcase() {
                   alt={current.alt}
                   width={current.width}
                   height={current.height}
-                  className="relative z-10 max-h-[380px] w-auto max-w-full rounded-[16px] border border-[var(--rim-screen)] object-contain shadow-[var(--shadow-screen)]"
+                  className="max-h-[420px] w-auto max-w-full rounded-[16px] border border-[var(--rim-screen)] object-contain shadow-[var(--shadow-screen)]"
                 />
               </AnimatePresence>
             </motion.div>
           </div>
 
-          {/* Right (5 cols): Editorial Module Specification */}
-          <div className="flex flex-col justify-center lg:col-span-5">
-            <div className="flex items-center gap-3">
-              <img
-                src={current.brandSrc}
-                alt=""
-                width={32}
-                height={32}
-                className="h-8 w-8 rounded-[9px] border border-[var(--rim-subtle)] object-cover"
-              />
-              <span className="font-mono-tabular rounded-full border border-[var(--rim-control)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--ink-badge)] shadow-[var(--shadow-glass-btn)]">
-                {current.badge}
-              </span>
-            </div>
+          {/* Integrated Bottom Spec Strip: Editorial Summary + 3 Hairline Bento Cells */}
+          <div className="border-t border-[var(--rim-hairline)] bg-[var(--stage-footer-bg)]">
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.div
+                key={current.id}
+                variants={studioSpecVariants}
+                initial={reduceMotion ? false : 'enter'}
+                animate="center"
+                exit={reduceMotion ? { opacity: 0 } : 'exit'}
+                transition={
+                  reduceMotion ? REDUCED_INSTANT : { duration: 0.17, ease: EASE_OUT_STRONG }
+                }
+              >
+                <div className="flex flex-col gap-2 px-5 py-5 sm:px-7 sm:py-6 lg:flex-row lg:items-end lg:justify-between lg:gap-10">
+                  <div className="min-w-0">
+                    <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.12em] text-[var(--ink-muted)]">
+                      {current.eyebrow}
+                    </p>
+                    <h3 className="mt-1 text-xl font-bold tracking-[-0.025em] text-[var(--ink-primary)] sm:text-2xl">
+                      {current.title}
+                    </h3>
+                  </div>
+                  <p className="max-w-xl text-sm leading-relaxed text-[var(--ink-muted)] lg:text-right">
+                    {current.summary}
+                  </p>
+                </div>
 
-            <h3 className="mt-5 text-2xl font-bold tracking-[-0.025em] text-[var(--ink-primary)] sm:text-[26px]">
-              {current.title}
-            </h3>
-
-            <p className="mt-3 text-sm leading-relaxed text-[var(--ink-muted)]">{current.summary}</p>
-
-            <ul className="mt-6 space-y-3 border-t border-[var(--rim-hairline)] pt-5">
-              {current.highlights.map((line) => (
-                <li
-                  key={line}
-                  className="flex items-start gap-2.5 text-[13px] leading-relaxed text-[var(--ink-secondary)]"
-                >
-                  <span
-                    aria-hidden="true"
-                    className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ink-platinum)]"
-                  />
-                  <span>{line}</span>
-                </li>
-              ))}
-            </ul>
+                <div className="grid grid-cols-1 divide-y divide-[var(--rim-hairline)] border-t border-[var(--rim-hairline)] bg-[var(--stage-chip-bg)] sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+                  {current.highlights.map((line) => (
+                    <div
+                      key={line}
+                      className="flex items-start gap-2.5 px-5 py-3.5 sm:px-6 sm:py-4"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ink-platinum)] opacity-80"
+                      />
+                      <span className="text-[13px] leading-snug text-[var(--ink-secondary)]">
+                        {line}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </motion.div>
+            </AnimatePresence>
           </div>
         </div>
 
@@ -373,18 +433,20 @@ export function FeatureShowcase() {
 
           <div className="mt-6 grid grid-cols-1 border-y border-[var(--rim-hairline)] sm:grid-cols-2 lg:grid-cols-3">
             {DOCK_BAR_CALLOUTS.map((item, idx) => {
+              const isLastMobile = idx === DOCK_BAR_CALLOUTS.length - 1;
+              const isBottomRowSm = idx >= 4;
               const isBottomRowLg = idx >= 3;
+              const isLeftColSm = idx % 2 === 0;
               const isRightColLg = idx % 3 === 2;
-              const isRightColSm = idx % 2 === 1;
               return (
                 <div
                   key={item.label}
                   className={`px-4 py-4 sm:px-5 ${
-                    !isBottomRowLg
-                      ? 'border-b border-[var(--rim-hairline)]'
-                      : 'border-b border-[var(--rim-hairline)] lg:border-b-0'
-                  } ${!isRightColLg ? 'lg:border-r lg:border-[var(--rim-hairline)]' : ''} ${
-                    !isRightColSm ? 'sm:border-r sm:border-[var(--rim-hairline)] lg:border-r-0' : ''
+                    isLastMobile ? 'border-b-0' : 'border-b border-[var(--rim-hairline)]'
+                  } ${isBottomRowSm ? 'sm:border-b-0' : 'sm:border-b sm:border-[var(--rim-hairline)]'} ${
+                    isBottomRowLg ? 'lg:border-b-0' : 'lg:border-b lg:border-[var(--rim-hairline)]'
+                  } ${isLeftColSm ? 'sm:border-r sm:border-[var(--rim-hairline)]' : ''} ${
+                    isRightColLg ? 'lg:border-r-0' : 'lg:border-r lg:border-[var(--rim-hairline)]'
                   }`}
                 >
                   <p className="text-[13px] font-semibold text-[var(--ink-primary)]">{item.label}</p>
