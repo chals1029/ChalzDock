@@ -140,6 +140,7 @@ pub enum SettingsAction {
     ToggleLiquidLens,
     SetLaunchAnimation(bool),
     SetWindowPreview(bool),
+    SetDockClickExpose(bool),
     AddDockStack,
     RemoveDockStack(String),
     OpenStackCustomizer(String),
@@ -396,6 +397,7 @@ enum RowIcon {
     LiquidLens,
     LaunchAnim,
     WindowPreview,
+    AppExpose,
     Folder,
     Acrylic,
     LiveRefract,
@@ -502,6 +504,7 @@ pub struct SettingsWindowView {
     pub w: f32,
     pub h: f32,
     tab: SettingsTab,
+    dock_scroll: f32,
     widgets_scroll: f32,
     icon_dock: Option<ID2D1Bitmap1>,
     icon_island: Option<ID2D1Bitmap1>,
@@ -595,6 +598,7 @@ impl SettingsWindowView {
             w: SETTINGS_W as f32,
             h: SETTINGS_H as f32,
             tab: SettingsTab::Dock,
+            dock_scroll: 0.0,
             widgets_scroll: 0.0,
             icon_dock,
             icon_island,
@@ -782,6 +786,7 @@ impl SettingsWindowView {
             match target {
                 HitTarget::Tab(tab) => {
                     if self.tab != tab {
+                        self.dock_scroll = 0.0;
                         self.widgets_scroll = 0.0;
                     }
                     self.tab = tab;
@@ -851,21 +856,38 @@ impl SettingsWindowView {
     }
 
     pub fn handle_wheel(&mut self, delta: i32) -> bool {
-        if self.tab != SettingsTab::Widgets || delta == 0 {
-            return false;
-        }
-        let geom = widgets_tab_geometry();
-        let max_scroll = geom.max_scroll();
-        if max_scroll <= 0.0 {
+        if delta == 0 {
             return false;
         }
         let step = -(delta as f32 / 120.0) * 34.0;
-        let next = (self.widgets_scroll + step).clamp(0.0, max_scroll);
-        if (next - self.widgets_scroll).abs() > f32::EPSILON {
-            self.widgets_scroll = next;
-            true
-        } else {
-            false
+        match self.tab {
+            SettingsTab::Dock => {
+                let max_scroll = dock_tab_geometry().max_scroll();
+                if max_scroll <= 0.0 {
+                    return false;
+                }
+                let next = (self.dock_scroll + step).clamp(0.0, max_scroll);
+                if (next - self.dock_scroll).abs() > f32::EPSILON {
+                    self.dock_scroll = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            SettingsTab::Widgets => {
+                let max_scroll = widgets_tab_geometry().max_scroll();
+                if max_scroll <= 0.0 {
+                    return false;
+                }
+                let next = (self.widgets_scroll + step).clamp(0.0, max_scroll);
+                if (next - self.widgets_scroll).abs() > f32::EPSILON {
+                    self.widgets_scroll = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 
@@ -1843,15 +1865,37 @@ impl SettingsWindowView {
         self.draw_dock_preview(cfg);
 
         let geom = dock_tab_geometry();
+        let max_scroll = geom.max_scroll();
+        self.dock_scroll = self.dock_scroll.clamp(0.0, max_scroll);
+        let scroll = self.dock_scroll;
+        let scroll_vp = geom.scroll_vp();
 
-        // LAYOUT card (y: 138..258, 4 x 30px: Position + Height/Width + Radius + Gap)
-        self.draw_section_label(cfg, "LAYOUT", geom.layout_label_y);
+        let saved_mouse = self.mouse_pos;
+        if let Some((mx, my)) = saved_mouse {
+            if !point_in_rect(mx, my, scroll_vp) {
+                self.mouse_pos = None;
+            }
+        }
+
+        let hits_start = self.hits.len();
+        let sliders_start = self.sliders.len();
+        let clipped = self.surface.push_rounded_clip(scroll_vp, 0.0);
+
+        let layout_label_y = geom.layout_label_y - scroll;
+        let layout_card_y = geom.layout_card_y - scroll;
+        let beh_label_y = geom.beh_label_y - scroll;
+        let beh_card_y = geom.beh_card_y - scroll;
+        let stacks_label_y = geom.stacks_label_y - scroll;
+        let stacks_card_y = geom.stacks_card_y - scroll;
+
+        // LAYOUT card (4 x 30px: Position + Height/Width + Radius + Gap)
+        self.draw_section_label(cfg, "LAYOUT", layout_label_y);
         self.draw_card(
             cfg,
-            rect_f(CONTENT_X, geom.layout_card_y, CONTENT_W, 4.0 * DOCK_ROW_H),
+            rect_f(CONTENT_X, layout_card_y, CONTENT_W, 4.0 * DOCK_ROW_H),
         );
 
-        self.draw_dock_position_row(cfg, geom.layout_card_y, DOCK_ROW_H);
+        self.draw_dock_position_row(cfg, layout_card_y, DOCK_ROW_H);
 
         let size_label = if cfg.dock_position.is_vertical() {
             "Width"
@@ -1882,22 +1926,22 @@ impl SettingsWindowView {
             ),
         ];
         for (i, (icon, label, kind, val, val_text)) in dim_rows.into_iter().enumerate() {
-            let ry = geom.layout_card_y + (i + 1) as f32 * DOCK_ROW_H;
+            let ry = layout_card_y + (i + 1) as f32 * DOCK_ROW_H;
             self.draw_row_divider(cfg, ry);
             self.draw_slider_row(cfg, ry, DOCK_ROW_H, icon, label, kind, val, &val_text, true, 1.0);
         }
 
-        // BEHAVIOR card (y: 284..404, 4 x 30px)
-        self.draw_section_label(cfg, "BEHAVIOR", geom.beh_label_y);
+        // BEHAVIOR card (5 x 30px)
+        self.draw_section_label(cfg, "BEHAVIOR", beh_label_y);
         self.draw_card(
             cfg,
-            rect_f(CONTENT_X, geom.beh_card_y, CONTENT_W, 4.0 * DOCK_ROW_H),
+            rect_f(CONTENT_X, beh_card_y, CONTENT_W, 5.0 * DOCK_ROW_H),
         );
 
         // Row 0: Magnify | Auto-Hide
         self.draw_paired_toggle_row(
             cfg,
-            geom.beh_card_y,
+            beh_card_y,
             DOCK_ROW_H,
             (
                 RowIcon::Magnify,
@@ -1913,11 +1957,11 @@ impl SettingsWindowView {
             ),
         );
         // Row 1: Zoom slider
-        self.draw_row_divider(cfg, geom.beh_card_y + DOCK_ROW_H);
+        self.draw_row_divider(cfg, beh_card_y + DOCK_ROW_H);
         let zoom_alpha = if cfg.magnification_enabled { 1.0 } else { 0.36 };
         self.draw_slider_row(
             cfg,
-            geom.beh_card_y + DOCK_ROW_H,
+            beh_card_y + DOCK_ROW_H,
             DOCK_ROW_H,
             RowIcon::Zoom,
             "Zoom",
@@ -1928,10 +1972,10 @@ impl SettingsWindowView {
             zoom_alpha,
         );
         // Row 2: Follow Display | App Badges
-        self.draw_row_divider(cfg, geom.beh_card_y + 2.0 * DOCK_ROW_H);
+        self.draw_row_divider(cfg, beh_card_y + 2.0 * DOCK_ROW_H);
         self.draw_paired_toggle_row(
             cfg,
-            geom.beh_card_y + 2.0 * DOCK_ROW_H,
+            beh_card_y + 2.0 * DOCK_ROW_H,
             DOCK_ROW_H,
             (
                 RowIcon::FollowDisplay,
@@ -1947,10 +1991,10 @@ impl SettingsWindowView {
             ),
         );
         // Row 3: Launch Animation | Window Preview
-        self.draw_row_divider(cfg, geom.beh_card_y + 3.0 * DOCK_ROW_H);
+        self.draw_row_divider(cfg, beh_card_y + 3.0 * DOCK_ROW_H);
         self.draw_paired_toggle_row(
             cfg,
-            geom.beh_card_y + 3.0 * DOCK_ROW_H,
+            beh_card_y + 3.0 * DOCK_ROW_H,
             DOCK_ROW_H,
             (
                 RowIcon::LaunchAnim,
@@ -1965,10 +2009,66 @@ impl SettingsWindowView {
                 SettingsAction::SetWindowPreview(!cfg.window_preview_enabled),
             ),
         );
+        // Row 4: Click Multi-Window Exposé (full-width right beside Window Preview)
+        self.draw_row_divider(cfg, beh_card_y + 4.0 * DOCK_ROW_H);
+        self.draw_toggle_row(
+            cfg,
+            beh_card_y + 4.0 * DOCK_ROW_H,
+            DOCK_ROW_H,
+            RowIcon::AppExpose,
+            "Click Multi-Window Exposé",
+            cfg.dock_click_expose_enabled,
+            SettingsAction::SetDockClickExpose(!cfg.dock_click_expose_enabled),
+        );
 
-        // STACKS card (y: 430..462, 32px — strictly within 476px window with 14px breathing room)
-        self.draw_section_label(cfg, "STACKS", geom.stacks_label_y);
-        self.draw_dock_stacks_card(cfg, geom.stacks_card_y);
+        // STACKS card
+        self.draw_section_label(cfg, "STACKS", stacks_label_y);
+        self.draw_dock_stacks_card(cfg, stacks_card_y);
+
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.mouse_pos = saved_mouse;
+
+        // Clamp/filter scrolled hits & sliders to scroll_vp so clipped items never register clicks
+        let mut idx = hits_start;
+        while idx < self.hits.len() {
+            let r = &mut self.hits[idx].0;
+            r.left = r.left.max(scroll_vp.left);
+            r.top = r.top.max(scroll_vp.top);
+            r.right = r.right.min(scroll_vp.right);
+            r.bottom = r.bottom.min(scroll_vp.bottom);
+            if r.left >= r.right || r.top >= r.bottom {
+                self.hits.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        let mut s_idx = sliders_start;
+        while s_idx < self.sliders.len() {
+            let sl = &mut self.sliders[s_idx];
+            sl.hit.left = sl.hit.left.max(scroll_vp.left);
+            sl.hit.top = sl.hit.top.max(scroll_vp.top);
+            sl.hit.right = sl.hit.right.min(scroll_vp.right);
+            sl.hit.bottom = sl.hit.bottom.min(scroll_vp.bottom);
+            if sl.hit.left >= sl.hit.right || sl.hit.top >= sl.hit.bottom {
+                self.sliders.remove(s_idx);
+            } else {
+                s_idx += 1;
+            }
+        }
+
+        // Subtle 3px brushed-platinum scrollbar pill along the right edge of scroll_vp
+        if max_scroll > 0.5 {
+            let track_h = geom.scroll_h - 8.0;
+            let thumb_h = (track_h * (geom.scroll_h / geom.content_total_h)).clamp(28.0, track_h);
+            let thumb_y = geom.scroll_top + 4.0 + (track_h - thumb_h) * (scroll / max_scroll);
+            self.surface.fill_rounded_rect(
+                rect_f(scroll_vp.right + 4.0, thumb_y, 3.0, thumb_h),
+                1.5,
+                (0.89, 0.90, 0.93, 0.38),
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6155,6 +6255,32 @@ impl SettingsWindowView {
                     col,
                 );
             }
+            RowIcon::AppExpose => {
+                // 1-top + 2-bottom floating App Exposé pyramid windows glyph
+                self.surface.fill_rounded_rect(
+                    rect_f(x + 4.4, y + 1.8, 6.2, 4.6),
+                    1.2,
+                    scale_alpha(col, 0.22),
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 4.4, y + 1.8, 6.2, 4.6),
+                    1.2,
+                    1.2,
+                    col,
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.4, y + 8.2, 5.4, 4.4),
+                    1.2,
+                    1.2,
+                    col,
+                );
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 8.2, y + 8.2, 5.4, 4.4),
+                    1.2,
+                    1.2,
+                    col,
+                );
+            }
             RowIcon::Folder => {
                 self.surface.stroke_rounded_rect(
                     rect_f(x + 1.8, y + 4.2, 11.4, 8.2),
@@ -6477,6 +6603,8 @@ impl SettingsWindowView {
 
 #[derive(Debug, Clone, Copy)]
 struct DockTabGeometry {
+    scroll_top: f32,
+    scroll_h: f32,
     layout_label_y: f32,
     layout_card_y: f32,
     beh_label_y: f32,
@@ -6485,18 +6613,35 @@ struct DockTabGeometry {
     stacks_card_y: f32,
     #[cfg_attr(not(test), allow(dead_code))]
     stacks_bottom: f32,
+    content_total_h: f32,
+}
+
+impl DockTabGeometry {
+    fn scroll_vp(&self) -> D2D_RECT_F {
+        rect_f(CONTENT_X, self.scroll_top, CONTENT_W, self.scroll_h)
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.content_total_h - self.scroll_h).max(0.0)
+    }
 }
 
 fn dock_tab_geometry() -> DockTabGeometry {
     let header_span = SECTION_LABEL_H + DOCK_LABEL_TO_CARD_GAP;
-    let layout_label_y = PREVIEW_Y + DOCK_PREVIEW_H + DOCK_GROUP_GAP;
+    let scroll_top = PREVIEW_Y + DOCK_PREVIEW_H + DOCK_GROUP_GAP;
+    let scroll_bottom = 462.0;
+    let scroll_h = scroll_bottom - scroll_top;
+    let layout_label_y = scroll_top;
     let layout_card_y = layout_label_y + header_span;
     let beh_label_y = layout_card_y + 4.0 * DOCK_ROW_H + DOCK_GROUP_GAP;
     let beh_card_y = beh_label_y + header_span;
-    let stacks_label_y = beh_card_y + 4.0 * DOCK_ROW_H + DOCK_GROUP_GAP;
+    let stacks_label_y = beh_card_y + 5.0 * DOCK_ROW_H + DOCK_GROUP_GAP;
     let stacks_card_y = stacks_label_y + header_span;
     let stacks_bottom = stacks_card_y + DOCK_STACKS_H;
+    let content_total_h = stacks_bottom - scroll_top;
     DockTabGeometry {
+        scroll_top,
+        scroll_h,
         layout_label_y,
         layout_card_y,
         beh_label_y,
@@ -6504,6 +6649,7 @@ fn dock_tab_geometry() -> DockTabGeometry {
         stacks_label_y,
         stacks_card_y,
         stacks_bottom,
+        content_total_h,
     }
 }
 
@@ -6960,23 +7106,37 @@ fn dock_stacks_layout(stacks_card_y: f32, stacks: &[DockStackConfig]) -> DockSta
 }
 
 #[cfg(test)]
-fn dock_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAction> {
+fn dock_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32, scroll: f32) -> Option<SettingsAction> {
     let geom = dock_tab_geometry();
-    let (follow_r, badges_r) = dock_paired_toggle_rects(geom.beh_card_y + 2.0 * DOCK_ROW_H, DOCK_ROW_H);
+    let scroll = scroll.clamp(0.0, geom.max_scroll());
+    if !point_in_rect(lx, ly, geom.scroll_vp()) {
+        return None;
+    }
+    let beh_card_y = geom.beh_card_y - scroll;
+    let (follow_r, badges_r) = dock_paired_toggle_rects(beh_card_y + 2.0 * DOCK_ROW_H, DOCK_ROW_H);
     if point_in_rect(lx, ly, follow_r) {
         return Some(SettingsAction::ToggleDockFollowCursor);
     }
     if point_in_rect(lx, ly, badges_r) {
         return Some(SettingsAction::ToggleDockBadges);
     }
-    let (launch_r, preview_r) = dock_paired_toggle_rects(geom.beh_card_y + 3.0 * DOCK_ROW_H, DOCK_ROW_H);
+    let (launch_r, preview_r) = dock_paired_toggle_rects(beh_card_y + 3.0 * DOCK_ROW_H, DOCK_ROW_H);
     if point_in_rect(lx, ly, launch_r) {
         return Some(SettingsAction::SetLaunchAnimation(!cfg.launch_animation_enabled));
     }
     if point_in_rect(lx, ly, preview_r) {
         return Some(SettingsAction::SetWindowPreview(!cfg.window_preview_enabled));
     }
-    let stacks_layout = dock_stacks_layout(geom.stacks_card_y, &cfg.dock_stacks);
+    let expose_r = rect_f(
+        CONTENT_X + 3.0,
+        beh_card_y + 4.0 * DOCK_ROW_H + 3.0,
+        CONTENT_W - 6.0,
+        DOCK_ROW_H - 6.0,
+    );
+    if point_in_rect(lx, ly, expose_r) {
+        return Some(SettingsAction::SetDockClickExpose(!cfg.dock_click_expose_enabled));
+    }
+    let stacks_layout = dock_stacks_layout(geom.stacks_card_y - scroll, &cfg.dock_stacks);
     if stacks_layout.can_add && point_in_rect(lx, ly, stacks_layout.add_btn_rect) {
         return Some(SettingsAction::AddDockStack);
     }
@@ -7267,14 +7427,16 @@ mod tests {
 
         let group_header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
 
-        // Dock tab: Preview (60..112) + LAYOUT (4x30) + BEHAVIOR (4x30) + STACKS (32)
+        // Dock tab: Preview (60..112) + scrollable viewport (120..462) with LAYOUT (4x30) + BEHAVIOR (5x30) + STACKS (32)
         let dock_geom = dock_tab_geometry();
         assert!(dock_geom.layout_card_y > PREVIEW_Y + DOCK_PREVIEW_H);
         assert!(dock_geom.beh_card_y > dock_geom.layout_card_y + 4.0 * DOCK_ROW_H);
-        assert!(dock_geom.stacks_card_y > dock_geom.beh_card_y + 4.0 * DOCK_ROW_H);
-        assert!(dock_geom.stacks_bottom <= 462.0);
-        assert!(dock_geom.stacks_bottom <= max_bottom);
-        assert!(SETTINGS_H as f32 - dock_geom.stacks_bottom >= 8.0);
+        assert!(dock_geom.stacks_card_y > dock_geom.beh_card_y + 5.0 * DOCK_ROW_H);
+        let dock_scroll_bottom = dock_geom.scroll_top + dock_geom.scroll_h;
+        assert!(dock_geom.stacks_bottom - dock_geom.max_scroll() <= 462.0);
+        assert!(dock_scroll_bottom <= 462.0);
+        assert!(dock_scroll_bottom <= max_bottom);
+        assert!(SETTINGS_H as f32 - dock_scroll_bottom >= 8.0);
 
         // Island tab: Preview (60..136) + BEHAVIOR (5x34) + SIZE (34 + 38)
         let island_geom = island_tab_geometry();
@@ -7384,6 +7546,7 @@ mod tests {
         let mut cfg = AppConfig {
             launch_animation_enabled: true,
             window_preview_enabled: false,
+            dock_click_expose_enabled: true,
             dock_stacks: vec![
                 DockStackConfig {
                     id: "stack:downloads".into(),
@@ -7415,6 +7578,7 @@ mod tests {
                 &cfg,
                 (follow_r.left + follow_r.right) * 0.5,
                 (follow_r.top + follow_r.bottom) * 0.5,
+                0.0,
             ),
             Some(SettingsAction::ToggleDockFollowCursor)
         );
@@ -7423,6 +7587,7 @@ mod tests {
                 &cfg,
                 (badges_r.left + badges_r.right) * 0.5,
                 (badges_r.top + badges_r.bottom) * 0.5,
+                0.0,
             ),
             Some(SettingsAction::ToggleDockBadges)
         );
@@ -7438,6 +7603,7 @@ mod tests {
                 &cfg,
                 (launch_r.left + launch_r.right) * 0.5,
                 (launch_r.top + launch_r.bottom) * 0.5,
+                0.0,
             ),
             Some(SettingsAction::SetLaunchAnimation(false))
         );
@@ -7448,12 +7614,23 @@ mod tests {
                 &cfg,
                 (preview_r.left + preview_r.right) * 0.5,
                 (preview_r.top + preview_r.bottom) * 0.5,
+                0.0,
             ),
             Some(SettingsAction::SetWindowPreview(true))
         );
 
-        // Hit-test Add (+) and Remove (×) stack buttons
-        let layout = dock_stacks_layout(geom.stacks_card_y, &cfg.dock_stacks);
+        // Hit-test Click Multi-Window Exposé toggle (Row 4, visible at scroll = 0)
+        let expose_y = geom.beh_card_y + 4.0 * DOCK_ROW_H + DOCK_ROW_H * 0.5;
+        assert!(expose_y <= geom.scroll_top + geom.scroll_h);
+        assert_eq!(
+            dock_tab_action_at(&cfg, CONTENT_X + CONTENT_W * 0.5, expose_y, 0.0),
+            Some(SettingsAction::SetDockClickExpose(false))
+        );
+
+        // Scroll to bottom to bring STACKS fully inside scroll_vp and hit-test Add (+) and Remove (×)
+        let max_scroll = geom.max_scroll();
+        let stacks_y = geom.stacks_card_y - max_scroll;
+        let layout = dock_stacks_layout(stacks_y, &cfg.dock_stacks);
         assert!(layout.can_add);
         assert_eq!(layout.pills.len(), 2);
         assert!(layout.pills[0].pill_rect.right < layout.pills[1].pill_rect.left);
@@ -7465,6 +7642,7 @@ mod tests {
                 &cfg,
                 (layout.add_btn_rect.left + layout.add_btn_rect.right) * 0.5,
                 (layout.add_btn_rect.top + layout.add_btn_rect.bottom) * 0.5,
+                max_scroll,
             ),
             Some(SettingsAction::AddDockStack)
         );
@@ -7473,6 +7651,7 @@ mod tests {
                 &cfg,
                 (layout.pills[1].remove_rect.left + layout.pills[1].remove_rect.right) * 0.5,
                 (layout.pills[1].remove_rect.top + layout.pills[1].remove_rect.bottom) * 0.5,
+                max_scroll,
             ),
             Some(SettingsAction::RemoveDockStack("stack:projects".into()))
         );
@@ -7494,7 +7673,7 @@ mod tests {
             color: StackColor::Auto,
             custom_icon_path: None,
         });
-        let full_layout = dock_stacks_layout(geom.stacks_card_y, &cfg.dock_stacks);
+        let full_layout = dock_stacks_layout(stacks_y, &cfg.dock_stacks);
         assert!(!full_layout.can_add);
         assert_eq!(full_layout.pills.len(), 4);
         assert!(full_layout.pills[3].pill_rect.right <= full_layout.add_btn_rect.left - 7.5);
@@ -7503,6 +7682,7 @@ mod tests {
                 &cfg,
                 (full_layout.add_btn_rect.left + full_layout.add_btn_rect.right) * 0.5,
                 (full_layout.add_btn_rect.top + full_layout.add_btn_rect.bottom) * 0.5,
+                max_scroll,
             ),
             None
         );
@@ -7515,8 +7695,8 @@ mod tests {
             assert!(pill.icon_rect.left >= pill.body_rect.left);
             assert!(pill.icon_rect.right <= pill.body_rect.right);
             assert!((pill.icon_rect.right - pill.icon_rect.left - 14.0).abs() < 0.01);
-            assert!(pill.pill_rect.top >= geom.stacks_card_y);
-            assert!(pill.pill_rect.bottom <= geom.stacks_card_y + DOCK_STACKS_H);
+            assert!(pill.pill_rect.top >= stacks_y);
+            assert!(pill.pill_rect.bottom <= stacks_y + DOCK_STACKS_H);
             assert!(pill.pill_rect.bottom <= 464.0);
         }
         let first = &full_layout.pills[0];
@@ -7527,6 +7707,7 @@ mod tests {
                 &cfg,
                 (first.icon_rect.left + first.icon_rect.right) * 0.5,
                 (first.icon_rect.top + first.icon_rect.bottom) * 0.5,
+                max_scroll,
             ),
             Some(SettingsAction::OpenStackCustomizer("stack:downloads".into()))
         );
@@ -7535,6 +7716,7 @@ mod tests {
                 &cfg,
                 (first.icon_rect.right + first.body_rect.right) * 0.5,
                 (first.body_rect.top + first.body_rect.bottom) * 0.5,
+                max_scroll,
             ),
             Some(SettingsAction::OpenStackCustomizer("stack:downloads".into()))
         );
@@ -7544,6 +7726,7 @@ mod tests {
                 &cfg,
                 (first.remove_rect.left + first.remove_rect.right) * 0.5,
                 (first.remove_rect.top + first.remove_rect.bottom) * 0.5,
+                max_scroll,
             ),
             Some(SettingsAction::RemoveDockStack("stack:downloads".into()))
         );

@@ -39,6 +39,7 @@ use crate::overlays::audio_popup::{
 use crate::overlays::catalog::{AppCatalog, SpotlightCommandKind};
 use crate::overlays::clipboard::{ClipboardAction, ClipboardView, CLIPBOARD_H, CLIPBOARD_W};
 use crate::overlays::clock_popup::{ClockPopupView, CLOCK_H, CLOCK_W};
+use crate::overlays::expose_popup::{ExposeAction, ExposePopup};
 use crate::overlays::preview_popup::{PreviewAction, PreviewWindowInfo, WindowPreviewPopup};
 use crate::overlays::run_popup::{RunPopupAction, RunPopupView, RUN_H, RUN_W};
 use crate::overlays::screen_tools::{
@@ -342,6 +343,14 @@ enum UiEvent {
     PreviewMouseDown(f32, f32),
     PreviewMouseUp(f32, f32),
     PreviewPaint,
+    ExposeMouseMove(f32, f32),
+    ExposeMouseLeave,
+    ExposeMouseDown(f32, f32),
+    ExposeMouseUp(f32, f32),
+    ExposeKey { vk: u16, shift: bool },
+    ExposePaint,
+    ExposeDeactivate,
+    ExposeClose,
     StackMouseMove(f32, f32),
     StackMouseLeave,
     StackMouseDown(f32, f32),
@@ -422,6 +431,7 @@ struct HitState {
     clock_scale: f32,
     stats_scale: f32,
     preview_scale: f32,
+    expose_scale: f32,
     stack_scale: f32,
 }
 
@@ -449,6 +459,7 @@ impl Default for HitState {
             clock_scale: 1.0,
             stats_scale: 1.0,
             preview_scale: 1.0,
+            expose_scale: 1.0,
             stack_scale: 1.0,
         }
     }
@@ -2070,6 +2081,68 @@ unsafe extern "system" fn preview_wnd_proc(
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+unsafe extern "system" fn expose_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            ensure_mouse_track(hwnd);
+            let scale = HIT_STATE.with(|h| h.borrow().expose_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::ExposeMouseMove(x, y));
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            clear_mouse_track(hwnd);
+            push_event(UiEvent::ExposeMouseLeave);
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let scale = HIT_STATE.with(|h| h.borrow().expose_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::ExposeMouseDown(x, y));
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let scale = HIT_STATE.with(|h| h.borrow().expose_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::ExposeMouseUp(x, y));
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+            push_event(UiEvent::ExposeKey {
+                vk: wp.0 as u16,
+                shift,
+            });
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            push_event(UiEvent::ExposePaint);
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) == WA_INACTIVE as usize {
+                push_event(UiEvent::ExposeDeactivate);
+            } else {
+                let _ = SetFocus(hwnd);
+            }
+        }
+        WM_CLOSE => {
+            push_event(UiEvent::ExposeClose);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
 unsafe extern "system" fn stack_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => {
@@ -2581,6 +2654,41 @@ fn show_overlay(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, cfg: &AppConfig) {
         apply_dwm_backdrop(hwnd, backdrop_mode_for(cfg));
         let _ = AllowSetForegroundWindow(std::process::id());
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Shows an activatable DirectComposition overlay WITHOUT applying any HWND-wide DWM
+/// Acrylic/Mica backdrop, keeping cleared `(0, 0, 0, 0)` margins 100% transparent.
+fn show_transparent_overlay(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    cfg: &AppConfig,
+    activate: bool,
+) {
+    let exclude = cfg.is_liquid_glass() && cfg.glass_live_refraction;
+    let _ = set_window_capture_excluded(hwnd, exclude);
+    unsafe {
+        if activate {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = AllowSetForegroundWindow(std::process::id());
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
     }
 }
 
@@ -3424,12 +3532,14 @@ fn sync_all_capture_affinities(
     cfg: &AppConfig,
     dock_hwnd: HWND,
     island_hwnd: HWND,
+    expose_hwnd: HWND,
     popup_hwnds: &[HWND],
     extra_hwnd: Option<HWND>,
 ) -> bool {
     let exclude = cfg.is_liquid_glass() && cfg.glass_live_refraction;
     let mut all_ok = set_window_capture_excluded(dock_hwnd, exclude);
     all_ok &= set_window_capture_excluded(island_hwnd, exclude);
+    all_ok &= set_window_capture_excluded(expose_hwnd, exclude);
     for &hwnd in popup_hwnds {
         all_ok &= set_window_capture_excluded(hwnd, exclude);
     }
@@ -3440,6 +3550,7 @@ fn sync_all_capture_affinities(
         // Older Windows builds that reject WDA_EXCLUDEFROMCAPTURE must not loop-capture themselves
         let _ = set_window_capture_excluded(dock_hwnd, false);
         let _ = set_window_capture_excluded(island_hwnd, false);
+        let _ = set_window_capture_excluded(expose_hwnd, false);
         for &hwnd in popup_hwnds {
             let _ = set_window_capture_excluded(hwnd, false);
         }
@@ -4031,6 +4142,169 @@ fn show_or_update_preview_popup(
     state.leave_since = None;
     state.pending_app_id = None;
     state.pending_since = None;
+}
+
+struct ExposePopupHost {
+    surface: CompositionSurface,
+    view: ExposePopup,
+    visible: bool,
+    width: f32,
+    height: f32,
+    dpi_scale: f32,
+}
+
+impl ExposePopupHost {
+    fn new(gfx: &GfxContext, hwnd: HWND, dpi_scale: f32) -> windows::core::Result<Self> {
+        let w_px = (712.0 * dpi_scale).round().max(2.0) as u32;
+        let h_px = (286.0 * dpi_scale).round().max(2.0) as u32;
+        let surface = CompositionSurface::new(gfx, hwnd, w_px, h_px, dpi_scale)?;
+        Ok(Self {
+            surface,
+            view: ExposePopup::new(),
+            visible: false,
+            width: 712.0,
+            height: 286.0,
+            dpi_scale,
+        })
+    }
+
+    fn ensure_size(&mut self, w_dip: i32, h_dip: i32, dpi_scale: f32) -> (i32, i32) {
+        let w_dip = w_dip.max(2);
+        let h_dip = h_dip.max(2);
+        let w_px = (w_dip as f32 * dpi_scale).floor().max(2.0) as u32;
+        let h_px = (h_dip as f32 * dpi_scale).floor().max(2.0) as u32;
+        let _ = self.surface.resize(w_px, h_px, dpi_scale);
+        self.width = w_dip as f32;
+        self.height = h_dip as f32;
+        self.dpi_scale = dpi_scale;
+        (w_px as i32, h_px as i32)
+    }
+
+    fn render_now(&mut self, gfx: &GfxContext, cfg: &AppConfig, dt: f32) {
+        self.view
+            .render(gfx, &mut self.surface, cfg, self.width, self.height, dt);
+    }
+}
+
+#[derive(Default)]
+struct ExposeState {
+    shown_app_id: Option<String>,
+    shown_windows_sig: Vec<PreviewWindowSnapshot>,
+    last_anchor_center: Option<(i32, i32)>,
+    last_closed_app_id: Option<String>,
+    last_closed_at: Option<Instant>,
+}
+
+const EXPOSE_REOPEN_SUPPRESS_MS: u64 = 220;
+
+fn should_suppress_expose_reopen(
+    item_id: &str,
+    last_closed_app_id: Option<&str>,
+    last_closed_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    last_closed_app_id == Some(item_id)
+        && last_closed_at.is_some_and(|at| {
+            now.saturating_duration_since(at) <= Duration::from_millis(EXPOSE_REOPEN_SUPPRESS_MS)
+        })
+}
+
+fn close_expose_popup(
+    expose_pop: &mut LazyPopup<ExposePopupHost>,
+    expose_hwnd: HWND,
+    state: &mut ExposeState,
+    record_deactivate: bool,
+) {
+    let prev_app = state.shown_app_id.take();
+    expose_pop.close(expose_hwnd, |h| {
+        h.view.clear();
+        h.visible = false;
+        h.surface.release_refract_snap();
+    });
+    state.shown_windows_sig.clear();
+    state.last_anchor_center = None;
+    if record_deactivate {
+        if let Some(app_id) = prev_app {
+            state.last_closed_app_id = Some(app_id);
+            state.last_closed_at = Some(Instant::now());
+        }
+    } else {
+        state.last_closed_app_id = None;
+        state.last_closed_at = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_or_update_expose_popup(
+    expose_pop: &mut LazyPopup<ExposePopupHost>,
+    expose_hwnd: HWND,
+    state: &mut ExposeState,
+    item: &DockAppItem,
+    windows: Vec<PreviewWindowInfo>,
+    anchor_center: (i32, i32),
+    mon_work: RECT,
+    mon_bounds: RECT,
+    dpi_scale: f32,
+    gfx: &GfxContext,
+    cfg: &AppConfig,
+    activate: bool,
+) {
+    if windows.len() < 2 {
+        close_expose_popup(expose_pop, expose_hwnd, state, false);
+        return;
+    }
+    let windows_sig = preview_windows_snapshot(&windows);
+    let Some(host) = expose_pop.get_or_init(|| ExposePopupHost::new(gfx, expose_hwnd, dpi_scale))
+    else {
+        return;
+    };
+    host.view
+        .set_target(item.id.clone(), item.name.clone(), item.icon.clone(), windows);
+    let (w_dip, h_dip) = host.view.desired_size();
+    if w_dip <= 0 || h_dip <= 0 {
+        close_expose_popup(expose_pop, expose_hwnd, state, false);
+        return;
+    }
+    let (avail_w, avail_h) = popup_available_space_px(
+        mon_work,
+        mon_bounds,
+        cfg.dock_position,
+        cfg.dock_height,
+        cfg.dock_bottom_gap,
+        14.0,
+        dpi_scale,
+    );
+    let scale = fitted_popup_scale(
+        w_dip.max(1) as u32,
+        h_dip.max(1) as u32,
+        dpi_scale,
+        avail_w,
+        avail_h,
+    );
+    HIT_STATE.with(|h| h.borrow_mut().expose_scale = scale);
+    let (w_px, h_px) = host.ensure_size(w_dip, h_dip, scale);
+    let (ex, ey) = anchor_popup_to_dock(
+        mon_work,
+        mon_bounds,
+        cfg.dock_position,
+        cfg.dock_height,
+        cfg.dock_bottom_gap,
+        14.0,
+        anchor_center,
+        w_px,
+        h_px,
+        dpi_scale,
+    );
+    host.visible = true;
+    // CRITICAL: Never apply HWND-wide DWM backdrop to expose_hwnd so empty canvas stays transparent.
+    show_transparent_overlay(expose_hwnd, ex, ey, w_px, h_px, cfg, activate);
+    host.view.sync_thumbnails(expose_hwnd, scale);
+    host.render_now(gfx, cfg, 0.0);
+    state.shown_app_id = Some(item.id.clone());
+    state.shown_windows_sig = windows_sig;
+    state.last_anchor_center = Some(anchor_center);
+    state.last_closed_app_id = None;
+    state.last_closed_at = None;
 }
 
 struct StackPopupHost {
@@ -5003,6 +5277,7 @@ fn main() {
     register_class(w!("ChalzDock_Stats"), stats_wnd_proc);
     register_class(w!("ChalzDock_AppMenu"), app_menu_wnd_proc);
     register_class(w!("ChalzDock_Preview"), preview_wnd_proc);
+    register_class(w!("ChalzDock_Expose"), expose_wnd_proc);
     register_class(w!("ChalzDock_Stack"), stack_wnd_proc);
     register_class_with_cursor(
         w!("ChalzDockScreenTool"),
@@ -5272,6 +5547,27 @@ fn main() {
         .unwrap_or_default()
     };
 
+    // Dedicated transparent activatable overlay for Floating App Exposé.
+    // Intentionally excluded from `popup_hwnds` so `sync_all_popup_backdrops` never applies
+    // HWND-wide Acrylic/Mica behind the transparent canvas around floating cards.
+    let expose_hwnd = unsafe {
+        CreateWindowExW(
+            overlay_ex,
+            w!("ChalzDock_Expose"),
+            w!("ChalzDock Expose"),
+            WS_POPUP,
+            hidden_x,
+            hidden_y,
+            (712.0 * dpi_scale).round() as i32,
+            (286.0 * dpi_scale).round() as i32,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
     let stack_hwnd = unsafe {
         CreateWindowExW(
             overlay_ex,
@@ -5290,7 +5586,7 @@ fn main() {
         .unwrap_or_default()
     };
 
-    // All 12 popup HWNDs (never apply HWND-wide DWM Acrylic to dock_hwnd or island_hwnd)
+    // All 12 backdrop-bearing popup HWNDs (never apply HWND-wide DWM Acrylic to dock_hwnd, island_hwnd, or expose_hwnd)
     let popup_hwnds = [
         settings_hwnd,
         audio_hwnd,
@@ -5306,7 +5602,7 @@ fn main() {
         stack_hwnd,
     ];
     let mut live_capture_ok =
-        sync_all_capture_affinities(&cfg, dock_hwnd, island_hwnd, &popup_hwnds, None);
+        sync_all_capture_affinities(&cfg, dock_hwnd, island_hwnd, expose_hwnd, &popup_hwnds, None);
     gfx.set_live_capture_allowed(live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction);
 
     let mut suppressed_fullscreen = is_any_true_fullscreen_on_primary();
@@ -5427,6 +5723,8 @@ fn main() {
     let mut app_menu_pop: LazyPopup<AppMenuPopupView> = LazyPopup::default();
     let mut preview_pop: LazyPopup<PreviewPopupHost> = LazyPopup::default();
     let mut preview_state = PreviewHoverState::default();
+    let mut expose_pop: LazyPopup<ExposePopupHost> = LazyPopup::default();
+    let mut expose_state = ExposeState::default();
     let mut stack_pop: LazyPopup<StackPopupHost> = LazyPopup::default();
     let mut alt_tab_pop: LazyPopup<AltTab3DView> = LazyPopup::default();
     let mut alt_tab_hwnd: Option<HWND> = None;
@@ -5471,6 +5769,7 @@ fn main() {
         st.clock_scale = clock_scale;
         st.stats_scale = stats_scale;
         st.preview_scale = dpi_scale;
+        st.expose_scale = dpi_scale;
         st.stack_scale = dpi_scale;
     });
 
@@ -5903,6 +6202,7 @@ fn main() {
                 close_stats_popup(&mut stats_pop, stats_hwnd);
                 app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                 close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                 close_stack_popup(&mut stack_pop, stack_hwnd);
                 start_pop.view = None;
                 spot_pop.view = None;
@@ -5914,6 +6214,7 @@ fn main() {
                 stats_pop.view = None;
                 app_menu_pop.view = None;
                 preview_pop.view = None;
+                expose_pop.view = None;
                 stack_pop.view = None;
                 HIT_STATE.with(|h| {
                     let mut st = h.borrow_mut();
@@ -5927,6 +6228,7 @@ fn main() {
                     st.clock_scale = clock_scale;
                     st.stats_scale = stats_scale;
                     st.preview_scale = dpi_scale;
+                    st.expose_scale = dpi_scale;
                     st.stack_scale = dpi_scale;
                 });
                 dock_suppressed_fullscreen = is_any_true_fullscreen_on_monitor(mon.bounds, &[]);
@@ -5969,6 +6271,9 @@ fn main() {
                     preview_pop: &mut preview_pop,
                     preview_hwnd,
                     preview_state: &mut preview_state,
+                    expose_pop: &mut expose_pop,
+                    expose_hwnd,
+                    expose_state: &mut expose_state,
                     stack_pop: &mut stack_pop,
                     stack_hwnd,
                     clock_pop: &mut clock_pop,
@@ -6043,6 +6348,7 @@ fn main() {
                         match act {
                             DockAction::ToggleStartMenu => {
                                 close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                                close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                                 close_stack_popup(&mut stack_pop, stack_hwnd);
                                 toggle_start_menu(
                                     &mut start_pop,
@@ -6079,6 +6385,7 @@ fn main() {
                             }
                             DockAction::ToggleSpotlight => {
                                 close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                                close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                                 close_stack_popup(&mut stack_pop, stack_hwnd);
                                 close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
                                 close_audio_popup(&mut audio_pop, audio_hwnd);
@@ -6120,6 +6427,7 @@ fn main() {
                                     close_audio_popup(&mut audio_pop, audio_hwnd);
                                 } else {
                                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                                     close_stack_popup(&mut stack_pop, stack_hwnd);
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -6216,6 +6524,7 @@ fn main() {
                                     close_stats_popup(&mut stats_pop, stats_hwnd);
                                 } else {
                                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                                     close_stack_popup(&mut stack_pop, stack_hwnd);
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -6283,6 +6592,7 @@ fn main() {
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                                 } else {
                                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                                     close_stack_popup(&mut stack_pop, stack_hwnd);
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -6347,6 +6657,7 @@ fn main() {
                                     tray_pop.close(tray_hwnd, |v| v.visible = false);
                                 } else {
                                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                                     close_stack_popup(&mut stack_pop, stack_hwnd);
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -6546,19 +6857,114 @@ fn main() {
                             }
                             DockAction::ActivateApp(idx) => {
                                 close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
-                                if let Some(item) = dock_items.get(idx) {
-                                    dock_badges.clear_for_item(item);
-                                    sync_dock_badges(
-                                        &mut dock_view,
-                                        dock_badges.counts(),
-                                        cfg.dock_badges_enabled,
+                                if let Some(item) = dock_items.get(idx).cloned() {
+                                    let live_windows = build_preview_windows(&item);
+                                    let expose_already_open_for_app = expose_pop
+                                        .is_visible(|h| h.visible)
+                                        && expose_state.shown_app_id.as_deref()
+                                            == Some(item.id.as_str());
+                                    let suppressed_reopen = should_suppress_expose_reopen(
+                                        &item.id,
+                                        expose_state.last_closed_app_id.as_deref(),
+                                        expose_state.last_closed_at,
+                                        Instant::now(),
                                     );
-                                    dock_view.trigger_droplet_pulse(&cfg);
-                                    if should_trigger_launch_anim(item) {
-                                        dock_view.trigger_launch_anim(idx, &dock_items, &cfg);
+                                    if cfg.dock_click_expose_enabled && live_windows.len() >= 2 {
+                                        if expose_already_open_for_app || suppressed_reopen {
+                                            close_expose_popup(
+                                                &mut expose_pop,
+                                                expose_hwnd,
+                                                &mut expose_state,
+                                                false,
+                                            );
+                                            dock_view.trigger_droplet_pulse(&cfg);
+                                            force_dock_render = true;
+                                        } else {
+                                            close_stack_popup(&mut stack_pop, stack_hwnd);
+                                            start_pop.close(start_hwnd, |v| v.visible = false);
+                                            spot_pop.close(spot_hwnd, |v| v.visible = false);
+                                            clip_pop.close(clip_hwnd, |v| v.visible = false);
+                                            clip_pending_deactivate = false;
+                                            clipboard_prev_fg = None;
+                                            close_run_popup(
+                                                &mut run_pop,
+                                                run_hwnd,
+                                                &mut browse_generation,
+                                            );
+                                            tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                            close_audio_popup(&mut audio_pop, audio_hwnd);
+                                            clock_pop.close(clock_hwnd, |v| v.visible = false);
+                                            close_stats_popup(&mut stats_pop, stats_hwnd);
+                                            app_menu_pop
+                                                .close(app_menu_hwnd, |v| v.visible = false);
+                                            if settings_visible {
+                                                release_settings_capture(settings_hwnd);
+                                                settings_pop.close(settings_hwnd, |v| {
+                                                    v.on_mouse_leave();
+                                                    v.surface.release_refract_snap();
+                                                });
+                                                settings_visible = false;
+                                            }
+                                            close_alt_tab_overlay(
+                                                &mut alt_tab_pop,
+                                                alt_tab_hwnd,
+                                                &mut alt_tab_open,
+                                                &mut force_alt_tab_render,
+                                                &mut alt_tab_gen,
+                                                &mut alt_tab_capture_cancel,
+                                                win_key_hook.as_ref(),
+                                            );
+                                            let anchor = dock_action_anchor_screen(
+                                                (dock_origin_x, dock_origin_y),
+                                                &dock_view,
+                                                DockAction::ActivateApp(idx),
+                                                (x, y),
+                                                dpi_scale,
+                                            );
+                                            dock_badges.clear_for_item(&item);
+                                            sync_dock_badges(
+                                                &mut dock_view,
+                                                dock_badges.counts(),
+                                                cfg.dock_badges_enabled,
+                                            );
+                                            dock_view.trigger_droplet_pulse(&cfg);
+                                            force_dock_render = true;
+                                            overlay_opened_at = Instant::now();
+                                            show_or_update_expose_popup(
+                                                &mut expose_pop,
+                                                expose_hwnd,
+                                                &mut expose_state,
+                                                &item,
+                                                live_windows,
+                                                anchor,
+                                                mon.work,
+                                                mon.bounds,
+                                                dpi_scale,
+                                                &gfx,
+                                                &cfg,
+                                                true,
+                                            );
+                                        }
+                                    } else {
+                                        close_expose_popup(
+                                            &mut expose_pop,
+                                            expose_hwnd,
+                                            &mut expose_state,
+                                            false,
+                                        );
+                                        dock_badges.clear_for_item(&item);
+                                        sync_dock_badges(
+                                            &mut dock_view,
+                                            dock_badges.counts(),
+                                            cfg.dock_badges_enabled,
+                                        );
+                                        dock_view.trigger_droplet_pulse(&cfg);
+                                        if should_trigger_launch_anim(&item) {
+                                            dock_view.trigger_launch_anim(idx, &dock_items, &cfg);
+                                        }
+                                        force_dock_render = true;
+                                        activate_or_launch(&item);
                                     }
-                                    force_dock_render = true;
-                                    activate_or_launch(item);
                                 }
                             }
                             DockAction::ToggleStack(idx) => {
@@ -6571,6 +6977,7 @@ fn main() {
                                     close_stack_popup(&mut stack_pop, stack_hwnd);
                                 } else {
                                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                                     close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
@@ -6636,6 +7043,7 @@ fn main() {
                     Some(DockAction::ActivateApp(idx)) => {
                         if let Some(item) = dock_items.get(idx).cloned() {
                             close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                            close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                             close_stack_popup(&mut stack_pop, stack_hwnd);
                             start_pop.close(start_hwnd, |v| v.visible = false);
                             spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -7559,6 +7967,7 @@ fn main() {
                     HIT_STATE.with(|h| h.borrow_mut().island_keyboard_input_active = false);
                     weather_svc.clear_search();
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
                     close_alt_tab_overlay(
                         &mut alt_tab_pop,
@@ -7576,8 +7985,7 @@ fn main() {
                             let _ = SetForegroundWindow(settings_hwnd);
                         }
                     } else {
-                        mon.work = primary_monitor().work;
-                        let work = mon.work;
+                        let work = primary_monitor().work;
                         let (scale, settings_w_px, settings_h_px) =
                             settings_dimensions(dpi_scale, work);
                         if scale != settings_scale {
@@ -7795,6 +8203,17 @@ fn main() {
                                 );
                             }
                         }
+                        SettingsAction::SetDockClickExpose(v) => {
+                            cfg.dock_click_expose_enabled = v;
+                            if !v {
+                                close_expose_popup(
+                                    &mut expose_pop,
+                                    expose_hwnd,
+                                    &mut expose_state,
+                                    false,
+                                );
+                            }
+                        }
                         SettingsAction::AddDockStack => {
                             if cfg.dock_stacks.len() < MAX_DOCK_STACKS
                                 && folder_picker_rx.is_none()
@@ -7846,6 +8265,7 @@ fn main() {
                                 });
                                 settings_visible = false;
                                 close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                                close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                                 start_pop.close(start_hwnd, |v| v.visible = false);
                                 spot_pop.close(spot_hwnd, |v| v.visible = false);
                                 close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
@@ -7908,6 +8328,7 @@ fn main() {
                                 &cfg,
                                 dock_hwnd,
                                 island_hwnd,
+                                expose_hwnd,
                                 &popup_hwnds,
                                 alt_tab_hwnd,
                             );
@@ -7924,6 +8345,7 @@ fn main() {
                                 &cfg,
                                 dock_hwnd,
                                 island_hwnd,
+                                expose_hwnd,
                                 &popup_hwnds,
                                 alt_tab_hwnd,
                             );
@@ -7953,6 +8375,7 @@ fn main() {
                                 &cfg,
                                 dock_hwnd,
                                 island_hwnd,
+                                expose_hwnd,
                                 &popup_hwnds,
                                 alt_tab_hwnd,
                             );
@@ -8438,6 +8861,7 @@ fn main() {
                             dock_view.clear_stack_custom_icons();
                             stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
                             close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                            close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                             close_stack_popup(&mut stack_pop, stack_hwnd);
                             if had_custom_weather && weather_started {
                                 weather_svc.set_custom_location(None);
@@ -8449,6 +8873,7 @@ fn main() {
                                 &cfg,
                                 dock_hwnd,
                                 island_hwnd,
+                                expose_hwnd,
                                 &popup_hwnds,
                                 alt_tab_hwnd,
                             );
@@ -8534,6 +8959,7 @@ fn main() {
                     force_island_render = true;
                     if cfg.dock_position != old_dock_position {
                         close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                         close_stack_popup(&mut stack_pop, stack_hwnd);
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         tray_pop.close(tray_hwnd, |v| v.visible = false);
@@ -8677,6 +9103,11 @@ fn main() {
                         if let Some(pv) = preview_pop.as_mut() {
                             if pv.visible {
                                 pv.render_now(&gfx, &cfg, 0.0);
+                            }
+                        }
+                        if let Some(ep) = expose_pop.as_mut() {
+                            if ep.visible {
+                                ep.render_now(&gfx, &cfg, 0.0);
                             }
                         }
                         if let Some(sh) = stack_pop.as_mut() {
@@ -10201,6 +10632,235 @@ fn main() {
                         pv.render_now(&gfx, &cfg, 0.0);
                     }
                 }
+                UiEvent::ExposeMouseMove(x, y) => {
+                    if let Some(ep) = expose_pop.as_mut().filter(|h| h.visible) {
+                        if ep.view.on_mouse_move(x, y) {
+                            ep.render_now(&gfx, &cfg, 0.0);
+                        }
+                    }
+                }
+                UiEvent::ExposeMouseLeave => {
+                    if let Some(ep) = expose_pop.as_mut().filter(|h| h.visible) {
+                        if ep.view.on_mouse_leave() {
+                            ep.render_now(&gfx, &cfg, 0.0);
+                        }
+                    }
+                }
+                UiEvent::ExposeMouseDown(x, y) => {
+                    if let Some(ep) = expose_pop.as_mut().filter(|h| h.visible) {
+                        if ep.view.on_mouse_down(x, y) {
+                            ep.render_now(&gfx, &cfg, 0.0);
+                        }
+                    }
+                }
+                UiEvent::ExposeMouseUp(x, y) => {
+                    let act = expose_pop
+                        .as_mut()
+                        .filter(|h| h.visible)
+                        .and_then(|ep| ep.view.on_mouse_up(x, y));
+                    if let Some(act) = act {
+                        let shown_app_id = expose_state.shown_app_id.clone();
+                        match act {
+                            ExposeAction::Dismiss => {
+                                close_expose_popup(
+                                    &mut expose_pop,
+                                    expose_hwnd,
+                                    &mut expose_state,
+                                    false,
+                                );
+                            }
+                            ExposeAction::FocusWindow(raw_hwnd) => {
+                                let valid_target = is_valid_preview_target(
+                                    raw_hwnd,
+                                    shown_app_id.as_deref(),
+                                    &dock_items,
+                                    |h| unsafe { IsWindow(h).as_bool() },
+                                );
+                                close_expose_popup(
+                                    &mut expose_pop,
+                                    expose_hwnd,
+                                    &mut expose_state,
+                                    false,
+                                );
+                                if let Some(target) = valid_target {
+                                    if let Some(item) = dock_items.iter().find(|it| {
+                                        shown_app_id.as_deref() == Some(it.id.as_str())
+                                            || it.hwnds.contains(&target)
+                                    }) {
+                                        if dock_badges.clear_for_item(item)
+                                            && sync_dock_badges(
+                                                &mut dock_view,
+                                                dock_badges.counts(),
+                                                cfg.dock_badges_enabled,
+                                            )
+                                        {
+                                            force_dock_render = true;
+                                        }
+                                    }
+                                    focus_window(target);
+                                }
+                            }
+                            ExposeAction::CloseWindow(raw_hwnd) => {
+                                // Revalidate against freshly enumerated running windows so a recycled
+                                // HWND belonging to another process/app can never receive WM_CLOSE.
+                                let fresh_running = enumerate_running_windows();
+                                let fresh_items =
+                                    merge_dock_items(&pinned_apps, &fresh_running, &mut icon_cache);
+                                let next_sig = dock_items_signature(&fresh_items);
+                                dock_items = fresh_items;
+                                if next_sig != last_dock_sig {
+                                    last_dock_sig = next_sig;
+                                    force_dock_render = true;
+                                }
+                                if let Some(target) = is_valid_preview_target(
+                                    raw_hwnd,
+                                    shown_app_id.as_deref(),
+                                    &dock_items,
+                                    |h| unsafe { IsWindow(h).as_bool() },
+                                ) {
+                                    if unsafe { IsHungAppWindow(target).as_bool() } {
+                                        if island_hud_allowed(&cfg) {
+                                            requeue_interrupted_notification(
+                                                island_view.has_notification_toast(),
+                                                &mut active_notif,
+                                                &mut pending_notifs,
+                                                &mut resume_pending_notif,
+                                            );
+                                            island_view.post_toast(
+                                                "Window not responding".into(),
+                                                "Wait for app to respond".into(),
+                                                2600,
+                                            );
+                                            force_island_render = true;
+                                        }
+                                        continue;
+                                    }
+                                    let post_res = unsafe {
+                                        PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0))
+                                    };
+                                    if let Err(ref err) = post_res {
+                                        if is_access_denied_error(err) && island_hud_allowed(&cfg) {
+                                            requeue_interrupted_notification(
+                                                island_view.has_notification_toast(),
+                                                &mut active_notif,
+                                                &mut pending_notifs,
+                                                &mut resume_pending_notif,
+                                            );
+                                            island_view.post_toast(
+                                                "Elevated window".into(),
+                                                "Cannot control admin window".into(),
+                                                2600,
+                                            );
+                                            force_island_render = true;
+                                        }
+                                    }
+                                    // Trigger a fast window poll so Exposé refreshes or closes immediately
+                                    last_win_poll = Instant::now() - Duration::from_millis(620);
+                                    if expose_pop
+                                        .is_visible(|h| h.visible && h.view.window_count() <= 2)
+                                        && !unsafe { IsWindow(target).as_bool() }
+                                    {
+                                        close_expose_popup(
+                                            &mut expose_pop,
+                                            expose_hwnd,
+                                            &mut expose_state,
+                                            false,
+                                        );
+                                    }
+                                } else {
+                                    last_win_poll = Instant::now() - Duration::from_millis(1000);
+                                    close_expose_popup(
+                                        &mut expose_pop,
+                                        expose_hwnd,
+                                        &mut expose_state,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Some(ep) = expose_pop.as_mut().filter(|h| h.visible) {
+                        ep.render_now(&gfx, &cfg, 0.0);
+                    }
+                }
+                UiEvent::ExposeKey { vk, shift } => {
+                    let key_res = expose_pop
+                        .as_mut()
+                        .filter(|h| h.visible)
+                        .map(|ep| ep.view.on_key_down(vk, shift));
+                    if let Some((needs_redraw, act)) = key_res {
+                        match act {
+                            Some(ExposeAction::Dismiss) => {
+                                close_expose_popup(
+                                    &mut expose_pop,
+                                    expose_hwnd,
+                                    &mut expose_state,
+                                    false,
+                                );
+                            }
+                            Some(ExposeAction::FocusWindow(raw_hwnd)) => {
+                                let shown_app_id = expose_state.shown_app_id.clone();
+                                let valid_target = is_valid_preview_target(
+                                    raw_hwnd,
+                                    shown_app_id.as_deref(),
+                                    &dock_items,
+                                    |h| unsafe { IsWindow(h).as_bool() },
+                                );
+                                close_expose_popup(
+                                    &mut expose_pop,
+                                    expose_hwnd,
+                                    &mut expose_state,
+                                    false,
+                                );
+                                if let Some(target) = valid_target {
+                                    if let Some(item) = dock_items.iter().find(|it| {
+                                        shown_app_id.as_deref() == Some(it.id.as_str())
+                                            || it.hwnds.contains(&target)
+                                    }) {
+                                        if dock_badges.clear_for_item(item)
+                                            && sync_dock_badges(
+                                                &mut dock_view,
+                                                dock_badges.counts(),
+                                                cfg.dock_badges_enabled,
+                                            )
+                                        {
+                                            force_dock_render = true;
+                                        }
+                                    }
+                                    focus_window(target);
+                                }
+                            }
+                            Some(ExposeAction::CloseWindow(_)) => {}
+                            None => {
+                                if needs_redraw {
+                                    if let Some(ep) = expose_pop.as_mut().filter(|h| h.visible) {
+                                        ep.render_now(&gfx, &cfg, 0.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                UiEvent::ExposePaint => {
+                    if let Some(ep) = expose_pop.as_mut().filter(|h| h.visible) {
+                        ep.view.sync_thumbnails(expose_hwnd, ep.dpi_scale);
+                        ep.render_now(&gfx, &cfg, 0.0);
+                    }
+                }
+                UiEvent::ExposeDeactivate => {
+                    if expose_pop.is_visible(|h| h.visible)
+                        && unsafe { GetForegroundWindow() != expose_hwnd }
+                    {
+                        close_expose_popup(
+                            &mut expose_pop,
+                            expose_hwnd,
+                            &mut expose_state,
+                            true,
+                        );
+                    }
+                }
+                UiEvent::ExposeClose => {
+                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
+                }
                 UiEvent::StackMouseMove(x, y) => {
                     if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
                         if sh.view.on_mouse_move(x, y) {
@@ -10468,6 +11128,9 @@ fn main() {
                         if let Some(pv) = preview_pop.as_mut().filter(|h| h.visible) {
                             pv.render_now(&gfx, &cfg, 0.0);
                         }
+                        if let Some(ep) = expose_pop.as_mut().filter(|h| h.visible) {
+                            ep.render_now(&gfx, &cfg, 0.0);
+                        }
                         if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
                             sh.render_now(&gfx, &cfg, 0.0);
                         }
@@ -10588,6 +11251,7 @@ fn main() {
                 }
                 UiEvent::HotkeySpotlight => {
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
                     close_alt_tab_overlay(
                         &mut alt_tab_pop,
@@ -10643,6 +11307,7 @@ fn main() {
                         let own_hwnds = collect_own_hwnds(
                             dock_hwnd,
                             island_hwnd,
+                            expose_hwnd,
                             &popup_hwnds,
                             alt_tab_hwnd,
                             screen_tool_hwnd,
@@ -10651,6 +11316,7 @@ fn main() {
                         clipboard_prev_fg = capture_clipboard_paste_target(fg, &own_hwnds);
                         clip_pending_deactivate = false;
                         close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                         close_stack_popup(&mut stack_pop, stack_hwnd);
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -10689,6 +11355,7 @@ fn main() {
                     let own_hwnds = collect_own_hwnds(
                         dock_hwnd,
                         island_hwnd,
+                        expose_hwnd,
                         &popup_hwnds,
                         alt_tab_hwnd,
                         screen_tool_hwnd,
@@ -10719,6 +11386,7 @@ fn main() {
                         close_audio_popup(&mut audio_pop, audio_hwnd);
                     } else {
                         close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                         close_stack_popup(&mut stack_pop, stack_hwnd);
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -10805,6 +11473,7 @@ fn main() {
                         close_stats_popup(&mut stats_pop, stats_hwnd);
                     } else {
                         close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                         close_stack_popup(&mut stack_pop, stack_hwnd);
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -10866,6 +11535,7 @@ fn main() {
                         clock_pop.close(clock_hwnd, |v| v.visible = false);
                     } else {
                         close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                         close_stack_popup(&mut stack_pop, stack_hwnd);
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -11028,6 +11698,7 @@ fn main() {
                 }
                 UiEvent::WinKeyPressed => {
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
                     close_alt_tab_overlay(
                         &mut alt_tab_pop,
@@ -11078,6 +11749,7 @@ fn main() {
                         continue;
                     }
                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                     close_stack_popup(&mut stack_pop, stack_hwnd);
                     close_alt_tab_overlay(
                         &mut alt_tab_pop,
@@ -11142,6 +11814,7 @@ fn main() {
                         move_active_window_to_front(&mut running_windows);
 
                         close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                         close_stack_popup(&mut stack_pop, stack_hwnd);
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -11246,6 +11919,7 @@ fn main() {
                                     &cfg,
                                     dock_hwnd,
                                     island_hwnd,
+                                    expose_hwnd,
                                     &popup_hwnds,
                                     Some(hwnd),
                                 );
@@ -11798,6 +12472,7 @@ fn main() {
 
         // Periodic background polls — diff before redrawing & skip heavy work while hidden
         let win_poll_fast = preview_pop.is_visible(|h| h.visible)
+            || expose_pop.is_visible(|h| h.visible)
             || start_pop.is_visible(|v| v.visible)
             || spot_pop.is_visible(|v| v.visible);
         let win_poll_interval = if win_poll_fast {
@@ -11847,6 +12522,52 @@ fn main() {
                         }
                     } else {
                         close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                    }
+                }
+            }
+            if expose_pop.is_visible(|h| h.visible) {
+                if let Some(app_id) = expose_state.shown_app_id.clone() {
+                    if let Some(item) = dock_items
+                        .iter()
+                        .find(|it| it.id == app_id && it.is_running && !it.hwnds.is_empty())
+                        .cloned()
+                    {
+                        let next_windows = build_preview_windows(&item);
+                        if next_windows.len() <= 1 {
+                            close_expose_popup(
+                                &mut expose_pop,
+                                expose_hwnd,
+                                &mut expose_state,
+                                false,
+                            );
+                        } else if preview_windows_snapshot(&next_windows)
+                            != expose_state.shown_windows_sig
+                        {
+                            let anchor = expose_state
+                                .last_anchor_center
+                                .unwrap_or((mon.bounds.left + 200, mon.bounds.bottom - 40));
+                            show_or_update_expose_popup(
+                                &mut expose_pop,
+                                expose_hwnd,
+                                &mut expose_state,
+                                &item,
+                                next_windows,
+                                anchor,
+                                mon.work,
+                                mon.bounds,
+                                dpi_scale,
+                                &gfx,
+                                &cfg,
+                                false,
+                            );
+                        }
+                    } else {
+                        close_expose_popup(
+                            &mut expose_pop,
+                            expose_hwnd,
+                            &mut expose_state,
+                            false,
+                        );
                     }
                 }
             }
@@ -12113,6 +12834,15 @@ fn main() {
                 }
             }
             freed |= preview_pop.reap_if_idle(idle_limit);
+            if expose_pop
+                .closed_at
+                .is_some_and(|at| at.elapsed() >= idle_limit)
+            {
+                if let Some(ep) = expose_pop.as_mut() {
+                    ep.view.clear();
+                }
+            }
+            freed |= expose_pop.reap_if_idle(idle_limit);
             freed |= stack_pop.reap_if_idle(idle_limit);
             freed |= alt_tab_pop.reap_if_idle(idle_limit);
             if freed {
@@ -12249,7 +12979,13 @@ fn main() {
             let dock_fs_now = is_any_true_fullscreen_on_monitor(mon.bounds, &[]);
             if dock_fs_now != dock_suppressed_fullscreen {
                 dock_suppressed_fullscreen = dock_fs_now;
+                if dock_suppressed_fullscreen && expose_pop.is_visible(|h| h.visible) {
+                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
+                }
                 force_dock_render = true;
+            }
+            if suppressed_fullscreen && expose_pop.is_visible(|h| h.visible) {
+                close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
             }
         }
 
@@ -12299,6 +13035,7 @@ fn main() {
                     || clock_pop.is_visible(|v| v.visible)
                     || stack_pop.is_visible(|v| v.visible)
                     || app_menu_pop.is_visible(|v| v.visible)
+                    || expose_pop.is_visible(|h| h.visible)
                     || start_pop.is_visible(|v| v.visible)
                     || spot_pop.is_visible(|v| v.visible)
                     || clip_pop.is_visible(|v| v.visible)
@@ -12588,6 +13325,7 @@ fn main() {
             || clock_pop.is_visible(|v| v.visible)
             || stats_pop.is_visible(|v| v.visible)
             || app_menu_pop.is_visible(|v| v.visible)
+            || expose_pop.is_visible(|h| h.visible)
             || stack_pop.is_visible(|h| h.visible);
 
         // Live Window Preview Peek hover dwell / instant swap / graceful dismiss state machine
@@ -12738,6 +13476,9 @@ fn main() {
                     }
                     if let Some(pv) = preview_pop.as_mut().filter(|h| h.visible) {
                         pv.render_now(&gfx, &cfg, 0.0);
+                    }
+                    if let Some(ep) = expose_pop.as_mut().filter(|h| h.visible) {
+                        ep.render_now(&gfx, &cfg, 0.0);
                     }
                     if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
                         sh.render_now(&gfx, &cfg, 0.0);
@@ -13346,6 +14087,17 @@ fn main() {
         } else {
             false
         };
+        let expose_anim = if let Some(ep) = expose_pop.as_mut().filter(|h| h.visible) {
+            if ep.view.tick(dt) {
+                ep.view.sync_thumbnails(expose_hwnd, ep.dpi_scale);
+                ep.render_now(&gfx, &cfg, dt);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let stack_anim = if let Some(sh) = stack_pop.as_mut().filter(|h| h.visible) {
             if sh.view.tick(dt) {
                 sh.render_now(&gfx, &cfg, dt);
@@ -13388,6 +14140,7 @@ fn main() {
             || audio_anim
             || stats_anim
             || preview_anim
+            || expose_anim
             || stack_anim
             || alt_tab_anim
             || force_alt_tab_render
@@ -13434,6 +14187,7 @@ fn main() {
     }
     release_settings_capture(settings_hwnd);
     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
     close_stack_popup(&mut stack_pop, stack_hwnd);
     close_alt_tab_overlay(
         &mut alt_tab_pop,
@@ -13459,6 +14213,7 @@ fn main() {
         }
     }
     drop(preview_pop);
+    drop(expose_pop);
     drop(stack_pop);
     drop(settings_pop);
     drop(shelf_drop_guard);
@@ -13470,6 +14225,7 @@ fn main() {
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_REVEAL_DOCK);
         let _ = sync_global_shortcuts(dock_hwnd, false, &mut global_shortcuts_state);
         let _ = DestroyWindow(preview_hwnd);
+        let _ = DestroyWindow(expose_hwnd);
         let _ = DestroyWindow(stack_hwnd);
         let _ = DestroyWindow(run_hwnd);
         let _ = DestroyWindow(settings_hwnd);
@@ -13956,13 +14712,15 @@ fn toggle_spotlight(
 fn collect_own_hwnds(
     dock_hwnd: HWND,
     island_hwnd: HWND,
+    expose_hwnd: HWND,
     popup_hwnds: &[HWND],
     alt_tab_hwnd: Option<HWND>,
     screen_tool_hwnd: Option<HWND>,
 ) -> Vec<HWND> {
-    let mut own = Vec::with_capacity(popup_hwnds.len() + 4);
+    let mut own = Vec::with_capacity(popup_hwnds.len() + 5);
     own.push(dock_hwnd);
     own.push(island_hwnd);
+    own.push(expose_hwnd);
     own.extend_from_slice(popup_hwnds);
     if let Some(h) = alt_tab_hwnd {
         own.push(h);
@@ -14539,6 +15297,9 @@ struct ScreenToolCtx<'a> {
     preview_pop: &'a mut LazyPopup<PreviewPopupHost>,
     preview_hwnd: HWND,
     preview_state: &'a mut PreviewHoverState,
+    expose_pop: &'a mut LazyPopup<ExposePopupHost>,
+    expose_hwnd: HWND,
+    expose_state: &'a mut ExposeState,
     stack_pop: &'a mut LazyPopup<StackPopupHost>,
     stack_hwnd: HWND,
     clock_pop: &'a mut LazyPopup<ClockPopupView>,
@@ -14925,6 +15686,10 @@ fn start_screen_tool(mode: ScreenToolMode, just_hid_popup: bool, ctx: &mut Scree
     }
     if ctx.preview_pop.is_visible(|h| h.visible) {
         close_preview_popup(ctx.preview_pop, ctx.preview_hwnd, ctx.preview_state);
+        any_popup_was_visible = true;
+    }
+    if ctx.expose_pop.is_visible(|h| h.visible) {
+        close_expose_popup(ctx.expose_pop, ctx.expose_hwnd, ctx.expose_state, false);
         any_popup_was_visible = true;
     }
     if ctx.stack_pop.is_visible(|h| h.visible) {
@@ -16041,6 +16806,41 @@ mod tests {
         assert_eq!(decode_utf16_char(&mut pending, 0xD83D), None);
         assert_eq!(decode_utf16_char(&mut pending, b'x' as u16), Some('x'));
         assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn expose_reopen_suppression_blocks_same_app_within_window_only() {
+        let t0 = Instant::now();
+        assert!(should_suppress_expose_reopen(
+            "app.chrome",
+            Some("app.chrome"),
+            Some(t0),
+            t0 + Duration::from_millis(120),
+        ));
+        assert!(should_suppress_expose_reopen(
+            "app.chrome",
+            Some("app.chrome"),
+            Some(t0),
+            t0 + Duration::from_millis(EXPOSE_REOPEN_SUPPRESS_MS),
+        ));
+        assert!(!should_suppress_expose_reopen(
+            "app.chrome",
+            Some("app.chrome"),
+            Some(t0),
+            t0 + Duration::from_millis(EXPOSE_REOPEN_SUPPRESS_MS + 1),
+        ));
+        assert!(!should_suppress_expose_reopen(
+            "app.code",
+            Some("app.chrome"),
+            Some(t0),
+            t0 + Duration::from_millis(50),
+        ));
+        assert!(!should_suppress_expose_reopen(
+            "app.chrome",
+            None,
+            None,
+            t0,
+        ));
     }
 
     #[test]

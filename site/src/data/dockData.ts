@@ -1,13 +1,13 @@
 export const WINDOWS_RELEASE = {
-  version: 'v1.8.0',
-  sizeLabel: '4.05 MiB',
-  sizeBytes: '4,249,600 B',
-  sha256: '669C6101D33312BF5CCBF800AD3627D344367FE29ED29E93C10F29FC60D4689D',
-  sha256Short: '669C6101…D4689D',
+  version: 'v1.9.0',
+  sizeLabel: '4.08 MiB',
+  sizeBytes: '4,279,296 B',
+  sha256: 'PENDING_CI_SYNC',
+  sha256Short: 'CI SHA256SUMS',
   downloadUrl: '/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
-  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.8.0',
+  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.9.0',
   releasesUrl: 'https://github.com/chals1029/ChalzDock/releases',
   privacyUrl: 'https://github.com/chals1029/ChalzDock/blob/main/PRIVACY.md',
   licenseUrl: 'https://github.com/chals1029/ChalzDock/blob/main/LICENSE',
@@ -219,11 +219,11 @@ export interface DockCallout {
 }
 
 export const DOCK_BAR_CALLOUTS: DockCallout[] = [
-  { label: '4-Edge Positioning', detail: 'Bottom, Top, Left, or Right' },
+  { label: 'Floating App Exposé', detail: 'Click multi-window icon to fan live DWM previews' },
   { label: '120 Hz Cosine Physics', detail: 'Spring magnification locked to DwmFlush' },
   { label: 'Follow Display', detail: 'Cursor-edge follow on 1 swapchain' },
   { label: 'Notification Badges', detail: 'Unread counters synced with Island' },
-  { label: 'Dock Stacks', detail: 'Tinted folder stacks with previews' },
+  { label: 'Dock Stacks & 4 Edges', detail: 'Bottom, Top, Left, or Right + folder stacks' },
   { label: 'DDC/CI & Devices', detail: 'Display sliders, BT rings, USB peripherals' },
 ];
 
@@ -238,7 +238,7 @@ export interface OptimizationPillar {
 export const OPTIMIZATION_PILLARS: OptimizationPillar[] = [
   {
     id: 'single-exe',
-    metric: '4.05 MiB',
+    metric: '4.08 MiB',
     title: 'Single Native Rust EXE',
     detail: 'Standalone binary with zero Electron, WebView2, or .NET.',
     source: 'ChalzDock.exe',
@@ -332,7 +332,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '4.05 MiB single EXE (4,249,600 B)',
+    chalz: '4.08 MiB single EXE',
     wpf: 'App + .NET desktop runtime',
     electron: 'App + Chromium + Node bundle',
   },
@@ -389,7 +389,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '4.05 MiB Single EXE',
+    badge: '4.08 MiB Single EXE',
     file: 'src/main.rs',
     role: 'Branches into --watchdog or boots the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',

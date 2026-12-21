@@ -201,7 +201,7 @@ export function FeatureShowcase() {
         {/* Module Selector Rail (WAI-ARIA Tablist with Spring Sliding Pill) */}
         <div
           role="tablist"
-          aria-label="Dynamic Island v1.8.0 modules"
+          aria-label="Dynamic Island v1.9.0 modules"
           onKeyDown={handleTabKeyDown}
           className="mt-8 flex flex-wrap items-center gap-1.5 border-y border-[var(--rim-hairline)] py-3"
         >
@@ -363,7 +363,7 @@ export function FeatureShowcase() {
             <motion.div style={reduceMotion ? undefined : { y: dockParallaxY }}>
               <img
                 src="/screens/v170_dock_bar.png"
-                alt="ChalzDock v1.8.0 full-width Liquid Glass Dock Bar running live on Windows 11"
+                alt="ChalzDock v1.9.0 full-width Liquid Glass Dock Bar running live on Windows 11"
                 width={1366}
                 height={96}
                 className="block h-auto w-full rounded-[12px] border border-[var(--rim-subtle)]"

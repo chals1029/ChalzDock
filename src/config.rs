@@ -619,6 +619,8 @@ pub struct AppConfig {
     pub launch_animation_enabled: bool,
     #[serde(default = "default_true")]
     pub window_preview_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_click_expose_enabled: bool,
     #[serde(default)]
     pub weather_location: Option<SavedWeatherLocation>,
     #[serde(default)]
@@ -690,6 +692,7 @@ impl Default for AppConfig {
             glass_live_refraction: false,
             launch_animation_enabled: true,
             window_preview_enabled: true,
+            dock_click_expose_enabled: true,
             weather_location: None,
             weather_use_fahrenheit: false,
             screen_time_enabled: true,
@@ -1683,6 +1686,25 @@ mod tests {
             assert_eq!(json["island_visibility_mode"], wire);
             let restored: AppConfig = serde_json::from_value(json).unwrap();
             assert_eq!(restored.island_visibility_mode, mode);
+        }
+    }
+
+    #[test]
+    fn dock_click_expose_defaults_true_on_legacy_json_and_round_trips() {
+        assert!(AppConfig::default().dock_click_expose_enabled);
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert!(legacy.dock_click_expose_enabled);
+
+        for enabled in [false, true] {
+            let cfg = AppConfig {
+                dock_click_expose_enabled: enabled,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["dock_click_expose_enabled"], enabled);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.dock_click_expose_enabled, enabled);
         }
     }
 
