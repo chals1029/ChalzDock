@@ -41,10 +41,10 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
           initial={prefersReduced ? false : { opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={prefersReduced ? REDUCED_INSTANT : { duration: 0.36, ease: HERO_REVEAL_EASE }}
-          className="mb-5 inline-flex items-center gap-2 rounded-full border border-white/[0.09] bg-white/[0.03] px-3 py-1"
+          className="mb-5 inline-flex items-center gap-2 rounded-full border border-[var(--rim-subtle)] bg-[var(--bg-pill-subtle)] px-3 py-1 shadow-[var(--shadow-glass-btn)]"
         >
-          <span className="h-1.5 w-1.5 rounded-full bg-[#E4E4E7]" />
-          <span className="font-mono-tabular text-[11px] font-medium tracking-wide text-[#C4C7D0]">
+          <span className="h-1.5 w-1.5 rounded-full bg-[var(--ink-platinum)]" />
+          <span className="font-mono-tabular text-[11px] font-medium tracking-wide text-[var(--ink-badge)]">
             Windows 10 &amp; 11 · {WINDOWS_RELEASE.version}
           </span>
         </motion.div>
@@ -55,7 +55,7 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
           text="One of the best, most optimized Windows docks ever built."
           baseDelay={0.04}
           staggerMs={42}
-          className="text-balance font-bold leading-[0.98] tracking-[-0.04em] text-[#F4F4F5]"
+          className="text-balance font-bold leading-[0.98] tracking-[-0.04em] text-[var(--ink-primary)]"
           style={{ fontSize: 'clamp(2.35rem, 5.4vw, 4.75rem)' }}
         />
 
@@ -68,7 +68,7 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
               ? REDUCED_INSTANT
               : { duration: 0.42, delay: 0.2, ease: HERO_REVEAL_EASE }
           }
-          className="mx-auto mt-5 max-w-xl text-pretty text-[15px] leading-relaxed text-[#9EA3B0] sm:text-[17px]"
+          className="mx-auto mt-5 max-w-xl text-pretty text-[15px] leading-relaxed text-[var(--ink-muted)] sm:text-[17px]"
         >
           {WINDOWS_RELEASE.sizeLabel} Rust EXE · Direct3D 11 · Dynamic Island
         </motion.p>
@@ -88,7 +88,7 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
             <a
               href={WINDOWS_RELEASE.downloadUrl}
               download={WINDOWS_RELEASE.fileName}
-              className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_34px_rgba(228,228,231,0.14)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
+              className="inline-flex items-center gap-2 rounded-full bg-[var(--cta-primary-bg)] px-5 py-2.5 text-sm font-semibold text-[var(--cta-primary-ink)] shadow-[var(--cta-primary-shadow)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[var(--cta-primary-bg-hover)] motion-safe:active:scale-[0.97]"
             >
               <Download className="h-4 w-4 stroke-[2.3]" />
               <span>Download for Windows</span>
@@ -99,7 +99,7 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
             href={WINDOWS_RELEASE.repoUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.03] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.07] motion-safe:active:scale-[0.97]"
+            className="inline-flex items-center gap-2 rounded-full border border-[var(--rim-cta)] bg-[var(--bg-pill-subtle)] px-4 py-2.5 text-sm font-medium text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-pill-hover)] motion-safe:active:scale-[0.97]"
           >
             <Github className="h-4 w-4" />
             <span>GitHub</span>
@@ -116,7 +116,7 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
               : { duration: 0.42, delay: 0.34, ease: HERO_REVEAL_EASE }
           }
           aria-label="Live GitHub metrics"
-          className="mx-auto mt-10 grid max-w-xl grid-cols-3 border-y border-white/[0.08]"
+          className="mx-auto mt-10 grid max-w-xl grid-cols-3 border-y border-[var(--rim-hairline)]"
         >
           {communityMetrics.map((metric) => (
             <a
@@ -124,14 +124,14 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
               href={metric.href}
               target="_blank"
               rel="noopener noreferrer"
-              className="group flex flex-col items-center justify-center border-r border-white/[0.08] px-3 py-3.5 transition-colors duration-150 hover:bg-white/[0.025]"
+              className="group flex flex-col items-center justify-center border-r border-[var(--rim-hairline)] px-3 py-3.5 transition-colors duration-150 hover:bg-[var(--bg-row-hover)]"
             >
               <NumberTicker
                 value={metric.value}
                 suffix={metric.suffix}
-                className="text-lg font-semibold tracking-[-0.02em] text-[#F4F4F5] sm:text-xl"
+                className="text-lg font-semibold tracking-[-0.02em] text-[var(--ink-primary)] sm:text-xl"
               />
-              <span className="mt-0.5 text-[11px] font-medium text-[#8F96A3] transition-colors duration-150 group-hover:text-[#D4D4D8]">
+              <span className="mt-0.5 text-[11px] font-medium text-[var(--ink-metric-label)] transition-colors duration-150 group-hover:text-[var(--ink-secondary)]">
                 {metric.label}
               </span>
             </a>
@@ -141,12 +141,12 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
             href={WINDOWS_RELEASE.releaseUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="group flex flex-col items-center justify-center px-3 py-3.5 transition-colors duration-150 hover:bg-white/[0.025]"
+            className="group flex flex-col items-center justify-center px-3 py-3.5 transition-colors duration-150 hover:bg-[var(--bg-row-hover)]"
           >
-            <span className="font-mono-tabular text-lg font-semibold tracking-[-0.02em] text-[#F4F4F5] sm:text-xl">
+            <span className="font-mono-tabular text-lg font-semibold tracking-[-0.02em] text-[var(--ink-primary)] sm:text-xl">
               {WINDOWS_RELEASE.version}
             </span>
-            <span className="mt-0.5 text-[11px] font-medium text-[#8F96A3] transition-colors duration-150 group-hover:text-[#D4D4D8]">
+            <span className="mt-0.5 text-[11px] font-medium text-[var(--ink-metric-label)] transition-colors duration-150 group-hover:text-[var(--ink-secondary)]">
               Version
             </span>
           </a>

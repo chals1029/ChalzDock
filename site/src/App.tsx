@@ -7,14 +7,16 @@ import { ArchitectureFlow } from './components/ArchitectureFlow';
 import { DesktopSuite } from './components/DesktopSuite';
 import { FooterCta } from './components/FooterCta';
 import { useGitHubStats } from './hooks/useGitHubStats';
+import { useTheme } from './hooks/useTheme';
 
 export function App() {
   const githubStats = useGitHubStats();
+  const { theme, toggleTheme } = useTheme();
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen overflow-x-clip bg-[#08090B] text-[#F4F4F5]">
-        <Navbar stats={githubStats} />
+      <div className="min-h-screen overflow-x-clip bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
+        <Navbar stats={githubStats} theme={theme} onToggleTheme={toggleTheme} />
         <main>
           <HeroDesktopStage stats={githubStats} />
           <FeatureShowcase />

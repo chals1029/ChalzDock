@@ -8,7 +8,7 @@ export function FooterCta() {
   const reduceMotion = useReducedMotion() ?? false;
 
   return (
-    <footer className="border-t border-white/[0.08] pb-12 pt-20 sm:pt-24">
+    <footer className="border-t border-[var(--rim-hairline)] pb-12 pt-20 sm:pt-24">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         <div className="flex flex-col items-center text-center">
           <motion.img
@@ -18,13 +18,13 @@ export function FooterCta() {
             height={60}
             whileHover={reduceMotion ? undefined : { rotate: -4, scale: 1.04 }}
             transition={SPRING_MASCOT}
-            className="mb-5 h-[60px] w-[60px] select-none rounded-[16px] shadow-[0_14px_34px_rgba(0,0,0,0.65)]"
+            className="mb-5 h-[60px] w-[60px] select-none rounded-[16px] shadow-[var(--shadow-logo-footer)]"
           />
 
-          <h2 className="text-balance text-2xl font-bold tracking-[-0.03em] text-[#F4F4F5] sm:text-4xl">
+          <h2 className="text-balance text-2xl font-bold tracking-[-0.03em] text-[var(--ink-primary)] sm:text-4xl">
             Native Rust glass for Windows.
           </h2>
-          <p className="mt-3 max-w-xl text-sm leading-relaxed text-[#9EA3B0]">
+          <p className="mt-3 max-w-xl text-sm leading-relaxed text-[var(--ink-muted)]">
             Single {WINDOWS_RELEASE.sizeLabel} executable. Zero Electron or .NET.
           </p>
 
@@ -33,7 +33,7 @@ export function FooterCta() {
               <a
                 href={WINDOWS_RELEASE.downloadUrl}
                 download={WINDOWS_RELEASE.fileName}
-                className="inline-flex items-center gap-2 rounded-full bg-[#E4E4E7] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_12px_32px_rgba(0,0,0,0.65)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:active:scale-[0.97]"
+                className="inline-flex items-center gap-2 rounded-full bg-[var(--cta-primary-bg)] px-5 py-2.5 text-sm font-semibold text-[var(--cta-primary-ink)] shadow-[var(--cta-footer-shadow)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[var(--cta-primary-bg-hover)] motion-safe:active:scale-[0.97]"
               >
                 <Download className="h-4 w-4 stroke-[2.3]" />
                 <span>Download {WINDOWS_RELEASE.version}</span>
@@ -44,7 +44,7 @@ export function FooterCta() {
               href={WINDOWS_RELEASE.releaseUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.03] px-4 py-2.5 text-sm font-medium text-[#E4E4E7] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-white/25 hover:bg-white/[0.07] motion-safe:active:scale-[0.97]"
+              className="inline-flex items-center gap-2 rounded-full border border-[var(--rim-cta)] bg-[var(--bg-pill-subtle)] px-4 py-2.5 text-sm font-medium text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-pill-hover)] motion-safe:active:scale-[0.97]"
             >
               <Github className="h-4 w-4" />
               <span>Release Notes</span>
@@ -53,8 +53,8 @@ export function FooterCta() {
         </div>
 
         {/* Clean Editorial Footer Bar */}
-        <div className="mt-16 flex flex-col items-center justify-between gap-3 border-t border-white/[0.08] pt-6 text-xs text-[#7D8494] sm:flex-row">
-          <div className="flex items-center gap-2 text-[#9EA3B0]">
+        <div className="mt-16 flex flex-col items-center justify-between gap-3 border-t border-[var(--rim-hairline)] pt-6 text-xs text-[var(--ink-subtle)] sm:flex-row">
+          <div className="flex items-center gap-2 text-[var(--ink-muted)]">
             <img
               src="/brand/logo.png"
               alt=""
@@ -62,43 +62,43 @@ export function FooterCta() {
               height={18}
               className="h-[18px] w-[18px] rounded-[5px]"
             />
-            <span className="font-medium text-[#E4E4E7]">ChalzDock</span>
+            <span className="font-medium text-[var(--ink-platinum)]">ChalzDock</span>
             <span>· Native Rust for Windows 10 &amp; 11</span>
           </div>
 
-          <div className="flex flex-wrap items-center justify-center gap-3 text-[#9EA3B0]">
+          <div className="flex flex-wrap items-center justify-center gap-3 text-[var(--ink-muted)]">
             <a
               href={WINDOWS_RELEASE.repoUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="transition-colors duration-150 hover:text-[#F4F4F5]"
+              className="transition-colors duration-150 hover:text-[var(--ink-primary)]"
             >
               GitHub
             </a>
-            <span aria-hidden="true" className="text-zinc-700">·</span>
+            <span aria-hidden="true" className="text-[var(--ink-divider-dot)]">·</span>
             <a
               href={WINDOWS_RELEASE.releasesUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="transition-colors duration-150 hover:text-[#F4F4F5]"
+              className="transition-colors duration-150 hover:text-[var(--ink-primary)]"
             >
               Releases
             </a>
-            <span aria-hidden="true" className="text-zinc-700">·</span>
+            <span aria-hidden="true" className="text-[var(--ink-divider-dot)]">·</span>
             <a
               href={WINDOWS_RELEASE.privacyUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="transition-colors duration-150 hover:text-[#F4F4F5]"
+              className="transition-colors duration-150 hover:text-[var(--ink-primary)]"
             >
               PRIVACY.md
             </a>
-            <span aria-hidden="true" className="text-zinc-700">·</span>
+            <span aria-hidden="true" className="text-[var(--ink-divider-dot)]">·</span>
             <a
               href={WINDOWS_RELEASE.licenseUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="transition-colors duration-150 hover:text-[#F4F4F5]"
+              className="transition-colors duration-150 hover:text-[var(--ink-primary)]"
             >
               LICENSE (GPL-3.0-only)
             </a>

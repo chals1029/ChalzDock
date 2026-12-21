@@ -1,9 +1,21 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" data-theme="dark" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#08090B" />
+    <script>
+      try {
+        if (localStorage.getItem('chalzdock_theme_v1') === 'light') {
+          var root = document.documentElement;
+          root.dataset.theme = 'light';
+          root.classList.remove('dark');
+          root.classList.add('light');
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', '#F8F9FB');
+        }
+      } catch (e) {}
+    </script>
     <title>ChalzDock v1.8.0 — Native Rust Dock &amp; Dynamic Island for Windows</title>
     <meta
       name="description"
@@ -30,7 +42,7 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#08090B] text-[#F4F4F5] antialiased selection:bg-[#E4E4E7] selection:text-[#08090B]">
+  <body class="bg-[var(--bg-canvas)] text-[var(--ink-primary)] antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

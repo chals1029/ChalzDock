@@ -44,7 +44,7 @@ export function DesktopSuite() {
   const reduceMotion = useReducedMotion() ?? false;
 
   return (
-    <section id="features" className="scroll-mt-16 border-t border-white/[0.08] py-20 sm:py-24">
+    <section id="features" className="scroll-mt-16 border-t border-[var(--rim-hairline)] py-20 sm:py-24">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         <div className="mb-10 flex items-start gap-4">
           <img
@@ -52,20 +52,20 @@ export function DesktopSuite() {
             alt="ChalzDock Desktop Suite emblem"
             width={48}
             height={48}
-            className="mt-0.5 h-12 w-12 shrink-0 rounded-[13px] shadow-[0_12px_30px_rgba(0,0,0,0.62)]"
+            className="mt-0.5 h-12 w-12 shrink-0 rounded-[13px] shadow-[var(--shadow-emblem)]"
           />
           <div>
-            <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.14em] text-[#9EA3B0]">
+            <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--ink-muted)]">
               Desktop Suite
             </p>
-            <h2 className="mt-1.5 text-2xl font-bold tracking-[-0.03em] text-[#F4F4F5] sm:text-4xl">
+            <h2 className="mt-1.5 text-2xl font-bold tracking-[-0.03em] text-[var(--ink-primary)] sm:text-4xl">
               12 built-in power tools.
             </h2>
           </div>
         </div>
 
         {/* Hairline-Divided Capability & Shortcut Index with SpotlightCard Sheen */}
-        <div className="grid grid-cols-1 border-y border-white/[0.08] sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 border-y border-[var(--rim-hairline)] sm:grid-cols-2 lg:grid-cols-3">
           {SUITE_CAPABILITIES.map((item, idx) => {
             const Icon = SUITE_ICONS[item.id] ?? Monitor;
             const isBottomRowLg = idx >= SUITE_CAPABILITIES.length - 3;
@@ -73,10 +73,10 @@ export function DesktopSuite() {
             const isRightColSm = idx % 2 === 1;
             const cellBorders = `${
               !isBottomRowLg
-                ? 'border-b border-white/[0.08]'
-                : 'border-b border-white/[0.08] lg:border-b-0'
-            } ${!isRightColLg ? 'lg:border-r lg:border-white/[0.08]' : ''} ${
-              !isRightColSm ? 'sm:border-r sm:border-white/[0.08] lg:border-r-0' : ''
+                ? 'border-b border-[var(--rim-hairline)]'
+                : 'border-b border-[var(--rim-hairline)] lg:border-b-0'
+            } ${!isRightColLg ? 'lg:border-r lg:border-[var(--rim-hairline)]' : ''} ${
+              !isRightColSm ? 'sm:border-r sm:border-[var(--rim-hairline)] lg:border-r-0' : ''
             }`;
 
             return (
@@ -97,24 +97,24 @@ export function DesktopSuite() {
                   className="p-5 sm:p-6"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono-tabular text-[10px] font-medium uppercase tracking-[0.12em] text-[#7D8494]">
+                    <span className="font-mono-tabular text-[10px] font-medium uppercase tracking-[0.12em] text-[var(--ink-subtle)]">
                       {item.category}
                     </span>
                     {item.shortcut && (
-                      <kbd className="font-mono-tabular max-w-full break-words rounded border border-white/[0.11] bg-white/[0.04] px-1.5 py-0.5 text-[10px] leading-snug text-[#E4E4E7]">
+                      <kbd className="font-mono-tabular max-w-full break-words rounded border border-[var(--rim-control)] bg-[var(--bg-pill)] px-1.5 py-0.5 text-[10px] leading-snug text-[var(--ink-platinum)]">
                         {item.shortcut}
                       </kbd>
                     )}
                   </div>
 
                   <div className="mt-2.5 flex items-center gap-2.5">
-                    <Icon className="h-4 w-4 shrink-0 text-[#E4E4E7]" />
-                    <h3 className="text-[14px] font-semibold tracking-[-0.01em] text-[#F4F4F5]">
+                    <Icon className="h-4 w-4 shrink-0 text-[var(--ink-platinum)]" />
+                    <h3 className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--ink-primary)]">
                       {item.title}
                     </h3>
                   </div>
 
-                  <p className="mt-2 text-xs leading-relaxed text-[#9EA3B0]">{item.summary}</p>
+                  <p className="mt-2 text-xs leading-relaxed text-[var(--ink-muted)]">{item.summary}</p>
                 </motion.div>
               </SpotlightCard>
             );

@@ -38,7 +38,7 @@ export function ScrollProgressBeam({ className = '' }: ScrollProgressBeamProps) 
     <motion.div
       aria-hidden="true"
       style={{ scaleX: prefersReduced ? scrollYProgress : smoothScaleX }}
-      className={`pointer-events-none h-[2px] w-full origin-left bg-gradient-to-r from-white/25 via-[#E4E4E7] to-white/95 shadow-[0_0_12px_rgba(228,228,231,0.35)] ${className}`}
+      className={`scroll-progress-beam pointer-events-none h-[2px] w-full origin-left ${className}`}
     />
   );
 }
