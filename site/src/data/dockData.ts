@@ -1,9 +1,9 @@
 export const WINDOWS_RELEASE = {
   version: 'v1.8.0',
   sizeLabel: '4.05 MiB',
-  sizeBytes: '4,245,504 B',
-  sha256: 'PENDING_CI_RELEASE',
-  sha256Short: 'See GitHub Releases',
+  sizeBytes: '4,249,600 B',
+  sha256: '669C6101D33312BF5CCBF800AD3627D344367FE29ED29E93C10F29FC60D4689D',
+  sha256Short: '669C6101…D4689D',
   downloadUrl: '/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
@@ -332,7 +332,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '4.05 MiB single EXE (4,245,504 B)',
+    chalz: '4.05 MiB single EXE (4,249,600 B)',
     wpf: 'App + .NET desktop runtime',
     electron: 'App + Chromium + Node bundle',
   },

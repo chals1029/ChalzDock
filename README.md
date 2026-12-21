@@ -224,6 +224,8 @@ ChalzDock.exe (~4.05 MiB · Single Native Rust EXE)
 ## Privacy & License
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
-- **Release verification (`v1.8.0`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml). Check the official `v1.8.0` `ChalzDock.exe` SHA-256 checksum on [GitHub Releases](https://github.com/chals1029/ChalzDock/releases/tag/v1.8.0) (provisional release entry — locked to exact CI SHA-256 upon build completion).
+- **Release verification (`v1.8.0`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,249,600` bytes (`4.05 MiB`)
+  - **SHA-256:** `669C6101D33312BF5CCBF800AD3627D344367FE29ED29E93C10F29FC60D4689D` ([GitHub Releases `v1.8.0`](https://github.com/chals1029/ChalzDock/releases/tag/v1.8.0))
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).
