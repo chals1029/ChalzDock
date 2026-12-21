@@ -1,142 +1,194 @@
-<div align="center">
+<p align="center"><img src="assets/chalzdock-logo.png" alt="ChalzDock logo" width="96" /></p>
 
-<img src="assets/chalzdock-logo.png" alt="ChalzDock Logo" width="128" height="128" />
+<h1 align="center">ChalzDock</h1>
 
-# ChalzDock
+<p align="center">One of the best, most optimized docks &amp; Dynamic Islands for Windows 10 &amp; 11 — written in pure Rust.</p>
 
-**One of the most advanced, deeply optimized docks ever built for Windows 10 & 11 — written in pure Rust (`3.75 MiB`).**
+<p align="center">
+  <a href="https://github.com/chals1029/ChalzDock/releases/latest"><img src="https://img.shields.io/github/v/release/chals1029/ChalzDock?color=2ea043&label=release" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="License: GPL-3.0-only" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4.svg" alt="Platform: Windows 10 / 11" />
+  <img src="https://img.shields.io/badge/rust-edition%202021-orange.svg" alt="Rust Edition 2021" />
+  <a href="https://chalzdock.vercel.app"><img src="https://img.shields.io/badge/website-chalzdock.vercel.app-18181b.svg" alt="Website: chalzdock.vercel.app" /></a>
+</p>
 
-*v1.7.0 · Direct3D 11 HLSL Liquid Glass · 11-Module Dynamic Island · Free & Open Source (GPL-3.0) · Zero Electron / .NET*
+<p align="center">
+  <img src="site/public/screens/v170_dock_bar.png" alt="ChalzDock Liquid Glass Dock Bar on Windows 11" width="100%" />
+</p>
+<p align="center">
+  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.8.0 12-Module Dynamic Island Bento Home Hub" width="66%" />
+</p>
 
-[Website (`chalzdock.vercel.app`)](https://chalzdock.vercel.app) · [Download `v1.7.0`](https://github.com/chals1029/ChalzDock/releases/tag/v1.7.0) · [Privacy Policy](PRIVACY.md) · [License](LICENSE)
-
-</div>
+- Native **Direct3D 11 HLSL Liquid Glass Dock** + **12-module Dynamic Island** (Media, Weather, Stats, Screen Time, Codex/Claude AI, Glass Prism Converter, Shelf, Timer, Alerts, Search, Ticker, Battery) plus **QR Drop** local Wi-Fi file transfer.
+- Ships as a single **~4.05 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
+- Automatically reaps idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
+- Free, open-source (`GPL-3.0-only`), and local-first — zero telemetry, zero cloud accounts, zero ads.
 
 ---
 
-## Visual Showcase (`v1.7.0` Real Windows Captures)
+## Download & Requirements
 
-<div align="center">
-  <img src="site/public/screens/v170_dock_bar.png" alt="ChalzDock v1.7.0 Liquid Glass Dock Bar" width="100%" />
-  <br />
-  <sub><b>Liquid Glass Dock Bar</b> — 4-edge positioning, 60/120 Hz cosine magnification, Follow Display multi-monitor DPI, Control Center, live CPU/RAM/GPU telemetry, Clock, System Tray, Colorful Stacks, and Recycle Bin.</sub>
-</div>
+1. Download `ChalzDock.exe` from [GitHub Releases](https://github.com/chals1029/ChalzDock/releases/latest) or [chalzdock.vercel.app](https://chalzdock.vercel.app).
+2. Run `ChalzDock.exe` directly on **Windows 10 or Windows 11 (x64)** — no installer, admin prompt, Electron, WebView2, or `.NET` runtime required (uses standard Windows system and Microsoft VC++ runtime DLLs).
 
-<br />
+| Feature | Network / Requirement |
+| :--- | :--- |
+| **Dock Bar, 3D Alt-Tab, Window Snapping, Clipboard, OCR, Color Picker, Region Snip, Glass Prism Converter, Screen Time, System Stats, Battery &amp; Bluetooth/USB Devices** | **100% Offline** — works standalone out of the box. |
+| **QR Drop (PC ↔ Phone File Transfer)** | **Local Wi-Fi Only** — ephemeral tokenized LAN HTTP server (`128-bit` token, `5m` auto-stop, zero cloud or mobile app). |
+| **Weather, AI Quota, Update Check** | **Optional Online** — toggleable in Settings; see [PRIVACY.md](PRIVACY.md). |
+
+---
+
+## Benchmarks
+
+<p align="center">
+  <img src="docs/assets/benchmark-memory.svg" alt="Private Memory Footprint comparison chart" width="860" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/benchmark-overhead.svg" alt="Binary Size and Runtime Engine Profile" width="860" />
+</p>
+
+### System Overhead
+
+| Condition | Measured Value | Notes |
+| :--- | :--- | :--- |
+| **Cold Idle (D3D11 HLSL Glass)** | **~49–56 MB** private | Live Windows 11 `PrivateMemorySize64` sample (`35.9 MB` on historical `v0.1.0` 5s cold idle). |
+| **`--watchdog` Child Process** | **~2.5 MB** private | Blocked in kernel `WaitForSingleObject(INFINITE)`; restores `Shell_TrayWnd` instantly on crash. |
+| **Fullscreen Game-Mode** | **0%** overlay GPU | Automatically suppresses dock &amp; Island overlays when fullscreen DirectX/Vulkan games run. |
+| **Idle Popup Reap** | **10s** (`LazyPopup<T>`) | Frees popup swapchains and trims DXGI staging buffers 10 seconds after closing. |
+| **Windows 10 LTSC Compatibility** | `PDF_DLL_STATIC_IMPORT=NONE` | Loads optional WinRT PDF libraries dynamically so Windows 10 &amp; 11 systems boot cleanly. |
+
+<details>
+<summary>How the low footprint works &amp; how to reproduce</summary>
+
+- **Build-time HLSL Shaders (`.cso`) &amp; DirectComposition (`src/gfx/dcomp.rs`):** Liquid Glass refraction and smoked transparency compile to bytecode at build time and render over per-pixel alpha swapchains (`WS_EX_NOREDIRECTIONBITMAP`) without a browser DOM or GC runtime.
+- **3-Tier Adaptive Event Pacing (`src/main.rs`):** Locks to `DwmFlush` VSync only during active springs or drag gestures, steps down to `55ms` (~18 Hz) for audio visualizers, and sleeps in `150ms` `MsgWaitForMultipleObjects` when idle.
+- **5+ Off-Thread Background Workers (`src/sys/`):** `StatsWorker` (PDH/DXGI/ACPI/Battery), `ScreenTimeService`, `FileConverter`, `AiAnalyticsManager`, `MultiMonitorController` (DDC/CI), QR Drop LAN server, GSMTC media polling, and WASAPI audio meters stay completely off the UI thread.
+
+Reproduce local private memory sampling in PowerShell while `ChalzDock.exe` is running:
+
+```powershell
+Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.PrivateMemorySize64/1MB,2)}}, @{N='WorkingSetMB';E={[math]::Round($_.WorkingSet64/1MB,2)}}
+```
+
+*Note: Memory measurements reflect single-machine Windows 11 `PrivateMemorySize64` samples; `.NET/WPF` and `Electron` rows in the chart represent illustrative architectural baselines rather than third-party benchmark runs.*
+
+</details>
+
+---
+
+## Visual Showcase (v1.8.0)
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="site/public/screens/v170_island_hub.png" alt="11-Module Bento Home Hub" width="100%" />
+      <img src="site/public/screens/v180_island_hub.png" alt="12-Module Bento Home Hub" width="100%" />
       <br />
-      <sub><b>11-Module Bento Home Hub</b> — 600 × 306 DIP Home Hub (660 DIP detail views inside a 680 × 460 DIP host surface) with smoked Liquid Glass, live statuses, unread alerts, and 1-click Settings.</sub>
+      <sub><b>12-Module Bento Home Hub</b> — Smoked-glass grid with live Media, Weather, Stats, Screen Time, AI, Convert, Shelf, Timer, Alerts, Search, Ticker, Battery, and 1-click QR Drop.</sub>
     </td>
     <td width="50%" valign="top">
-      <img src="site/public/screens/v170_island_ai.png" alt="ChatGPT / Codex 7D & Claude Local CLI Telemetry" width="100%" />
+      <img src="site/public/screens/v180_island_battery.png" alt="Battery and Bluetooth Device Rings" width="100%" />
       <br />
-      <sub><b>ChatGPT / Codex 7D &amp; Claude CLI Analytics</b> — Local session tracking showing <code>161.5M</code> tokens, <code>1,421</code> tool calls, <code>$118.92</code> API-equiv, <code>4d</code> streak, and 5H / Weekly quota bars.</sub>
+      <sub><b>Battery &amp; Bluetooth Device Rings</b> — Live laptop battery health, wattage, cycle count, Bluetooth peripheral rings, and 7-day local charge curve.</sub>
     </td>
   </tr>
   <tr>
+    <td width="50%" valign="top">
+      <img src="site/public/screens/v180_island_qr.png" alt="QR Drop local Wi-Fi file transfer" width="100%" />
+      <br />
+      <sub><b>QR Drop — Zero-Wire PC ↔ Phone Wi-Fi Transfer</b> — Two-way Send &amp; Receive over local LAN via phone browser with a 128-bit token and 5-minute auto-stop.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="site/public/screens/v180_island_ticker.png" alt="Ticker with 10 vector icons and 5 glass moods" width="100%" />
+      <br />
+      <sub><b>Ticker — 10 Modern Vector Icons &amp; Glass Moods</b> — Live idle pill banner with 10 monochrome vector glyphs, 5 glass moods, 4 fonts (including Dot Matrix), and quick timers.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="site/public/screens/v170_island_ai.png" alt="ChatGPT Codex 7D and Claude CLI Telemetry" width="100%" />
+      <br />
+      <sub><b>ChatGPT / Codex 7D &amp; Claude CLI Telemetry</b> — Local token, prompt, tool-call, streak, and 5-hour / weekly quota tracking across 1D–1Y windows.</sub>
+    </td>
     <td width="50%" valign="top">
       <img src="site/public/screens/v170_island_weather.png" alt="Atmospheric Weather" width="100%" />
       <br />
-      <sub><b>Atmospheric Weather</b> — Dynamic starry sky &amp; daylight canvas, instant <code>°C/°F</code> toggle, UV index, wind, hourly strip, and 7-day thermal bars.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <img src="site/public/screens/v170_island_stats.png" alt="Off-Thread System Stats" width="100%" />
-      <br />
-      <sub><b>Off-Thread System Stats</b> — CPU/RAM rings, live Network/Disk, CPU History curve, Battery health &amp; cycles, Peak Hours heatmap, and Energy &amp; Load top apps.</sub>
+      <sub><b>Atmospheric Weather</b> — Dynamic sky renderer, instant <code>°C/°F</code> toggle, UV index, wind, hourly strip, and 7-day thermal bars.</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="site/public/screens/v170_island_converter.png" alt="Glass Prism Studio File Converter" width="100%" />
+      <img src="site/public/screens/v170_island_stats.png" alt="Off-Thread System Stats" width="100%" />
       <br />
-      <sub><b>Glass Prism Studio Converter</b> — Offline batch JPG / PNG / HEIC / PDF conversion with <code>10–100%</code> quality slider, <code>4K/2K/1080p</code> scaling, Strip EXIF, and custom save folder.</sub>
+      <sub><b>Off-Thread System Stats</b> — CPU/RAM rings, live Network/Disk, CPU history curve, battery cycles, Peak Hours heatmap, and Energy &amp; Load top apps.</sub>
     </td>
     <td width="50%" valign="top">
-      <img src="site/public/screens/v170_island_screentime.png" alt="Local Screen Time" width="100%" />
+      <img src="site/public/screens/v170_island_converter.png" alt="Glass Prism Offline File Converter" width="100%" />
       <br />
-      <sub><b>Local Screen Time</b> — 100% on-device <code>Day/Week/Month</code> analytics (<code>2h 50m</code>, <code>175</code> app switches, 5 categories, Most Used apps with native Win32 icons).</sub>
+      <sub><b>Glass Prism Offline File Converter</b> — Batch JPG / PNG / HEIC / PDF conversion with 10–100% quality slider, 4K–1080p scaling, and Strip EXIF.</sub>
     </td>
   </tr>
   <tr>
     <td colspan="2" align="center" valign="top">
-      <img src="site/public/screens/v170_island_ticker.png" alt="Island Message Ticker" width="68%" />
+      <img src="site/public/screens/v170_island_screentime.png" alt="Private Local Screen Time" width="56%" />
       <br />
-      <sub><b>Island Message Ticker</b> — Live Idle Pill banner preview, 4 fonts including procedural platinum Dot Matrix, Marquee / Static motion, and countdown timers.</sub>
+      <sub><b>Private Local Screen Time</b> — On-device Day/Week/Month focus analytics, app switches, categories, and Most Used leaderboard with native Win32 icons.</sub>
     </td>
   </tr>
 </table>
 
 ---
 
-## Why ChalzDock Is So Fast & Advanced
+## Features & Keyboard Shortcuts
 
-ChalzDock replaces sluggish web-wrapped Windows docks with a single **3.75 MiB (`3,934,208` bytes)** native Rust executable compiled directly against **Direct3D 11 HLSL**, **Direct2D**, **DirectComposition**, and **DirectWrite** — with **zero Electron, Chromium, WebView2, or .NET**.
+**Flagship in `v1.8.0`:**
+- **Battery 7-Day Curve &amp; BT Rings:** Tracks laptop battery health, voltage, wattage, cycle count, 7-day local charge history, and live Bluetooth device battery rings.
+- **QR Drop Wi-Fi Transfer:** Ephemeral two-way PC ↔ Phone file transfer over local Wi-Fi — scan with your phone camera, no app or cable needed.
+- **Control Center → Devices:** Displays Bluetooth battery rings alongside live connected status for wired and 2.4 GHz USB peripherals (`TK68`, `X11 Mouse`, `2.4G` receivers).
+- **Ticker Vector Icons &amp; Moods:** Upgraded idle pill banner with 10 monochrome vector icons, 5 glass mood tints, 4 fonts, and countdown presets.
 
-1. **Build-Time Compiled D3D11 HLSL Shaders (`.cso`) & DirectComposition (`src/gfx/dcomp.rs`):** Renders Liquid Glass refraction, smoked transparency, and per-pixel alpha swapchains (`WS_EX_NOREDIRECTIONBITMAP`) with precompiled bytecode — no browser DOM, no JS bridge, no GC pauses, and no runtime shader stutter.
-2. **3-Tier Adaptive Event Pacing (`DwmFlush` → `55ms` → `150ms`):** Locks to `DwmFlush` VSync only during active springs or drags, steps down to `55ms` (~18 fps) for media visualizers, and drops into `150ms` `MsgWaitForMultipleObjects` deep idle sleep when static.
-3. **10-Second Lazy GPU Surface Reaping (`LazyPopup<T>` in `src/main.rs`):** Popup windows (Start, Spotlight, Audio, Clock, Stats/Storage, Tray, Settings) allocate GPU swapchains on first open, then release GPU surfaces and trim DXGI staging buffers **10 seconds after closing** (2s poll).
-4. **Off-Thread Background Workers (`src/sys/`):** `StatsWorker` (PDH/DXGI/ACPI), `ScreenTimeService`, `FileConverter`, `AiAnalyticsManager` (local Codex/ChatGPT & Claude CLI logs), `MultiMonitorController` (Win32 DDC/CI), GSMTC media polling, WASAPI audio meters, and weather caching run completely off the UI thread.
-5. **Self-Hosted `~2 MB` Kernel-Wait `--watchdog` + Game-Mode Guard (`src/shell/taskbar.rs`):** `ChalzDock.exe` spawns a lightweight child watchdog blocked in kernel `WaitForSingleObject(INFINITE)` so Explorer's taskbar restores instantly on crash, while Fullscreen Game-Mode suppresses overlays automatically during games.
-6. **Windows 10 LTSC Dynamic PDF DLL (`PDF_DLL_STATIC_IMPORT=NONE`) & `625/625` Passing Tests:** Loads optional PDF libraries dynamically so Windows 10 & 11 machines boot cleanly, backed by a verified **625/625** Rust test suite.
-
----
-
-## Complete `v1.7.0` Desktop Suite & Shortcuts
+<details>
+<summary>Complete module &amp; keyboard shortcut reference</summary>
 
 | Capability | Shortcut | Highlights |
 | :--- | :--- | :--- |
-| **Dynamic Island Bento Hub** | Hover Pill / Scroll | 11 native modules, collapsed pill scroll cycling, clickable toast banners, independent visibility (`Follow Dock`, `Always`, `Auto-Hide`, `Activity`) with browser-tab click-through |
-| **Multi-Monitor DDC/CI Displays** | Control Center | Native Win32 DDC/CI per-monitor Brightness, Contrast, and Speaker Volume sliders, Sync Brightness, and Extend / Copy / PC / 2nd projection |
-| **Follow Display Multi-Monitor Dock** | Cursor Edge | Cursor-edge dock follow across displays at native per-monitor DPI on a single swapchain + Per-App Dock Notification Badges |
-| **Liquid Glass Clipboard Manager** | `Ctrl+Alt+V` | 40-item / 8-image in-memory history honoring Windows clipboard exclusion formats, live search, filter pills, pin/delete/clear, and auto-paste |
-| **DWM Keyboard Window Snapping** | `Ctrl+Alt+Arrows / 1–4 / 0 / Enter` | Flush halves, quadrants, center, and maximize/restore with DWM invisible-border compensation |
+| **Dynamic Island Bento Hub** | Hover Pill / Scroll | 12 native modules + QR Drop, collapsed pill scroll cycling, clickable toast banners, independent visibility with browser-tab click-through |
+| **Control Center → Displays &amp; Devices** | Dock Control Center | Native Win32 DDC/CI per-monitor brightness/contrast/audio, projection modes, Bluetooth battery rings, and connected USB/2.4G peripherals |
+| **Follow Display Multi-Monitor Dock** | Cursor Edge | Cursor-edge dock follow across monitors at native per-monitor DPI on a single swapchain + Per-App Dock Notification Badges |
+| **Spotlight Unit Converter &amp; Commands** | `Alt+Space` | Offline unit, data, and CSS conversions, system actions, web search, and verified `kill <app>` |
 | **3D Liquid Glass Alt-Tab Cinema Wall** | `Alt+Tab` | Hardware-accelerated curved D3D11 3D window switcher with live GPU thumbnails and custom tilt/scale/dim/reflections |
-| **Spotlight Unit Converter & Commands** | `Alt+Space` | Offline unit, data, and CSS conversions, system actions, web search, and verified `kill <app>` |
-| **Screen OCR / Color Picker / Region Snip** | `Ctrl+Alt+O` · `P` · `S` | Offline native WinRT OCR text extraction, pixel-accurate HEX/RGB Color Picker, and Region Snip directly to Island Shelf |
-| **Privacy, Tray & Self-Updater** | Built-in | Live mic privacy alerts + iPhone-style orange dot + 1-click mute all mics, Win10 native `ToolbarWindow32` tray support, and 1-click self-updater |
+| **Liquid Glass Clipboard Manager** | `Ctrl+Alt+V` | 40-item / 8-image in-memory history honoring Windows clipboard exclusion formats, live search, pin/delete, and auto-paste |
+| **DWM Keyboard Window Snapping** | `Ctrl+Alt+Arrows / 1–4 / 0 / Enter` | Flush halves, quadrants, center, and maximize/restore with DWM invisible-border compensation |
+| **Screen OCR / Color Picker / Region Snip** | `Ctrl+Alt+O` · `P` · `S` | Offline WinRT OCR text extraction, pixel-accurate HEX/RGB Color Picker, and Region Snip directly to Island Shelf |
+| **Privacy, Tray &amp; Self-Updater** | Built-in | Live mic privacy alerts + orange indicator dot + 1-click mute all mics, Win10 native tray support, and 1-click self-updater |
+
+</details>
 
 ---
 
-## Measured Footprint & Architecture Comparison
+## Known Limitations
 
-Sampled on Windows 11 (`ChalzDock.exe`, release build; memory rows from historical `v0.1.0` `Get-Process PrivateMemorySize64` sample — current `v1.7.0` with native D3D11 HLSL Liquid Glass runs `~52–64 MB` cold idle / `~2.3 MB` `--watchdog` — binary size & idle pacing reflect `v1.7.0`):
-
-| Area | `ChalzDock.exe` (Local Win11 Sample) | `--watchdog` Child Process | .NET / WPF Architecture (Illustrative) | Electron / JS Architecture (Illustrative) |
-| :--- | :--- | :--- | :--- | :--- |
-| **Private Memory (5s Cold Idle)** | **35.87 MB** (`v0.1.0` sample; `~52–64 MB` `v1.7.0` HLSL) | **1.81 MB** (`~2.3 MB` `v1.7.0`) | Managed CLR heap (~60–90 MB typical) | Multi-process Chromium (~150–300+ MB typical) |
-| **Private Memory (Active Popups)** | **51.55 MB** (`v0.1.0` `PrivateMemorySize64`) | **1.71 MB** | Retained visual tree | Persistent Chromium renderer |
-| **Executable Binary (`v1.7.0`)** | **3.75 MiB (`3,934,208` B, 1 EXE)** | Built into `ChalzDock.exe` | App + external .NET desktop runtime | App + bundled Chromium + Node.js runtime |
-| **Idle Event Pacing** | **150 ms `MsgWaitForMultipleObjects`** | **Kernel `INFINITE` process wait** | Framework dispatcher ticks | Blink / Node event loop |
-
-*Note: ChalzDock figures reflect a single-machine PowerShell `PrivateMemorySize64` sample (`working set` varies with Windows memory management); .NET/WPF and Electron entries describe typical architectural footprints rather than third-party benchmark runs.*
+- **USB / 2.4 GHz dongle peripherals:** Standard Windows HID does not expose battery `%` for wired or 2.4 GHz USB-dongle mice/keyboards, so Control Center → Devices shows their live connected status without `%` (Bluetooth devices with `DEVPKEY_Bluetooth_Battery` show live `%`).
+- **Apple AirPods on Windows:** Windows exposes a single battery reading when supported over HFP; separate left/right/case percentages are not exposed natively.
+- **QR Drop local Wi-Fi transfer:** Both devices must share the same local Wi-Fi/LAN; Windows Defender Firewall may prompt once on first session. Local HTTP is unencrypted over LAN and protected by an ephemeral 128-bit URL token with a 5-minute auto-stop.
+- **Release signing (`GPL-3.0-only`):** CI builds are unsigned unless code-signing secrets are configured; always verify the official SHA-256 checksum on [GitHub Releases](https://github.com/chals1029/ChalzDock/releases/latest) before running.
 
 ---
 
-## Architecture
+## Star History
 
-```text
-ChalzDock.exe (3.75 MiB · 3,934,208 bytes · Single Native Rust EXE)
- ├── --watchdog mode     → Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
- └── Main UI thread
-      ├── Win32 Event Loop  (DwmFlush VSync → 55ms Visualizers → 150ms MsgWait idle sleep)
-      ├── DirectComposition (Dock Bar, 11-Module Dynamic Island, D3D11 HLSL .cso Glass, 10s LazyPopup<T> reap)
-      ├── Physics Springs   (60/120 Hz cosine magnification + spring convergence)
-      └── Off-Thread Workers
-           ├── StatsWorker            (PDH / DXGI / ACPI telemetry + Peak Hours)
-           ├── ScreenTimeService      (100% local foreground focus & app categories)
-           ├── FileConverter          (Glass Prism batch JPG/PNG/HEIC/PDF + Win10 dynamic PDF DLL)
-           ├── AiAnalyticsManager     (Local Codex/ChatGPT & Claude CLI logs + quota bars)
-           ├── MultiMonitorController (Win32 DDC/CI per-monitor brightness/contrast/audio + Follow Display)
-           └── GSMTC / WASAPI / Shelf (Media priority, per-app audio, 40-item Clipboard, OCR/Snip/Picker)
-```
+<a href="https://www.star-history.com/?repos=chals1029%2FChalzDock&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=chals1029/ChalzDock&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=chals1029/ChalzDock&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=chals1029/ChalzDock&type=date&legend=top-left" />
+  </picture>
+</a>
 
 ---
 
-## Build from Source
+## Building from Source & Architecture
 
 ```powershell
 # Requires Rust (stable MSVC toolchain on Windows 10 / 11)
@@ -145,24 +197,33 @@ cargo build --release
 
 The standalone release binary is written to `target\release\ChalzDock.exe`.
 
+<details>
+<summary>Runtime &amp; worker architecture</summary>
+
+```text
+ChalzDock.exe (~4.05 MiB · Single Native Rust EXE)
+ ├── --watchdog mode     -> Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
+ └── Main UI thread
+      ├── Win32 Event Loop  (DwmFlush VSync -> 55ms Visualizers -> 150ms MsgWait idle sleep)
+      ├── DirectComposition (Dock Bar, 12-Module Dynamic Island, D3D11 HLSL .cso Glass, 10s LazyPopup<T> reap)
+      ├── Physics Springs   (60/120 Hz cosine magnification + spring convergence)
+      └── Off-Thread Workers
+           ├── StatsWorker            (PDH / DXGI / ACPI telemetry, 7-day Battery curve, BT & USB Devices)
+           ├── QrDropServer           (Ephemeral LAN HTTP Send/Receive, 128-bit token, 5m auto-stop)
+           ├── ScreenTimeService      (100% local foreground focus & app categories)
+           ├── FileConverter          (Glass Prism batch JPG/PNG/HEIC/PDF + Win10 dynamic PDF DLL)
+           ├── AiAnalyticsManager     (Local Codex/ChatGPT & Claude CLI logs + quota bars)
+           ├── MultiMonitorController (Win32 DDC/CI per-monitor brightness/contrast/audio + Follow Display)
+           └── GSMTC / WASAPI / Shelf (Media priority, per-app audio, 40-item Clipboard, OCR/Snip/Picker)
+```
+
+</details>
+
 ---
 
-## Privacy & Release Verification (`v1.7.0`)
+## Privacy & License
 
-- **Local-first & zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when signed in or reading local CLI credentials), and user-submitted Web Search.
-- **Reproducible CI builds:** Tagged releases (`v*`) are built on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) with SHA-256 checksums published on [GitHub Releases](https://github.com/chals1029/ChalzDock/releases).
-- **`v1.7.0` Binary Checksum (`ChalzDock.exe` — Unsigned GPL-3.0 CI Release):**
-  - **Signing status:** Unsigned binary (free & open-source GPL-3.0) — verify the official SHA-256 checksum below or on [GitHub Releases](https://github.com/chals1029/ChalzDock/releases/tag/v1.7.0) before running.
-  - **Size:** `3,934,208` bytes (`3.75 MiB`)
-  - **SHA-256:** `F530AF294A2BAE5C033518D704979917E6010FB02A5A8DF0F90B7E6C1172EC36`
-
----
-
-## License
-
-ChalzDock is free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)**.
-
-See [LICENSE](LICENSE) for the full text. You are free to use, study, modify, and redistribute ChalzDock, provided any distributed modifications are also released under GPL-3.0.
-
-### Third-Party Assets
-- **3D Weather Icons (`assets/weather_icons/*.png`):** Sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).
+- **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
+- **Release verification (`v1.8.0`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml). Check the official `v1.8.0` `ChalzDock.exe` SHA-256 checksum on [GitHub Releases](https://github.com/chals1029/ChalzDock/releases/tag/v1.8.0) (provisional release entry — locked to exact CI SHA-256 upon build completion).
+- **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
+- **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).

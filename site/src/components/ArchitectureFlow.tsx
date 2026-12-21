@@ -1,6 +1,6 @@
 import { useRef, useState, type CSSProperties } from 'react';
 import { motion, useInView, useReducedMotion } from 'motion/react';
-import { ARCH_SCHEMATIC_NODES, type ArchNodeId } from '../data/dockData';
+import { ARCH_SCHEMATIC_NODES, WINDOWS_RELEASE, type ArchNodeId } from '../data/dockData';
 import {
   EASE_OUT_STRONG,
   REDUCED_INSTANT,
@@ -19,7 +19,7 @@ interface SvgNodePlacement<T extends string> {
 }
 
 const WIN_SVG_NODES: SvgNodePlacement<ArchNodeId>[] = [
-  { id: 'root', x: 18, y: 120, w: 146, h: 64, sub: '3.75 MiB Single EXE' },
+  { id: 'root', x: 18, y: 120, w: 146, h: 64, sub: `${WINDOWS_RELEASE.sizeLabel} Single EXE` },
   { id: 'watchdog', x: 248, y: 24, w: 196, h: 56, sub: 'WaitForSingleObject(INFINITE)' },
   { id: 'taskbar', x: 540, y: 24, w: 196, h: 56, sub: 'Explorer & Game Guard' },
   { id: 'loop', x: 228, y: 124, w: 176, h: 58, sub: 'VSync · 55ms · 150ms' },

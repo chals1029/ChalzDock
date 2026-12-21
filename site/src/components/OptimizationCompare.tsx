@@ -25,15 +25,15 @@ const PILLAR_DELAYS = [0, 0.045, 0.085, 0.12, 0.15, 0.175] as const;
 function renderPillarMetric(id: string, fallback: string) {
   switch (id) {
     case 'single-exe':
-      return <NumberTicker value={3.75} decimals={2} suffix=" MiB" formatLocale={false} />;
+      return <NumberTicker value={4.05} decimals={2} suffix=" MiB" formatLocale={false} />;
     case 'adaptive-pacing':
       return <NumberTicker value={150} suffix="ms ↔ VSync" formatLocale={false} />;
     case 'lazy-reap':
       return <NumberTicker value={10} suffix="s Reap" formatLocale={false} />;
     case 'off-thread':
-      return <NumberTicker value={5} suffix=" Workers" formatLocale={false} />;
+      return <NumberTicker value={5} suffix="+ Workers" formatLocale={false} />;
     case 'watchdog':
-      return <NumberTicker value={2.3} decimals={1} prefix="~" suffix=" MB" formatLocale={false} />;
+      return <NumberTicker value={2.5} decimals={1} prefix="~" suffix=" MB" formatLocale={false} />;
     default:
       return fallback;
   }
@@ -321,7 +321,7 @@ export function OptimizationCompare() {
                     <SpecIcon className="h-4 w-4 text-[#9EA3B0]" />
                     {spec.label}
                   </h3>
-                  <span className="font-mono-tabular text-[11px] text-[#9EA3B0]">v1.7.0 Spec</span>
+                  <span className="font-mono-tabular text-[11px] text-[#9EA3B0]">v1.8.0 Spec</span>
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -366,9 +366,9 @@ export function OptimizationCompare() {
           <span className="font-mono-tabular text-[#C4C7D0]">51.6 MB</span> active) and measured
           Win11 Shell UI (<span className="font-mono-tabular text-[#C4C7D0]">239.7 MB</span>{' '}
           combined hosts). Current{' '}
-          <span className="font-mono-tabular text-[#C4C7D0]">v1.7.0</span> runs{' '}
-          <span className="font-mono-tabular text-[#C4C7D0]">~52–64 MB</span> cold idle plus{' '}
-          <span className="font-mono-tabular text-[#C4C7D0]">~2.3 MB</span>{' '}
+          <span className="font-mono-tabular text-[#C4C7D0]">v1.8.0</span> runs{' '}
+          <span className="font-mono-tabular text-[#C4C7D0]">~49–56 MB</span> cold idle plus{' '}
+          <span className="font-mono-tabular text-[#C4C7D0]">~2.5 MB</span>{' '}
           <span className="font-mono-tabular text-[#C4C7D0]">--watchdog</span>; WPF and Electron
           bars are illustrative architecture baselines.
         </p>

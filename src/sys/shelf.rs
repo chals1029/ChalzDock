@@ -326,6 +326,92 @@ impl ShelfStore {
         staged_paths.len()
     }
 
+    /// Inserts or refreshes a file item using already-known metadata without
+    /// performing synchronous filesystem or shell icon I/O on the UI thread.
+    /// Returns the Shelf item ID when inserted or matched.
+    pub fn push_known_file(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        size_bytes: u64,
+        icon: Option<RawIcon>,
+    ) -> Option<u64> {
+        let path_text = path.to_string_lossy().into_owned();
+        if path_text.trim().is_empty() {
+            return None;
+        }
+        let path_key = path_text.to_lowercase();
+        let hash = hash_value(&(CF_HDROP.0, &path_key));
+        if let Some(index) = self.find_matching(hash, |kind| {
+            matches!(kind, ShelfKind::File { path, .. } if path.to_lowercase() == path_key)
+        }) {
+            let item = &mut self.items[index];
+            let id = item.id;
+            let mut changed = false;
+            if let ShelfKind::File {
+                size_bytes: stored_size,
+                is_dir: stored_is_dir,
+                icon: stored_icon,
+                ..
+            } = &mut item.kind
+            {
+                if *stored_size != size_bytes || *stored_is_dir {
+                    *stored_size = size_bytes;
+                    *stored_is_dir = false;
+                    item.meta_label = file_label(size_bytes, false);
+                    changed = true;
+                }
+                if icon.is_some() && stored_icon.is_none() {
+                    *stored_icon = icon;
+                    changed = true;
+                }
+            }
+            if !self.move_to_front(index) && changed {
+                self.bump_version();
+            }
+            return Some(id);
+        }
+        self.make_room(false)?;
+        let display_name = if name.trim().is_empty() {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path_text.clone())
+        } else {
+            name
+        };
+        let id = self.insert(
+            ShelfKind::File {
+                path: path_text,
+                name: display_name,
+                size_bytes,
+                is_dir: false,
+                icon,
+            },
+            hash,
+            file_label(size_bytes, false),
+        );
+        Some(id)
+    }
+
+    /// Updates an existing Shelf file item's icon by ID only.
+    /// Never re-inserts an item that has been removed or cleared.
+    pub fn update_file_icon(&mut self, id: u64, icon: RawIcon) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        if let ShelfKind::File {
+            icon: stored_icon, ..
+        } = &mut item.kind
+        {
+            if stored_icon.is_none() {
+                *stored_icon = Some(icon);
+                self.bump_version();
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         let Some(index) = self.items.iter().position(|item| item.id == id) else {
             return false;

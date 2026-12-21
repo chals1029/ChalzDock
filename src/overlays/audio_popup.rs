@@ -9,6 +9,10 @@ use crate::sys::audio::{
 };
 use crate::sys::brightness::BrightnessController;
 use crate::sys::monitors::{DisplayTopology, MonitorSnapshot, MonitorsState};
+use crate::sys::power::{
+    BatteryDeviceKind, BatteryHealth, ConnectedBatteryDevice, ConnectedPeripheral,
+    PeripheralTransport,
+};
 use crate::sys::quick_controls::{
     open_accessibility_settings, open_battery_settings, open_bluetooth_settings,
     open_wifi_settings, open_windows_settings, open_windows_update, trigger_live_captions,
@@ -77,13 +81,26 @@ const WIFI_ROW_STRIDE: f32 = 48.0;
 const WIFI_PASSWORD_CARD_H: f32 = 118.0;
 const BT_ROW_H: f32 = 44.0;
 const BT_ROW_STRIDE: f32 = 46.0;
-const DEVICE_ROW_H: f32 = 36.0;
-const DEVICE_ROW_STRIDE: f32 = 38.0;
+const DEVICE_ROW_H: f32 = 38.0;
+const DEVICE_ROW_STRIDE: f32 = 40.0;
+const DEVICE_SECTION_HEADER_H: f32 = 22.0;
+const DEVICE_SECTION_GAP: f32 = 16.0;
+const BATTERY_RING_ROW_H: f32 = 88.0;
+const BATTERY_RING_ROW_GAP: f32 = 6.0;
+const BATTERY_RING_DIAMETER: f32 = 36.0;
+const PERIPHERAL_CARD_H: f32 = 50.0;
+const PERIPHERAL_CARD_GAP: f32 = 8.0;
+const FOOTER_TOAST_H: f32 = 26.0;
+const FOOTER_TOAST_OFFSET_Y: f32 = 30.0;
 
 // Liquid Glass accent colors
 const APPLE_BLUE_RGBA: (f32, f32, f32, f32) = (38.0 / 255.0, 132.0 / 255.0, 1.0, 0.96);
 const APPLE_BLUE_RGB: (f32, f32, f32) = (0.15, 0.52, 1.0);
 const LIGHT_GLASS_INK: (f32, f32, f32, f32) = (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, 0.98);
+const BATTERY_EMERALD_RGB: (f32, f32, f32) = (74.0 / 255.0, 222.0 / 255.0, 128.0 / 255.0);
+const BATTERY_AMBER_RGB: (f32, f32, f32) = (245.0 / 255.0, 185.0 / 255.0, 89.0 / 255.0);
+const BATTERY_ROSE_RGB: (f32, f32, f32) = (251.0 / 255.0, 113.0 / 255.0, 133.0 / 255.0);
+const BATTERY_PLATINUM_RGB: (f32, f32, f32) = (228.0 / 255.0, 228.0 / 255.0, 231.0 / 255.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioPopupOutcome {
@@ -488,6 +505,9 @@ pub struct AudioPopupView {
     outputs: Vec<AudioDeviceInfo>,
     inputs: Vec<AudioDeviceInfo>,
     sessions: Vec<AppAudioSession>,
+    battery: BatteryHealth,
+    connected_batteries: Vec<ConnectedBatteryDevice>,
+    connected_peripherals: Vec<ConnectedPeripheral>,
     monitors_cache: MonitorsState,
     pending_actions: Vec<AudioAction>,
     gpu_icons: HashMap<String, ID2D1Bitmap1>,
@@ -535,6 +555,7 @@ pub struct AudioPopupView {
     fmt_pct: IDWriteTextFormat,
     fmt_tab: IDWriteTextFormat,
     fmt_cap: IDWriteTextFormat,
+    fmt_ring_label: IDWriteTextFormat,
 }
 
 impl AudioPopupView {
@@ -568,6 +589,9 @@ impl AudioPopupView {
             outputs: Vec::new(),
             inputs: Vec::new(),
             sessions: Vec::new(),
+            battery: BatteryHealth::default(),
+            connected_batteries: Vec::new(),
+            connected_peripherals: Vec::new(),
             monitors_cache: MonitorsState::default(),
             pending_actions: Vec::new(),
             gpu_icons: HashMap::new(),
@@ -633,6 +657,12 @@ impl AudioPopupView {
             fmt_pct: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Right, false)?,
             fmt_tab: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Center, false)?,
             fmt_cap: gfx.create_text_format(11.0, FontWeight::Normal, TextAlign::Center, false)?,
+            fmt_ring_label: gfx.create_text_format(
+                10.0,
+                FontWeight::Normal,
+                TextAlign::Center,
+                false,
+            )?,
         })
     }
 
@@ -675,6 +705,23 @@ impl AudioPopupView {
 
     pub fn set_mic_usage(&mut self, state: MicUsageState) {
         self.mic_usage = state;
+    }
+
+    pub fn set_battery_devices(
+        &mut self,
+        health: BatteryHealth,
+        connected: Vec<ConnectedBatteryDevice>,
+    ) {
+        self.battery = health;
+        self.connected_batteries = connected;
+    }
+
+    pub fn set_connected_peripherals(&mut self, peripherals: Vec<ConnectedPeripheral>) {
+        self.connected_peripherals = peripherals;
+    }
+
+    pub fn is_devices_tab(&self) -> bool {
+        self.tab == AudioTab::Devices
     }
 
     pub fn reset_page(&mut self) {
@@ -1399,24 +1446,6 @@ impl AudioPopupView {
         self.surface.end_draw();
     }
 
-    fn draw_list_scrollbar(&self, viewport: D2D_RECT_F, scroll_y: f32, max_scroll: f32) {
-        if max_scroll <= 0.5 {
-            return;
-        }
-        let vp_h = (viewport.bottom - viewport.top).max(1.0);
-        let track_pad = 8.0;
-        let track_h = (vp_h - track_pad * 2.0).max(16.0);
-        let total_h = vp_h + max_scroll;
-        let thumb_h = ((vp_h / total_h) * track_h).clamp(20.0, track_h);
-        let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = viewport.top + track_pad + frac * (track_h - thumb_h);
-        self.surface.fill_rounded_rect(
-            rect_f(viewport.right - 5.0, thumb_y, 2.5, thumb_h),
-            1.25,
-            (1.0, 1.0, 1.0, 0.28),
-        );
-    }
-
     fn draw_glass_plate(&self, rect: D2D_RECT_F, radius: f32) {
         // Decluttered translucent glass plate: subtle 0.10 dark glass fill + faint 1px specular hairline
         self.surface
@@ -2025,7 +2054,14 @@ impl AudioPopupView {
         );
         y += 19.0;
 
-        let max_bottom = footer_y - 8.0;
+        let max_bottom = footer_status_toast_rect(
+            self.tab,
+            self.page,
+            self.w,
+            self.h,
+            qc.status_note.is_some(),
+        )
+        .map_or(footer_y - 8.0, |toast_r| toast_r.top - 8.0);
         if self.sessions.is_empty() {
             self.max_list_scroll_y = 0.0;
             self.list_scroll_y = 0.0;
@@ -2183,7 +2219,6 @@ impl AudioPopupView {
         if clipped {
             self.surface.pop_rounded_clip();
         }
-        self.draw_list_scrollbar(mixer_plate, self.list_scroll_y, max_scroll);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3403,13 +3438,19 @@ impl AudioPopupView {
         if clipped {
             self.surface.pop_rounded_clip();
         }
-        self.draw_list_scrollbar(list_plate, self.list_scroll_y, max_scroll);
     }
 
     fn draw_bluetooth_picker(&mut self, cfg: &AppConfig, qc: &QuickControlsSnapshot) {
         let tokens = ThemeTokens::from_config(cfg);
         let footer_y = self.h - FOOTER_H;
-        let max_bottom = footer_y - 8.0;
+        let max_bottom = footer_status_toast_rect(
+            self.tab,
+            self.page,
+            self.w,
+            self.h,
+            qc.status_note.is_some(),
+        )
+        .map_or(footer_y - 8.0, |toast_r| toast_r.top - 8.0);
         let content_w = self.w - SHELL_PAD_X * 2.0;
         let y = CONTENT_TOP_Y;
 
@@ -3577,7 +3618,6 @@ impl AudioPopupView {
         if clipped {
             self.surface.pop_rounded_clip();
         }
-        self.draw_list_scrollbar(list_plate, self.list_scroll_y, max_scroll);
     }
 
     fn draw_displays_tab(&mut self, cfg: &AppConfig, monitors: &MonitorsState) {
@@ -3916,7 +3956,6 @@ impl AudioPopupView {
         if clipped {
             self.surface.pop_rounded_clip();
         }
-        self.draw_list_scrollbar(viewport, self.list_scroll_y, max_scroll);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4210,6 +4249,44 @@ impl AudioPopupView {
         }
     }
 
+    fn draw_devices_section_header(
+        &self,
+        cfg: &AppConfig,
+        title: &str,
+        count: usize,
+        y: f32,
+        viewport: D2D_RECT_F,
+        content_w: f32,
+    ) {
+        let hdr_r = rect_f(SHELL_PAD_X, y, content_w, DEVICE_SECTION_HEADER_H);
+        if clip_rect_to_viewport(hdr_r, viewport).is_none() {
+            return;
+        }
+        self.surface.draw_text_themed(
+            cfg,
+            title,
+            &self.fmt_sec,
+            rect_f(SHELL_PAD_X + 2.0, y + 3.0, content_w - 34.0, 15.0),
+            (0.76, 0.80, 0.88, 0.86),
+        );
+        if count > 0 {
+            let pill_w = if count >= 10 { 26.0 } else { 22.0 };
+            let pill_h = 16.0;
+            let pill_r = rect_f(SHELL_PAD_X + content_w - pill_w, y + 2.0, pill_w, pill_h);
+            self.surface
+                .fill_rounded_rect(pill_r, pill_h * 0.5, (1.0, 1.0, 1.0, 0.075));
+            self.surface
+                .stroke_rounded_rect(pill_r, pill_h * 0.5, 0.75, (1.0, 1.0, 1.0, 0.13));
+            self.surface.draw_text_themed(
+                cfg,
+                &count.to_string(),
+                &self.fmt_ring_label,
+                rect_f(pill_r.left, pill_r.top + 1.0, pill_w, pill_h - 1.0),
+                (0.84, 0.88, 0.94, 0.90),
+            );
+        }
+    }
+
     fn draw_devices_tab(&mut self, cfg: &AppConfig) {
         let footer_y = self.h - FOOTER_H;
         let max_bottom = footer_y - 8.0;
@@ -4217,17 +4294,20 @@ impl AudioPopupView {
         let avail_h = (max_bottom - CONTENT_TOP_Y).max(0.0);
         let viewport = rect_f(SHELL_PAD_X, CONTENT_TOP_Y, content_w, avail_h);
 
-        let group_plate_h = |count: usize| -> f32 {
-            if count == 0 {
-                42.0
-            } else {
-                12.0 + (count as f32) * DEVICE_ROW_STRIDE - (DEVICE_ROW_STRIDE - DEVICE_ROW_H)
-            }
-        };
         let outs = self.outputs.clone();
         let ins = self.inputs.clone();
-        let total_h =
-            2.0 + 20.0 + group_plate_h(outs.len()) + 14.0 + 20.0 + group_plate_h(ins.len()) + 4.0;
+        let peripherals = self.connected_peripherals.clone();
+        let ring_count = usize::from(self.battery.has_battery)
+            + self.connected_batteries.len().min(4);
+        let show_battery = ring_count > 0;
+        let show_peripherals = !peripherals.is_empty();
+        let total_h = devices_tab_content_height(
+            self.battery.has_battery,
+            self.connected_batteries.len(),
+            peripherals.len(),
+            outs.len(),
+            ins.len(),
+        );
         let max_scroll = (total_h - avail_h).max(0.0);
         self.max_list_scroll_y = max_scroll;
         self.list_scroll_y = self.list_scroll_y.clamp(0.0, max_scroll);
@@ -4236,33 +4316,581 @@ impl AudioPopupView {
         let clipped = self.surface.push_rounded_clip(clip_r, 14.0);
         let mut y = CONTENT_TOP_Y + 2.0 - self.list_scroll_y;
 
-        self.surface.draw_text_themed(
-            cfg,
-            "OUTPUT DEVICES",
-            &self.fmt_sec,
-            rect_f(SHELL_PAD_X + 2.0, y, content_w, 15.0),
-            (0.76, 0.82, 0.90, 0.86),
-        );
-        y += 20.0;
+        if show_battery {
+            self.draw_devices_section_header(cfg, "BATTERY", ring_count, y, viewport, content_w);
+            y += DEVICE_SECTION_HEADER_H;
+            y = self.draw_battery_rings_plate(cfg, y, viewport, content_w);
+            y += DEVICE_SECTION_GAP;
+        }
 
-        y = self.draw_device_group_plate(cfg, y, viewport, content_w, &outs);
-        y += 14.0;
+        if show_peripherals {
+            self.draw_devices_section_header(
+                cfg,
+                "PERIPHERALS",
+                peripherals.len(),
+                y,
+                viewport,
+                content_w,
+            );
+            y += DEVICE_SECTION_HEADER_H;
+            y = self.draw_peripherals_grid(cfg, y, viewport, content_w, &peripherals);
+            y += DEVICE_SECTION_GAP;
+        }
 
-        self.surface.draw_text_themed(
-            cfg,
-            "INPUT DEVICES",
-            &self.fmt_sec,
-            rect_f(SHELL_PAD_X + 2.0, y, content_w, 15.0),
-            (0.76, 0.82, 0.90, 0.86),
-        );
-        y += 20.0;
+        self.draw_devices_section_header(cfg, "AUDIO OUTPUT", outs.len(), y, viewport, content_w);
+        y += DEVICE_SECTION_HEADER_H;
+        y = self.draw_device_group_plate(cfg, y, viewport, content_w, &outs, false);
+        y += DEVICE_SECTION_GAP;
 
-        let _ = self.draw_device_group_plate(cfg, y, viewport, content_w, &ins);
+        self.draw_devices_section_header(cfg, "AUDIO INPUT", ins.len(), y, viewport, content_w);
+        y += DEVICE_SECTION_HEADER_H;
+        let _ = self.draw_device_group_plate(cfg, y, viewport, content_w, &ins, true);
 
         if clipped {
             self.surface.pop_rounded_clip();
         }
-        self.draw_list_scrollbar(viewport, self.list_scroll_y, max_scroll);
+    }
+
+    fn draw_peripherals_grid(
+        &self,
+        cfg: &AppConfig,
+        y: f32,
+        viewport: D2D_RECT_F,
+        content_w: f32,
+        peripherals: &[ConnectedPeripheral],
+    ) -> f32 {
+        if peripherals.is_empty() {
+            return y;
+        }
+        let grid_h = peripheral_grid_height(peripherals.len());
+        let grid_r = rect_f(SHELL_PAD_X, y, content_w, grid_h);
+        if clip_rect_to_viewport(grid_r, viewport).is_none() {
+            return grid_r.bottom;
+        }
+        let cards = peripheral_card_rects(SHELL_PAD_X, y, content_w, peripherals.len());
+        for (card_r, dev) in cards.iter().zip(peripherals.iter()) {
+            if clip_rect_to_viewport(*card_r, viewport).is_none() {
+                continue;
+            }
+            self.draw_glass_plate(*card_r, 14.0);
+
+            // Frosted 26x26 circular vector icon badge
+            let bcx = card_r.left + 22.0;
+            let bcy = card_r.top + PERIPHERAL_CARD_H * 0.5;
+            self.surface
+                .fill_ellipse(bcx, bcy, 13.0, 13.0, (1.0, 1.0, 1.0, 0.08));
+            self.surface
+                .stroke_ellipse(bcx, bcy, 13.0, 13.0, 0.85, (1.0, 1.0, 1.0, 0.14));
+            self.draw_peripheral_icon(dev.kind, dev.transport, bcx, bcy, (0.93, 0.95, 0.99, 0.95));
+
+            let text_x = card_r.left + 42.0;
+            let text_w = (card_r.right - 10.0 - text_x).max(20.0);
+            let trimmed_name =
+                truncate_text_to_width(&self.dwrite, &self.fmt_name, &dev.name, text_w);
+            self.surface.draw_text_themed(
+                cfg,
+                &trimmed_name,
+                &self.fmt_name,
+                rect_f(text_x, card_r.top + 9.0, text_w, 16.0),
+                (0.96, 0.97, 0.99, 0.98),
+            );
+
+            // Subtle emerald live indicator dot + compact USB / 2.4G sub-label
+            let dot_cx = text_x + 3.0;
+            let dot_cy = card_r.top + 34.0;
+            self.surface.fill_ellipse(
+                dot_cx,
+                dot_cy,
+                4.0,
+                4.0,
+                (
+                    BATTERY_EMERALD_RGB.0,
+                    BATTERY_EMERALD_RGB.1,
+                    BATTERY_EMERALD_RGB.2,
+                    0.22,
+                ),
+            );
+            self.surface.fill_ellipse(
+                dot_cx,
+                dot_cy,
+                2.2,
+                2.2,
+                (
+                    BATTERY_EMERALD_RGB.0,
+                    BATTERY_EMERALD_RGB.1,
+                    BATTERY_EMERALD_RGB.2,
+                    0.94,
+                ),
+            );
+            let transport_label = peripheral_transport_label(dev.transport);
+            self.surface.draw_text_themed(
+                cfg,
+                transport_label,
+                &self.fmt_sub,
+                rect_f(text_x + 10.0, card_r.top + 26.5, (text_w - 10.0).max(16.0), 15.0),
+                (0.68, 0.72, 0.80, 0.88),
+            );
+        }
+
+        grid_r.bottom
+    }
+
+    fn draw_peripheral_icon(
+        &self,
+        kind: BatteryDeviceKind,
+        transport: PeripheralTransport,
+        cx: f32,
+        cy: f32,
+        col: (f32, f32, f32, f32),
+    ) {
+        match kind {
+            BatteryDeviceKind::Keyboard => {
+                self.draw_battery_ring_device_icon(BatteryRingIcon::Keyboard, cx, cy, col);
+            }
+            BatteryDeviceKind::Mouse => {
+                self.draw_battery_ring_device_icon(BatteryRingIcon::Mouse, cx, cy, col);
+            }
+            BatteryDeviceKind::Gamepad => {
+                self.draw_battery_ring_device_icon(BatteryRingIcon::Gamepad, cx, cy, col);
+            }
+            BatteryDeviceKind::Headphones => {
+                self.draw_battery_ring_device_icon(BatteryRingIcon::Headphones, cx, cy, col);
+            }
+            BatteryDeviceKind::Other => match transport {
+                PeripheralTransport::Wireless => {
+                    // Crisp Wireless Dongle + twin radiating signal arcs
+                    self.surface.stroke_rounded_rect(
+                        rect_f(cx - 3.0, cy - 0.4, 6.0, 5.2),
+                        1.3,
+                        1.25,
+                        col,
+                    );
+                    self.surface
+                        .fill_rounded_rect(rect_f(cx - 1.7, cy + 4.8, 3.4, 1.6), 0.5, col);
+                    self.surface
+                        .draw_arc(cx, cy - 1.0, 3.1, -135.0, 90.0, 1.2, col);
+                    self.surface
+                        .draw_arc(cx, cy - 1.0, 5.4, -135.0, 90.0, 1.15, col);
+                }
+                PeripheralTransport::Usb => {
+                    // Crisp geometric USB plug connector
+                    self.surface.stroke_rounded_rect(
+                        rect_f(cx - 2.5, cy - 5.6, 5.0, 3.8),
+                        0.8,
+                        1.15,
+                        col,
+                    );
+                    self.surface
+                        .fill_ellipse(cx - 1.0, cy - 3.7, 0.55, 0.55, col);
+                    self.surface
+                        .fill_ellipse(cx + 1.0, cy - 3.7, 0.55, 0.55, col);
+                    self.surface.stroke_rounded_rect(
+                        rect_f(cx - 3.5, cy - 1.8, 7.0, 4.6),
+                        1.3,
+                        1.25,
+                        col,
+                    );
+                    self.surface
+                        .draw_line(cx, cy + 2.8, cx, cy + 5.7, 1.35, col);
+                }
+            },
+        }
+    }
+
+    fn draw_battery_rings_plate(
+        &self,
+        cfg: &AppConfig,
+        y: f32,
+        viewport: D2D_RECT_F,
+        content_w: f32,
+    ) -> f32 {
+        let entries = build_battery_ring_entries(self.battery, &self.connected_batteries);
+        if entries.is_empty() {
+            return y;
+        }
+        let plate_h = battery_rings_plate_height(entries.len());
+        let plate_r = rect_f(SHELL_PAD_X, y, content_w, plate_h);
+        if clip_rect_to_viewport(plate_r, viewport).is_none() {
+            return plate_r.bottom;
+        }
+        self.draw_glass_plate(plate_r, 16.0);
+
+        let slots = battery_rings_slot_rects(plate_r, entries.len());
+        if entries.len() > 4 {
+            let split_y = plate_r.top + BATTERY_RING_ROW_H + BATTERY_RING_ROW_GAP * 0.5;
+            self.surface.draw_line(
+                plate_r.left + 14.0,
+                split_y,
+                plate_r.right - 14.0,
+                split_y,
+                0.75,
+                (1.0, 1.0, 1.0, 0.07),
+            );
+        }
+
+        let radius = BATTERY_RING_DIAMETER * 0.5;
+        for (idx, (slot, entry)) in slots.iter().zip(entries.iter()).enumerate() {
+            let col_in_row = idx % 4;
+            if col_in_row > 0 {
+                self.surface.draw_line(
+                    slot.left,
+                    slot.top + 14.0,
+                    slot.left,
+                    slot.bottom - 12.0,
+                    0.75,
+                    (1.0, 1.0, 1.0, 0.06),
+                );
+            }
+            let sw = (slot.right - slot.left).max(0.0);
+            if sw < 38.0 {
+                continue;
+            }
+            let rcx = (slot.left + slot.right) * 0.5;
+            let rcy = slot.top + 10.0 + radius;
+            self.draw_battery_ring_glyph(
+                rcx,
+                rcy,
+                radius,
+                2.9,
+                entry.percent,
+                entry.charging,
+                entry.ac_online,
+                entry.is_laptop,
+                entry.icon,
+            );
+
+            let tw = (sw - 8.0).max(16.0);
+            let tx = slot.left + 4.0;
+            self.surface.draw_text_themed(
+                cfg,
+                &format!("{}%", entry.percent),
+                &self.fmt_tab,
+                rect_f(tx, slot.top + 50.0, tw, 15.0),
+                (0.97, 0.98, 1.0, 0.98),
+            );
+            let row_slots = if idx < 4 {
+                entries.len().min(4)
+            } else {
+                entries.len() - 4
+            };
+            let max_chars = match row_slots {
+                1..=2 => 18,
+                3 => 14,
+                _ => 11,
+            };
+            let short_label = truncate_ring_device_name(&entry.label, max_chars);
+            self.surface.draw_text_themed(
+                cfg,
+                &short_label,
+                &self.fmt_ring_label,
+                rect_f(tx, slot.top + 66.0, tw, 15.0),
+                (0.68, 0.72, 0.80, 0.90),
+            );
+        }
+
+        plate_r.bottom
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_battery_ring_glyph(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke: f32,
+        percent: u8,
+        charging: bool,
+        ac_online: bool,
+        is_laptop: bool,
+        icon: BatteryRingIcon,
+    ) {
+        let pct = percent.min(100);
+        let inner_r = (radius - stroke * 0.45).max(1.0);
+        // Recessed smoked dark-glass inner well + 360deg track
+        self.surface
+            .fill_ellipse(cx, cy, inner_r, inner_r, (0.04, 0.05, 0.08, 0.48));
+        self.surface
+            .stroke_ellipse(cx, cy, radius, radius, stroke, (1.0, 1.0, 1.0, 0.11));
+
+        let rgb = battery_ring_accent_rgb(pct, charging);
+        let sweep = battery_ring_sweep_deg(pct);
+        if sweep > 0.01 {
+            // Subtle luminous halo arc + crisp primary arc
+            self.surface.draw_arc(
+                cx,
+                cy,
+                radius,
+                -90.0,
+                sweep,
+                stroke * 1.6,
+                (rgb.0, rgb.1, rgb.2, 0.18),
+            );
+            self.surface.draw_arc(
+                cx,
+                cy,
+                radius,
+                -90.0,
+                sweep,
+                stroke,
+                (rgb.0, rgb.1, rgb.2, 0.96),
+            );
+        }
+
+        self.draw_battery_ring_device_icon(icon, cx, cy, (0.94, 0.96, 0.99, 0.95));
+
+        // Bottom-right charging bolt badge (or subtle AC plug dot when ac_online && !charging)
+        if is_laptop && (charging || ac_online) {
+            let bx = cx + radius * 0.72;
+            let by = cy + radius * 0.72;
+            if charging {
+                let br = 5.4;
+                self.surface
+                    .fill_ellipse(bx, by, br + 1.1, br + 1.1, (0.06, 0.07, 0.09, 0.96));
+                self.surface.fill_ellipse(
+                    bx,
+                    by,
+                    br,
+                    br,
+                    (
+                        BATTERY_EMERALD_RGB.0,
+                        BATTERY_EMERALD_RGB.1,
+                        BATTERY_EMERALD_RGB.2,
+                        0.26,
+                    ),
+                );
+                self.surface.stroke_ellipse(
+                    bx,
+                    by,
+                    br,
+                    br,
+                    0.85,
+                    (
+                        BATTERY_EMERALD_RGB.0,
+                        BATTERY_EMERALD_RGB.1,
+                        BATTERY_EMERALD_RGB.2,
+                        0.90,
+                    ),
+                );
+                let bolt = (0.94, 1.0, 0.96, 0.98);
+                self.surface
+                    .draw_line(bx + 0.5, by - 2.6, bx - 1.2, by + 0.2, 1.15, bolt);
+                self.surface
+                    .draw_line(bx - 1.2, by + 0.2, bx + 0.9, by + 0.2, 1.15, bolt);
+                self.surface
+                    .draw_line(bx + 0.9, by + 0.2, bx - 0.6, by + 2.7, 1.15, bolt);
+            } else {
+                // Subtle AC plug indicator badge
+                let br = 4.6;
+                self.surface
+                    .fill_ellipse(bx, by, br + 1.0, br + 1.0, (0.06, 0.07, 0.09, 0.94));
+                self.surface.fill_ellipse(
+                    bx,
+                    by,
+                    br,
+                    br,
+                    (
+                        BATTERY_PLATINUM_RGB.0,
+                        BATTERY_PLATINUM_RGB.1,
+                        BATTERY_PLATINUM_RGB.2,
+                        0.18,
+                    ),
+                );
+                self.surface.stroke_ellipse(
+                    bx,
+                    by,
+                    br,
+                    br,
+                    0.85,
+                    (
+                        BATTERY_PLATINUM_RGB.0,
+                        BATTERY_PLATINUM_RGB.1,
+                        BATTERY_PLATINUM_RGB.2,
+                        0.72,
+                    ),
+                );
+                self.surface.fill_ellipse(
+                    bx,
+                    by,
+                    1.6,
+                    1.6,
+                    (
+                        BATTERY_PLATINUM_RGB.0,
+                        BATTERY_PLATINUM_RGB.1,
+                        BATTERY_PLATINUM_RGB.2,
+                        0.96,
+                    ),
+                );
+            }
+        }
+    }
+
+    fn draw_battery_ring_device_icon(
+        &self,
+        icon: BatteryRingIcon,
+        cx: f32,
+        cy: f32,
+        col: (f32, f32, f32, f32),
+    ) {
+        let sw = 1.3;
+        match icon {
+            BatteryRingIcon::Laptop => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(cx - 4.8, cy - 3.8, 9.6, 6.2),
+                    1.1,
+                    sw,
+                    col,
+                );
+                self.surface
+                    .draw_line(cx - 6.4, cy + 3.8, cx + 6.4, cy + 3.8, 1.5, col);
+            }
+            BatteryRingIcon::Headphones => {
+                self.surface
+                    .draw_arc(cx, cy + 0.6, 5.0, 180.0, 180.0, sw, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(cx - 6.1, cy + 0.2, 2.3, 4.5), 1.0, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(cx + 3.8, cy + 0.2, 2.3, 4.5), 1.0, col);
+            }
+            BatteryRingIcon::Mouse => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(cx - 3.7, cy - 5.2, 7.4, 10.4),
+                    3.5,
+                    sw,
+                    col,
+                );
+                self.surface
+                    .draw_line(cx, cy - 3.1, cx, cy - 0.8, 1.35, col);
+            }
+            BatteryRingIcon::Keyboard => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(cx - 6.0, cy - 3.4, 12.0, 6.8),
+                    1.2,
+                    sw,
+                    col,
+                );
+                for i in 0..4 {
+                    let kx = cx - 4.0 + i as f32 * 2.65;
+                    self.surface
+                        .fill_rounded_rect(rect_f(kx - 0.7, cy - 1.9, 1.4, 1.2), 0.3, col);
+                }
+                self.surface
+                    .draw_line(cx - 2.9, cy + 1.5, cx + 2.9, cy + 1.5, 1.25, col);
+            }
+            BatteryRingIcon::Gamepad => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(cx - 5.9, cy - 3.2, 11.8, 6.4),
+                    2.8,
+                    sw,
+                    col,
+                );
+                self.surface
+                    .draw_line(cx - 3.7, cy, cx - 1.5, cy, 1.15, col);
+                self.surface
+                    .draw_line(cx - 2.6, cy - 1.1, cx - 2.6, cy + 1.1, 1.15, col);
+                self.surface
+                    .fill_ellipse(cx + 2.1, cy - 0.9, 0.9, 0.9, col);
+                self.surface
+                    .fill_ellipse(cx + 3.6, cy + 0.8, 0.9, 0.9, col);
+            }
+            BatteryRingIcon::Other => {
+                self.surface
+                    .draw_line(cx, cy - 5.2, cx, cy + 5.2, sw, col);
+                self.surface
+                    .draw_line(cx, cy - 5.2, cx + 3.2, cy - 2.2, sw, col);
+                self.surface
+                    .draw_line(cx + 3.2, cy - 2.2, cx - 2.6, cy + 2.3, sw, col);
+                self.surface
+                    .draw_line(cx, cy + 5.2, cx + 3.2, cy + 2.2, sw, col);
+                self.surface
+                    .draw_line(cx + 3.2, cy + 2.2, cx - 2.6, cy - 2.3, sw, col);
+            }
+        }
+    }
+
+    fn draw_audio_device_icon(
+        &self,
+        kind: AudioDeviceIconKind,
+        cx: f32,
+        cy: f32,
+        col: (f32, f32, f32, f32),
+    ) {
+        let sw = 1.3;
+        match kind {
+            AudioDeviceIconKind::Headphones => {
+                self.surface
+                    .draw_arc(cx, cy + 0.7, 4.9, 180.0, 180.0, sw, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(cx - 6.0, cy + 0.2, 2.3, 4.5), 1.0, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(cx + 3.7, cy + 0.2, 2.3, 4.5), 1.0, col);
+            }
+            AudioDeviceIconKind::Display => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(cx - 5.6, cy - 4.3, 11.2, 7.2),
+                    1.4,
+                    sw,
+                    col,
+                );
+                self.surface
+                    .draw_line(cx, cy + 2.9, cx, cy + 4.9, sw, col);
+                self.surface
+                    .draw_line(cx - 3.0, cy + 5.0, cx + 3.0, cy + 5.0, sw, col);
+            }
+            AudioDeviceIconKind::Speaker => {
+                // Crisp geometric speaker body + cone + twin acoustic waves
+                self.surface
+                    .fill_rounded_rect(rect_f(cx - 5.4, cy - 2.2, 2.6, 4.4), 0.7, col);
+                self.surface
+                    .draw_line(cx - 2.8, cy - 2.0, cx + 0.4, cy - 4.6, sw, col);
+                self.surface
+                    .draw_line(cx - 2.8, cy + 2.0, cx + 0.4, cy + 4.6, sw, col);
+                self.surface
+                    .draw_line(cx + 0.4, cy - 4.6, cx + 0.4, cy + 4.6, sw, col);
+                self.surface
+                    .draw_arc(cx + 0.4, cy, 3.0, -48.0, 96.0, 1.2, col);
+                self.surface
+                    .draw_arc(cx + 0.4, cy, 5.2, -48.0, 96.0, 1.2, col);
+            }
+            AudioDeviceIconKind::Headset => {
+                // Headphones arch + earcups + boom microphone
+                self.surface
+                    .draw_arc(cx, cy - 0.1, 4.7, 180.0, 180.0, sw, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(cx - 5.8, cy - 0.4, 2.2, 4.0), 0.9, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(cx + 3.6, cy - 0.4, 2.2, 4.0), 0.9, col);
+                self.surface
+                    .draw_line(cx - 4.6, cy + 3.4, cx - 1.2, cy + 5.4, 1.2, col);
+                self.surface
+                    .fill_ellipse(cx + 0.2, cy + 5.4, 1.3, 1.0, col);
+            }
+            AudioDeviceIconKind::Webcam => {
+                // Circular lens housing + aperture ring + monitor clip foot
+                self.surface.stroke_ellipse(cx, cy - 1.0, 4.5, 4.5, sw, col);
+                self.surface
+                    .stroke_ellipse(cx, cy - 1.0, 1.8, 1.8, 1.15, col);
+                self.surface
+                    .draw_line(cx - 2.4, cy + 3.3, cx - 3.8, cy + 5.1, 1.2, col);
+                self.surface
+                    .draw_line(cx + 2.4, cy + 3.3, cx + 3.8, cy + 5.1, 1.2, col);
+                self.surface
+                    .draw_line(cx - 4.2, cy + 5.2, cx + 4.2, cy + 5.2, 1.3, col);
+            }
+            AudioDeviceIconKind::Microphone => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(cx - 2.1, cy - 5.2, 4.2, 6.2),
+                    2.1,
+                    sw,
+                    col,
+                );
+                self.surface
+                    .draw_arc(cx, cy - 0.7, 4.0, 12.0, 156.0, 1.25, col);
+                self.surface
+                    .draw_line(cx, cy + 3.3, cx, cy + 5.4, 1.25, col);
+                self.surface
+                    .draw_line(cx - 2.4, cy + 5.4, cx + 2.4, cy + 5.4, 1.25, col);
+            }
+        }
     }
 
     fn draw_device_group_plate(
@@ -4272,6 +4900,7 @@ impl AudioPopupView {
         viewport: D2D_RECT_F,
         content_w: f32,
         devices: &[AudioDeviceInfo],
+        is_input: bool,
     ) -> f32 {
         let tokens = ThemeTokens::from_config(cfg);
         if devices.is_empty() {
@@ -4311,12 +4940,12 @@ impl AudioPopupView {
             };
             if i > 0 {
                 self.surface.draw_line(
-                    plate_r.left + 32.0,
+                    plate_r.left + 50.0,
                     ry - 1.0,
                     plate_r.right - 12.0,
                     ry - 1.0,
                     0.75,
-                    (1.0, 1.0, 1.0, 0.07),
+                    (1.0, 1.0, 1.0, 0.065),
                 );
             }
             let hov = self.is_hovered(hit_r);
@@ -4325,44 +4954,82 @@ impl AudioPopupView {
                     r,
                     11.0,
                     if hov {
-                        (0.15, 0.52, 1.0, 0.30)
+                        (0.86, 0.92, 1.0, 0.16)
                     } else {
-                        (0.15, 0.52, 1.0, 0.22)
+                        (0.86, 0.92, 1.0, 0.12)
                     },
                 );
                 self.surface
-                    .stroke_rounded_rect(r, 11.0, 0.85, (0.45, 0.76, 1.0, 0.44));
+                    .stroke_rounded_rect(r, 11.0, 0.85, (0.86, 0.93, 1.0, 0.34));
+                self.surface.draw_line(
+                    r.left + 12.0,
+                    r.top + 0.9,
+                    r.right - 12.0,
+                    r.top + 0.9,
+                    0.75,
+                    (1.0, 1.0, 1.0, 0.18),
+                );
             } else if hov {
                 self.surface
-                    .fill_rounded_rect(r, 11.0, (1.0, 1.0, 1.0, 0.09));
+                    .fill_rounded_rect(r, 11.0, (1.0, 1.0, 1.0, 0.08));
             }
 
-            if dev.is_default {
-                self.surface.fill_rounded_rect(
-                    rect_f(r.left + 10.0, r.top + 14.0, 8.0, 8.0),
-                    4.0,
-                    APPLE_BLUE_RGBA,
-                );
-                self.surface.stroke_rounded_rect(
-                    rect_f(r.left + 10.0, r.top + 14.0, 8.0, 8.0),
-                    4.0,
-                    1.0,
-                    (0.85, 0.94, 1.0, 0.90),
-                );
+            // Frosted 26x26 circular icon badge with classified Direct2D geometric icon
+            let bcx = r.left + 21.0;
+            let bcy = r.top + DEVICE_ROW_H * 0.5;
+            let (badge_fill, badge_rim, icon_col) = if dev.is_default {
+                (
+                    (0.86, 0.92, 1.0, 0.22),
+                    (0.92, 0.96, 1.0, 0.52),
+                    (0.99, 0.99, 1.0, 0.98),
+                )
             } else {
-                self.surface.stroke_rounded_rect(
-                    rect_f(r.left + 10.0, r.top + 14.0, 8.0, 8.0),
-                    4.0,
-                    1.2,
-                    (1.0, 1.0, 1.0, 0.34),
+                (
+                    (1.0, 1.0, 1.0, if hov { 0.12 } else { 0.07 }),
+                    (1.0, 1.0, 1.0, if hov { 0.20 } else { 0.12 }),
+                    (0.86, 0.89, 0.94, if hov { 0.96 } else { 0.82 }),
+                )
+            };
+            self.surface.fill_ellipse(bcx, bcy, 13.0, 13.0, badge_fill);
+            self.surface
+                .stroke_ellipse(bcx, bcy, 13.0, 13.0, 0.85, badge_rim);
+            let icon_kind = classify_audio_device_icon(&dev.name, is_input);
+            self.draw_audio_device_icon(icon_kind, bcx, bcy, icon_col);
+
+            // Right-side crisp vector checkmark on active default device
+            if dev.is_default {
+                let chk_cx = r.right - 16.0;
+                let chk_cy = bcy;
+                let chk_col = (0.92, 0.96, 1.0, 0.98);
+                self.surface.draw_line(
+                    chk_cx - 4.2,
+                    chk_cy + 0.2,
+                    chk_cx - 1.1,
+                    chk_cy + 3.4,
+                    1.65,
+                    chk_col,
+                );
+                self.surface.draw_line(
+                    chk_cx - 1.1,
+                    chk_cy + 3.4,
+                    chk_cx + 4.4,
+                    chk_cy - 3.3,
+                    1.65,
+                    chk_col,
                 );
             }
 
+            let text_x = r.left + 42.0;
+            let right_reserve = if dev.is_default { 34.0 } else { 12.0 };
+            let text_w = (r.right - right_reserve - text_x).max(20.0);
+            let display_name = format_audio_device_display_name(&dev.name);
+            let trimmed_name =
+                truncate_text_to_width(&self.dwrite, &self.fmt_name, &display_name, text_w);
             self.surface.draw_text_themed(
                 cfg,
-                &dev.name,
+                &trimmed_name,
                 &self.fmt_name,
-                rect_f(r.left + 26.0, r.top + 9.0, r.right - r.left - 36.0, 18.0),
+                rect_f(text_x, r.top + 10.0, text_w, 18.0),
                 if dev.is_default {
                     (1.0, 1.0, 1.0, 1.0)
                 } else {
@@ -4520,6 +5187,38 @@ impl AudioPopupView {
         }
         self.hits.push((gear_r, HitAction::OpenWindowsSettings));
 
+        // Optional full-width floating toast pill right ABOVE the footer line (Controls only; never on Devices)
+        if let (Some(toast_r), Some(note)) = (
+            footer_status_toast_rect(self.tab, self.page, self.w, self.h, qc.status_note.is_some()),
+            qc.status_note.as_deref(),
+        ) {
+            let toast_rad = FOOTER_TOAST_H * 0.5;
+            self.surface
+                .fill_rounded_rect(toast_r, toast_rad, (0.08, 0.09, 0.12, 0.92));
+            self.surface
+                .stroke_rounded_rect(toast_r, toast_rad, 0.9, (1.0, 1.0, 1.0, 0.18));
+            self.surface.draw_line(
+                toast_r.left + toast_rad,
+                toast_r.top + 0.9,
+                toast_r.right - toast_rad,
+                toast_r.top + 0.9,
+                0.75,
+                (1.0, 1.0, 1.0, 0.16),
+            );
+            let dot_cy = (toast_r.top + toast_r.bottom) * 0.5;
+            self.surface
+                .fill_ellipse(toast_r.left + 12.0, dot_cy, 2.5, 2.5, (0.86, 0.90, 0.98, 0.86));
+            let text_w = (toast_r.right - toast_r.left - 34.0).max(24.0);
+            let trimmed = truncate_text_to_width(&self.dwrite, &self.fmt_sub, note, text_w);
+            self.surface.draw_text_themed(
+                cfg,
+                &trimmed,
+                &self.fmt_sub,
+                rect_f(toast_r.left + 22.0, toast_r.top + 4.5, text_w, 17.0),
+                (0.92, 0.94, 0.98, 0.95),
+            );
+        }
+
         // Left-side contextual GlassButton pill
         if self.tab == AudioTab::Controls && self.page == ControlPage::WifiPicker {
             let link_r = rect_f(
@@ -4593,7 +5292,13 @@ impl AudioPopupView {
             return;
         }
 
-        if let Some(pct) = qc.battery_pct {
+        let footer_battery = if self.battery.has_battery {
+            Some((self.battery.percent.min(100), self.battery.charging))
+        } else {
+            qc.battery_pct.map(|p| (p.min(100), qc.battery_charging))
+        };
+
+        if let Some((pct, charging)) = footer_battery {
             let bat_r = rect_f(SHELL_PAD_X, btn_y, 84.0, btn_h);
             let bat_hov = self.is_hovered(bat_r);
             let bat_press = self.is_action_pressed(&HitAction::OpenBatterySettings);
@@ -4617,7 +5322,7 @@ impl AudioPopupView {
             self.surface
                 .fill_rounded_rect(rect_f(bx + 19.5, by + 3.2, 2.0, 4.6), 1.0, b_col);
             let fill_w = (15.0 * (f32::from(pct) / 100.0)).clamp(2.0, 15.0);
-            let fill_col = if qc.battery_charging {
+            let fill_col = if charging {
                 (0.40, 0.88, 0.62, 0.96)
             } else if pct <= 20 {
                 (0.95, 0.40, 0.40, 0.96)
@@ -4627,7 +5332,7 @@ impl AudioPopupView {
             self.surface
                 .fill_rounded_rect(rect_f(bx + 2.0, by + 2.0, fill_w, 7.0), 1.2, fill_col);
 
-            if qc.battery_charging {
+            if charging {
                 let lx = bx + 9.5;
                 let ly = by + 5.5;
                 let bolt = (0.05, 0.08, 0.12, 0.98);
@@ -4647,23 +5352,6 @@ impl AudioPopupView {
                 b_col,
             );
             self.hits.push((bat_r, HitAction::OpenBatterySettings));
-
-            if let Some(ref note) = qc.status_note {
-                let note_l = bat_r.right + 8.0;
-                let note_w = (group_r.left - 8.0 - note_l).max(0.0);
-                if note_w > 40.0 {
-                    let note_r = rect_f(note_l, btn_y + 3.0, note_w, 26.0);
-                    self.surface
-                        .fill_rounded_rect(note_r, 13.0, (1.0, 1.0, 1.0, 0.07));
-                    self.surface.draw_text_themed(
-                        cfg,
-                        note,
-                        &self.fmt_sub,
-                        rect_f(note_r.left + 8.0, note_r.top + 4.0, note_w - 16.0, 18.0),
-                        tokens.text_secondary,
-                    );
-                }
-            }
         } else {
             let link_r = rect_f(SHELL_PAD_X, btn_y, FOOTER_SOUND_PILL_W, btn_h);
             let link_hov = self.is_hovered(link_r);
@@ -4692,25 +5380,341 @@ impl AudioPopupView {
                 tokens.text_secondary,
             );
             self.hits.push((link_r, HitAction::OpenSoundSettings));
+        }
+    }
+}
 
-            if let Some(ref note) = qc.status_note {
-                let note_l = link_r.right + 8.0;
-                let note_w = (group_r.left - 8.0 - note_l).max(0.0);
-                if note_w > 40.0 {
-                    let note_r = rect_f(note_l, btn_y + 3.0, note_w, 26.0);
-                    self.surface
-                        .fill_rounded_rect(note_r, 13.0, (1.0, 1.0, 1.0, 0.07));
-                    self.surface.draw_text_themed(
-                        cfg,
-                        note,
-                        &self.fmt_sub,
-                        rect_f(note_r.left + 8.0, note_r.top + 4.0, note_w - 16.0, 18.0),
-                        tokens.text_secondary,
-                    );
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatteryRingIcon {
+    Laptop,
+    Headphones,
+    Mouse,
+    Keyboard,
+    Gamepad,
+    Other,
+}
+
+impl From<BatteryDeviceKind> for BatteryRingIcon {
+    fn from(kind: BatteryDeviceKind) -> Self {
+        match kind {
+            BatteryDeviceKind::Headphones => Self::Headphones,
+            BatteryDeviceKind::Mouse => Self::Mouse,
+            BatteryDeviceKind::Keyboard => Self::Keyboard,
+            BatteryDeviceKind::Gamepad => Self::Gamepad,
+            BatteryDeviceKind::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatteryRingEntry {
+    icon: BatteryRingIcon,
+    percent: u8,
+    charging: bool,
+    ac_online: bool,
+    is_laptop: bool,
+    label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioDeviceIconKind {
+    Headphones,
+    Display,
+    Speaker,
+    Headset,
+    Webcam,
+    Microphone,
+}
+
+fn classify_audio_device_icon(name: &str, is_input: bool) -> AudioDeviceIconKind {
+    let lower = name.to_lowercase();
+    let contains = |terms: &[&str]| terms.iter().any(|term| lower.contains(term));
+    if is_input {
+        if contains(&["headset", "hands-free", "hitune", "airpod", "buds"]) {
+            AudioDeviceIconKind::Headset
+        } else if contains(&["cam", "webcam", "emeet", "brio", "c920", "virtual audio"]) {
+            AudioDeviceIconKind::Webcam
+        } else {
+            AudioDeviceIconKind::Microphone
+        }
+    } else if contains(&[
+        "headphone",
+        "headset",
+        "hitune",
+        "airpod",
+        "buds",
+        "earbud",
+        "wh-",
+        "wf-",
+    ]) {
+        AudioDeviceIconKind::Headphones
+    } else if contains(&[
+        "hdmi",
+        "displayport",
+        "monitor",
+        "nvidia",
+        "amd high def",
+        "intel display",
+    ]) {
+        AudioDeviceIconKind::Display
+    } else {
+        AudioDeviceIconKind::Speaker
+    }
+}
+
+fn battery_ring_accent_rgb(percent: u8, charging: bool) -> (f32, f32, f32) {
+    if charging || percent >= 50 {
+        BATTERY_EMERALD_RGB
+    } else if percent >= 21 {
+        BATTERY_AMBER_RGB
+    } else {
+        BATTERY_ROSE_RGB
+    }
+}
+
+fn battery_ring_sweep_deg(percent: u8) -> f32 {
+    if percent == 0 {
+        0.0
+    } else if percent >= 100 {
+        359.9
+    } else {
+        (f32::from(percent) / 100.0) * 360.0
+    }
+}
+
+fn truncate_ring_device_name(name: &str, max_chars: usize) -> String {
+    let trimmed = name.trim();
+    if max_chars == 0 {
+        return String::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars - 1).collect();
+    let trimmed_end = out.trim_end();
+    if !trimmed_end.is_empty() {
+        out.truncate(trimmed_end.len());
+    }
+    out.push('…');
+    out
+}
+
+fn build_battery_ring_entries(
+    health: BatteryHealth,
+    connected: &[ConnectedBatteryDevice],
+) -> Vec<BatteryRingEntry> {
+    let mut entries = Vec::with_capacity(5);
+    if health.has_battery {
+        entries.push(BatteryRingEntry {
+            icon: BatteryRingIcon::Laptop,
+            percent: health.percent.min(100),
+            charging: health.charging,
+            ac_online: health.ac_online,
+            is_laptop: true,
+            label: "Laptop".to_owned(),
+        });
+    }
+    for dev in connected.iter().take(4) {
+        entries.push(BatteryRingEntry {
+            icon: BatteryRingIcon::from(dev.kind),
+            percent: dev.percent.min(100),
+            charging: false,
+            ac_online: false,
+            is_laptop: false,
+            label: dev.name.clone(),
+        });
+    }
+    entries
+}
+
+fn battery_rings_plate_height(item_count: usize) -> f32 {
+    match item_count {
+        0 => 0.0,
+        1..=4 => BATTERY_RING_ROW_H,
+        _ => BATTERY_RING_ROW_H * 2.0 + BATTERY_RING_ROW_GAP,
+    }
+}
+
+fn battery_rings_slot_rects(plate_r: D2D_RECT_F, item_count: usize) -> Vec<D2D_RECT_F> {
+    let count = item_count.min(5);
+    if count == 0 {
+        return Vec::new();
+    }
+    let pad_x = 8.0;
+    let inner_left = (plate_r.left + pad_x).min(plate_r.right);
+    let inner_right = (plate_r.right - pad_x).max(inner_left);
+    let inner_w = (inner_right - inner_left).max(0.0);
+
+    let mut slots = Vec::with_capacity(count);
+    let first_row_count = count.min(4);
+    let first_slot_w = inner_w / first_row_count as f32;
+    for col in 0..first_row_count {
+        let left = (inner_left + col as f32 * first_slot_w).clamp(plate_r.left, plate_r.right);
+        let right = (left + first_slot_w).clamp(left, plate_r.right);
+        slots.push(rect_f(left, plate_r.top, right - left, BATTERY_RING_ROW_H));
+    }
+
+    if count > 4 {
+        let second_row_count = count - 4;
+        let second_slot_w = inner_w / second_row_count as f32;
+        let row2_top = plate_r.top + BATTERY_RING_ROW_H + BATTERY_RING_ROW_GAP;
+        for col in 0..second_row_count {
+            let left = (inner_left + col as f32 * second_slot_w).clamp(plate_r.left, plate_r.right);
+            let right = (left + second_slot_w).clamp(left, plate_r.right);
+            slots.push(rect_f(left, row2_top, right - left, BATTERY_RING_ROW_H));
+        }
+    }
+    slots
+}
+
+fn peripheral_transport_label(transport: PeripheralTransport) -> &'static str {
+    match transport {
+        PeripheralTransport::Usb => "USB",
+        PeripheralTransport::Wireless => "2.4G",
+    }
+}
+
+fn peripheral_grid_height(count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let rows = count.div_ceil(2);
+    rows as f32 * PERIPHERAL_CARD_H + rows.saturating_sub(1) as f32 * PERIPHERAL_CARD_GAP
+}
+
+fn peripheral_card_rects(
+    left: f32,
+    top: f32,
+    content_w: f32,
+    count: usize,
+) -> Vec<D2D_RECT_F> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let col_w = ((content_w - PERIPHERAL_CARD_GAP) * 0.5).max(0.0);
+    let mut rects = Vec::with_capacity(count);
+    for idx in 0..count {
+        let row = idx / 2;
+        let col = idx % 2;
+        let y = top + row as f32 * (PERIPHERAL_CARD_H + PERIPHERAL_CARD_GAP);
+        let is_odd_last = idx + 1 == count && count % 2 == 1;
+        let (x, w) = if is_odd_last {
+            (left, content_w)
+        } else if col == 0 {
+            (left, col_w)
+        } else {
+            let right_x = left + col_w + PERIPHERAL_CARD_GAP;
+            (right_x, (left + content_w - right_x).max(0.0))
+        };
+        rects.push(rect_f(x, y, w, PERIPHERAL_CARD_H));
+    }
+    rects
+}
+
+fn format_audio_device_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.ends_with(')') {
+        let mut depth = 0usize;
+        let mut open_idx = None;
+        for (idx, ch) in trimmed.char_indices().rev() {
+            match ch {
+                ')' => depth += 1,
+                '(' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        open_idx = Some(idx);
+                        break;
+                    }
                 }
+                _ => {}
+            }
+        }
+        if let Some(open) = open_idx {
+            let prefix = trimmed[..open].trim();
+            let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+            const GENERIC_PREFIXES: &[&str] = &[
+                "headphones",
+                "speakers",
+                "headset",
+                "headset earphone",
+                "headset microphone",
+                "microphone",
+                "microphone array",
+                "line in",
+                "digital audio (s/pdif)",
+            ];
+            if !inner.is_empty()
+                && GENERIC_PREFIXES
+                    .iter()
+                    .any(|g| prefix.eq_ignore_ascii_case(g))
+            {
+                if inner.to_lowercase().contains(&prefix.to_lowercase()) {
+                    return inner.to_owned();
+                }
+                return format!("{inner} · {prefix}");
             }
         }
     }
+    trimmed.to_owned()
+}
+
+fn footer_status_toast_rect(
+    tab: AudioTab,
+    page: ControlPage,
+    w: f32,
+    h: f32,
+    has_note: bool,
+) -> Option<D2D_RECT_F> {
+    if !has_note || tab != AudioTab::Controls || page == ControlPage::WifiPicker {
+        return None;
+    }
+    let footer_y = h - FOOTER_H;
+    let content_w = (w - SHELL_PAD_X * 2.0).max(0.0);
+    Some(rect_f(
+        SHELL_PAD_X,
+        footer_y - FOOTER_TOAST_OFFSET_Y,
+        content_w,
+        FOOTER_TOAST_H,
+    ))
+}
+
+fn devices_group_plate_height(count: usize) -> f32 {
+    if count == 0 {
+        42.0
+    } else {
+        12.0 + (count as f32) * DEVICE_ROW_STRIDE - (DEVICE_ROW_STRIDE - DEVICE_ROW_H)
+    }
+}
+
+fn devices_tab_content_height(
+    has_battery: bool,
+    connected_batteries_count: usize,
+    peripherals_count: usize,
+    outputs_count: usize,
+    inputs_count: usize,
+) -> f32 {
+    let ring_count = usize::from(has_battery) + connected_batteries_count.min(4);
+    let battery_section_h = if ring_count > 0 {
+        DEVICE_SECTION_HEADER_H + battery_rings_plate_height(ring_count) + DEVICE_SECTION_GAP
+    } else {
+        0.0
+    };
+    let peripherals_section_h = if peripherals_count > 0 {
+        DEVICE_SECTION_HEADER_H + peripheral_grid_height(peripherals_count) + DEVICE_SECTION_GAP
+    } else {
+        0.0
+    };
+    2.0 + battery_section_h
+        + peripherals_section_h
+        + DEVICE_SECTION_HEADER_H
+        + devices_group_plate_height(outputs_count)
+        + DEVICE_SECTION_GAP
+        + DEVICE_SECTION_HEADER_H
+        + devices_group_plate_height(inputs_count)
+        + 6.0
 }
 
 fn resolve_release_action(
@@ -5100,6 +6104,44 @@ fn measure_text_width(
     };
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     width
+}
+
+fn truncate_text_to_width(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_width: f32,
+) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_width <= 0.0 {
+        return String::new();
+    }
+    if measure_text_width(dwrite, fmt, trimmed).is_none_or(|w| w <= max_width) {
+        return trimmed.to_owned();
+    }
+    let char_ends: Vec<usize> = trimmed
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = char_ends.len();
+    let mut best = String::from("…");
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let prefix = trimmed[..char_ends[mid - 1]].trim_end();
+        let candidate = if prefix.is_empty() {
+            String::from("…")
+        } else {
+            format!("{prefix}…")
+        };
+        if measure_text_width(dwrite, fmt, &candidate).is_some_and(|w| w <= max_width) {
+            best = candidate;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 fn fit_password_tail<F: Fn(&str) -> f32>(text: &str, max_width: f32, measure: F) -> (String, f32) {
@@ -5850,7 +6892,7 @@ mod tests {
         }
 
         // Left contextual pills at AUDIO_W = 376 must stay strictly left of group_r
-        // and leave >= 98px for desktop qc.status_note beside Sound Settings pill
+        // with clean airy open space in the middle (zero squeezed middle status note)
         let picker_pill = rect_f(
             SHELL_PAD_X,
             group_r.top,
@@ -5862,8 +6904,79 @@ mod tests {
         assert!(picker_pill.right <= group_r.left - FOOTER_LEFT_GAP);
         assert!(battery_pill.right < group_r.left);
         assert!(sound_pill.right < group_r.left);
-        let desktop_note_w = group_r.left - 8.0 - (sound_pill.right + 8.0);
-        assert!(desktop_note_w >= 98.0, "expected >= 98px, got {desktop_note_w}");
+        assert!(
+            group_r.left - battery_pill.right >= 160.0,
+            "battery pill and right capsule must have clean open center gap"
+        );
+        assert!(
+            group_r.left - sound_pill.right >= 120.0,
+            "sound pill and right capsule must have clean open center gap"
+        );
+
+        // Status note renders as a full-width floating toast strictly above footer_y on Controls,
+        // never squeezed into the footer row and never shown on Devices or Displays.
+        let footer_y = AUDIO_H as f32 - FOOTER_H;
+        let expected_w = AUDIO_W as f32 - SHELL_PAD_X * 2.0;
+        for page in [ControlPage::Main, ControlPage::BluetoothPicker] {
+            let toast = footer_status_toast_rect(
+                AudioTab::Controls,
+                page,
+                AUDIO_W as f32,
+                AUDIO_H as f32,
+                true,
+            )
+            .expect("Controls status toast should show above footer");
+            assert!((toast.left - SHELL_PAD_X).abs() < 1e-4);
+            assert!((toast.right - toast.left - expected_w).abs() < 1e-4);
+            assert!((toast.top - (footer_y - FOOTER_TOAST_OFFSET_Y)).abs() < 1e-4);
+            assert!(
+                toast.bottom < footer_y,
+                "floating toast must stay strictly above footer line"
+            );
+            assert!(
+                footer_status_toast_rect(
+                    AudioTab::Controls,
+                    page,
+                    AUDIO_W as f32,
+                    AUDIO_H as f32,
+                    false,
+                )
+                .is_none()
+            );
+        }
+        assert!(
+            footer_status_toast_rect(
+                AudioTab::Controls,
+                ControlPage::WifiPicker,
+                AUDIO_W as f32,
+                AUDIO_H as f32,
+                true,
+            )
+            .is_none(),
+            "WifiPicker already renders status note in its own top banner"
+        );
+        assert!(
+            footer_status_toast_rect(
+                AudioTab::Devices,
+                ControlPage::Main,
+                AUDIO_W as f32,
+                AUDIO_H as f32,
+                true,
+            )
+            .is_none(),
+            "Devices tab must never render unrelated Controls status notes"
+        );
+        assert!(
+            footer_status_toast_rect(
+                AudioTab::Displays,
+                ControlPage::Main,
+                AUDIO_W as f32,
+                AUDIO_H as f32,
+                true,
+            )
+            .is_none(),
+            "Displays tab must never render Controls status notes"
+        );
     }
 
     #[test]
@@ -5968,5 +7081,282 @@ mod tests {
             max_bottom - y_after_sliders >= APP_PLATE_PAD_Y * 2.0 + APP_ROW_H,
             "Control Center must still fit App Volume Mixer with mic banner visible"
         );
+    }
+
+    #[test]
+    fn classifies_output_and_input_audio_device_icons() {
+        use AudioDeviceIconKind::*;
+        // Output devices
+        for name in [
+            "UGREEN HiTune Max5c Stereo",
+            "Sony WH-1000XM5 Headphones",
+            "Sony WF-1000XM4 Earbuds",
+            "AirPods Pro",
+            "Galaxy Buds2",
+            "HyperX Cloud Headset",
+        ] {
+            assert_eq!(classify_audio_device_icon(name, false), Headphones, "{name}");
+        }
+        for name in [
+            "NVIDIA High Definition Audio",
+            "LG HDR 4K (HDMI)",
+            "DELL U2723QE DisplayPort",
+            "Studio Monitor Audio",
+            "AMD High Definition Audio Device",
+            "Intel Display Audio",
+        ] {
+            assert_eq!(classify_audio_device_icon(name, false), Display, "{name}");
+        }
+        for name in ["Speakers (Realtek(R) Audio)", "Default Output"] {
+            assert_eq!(classify_audio_device_icon(name, false), Speaker, "{name}");
+        }
+
+        // Input devices
+        for name in [
+            "UGREEN HiTune Max5c Hands-Free AG",
+            "AirPods Pro Hands-Free",
+            "Galaxy Buds Mic",
+            "Logitech G Pro Headset",
+        ] {
+            assert_eq!(classify_audio_device_icon(name, true), Headset, "{name}");
+        }
+        for name in [
+            "eMeet Nova Webcam Mic",
+            "Logitech Brio 4K",
+            "HD Pro Webcam C920",
+            "OBS Virtual Audio Mic",
+            "USB Cam Audio",
+        ] {
+            assert_eq!(classify_audio_device_icon(name, true), Webcam, "{name}");
+        }
+        for name in ["Microphone Array (Intel Smart Sound)", "Blue Yeti"] {
+            assert_eq!(classify_audio_device_icon(name, true), Microphone, "{name}");
+        }
+    }
+
+    #[test]
+    fn devices_tab_battery_ring_layout_scroll_bounds_and_zero_emojis() {
+        let content_w = AUDIO_W as f32 - SHELL_PAD_X * 2.0;
+        let avail_h = (AUDIO_H as f32 - FOOTER_H - 8.0) - CONTENT_TOP_Y;
+
+        let mk_dev = |name: &str, pct: u8, kind: BatteryDeviceKind| ConnectedBatteryDevice {
+            name: name.to_owned(),
+            percent: pct,
+            kind,
+        };
+        let laptop = BatteryHealth {
+            has_battery: true,
+            percent: 78,
+            ac_online: true,
+            charging: true,
+            ..Default::default()
+        };
+
+        // 0 BT devices (desktop without battery) -> no battery section
+        assert_eq!(battery_rings_plate_height(0), 0.0);
+        let desktop_no_bt_h = devices_tab_content_height(false, 0, 0, 2, 2);
+        let laptop_0_bt_h = devices_tab_content_height(true, 0, 0, 2, 2);
+        assert!(
+            (laptop_0_bt_h
+                - desktop_no_bt_h
+                - (DEVICE_SECTION_HEADER_H + BATTERY_RING_ROW_H + DEVICE_SECTION_GAP))
+                .abs()
+                < 1e-4
+        );
+
+        // 1 BT device + Laptop = 2 slots cleanly clamped in single 88 DIP row
+        let one_bt = vec![mk_dev("UGREEN HiTune Max5c", 30, BatteryDeviceKind::Headphones)];
+        let entries_2 = build_battery_ring_entries(laptop, &one_bt);
+        assert_eq!(entries_2.len(), 2);
+        assert_eq!(entries_2[0].icon, BatteryRingIcon::Laptop);
+        assert_eq!(entries_2[1].icon, BatteryRingIcon::Headphones);
+        assert_eq!(
+            truncate_ring_device_name(&entries_2[1].label, 11),
+            "UGREEN HiT…"
+        );
+        let plate_2 = rect_f(SHELL_PAD_X, CONTENT_TOP_Y + 22.0, content_w, battery_rings_plate_height(2));
+        let slots_2 = battery_rings_slot_rects(plate_2, 2);
+        assert_eq!(slots_2.len(), 2);
+        for slot in &slots_2 {
+            assert!(slot.left >= plate_2.left && slot.right <= plate_2.right);
+            assert!((slot.right - slot.left) >= BATTERY_RING_DIAMETER);
+        }
+
+        // 4 BT devices + Laptop = 5 slots (4 on row 1 + 1 on row 2) and scrolls cleanly when lists grow
+        let four_bt = vec![
+            mk_dev("UGREEN HiTune Max5c", 30, BatteryDeviceKind::Headphones),
+            mk_dev("MX Master 3S", 85, BatteryDeviceKind::Mouse),
+            mk_dev("Keychron K2", 18, BatteryDeviceKind::Keyboard),
+            mk_dev("Xbox Wireless Controller", 60, BatteryDeviceKind::Gamepad),
+        ];
+        let entries_5 = build_battery_ring_entries(laptop, &four_bt);
+        assert_eq!(entries_5.len(), 5);
+        let plate_5_h = battery_rings_plate_height(entries_5.len());
+        assert!((plate_5_h - (BATTERY_RING_ROW_H * 2.0 + BATTERY_RING_ROW_GAP)).abs() < 1e-4);
+        let plate_5 = rect_f(SHELL_PAD_X, CONTENT_TOP_Y + 22.0, content_w, plate_5_h);
+        let slots_5 = battery_rings_slot_rects(plate_5, entries_5.len());
+        assert_eq!(slots_5.len(), 5);
+        for (idx, slot) in slots_5.iter().enumerate() {
+            assert!(slot.left >= plate_5.left - 1e-4 && slot.right <= plate_5.right + 1e-4);
+            assert!(slot.top >= plate_5.top - 1e-4 && slot.bottom <= plate_5.bottom + 1e-4);
+            assert!((slot.right - slot.left) >= BATTERY_RING_DIAMETER);
+            if idx < 4 {
+                assert!((slot.top - plate_5.top).abs() < 1e-4);
+            } else {
+                assert!(slot.top > slots_5[0].bottom);
+            }
+        }
+
+        // Scroll math across 0 / 1 / 3 / 6 peripherals x 0 / 1 / 4 battery devices
+        for bat_count in [0usize, 1, 4] {
+            let mut prev_h = 0.0f32;
+            for periph_count in [0usize, 1, 3, 6] {
+                let h = devices_tab_content_height(true, bat_count, periph_count, 3, 2);
+                assert!(h > prev_h, "height should grow monotonically with peripherals");
+                prev_h = h;
+                let expected_periph_h = if periph_count == 0 {
+                    0.0
+                } else {
+                    DEVICE_SECTION_HEADER_H
+                        + peripheral_grid_height(periph_count)
+                        + DEVICE_SECTION_GAP
+                };
+                let base_h = devices_tab_content_height(true, bat_count, 0, 3, 2);
+                assert!(
+                    (h - base_h - expected_periph_h).abs() < 1e-4,
+                    "peripherals delta mismatch for bat={bat_count} periph={periph_count}"
+                );
+                let max_scroll = (h - avail_h).max(0.0);
+                assert_eq!(
+                    apply_scroll_delta(0.0, max_scroll, -9000.0, DEVICE_ROW_STRIDE),
+                    max_scroll
+                );
+                assert_eq!(
+                    apply_scroll_delta(max_scroll, max_scroll, 9000.0, DEVICE_ROW_STRIDE),
+                    0.0
+                );
+            }
+        }
+
+        let tall_h = devices_tab_content_height(true, 4, 6, 4, 3);
+        let max_scroll = (tall_h - avail_h).max(0.0);
+        assert!(
+            max_scroll > 0.0,
+            "expected scrolling with 5 rings + 6 peripherals + 7 audio devices"
+        );
+
+        // Ring accent color thresholds
+        assert_eq!(battery_ring_accent_rgb(50, false), BATTERY_EMERALD_RGB);
+        assert_eq!(battery_ring_accent_rgb(15, true), BATTERY_EMERALD_RGB);
+        assert_eq!(battery_ring_accent_rgb(49, false), BATTERY_AMBER_RGB);
+        assert_eq!(battery_ring_accent_rgb(21, false), BATTERY_AMBER_RGB);
+        assert_eq!(battery_ring_accent_rgb(20, false), BATTERY_ROSE_RGB);
+
+        // Clean audio display name formatting puts device name first for generic prefixes
+        assert_eq!(
+            format_audio_device_display_name("Headphones (UGREEN HiTune Max5c)"),
+            "UGREEN HiTune Max5c · Headphones"
+        );
+        assert_eq!(
+            format_audio_device_display_name("Speakers (Realtek(R) Audio)"),
+            "Realtek(R) Audio · Speakers"
+        );
+        assert_eq!(
+            format_audio_device_display_name("DELL U2723QE (NVIDIA High Definition Audio)"),
+            "DELL U2723QE (NVIDIA High Definition Audio)"
+        );
+        assert_eq!(
+            format_audio_device_display_name("Microphone (Blue Yeti Microphone)"),
+            "Blue Yeti Microphone"
+        );
+
+        // Transport sub-labels
+        assert_eq!(peripheral_transport_label(PeripheralTransport::Usb), "USB");
+        assert_eq!(
+            peripheral_transport_label(PeripheralTransport::Wireless),
+            "2.4G"
+        );
+    }
+
+    #[test]
+    fn peripheral_card_rects_fit_strictly_without_overlap_for_odd_and_even_counts() {
+        let w = AUDIO_W as f32;
+        let left = SHELL_PAD_X;
+        let right_bound = w - SHELL_PAD_X;
+        let content_w = right_bound - left;
+        let top = CONTENT_TOP_Y + 40.0;
+
+        assert!(peripheral_card_rects(left, top, content_w, 0).is_empty());
+        assert_eq!(peripheral_grid_height(0), 0.0);
+
+        for count in [1usize, 2, 3, 4, 5, 6] {
+            let rects = peripheral_card_rects(left, top, content_w, count);
+            assert_eq!(rects.len(), count);
+            let grid_h = peripheral_grid_height(count);
+            let expected_bottom = top + grid_h;
+
+            for (i, r) in rects.iter().enumerate() {
+                assert!(
+                    r.left >= left - 1e-4 && r.right <= right_bound + 1e-4,
+                    "count={count} card {i} out of horizontal bounds: {r:?}"
+                );
+                assert!(
+                    r.top >= top - 1e-4 && r.bottom <= expected_bottom + 1e-4,
+                    "count={count} card {i} out of vertical bounds: {r:?}"
+                );
+                assert!(
+                    (r.bottom - r.top - PERIPHERAL_CARD_H).abs() < 1e-4,
+                    "count={count} card {i} height mismatch"
+                );
+                for (j, other) in rects.iter().enumerate().skip(i + 1) {
+                    let overlaps_x = r.left < other.right - 1e-4 && other.left < r.right - 1e-4;
+                    let overlaps_y = r.top < other.bottom - 1e-4 && other.top < r.bottom - 1e-4;
+                    assert!(
+                        !(overlaps_x && overlaps_y),
+                        "count={count} cards {i} and {j} overlap: {r:?} vs {other:?}"
+                    );
+                }
+            }
+
+            // Odd final card spans full content_w cleanly; even rows split with exact 8 DIP gap
+            let last = rects[count - 1];
+            assert!((last.bottom - expected_bottom).abs() < 1e-4);
+            if count % 2 == 1 {
+                assert!((last.left - left).abs() < 1e-4);
+                assert!((last.right - right_bound).abs() < 1e-4);
+            } else {
+                let prev = rects[count - 2];
+                assert!((last.left - prev.right - PERIPHERAL_CARD_GAP).abs() < 1e-4);
+                assert!((last.right - right_bound).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn audio_popup_production_source_contains_zero_emojis() {
+        let src = include_str!("audio_popup.rs").replace("\r\n", "\n");
+        let prod = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("audio_popup.rs must have production section");
+        assert!(
+            prod.lines().count() > 5000,
+            "production slice unexpectedly short ({} lines)",
+            prod.lines().count()
+        );
+        for (line_idx, line) in prod.lines().enumerate() {
+            for ch in line.chars() {
+                let is_emoji = ('\u{1F300}'..='\u{1FAFF}').contains(&ch)
+                    || ('\u{2600}'..='\u{27BF}').contains(&ch)
+                    || ch == '\u{FE0F}';
+                assert!(
+                    !is_emoji,
+                    "forbidden emoji U+{:04X} found in audio_popup.rs line {}: {}",
+                    ch as u32,
+                    line_idx + 1,
+                    line.trim()
+                );
+            }
+        }
     }
 }

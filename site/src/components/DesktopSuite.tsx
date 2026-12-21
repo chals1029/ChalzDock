@@ -1,14 +1,14 @@
 import { motion, useReducedMotion } from 'motion/react';
 import {
   AppWindow,
-  Bell,
+  Bluetooth,
   ClipboardList,
   Clock,
   Columns2,
-  Download,
   Monitor,
   MonitorSmartphone,
   Pipette,
+  QrCode,
   ScanText,
   Scissors,
   Search,
@@ -19,9 +19,10 @@ import { EASE_OUT_STRONG, REDUCED_INSTANT } from '../lib/motionTokens';
 import { SpotlightCard } from './MotionPrimitives';
 
 const SUITE_ICONS: Record<string, LucideIcon> = {
+  'qr-drop': QrCode,
+  'connected-devices': Bluetooth,
   'displays-ddcci': Monitor,
   'follow-display': MonitorSmartphone,
-  'app-badges': Bell,
   'clipboard-manager': ClipboardList,
   'window-snapping': Columns2,
   'alt-tab-3d': AppWindow,
@@ -30,7 +31,6 @@ const SUITE_ICONS: Record<string, LucideIcon> = {
   'color-picker': Pipette,
   'region-snip': Scissors,
   'local-screentime': Clock,
-  'self-updater': Download,
 };
 
 // Organic wave cadence capped so later rows arrive cleanly without waiting

@@ -1,13 +1,13 @@
 export const WINDOWS_RELEASE = {
-  version: 'v1.7.0',
-  sizeLabel: '3.75 MiB',
-  sizeBytes: '3,934,208 B',
-  sha256: 'F530AF294A2BAE5C033518D704979917E6010FB02A5A8DF0F90B7E6C1172EC36',
-  sha256Short: 'F530AF29…72EC36',
+  version: 'v1.8.0',
+  sizeLabel: '4.05 MiB',
+  sizeBytes: '4,245,504 B',
+  sha256: 'PENDING_CI_RELEASE',
+  sha256Short: 'See GitHub Releases',
   downloadUrl: '/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
-  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.7.0',
+  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.8.0',
   releasesUrl: 'https://github.com/chals1029/ChalzDock/releases',
   privacyUrl: 'https://github.com/chals1029/ChalzDock/blob/main/PRIVACY.md',
   licenseUrl: 'https://github.com/chals1029/ChalzDock/blob/main/LICENSE',
@@ -15,12 +15,14 @@ export const WINDOWS_RELEASE = {
 
 export type IslandModuleId =
   | 'hub'
+  | 'battery'
+  | 'qr'
+  | 'ticker'
   | 'ai'
   | 'weather'
   | 'stats'
   | 'converter'
-  | 'screentime'
-  | 'ticker';
+  | 'screentime';
 
 export interface IslandStudioModule {
   id: IslandModuleId;
@@ -41,19 +43,76 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
   {
     id: 'hub',
     tabLabel: 'Home Hub',
-    title: '11-Module Home Hub',
-    eyebrow: '600 × 306 DIP Bento Hub',
+    title: '12-Module Bento Home Hub',
+    eyebrow: '12 Modules · QR Drop',
     summary:
-      'Eleven daily utilities inside one DirectComposition smoked-glass bento hub.',
-    src: '/screens/v170_island_hub.png',
+      'Twelve daily utilities plus 1-click QR Drop inside one DirectComposition smoked-glass hub.',
+    src: '/screens/v180_island_hub.png',
     width: 508,
     height: 273,
-    alt: 'ChalzDock v1.7.0 Dynamic Island 11-module Bento Home Hub showing Media, Weather, Stats, Screen Time, AI, Convert, Shelf, Timer, Alerts, Search, and Ticker tiles',
+    alt: 'ChalzDock v1.8.0 Dynamic Island 12-module Bento Home Hub showing Media, Weather, Stats, Screen Time, AI, Convert, Shelf, Timer, Alerts, Search, Ticker, Battery, and QR Drop',
     badge: 'Hover · Scroll Cycle',
     highlights: [
-      'Media, Weather, Stats, AI, Convert & more',
+      'Media, Weather, Stats, AI, Convert, Battery & more',
       'Auto-hide with browser-tab click-through',
       'Scroll collapsed pill to cycle live widgets',
+    ],
+    brandSrc: '/brand/island.png',
+  },
+  {
+    id: 'battery',
+    tabLabel: 'Battery',
+    title: 'Battery Health & Device Rings',
+    eyebrow: '7-Day Curve · BT Rings',
+    summary:
+      'Live laptop battery health, wattage, cycles, 7-day charge curve, and Bluetooth peripheral rings.',
+    src: '/screens/v180_island_battery.png',
+    width: 556,
+    height: 377,
+    alt: 'ChalzDock v1.8.0 Dynamic Island Battery module showing laptop level, battery health, Bluetooth headset ring, voltage, wattage, cycle count, and 7-day charge curve',
+    badge: 'Local ACPI · BT',
+    highlights: [
+      'Live battery health, voltage, wattage & cycle count',
+      'Bluetooth peripheral battery rings via Windows PnP',
+      '7-day local charge history graph stored on device',
+    ],
+    brandSrc: '/brand/scan.png',
+  },
+  {
+    id: 'qr',
+    tabLabel: 'QR Drop',
+    title: 'QR Drop Wi-Fi File Transfer',
+    eyebrow: 'Local Wi-Fi · Zero App',
+    summary:
+      'Send or receive files between your PC and phone over local Wi-Fi with one QR scan.',
+    src: '/screens/v180_island_qr.png',
+    width: 556,
+    height: 338,
+    alt: 'ChalzDock v1.8.0 Dynamic Island QR Drop showing Send and Receive modes, local LAN QR code, 5-minute auto-stop timer, and Downloads save folder',
+    badge: '128-Bit Token · 5m',
+    highlights: [
+      'Two-way Send & Receive via any phone browser',
+      '128-bit ephemeral URL token with 5-minute auto-stop',
+      'Direct local LAN transfer with zero cloud relay',
+    ],
+    brandSrc: '/brand/island.png',
+  },
+  {
+    id: 'ticker',
+    tabLabel: 'Message Ticker',
+    title: 'Idle Pill Message Ticker',
+    eyebrow: '10 Vector Icons · 5 Moods',
+    summary:
+      'Pin a live status banner onto your collapsed pill with vector icons, moods, and countdowns.',
+    src: '/screens/v180_island_ticker.png',
+    width: 556,
+    height: 334,
+    alt: 'ChalzDock v1.8.0 Island Message Ticker with live Focus mode 15:00 pill preview, 10 modern vector icons, 5 glass moods, 4 fonts including Dot Matrix, and timer presets',
+    badge: '10 Icons · 5 Moods',
+    highlights: [
+      '10 crisp monochrome vector icons & 5 glass moods',
+      '4 type styles including brushed-platinum Dot Matrix',
+      'Marquee or static display with quick timers',
     ],
     brandSrc: '/brand/island.png',
   },
@@ -67,7 +126,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
     src: '/screens/v170_island_ai.png',
     width: 556,
     height: 370,
-    alt: 'ChalzDock v1.7.0 Dynamic Island AI module showing ChatGPT Codex 7D analytics with 161.5M tokens, 167 prompts, 1,421 tool calls, $118.92 API-equivalent spend, 4d streak, and session quota bars',
+    alt: 'ChalzDock v1.8.0 Dynamic Island AI module showing ChatGPT Codex 7D analytics with 161.5M tokens, 167 prompts, 1,421 tool calls, $118.92 API-equivalent spend, 4d streak, and session quota bars',
     badge: 'Local CLI · 1D–1Y',
     highlights: [
       '161.5M tokens · 1,421 tool calls (7D)',
@@ -86,7 +145,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
     src: '/screens/v170_island_weather.png',
     width: 556,
     height: 362,
-    alt: 'ChalzDock v1.7.0 Dynamic Island Atmospheric Weather showing 26 degrees Clear sky, hourly conditions, feels-like, humidity, wind, UV index, and 7-day thermal forecast bars',
+    alt: 'ChalzDock v1.8.0 Dynamic Island Atmospheric Weather showing 26 degrees Clear sky, hourly conditions, feels-like, humidity, wind, UV index, and 7-day thermal forecast bars',
     badge: 'Off-Thread Cache',
     highlights: [
       'Live sky adapts to time and weather',
@@ -105,7 +164,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
     src: '/screens/v170_island_stats.png',
     width: 556,
     height: 377,
-    alt: 'ChalzDock v1.7.0 Dynamic Island System Stats showing CPU and Memory rings, Network, Disk, CPU History graph, Battery health and cycle count, Peak Hours heatmap, and Energy & Load top apps',
+    alt: 'ChalzDock v1.8.0 Dynamic Island System Stats showing CPU and Memory rings, Network, Disk, CPU History graph, Battery health and cycle count, Peak Hours heatmap, and Energy & Load top apps',
     badge: 'Off-Thread Worker',
     highlights: [
       'CPU/RAM rings, disk free, and live graph',
@@ -124,7 +183,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
     src: '/screens/v170_island_converter.png',
     width: 556,
     height: 332,
-    alt: 'ChalzDock v1.7.0 Glass Prism Studio File Converter supporting JPG, PNG, HEIC, and PDF with 80% quality slider, Orig/4K/2K/1080p scaling, Strip EXIF, and local output folder selector',
+    alt: 'ChalzDock v1.8.0 Glass Prism Studio File Converter supporting JPG, PNG, HEIC, and PDF with 80% quality slider, Orig/4K/2K/1080p scaling, Strip EXIF, and local output folder selector',
     badge: '100% Local',
     highlights: [
       'Batch JPG, PNG, HEIC, and PDF locally',
@@ -143,7 +202,7 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
     src: '/screens/v170_island_screentime.png',
     width: 556,
     height: 374,
-    alt: 'ChalzDock v1.7.0 Local Screen Time showing 2h 50m total, 175 app switches, 5 color-coded activity categories, and Most Used apps with native icons',
+    alt: 'ChalzDock v1.8.0 Local Screen Time showing 2h 50m total, 175 app switches, 5 color-coded activity categories, and Most Used apps with native icons',
     badge: 'Zero Cloud',
     highlights: [
       'Day, Week, and Month category breakdowns',
@@ -151,25 +210,6 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
       'Most Used leaderboard with native Win32 icons',
     ],
     brandSrc: '/brand/scan.png',
-  },
-  {
-    id: 'ticker',
-    tabLabel: 'Message Ticker',
-    title: 'Idle Pill Message Ticker',
-    eyebrow: '4 Fonts · Marquee / Static',
-    summary:
-      'Pin a status banner or countdown onto your collapsed pill in four type styles.',
-    src: '/screens/v170_island_ticker.png',
-    width: 556,
-    height: 300,
-    alt: 'ChalzDock v1.7.0 Island Message Ticker with live Focus mode 15:00 pill preview, 4 font options including Dot Matrix, Marquee/Static motion, and countdown timer presets',
-    badge: 'Live Pill Banner',
-    highlights: [
-      '1-click status presets with live preview',
-      'Includes procedural brushed-platinum Dot Matrix',
-      'Marquee or static display with quick timers',
-    ],
-    brandSrc: '/brand/island.png',
   },
 ];
 
@@ -184,7 +224,7 @@ export const DOCK_BAR_CALLOUTS: DockCallout[] = [
   { label: 'Follow Display', detail: 'Cursor-edge follow on 1 swapchain' },
   { label: 'Notification Badges', detail: 'Unread counters synced with Island' },
   { label: 'Dock Stacks', detail: 'Tinted folder stacks with previews' },
-  { label: 'DDC/CI Displays', detail: 'Native brightness, contrast, and audio' },
+  { label: 'DDC/CI & Devices', detail: 'Display sliders, BT rings, USB peripherals' },
 ];
 
 export interface OptimizationPillar {
@@ -198,7 +238,7 @@ export interface OptimizationPillar {
 export const OPTIMIZATION_PILLARS: OptimizationPillar[] = [
   {
     id: 'single-exe',
-    metric: '3.75 MiB',
+    metric: '4.05 MiB',
     title: 'Single Native Rust EXE',
     detail: 'Standalone binary with zero Electron, WebView2, or .NET.',
     source: 'ChalzDock.exe',
@@ -226,14 +266,14 @@ export const OPTIMIZATION_PILLARS: OptimizationPillar[] = [
   },
   {
     id: 'off-thread',
-    metric: '5 Workers',
+    metric: '5+ Workers',
     title: 'Off-Thread Background Workers',
-    detail: 'Stats, Screen Time, Converter, AI, and DDC/CI run off-thread.',
+    detail: 'Stats, Battery, QR Drop, Screen Time, Converter, AI & DDC/CI.',
     source: 'src/sys/*',
   },
   {
     id: 'watchdog',
-    metric: '~2.3 MB',
+    metric: '~2.5 MB',
     title: 'Watchdog & Game Mode',
     detail: 'Restores taskbar on crash and pauses in fullscreen games.',
     source: '--watchdog',
@@ -292,7 +332,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '3.75 MiB single EXE (3,934,208 B)',
+    chalz: '4.05 MiB single EXE (4,245,504 B)',
     wpf: 'App + .NET desktop runtime',
     electron: 'App + Chromium + Node bundle',
   },
@@ -309,7 +349,7 @@ export const ARCH_SPEC_ROWS_ACTIVE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Crash Guard / Runtime',
-    chalz: '~2.3 MB kernel-wait --watchdog',
+    chalz: '~2.5 MB kernel-wait --watchdog',
     wpf: 'External helper process',
     electron: 'Multi-process renderer tree',
   },
@@ -349,7 +389,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '3.75 MiB Single EXE',
+    badge: '4.05 MiB Single EXE',
     file: 'src/main.rs',
     role: 'Branches into --watchdog or boots the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',
@@ -358,7 +398,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'watchdog',
     title: 'Self-Hosted --watchdog',
     shortLabel: '--watchdog',
-    badge: '~2.3 MB Kernel Wait',
+    badge: '~2.5 MB Kernel Wait',
     file: 'src/main.rs',
     role: 'Blocks in kernel WaitForSingleObject using near-zero CPU.',
     mascotSrc: '/brand/settings.png',
@@ -405,7 +445,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     shortLabel: 'Stats & ScreenTime',
     badge: 'Off-Thread Pollers',
     file: 'src/sys/stats.rs',
-    role: 'Collects PDH/DXGI/ACPI telemetry and Screen Time off the UI thread.',
+    role: 'Collects PDH/DXGI/ACPI telemetry, Battery history, and Screen Time off-thread.',
     mascotSrc: '/brand/scan.png',
   },
   {
@@ -428,11 +468,11 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
   },
   {
     id: 'media',
-    title: 'GSMTC, WASAPI & Shelf',
-    shortLabel: 'Media & Clipboard',
+    title: 'GSMTC, WASAPI & QR Drop',
+    shortLabel: 'Media & QR Drop',
     badge: 'Ctrl+Alt+V · S · P · O',
     file: 'src/sys/media.rs',
-    role: 'Handles media sessions, WASAPI audio, Clipboard, OCR, Snip, and Picker.',
+    role: 'Handles media sessions, WASAPI audio, QR Drop LAN transfer, Clipboard, and OCR.',
     mascotSrc: '/brand/island.png',
   },
 ];
@@ -447,6 +487,18 @@ export interface SuiteCapability {
 
 export const SUITE_CAPABILITIES: SuiteCapability[] = [
   {
+    id: 'qr-drop',
+    title: 'QR Drop Wi-Fi Transfer',
+    category: 'Local LAN',
+    summary: 'Two-way PC to phone transfer via QR code, 128-bit token, 5m auto-stop.',
+  },
+  {
+    id: 'connected-devices',
+    title: 'Bluetooth & USB Devices',
+    category: 'Control Center',
+    summary: 'Live Bluetooth battery rings plus connected USB and 2.4 GHz peripherals.',
+  },
+  {
     id: 'displays-ddcci',
     title: 'Multi-Monitor DDC/CI Displays',
     category: 'Control Center',
@@ -454,15 +506,9 @@ export const SUITE_CAPABILITIES: SuiteCapability[] = [
   },
   {
     id: 'follow-display',
-    title: 'Follow Display Dock',
+    title: 'Follow Display & Badges',
     category: 'Multi-Monitor',
-    summary: 'Follows your cursor across monitors on one swapchain.',
-  },
-  {
-    id: 'app-badges',
-    title: 'Dock Notification Badges',
-    category: 'Notifications',
-    summary: 'Live unread icon badges synced with Dynamic Island.',
+    summary: 'Cursor-edge dock follow on one swapchain with live unread badges.',
   },
   {
     id: 'clipboard-manager',
@@ -515,14 +561,8 @@ export const SUITE_CAPABILITIES: SuiteCapability[] = [
   },
   {
     id: 'local-screentime',
-    title: 'Screen Time & Mic Guard',
-    category: 'Focus & Privacy',
-    summary: 'Local focus stats, live mic dot, 1-click mute.',
-  },
-  {
-    id: 'self-updater',
-    title: '1-Click Self-Updater',
-    category: 'System',
-    summary: 'Built-in dock update pill and Win10 system tray.',
+    title: 'Privacy, Mic Guard & Updater',
+    category: 'Focus & System',
+    summary: 'Local screen time, live mic dot, 1-click mute, and self-updater.',
   },
 ];

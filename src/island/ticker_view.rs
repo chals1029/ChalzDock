@@ -2,11 +2,14 @@ use super::{
     DynamicIslandView, HitBox, HitTarget, IslandAction, DETAIL_HEADER_H, DETAIL_HEADER_TOP,
     IDLE_PILL_H, IDLE_PILL_TOP_Y, VK_BACK, VK_ESCAPE, VK_RETURN,
 };
-use crate::config::{AppConfig, TickerFont, TickerMotion};
+use crate::config::{AppConfig, TickerAccent, TickerFont, TickerIcon, TickerMotion};
 use crate::gfx::dcomp::{point_in_rect, rect_f, GlassButtonStyle};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
+};
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -15,14 +18,96 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 
-pub(super) const TICKER_EXPANDED_H: f32 = 340.0;
+pub(super) const TICKER_EXPANDED_H: f32 = 382.0;
 pub const TICKER_MAX_CHARS: usize = 80;
 pub const TICKER_MARQUEE_SPEED_DIP_S: f32 = 38.0;
 const TICKER_MARQUEE_GAP_DIP: f32 = 44.0;
 const TICKER_CARET_BLINK_MS: u128 = 530;
 
-pub const TICKER_PRESETS: [&str; 4] = ["Focus mode", "On a call", "Back in 5", "Deep work"];
+pub const TICKER_PRESETS: [(&str, TickerIcon); 4] = [
+    ("Focus mode", TickerIcon::Target),
+    ("On a call", TickerIcon::Phone),
+    ("Back in 5", TickerIcon::Coffee),
+    ("Deep work", TickerIcon::Flame),
+];
 pub const TICKER_TIMER_PRESETS: [Option<u32>; 5] = [Some(5), Some(15), Some(30), Some(60), None];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TickerAccentTokens {
+    pub stroke_rgb: (f32, f32, f32),
+    pub badge_bg_rgba: (f32, f32, f32, f32),
+    pub rim_glow_rgba: (f32, f32, f32, f32),
+}
+
+pub fn ticker_accent_tokens(accent: TickerAccent) -> TickerAccentTokens {
+    match accent {
+        TickerAccent::Platinum => {
+            let rgb = (228.0 / 255.0, 228.0 / 255.0, 231.0 / 255.0);
+            TickerAccentTokens {
+                stroke_rgb: rgb,
+                badge_bg_rgba: (rgb.0, rgb.1, rgb.2, 0.14),
+                rim_glow_rgba: (rgb.0, rgb.1, rgb.2, 0.24),
+            }
+        }
+        TickerAccent::Amber => {
+            let rgb = (245.0 / 255.0, 185.0 / 255.0, 89.0 / 255.0);
+            TickerAccentTokens {
+                stroke_rgb: rgb,
+                badge_bg_rgba: (rgb.0, rgb.1, rgb.2, 0.16),
+                rim_glow_rgba: (rgb.0, rgb.1, rgb.2, 0.34),
+            }
+        }
+        TickerAccent::Emerald => {
+            let rgb = (74.0 / 255.0, 222.0 / 255.0, 128.0 / 255.0);
+            TickerAccentTokens {
+                stroke_rgb: rgb,
+                badge_bg_rgba: (rgb.0, rgb.1, rgb.2, 0.16),
+                rim_glow_rgba: (rgb.0, rgb.1, rgb.2, 0.34),
+            }
+        }
+        TickerAccent::Rose => {
+            let rgb = (251.0 / 255.0, 113.0 / 255.0, 133.0 / 255.0);
+            TickerAccentTokens {
+                stroke_rgb: rgb,
+                badge_bg_rgba: (rgb.0, rgb.1, rgb.2, 0.16),
+                rim_glow_rgba: (rgb.0, rgb.1, rgb.2, 0.34),
+            }
+        }
+        TickerAccent::Sky => {
+            let rgb = (96.0 / 255.0, 185.0 / 255.0, 1.0);
+            TickerAccentTokens {
+                stroke_rgb: rgb,
+                badge_bg_rgba: (rgb.0, rgb.1, rgb.2, 0.16),
+                rim_glow_rgba: (rgb.0, rgb.1, rgb.2, 0.34),
+            }
+        }
+    }
+}
+
+pub fn ticker_pill_badge_rect(pill_r: D2D_RECT_F, icon: TickerIcon) -> Option<D2D_RECT_F> {
+    if icon == TickerIcon::None {
+        return None;
+    }
+    let h = pill_r.bottom - pill_r.top;
+    let sz = 20.0f32.min((h - 4.0).max(0.0));
+    if sz <= 4.0 {
+        return None;
+    }
+    Some(rect_f(
+        pill_r.left + 6.0,
+        pill_r.top + (h - sz) * 0.5,
+        sz,
+        sz,
+    ))
+}
+
+pub fn ticker_pill_text_left(pill_r: D2D_RECT_F, icon: TickerIcon) -> f32 {
+    if let Some(badge) = ticker_pill_badge_rect(pill_r, icon) {
+        badge.right + 8.0
+    } else {
+        pill_r.left + 14.0
+    }
+}
 
 /// Pre-created DirectWrite text formats for Ticker styles (zero per-frame factory calls).
 pub struct TickerFonts {
@@ -280,6 +365,8 @@ pub struct TickerUiState {
     pub active_text: Option<String>,
     pub font: TickerFont,
     pub motion: TickerMotion,
+    pub icon: TickerIcon,
+    pub accent: TickerAccent,
     pub duration_mins: u32,
     pub untimed: bool,
     pub expires_at: Option<Instant>,
@@ -292,12 +379,20 @@ pub struct TickerUiState {
 }
 
 impl TickerUiState {
-    pub fn new(font: TickerFont, motion: TickerMotion, default_mins: u32) -> Self {
+    pub fn new(
+        font: TickerFont,
+        motion: TickerMotion,
+        icon: TickerIcon,
+        accent: TickerAccent,
+        default_mins: u32,
+    ) -> Self {
         Self {
             draft_text: String::new(),
             active_text: None,
             font,
             motion,
+            icon,
+            accent,
             duration_mins: default_mins.clamp(1, 240),
             untimed: false,
             expires_at: None,
@@ -324,6 +419,8 @@ impl TickerUiState {
     pub fn sync_from_config(&mut self, cfg: &AppConfig) {
         self.font = cfg.ticker_font;
         self.motion = cfg.ticker_motion;
+        self.icon = cfg.ticker_icon;
+        self.accent = cfg.ticker_accent;
         self.duration_mins = cfg.ticker_default_mins.clamp(1, 240);
     }
 
@@ -522,12 +619,17 @@ pub(super) struct TickerLayout {
     pub input_box_r: D2D_RECT_F,
     pub input_clear_r: D2D_RECT_F,
     pub preset_btns: [D2D_RECT_F; 4],
+    pub icon_lbl_r: D2D_RECT_F,
+    pub icon_btns: [D2D_RECT_F; 10],
+    pub mood_lbl_r: D2D_RECT_F,
+    pub mood_btns: [D2D_RECT_F; 5],
     pub font_lbl_r: D2D_RECT_F,
     pub font_btns: [D2D_RECT_F; 4],
     pub motion_lbl_r: D2D_RECT_F,
     pub motion_btns: [D2D_RECT_F; 2],
     pub timer_lbl_r: D2D_RECT_F,
     pub timer_btns: [D2D_RECT_F; 5],
+    pub show_steppers: bool,
     pub step_minus_r: D2D_RECT_F,
     pub step_val_r: D2D_RECT_F,
     pub step_plus_r: D2D_RECT_F,
@@ -549,24 +651,25 @@ pub(super) fn ticker_header_status_rect(
 }
 
 pub(super) fn ticker_layout(x0: f32, content_y: f32, w: f32, is_active: bool) -> TickerLayout {
-    let pad = 14.0;
+    let safe_w = w.max(0.0);
+    let pad = 14.0f32.min(safe_w * 0.5);
     let inner_x = x0 + pad;
-    let inner_w = (w - pad * 2.0).max(260.0);
+    let inner_w = (safe_w - pad * 2.0).max(260.0);
     let top_y = content_y + 4.0;
 
-    // Top Card — Live Idle Pill Preview (~64 DIP)
-    let preview_well_r = rect_f(inner_x, top_y, inner_w, 64.0);
-    let pill_w = (inner_w - 40.0).clamp(180.0, 326.0);
+    // Top Card — Live Idle Pill Preview (66 DIP)
+    let preview_well_r = rect_f(inner_x, top_y, inner_w, 66.0);
+    let pill_w = (inner_w - 40.0).clamp(180.0, 340.0);
     let preview_pill_r = rect_f(
         preview_well_r.left + (inner_w - pill_w) * 0.5,
-        preview_well_r.top + (64.0 - IDLE_PILL_H) * 0.5,
+        preview_well_r.top + (66.0 - IDLE_PILL_H) * 0.5,
         pill_w,
         IDLE_PILL_H,
     );
 
-    // Middle Card — Message Input & Quick Presets (~92 DIP)
+    // Middle Card — Message Input & Icon-Paired Quick Presets (94 DIP)
     let input_card_y = preview_well_r.bottom + 10.0;
-    let input_card_r = rect_f(inner_x, input_card_y, inner_w, 92.0);
+    let input_card_r = rect_f(inner_x, input_card_y, inner_w, 94.0);
     let input_box_r = rect_f(
         input_card_r.left + 10.0,
         input_card_r.top + 10.0,
@@ -583,20 +686,84 @@ pub(super) fn ticker_layout(x0: f32, content_y: f32, w: f32, is_active: bool) ->
             input_card_r.left + 10.0 + i as f32 * (preset_w + preset_gap),
             preset_y,
             preset_w,
-            26.0,
+            28.0,
         )
     });
 
-    // Row 1 — Font & Motion (y = input_card_r.bottom + 12)
-    let row1_y = input_card_r.bottom + 12.0;
+    // Row 1 — Icon Picker (10 circular 26x26 pills) & Mood Swatches (5 circular 20x20 swatches)
+    let icon_row_y = input_card_r.bottom + 11.0;
+    let icon_row_h = 30.0;
+    let mood_lbl_w = if inner_w >= 340.0 {
+        38.0f32.min(inner_w * 0.12)
+    } else {
+        26.0
+    };
+    let mood_sz = if inner_w >= 460.0 {
+        20.0
+    } else if inner_w >= 340.0 {
+        16.0
+    } else {
+        11.0
+    };
+    let mood_gap = if inner_w >= 460.0 {
+        8.0
+    } else if inner_w >= 340.0 {
+        4.0
+    } else {
+        2.0
+    };
+    let mood_group_w = mood_sz * 5.0 + mood_gap * 4.0;
+    let mood_x = inner_x + inner_w - mood_group_w;
+    let mood_lbl_r = rect_f(
+        mood_x - 6.0 - mood_lbl_w,
+        icon_row_y,
+        mood_lbl_w,
+        icon_row_h,
+    );
+    let mood_y = icon_row_y + (icon_row_h - mood_sz) * 0.5;
+    let mood_btns = std::array::from_fn(|i| {
+        rect_f(
+            mood_x + i as f32 * (mood_sz + mood_gap),
+            mood_y,
+            mood_sz,
+            mood_sz,
+        )
+    });
+
+    let icon_lbl_w = if inner_w >= 340.0 {
+        34.0f32.min(inner_w * 0.11)
+    } else {
+        24.0
+    };
+    let icon_lbl_r = rect_f(inner_x, icon_row_y, icon_lbl_w, icon_row_h);
+    let icon_x0 = icon_lbl_r.right + 6.0;
+    let icon_avail_w = (mood_lbl_r.left - 8.0 - icon_x0).max(60.0);
+    let icon_gap = if icon_avail_w >= 300.0 { 5.0 } else { 2.0 };
+    let icon_sz = ((icon_avail_w - icon_gap * 9.0) / 10.0).clamp(4.0, 26.0);
+    let icon_y = icon_row_y + (icon_row_h - icon_sz) * 0.5;
+    let icon_btns = std::array::from_fn(|i| {
+        rect_f(
+            icon_x0 + i as f32 * (icon_sz + icon_gap),
+            icon_y,
+            icon_sz,
+            icon_sz,
+        )
+    });
+
+    // Row 2 — Font & Motion controls
+    let row1_y = icon_row_y + icon_row_h + 11.0;
     let row1_h = 32.0;
     let font_lbl_w = 38.0f32.min(inner_w * 0.12);
     let motion_lbl_w = 48.0f32.min(inner_w * 0.14);
-    let motion_seg_w = (inner_w * 0.24).clamp(92.0, 148.0);
+    let motion_seg_w = if inner_w >= 340.0 {
+        (inner_w * 0.24).clamp(92.0, 148.0)
+    } else {
+        (inner_w * 0.28).clamp(64.0, 92.0)
+    };
     let motion_x = inner_x + inner_w - motion_seg_w;
     let motion_lbl_r = rect_f(motion_x - 6.0 - motion_lbl_w, row1_y, motion_lbl_w, row1_h);
-    let m_gap = 4.0;
-    let m_w = ((motion_seg_w - m_gap) * 0.5).max(32.0);
+    let m_gap = if inner_w >= 340.0 { 4.0 } else { 2.0 };
+    let m_w = ((motion_seg_w - m_gap) * 0.5).max(24.0);
     let motion_btns = [
         rect_f(motion_x, row1_y, m_w, row1_h),
         rect_f(motion_x + m_w + m_gap, row1_y, m_w, row1_h),
@@ -604,9 +771,9 @@ pub(super) fn ticker_layout(x0: f32, content_y: f32, w: f32, is_active: bool) ->
 
     let font_lbl_r = rect_f(inner_x, row1_y, font_lbl_w, row1_h);
     let font_seg_x = font_lbl_r.right + 6.0;
-    let font_seg_w = (motion_lbl_r.left - 14.0 - font_seg_x).max(120.0);
-    let f_gap = 4.0;
-    let f_w = ((font_seg_w - f_gap * 3.0) / 4.0).max(26.0);
+    let f_gap = if inner_w >= 340.0 { 4.0 } else { 2.0 };
+    let font_seg_w = (motion_lbl_r.left - 10.0 - font_seg_x).max(40.0);
+    let f_w = ((font_seg_w - f_gap * 3.0) / 4.0).max(8.0);
     let font_btns = std::array::from_fn(|i| {
         rect_f(
             font_seg_x + i as f32 * (f_w + f_gap),
@@ -616,10 +783,14 @@ pub(super) fn ticker_layout(x0: f32, content_y: f32, w: f32, is_active: bool) ->
         )
     });
 
-    // Row 2 — Timer Presets + (- / +) Steppers + Show / Stop Action (y = row1_y + 42)
-    let row2_y = row1_y + row1_h + 12.0;
+    // Row 3 — Timer Presets + optional (- / +) Steppers + Show / Stop Action
+    let row2_y = row1_y + row1_h + 11.0;
     let row2_h = 34.0;
-    let show_w = (inner_w * 0.16).clamp(72.0, 96.0);
+    let show_w = if inner_w >= 340.0 {
+        (inner_w * 0.16).clamp(72.0, 96.0)
+    } else {
+        (inner_w * 0.22).clamp(58.0, 72.0)
+    };
     let stop_sz = if is_active { 34.0 } else { 0.0 };
     let stop_gap = if is_active { 6.0 } else { 0.0 };
     let show_btn_r = rect_f(inner_x + inner_w - show_w, row2_y, show_w, row2_h);
@@ -637,22 +808,34 @@ pub(super) fn ticker_layout(x0: f32, content_y: f32, w: f32, is_active: bool) ->
     } else {
         show_btn_r.left
     };
-    let avail_w = (actions_left - 12.0 - (timer_lbl_r.right + 6.0)).max(150.0);
+    let t_x0 = timer_lbl_r.right + 6.0;
+    let avail_w = (actions_left - 8.0 - t_x0).max(0.0);
     let step_btn_w = 28.0;
     let step_val_w = (avail_w * 0.14).clamp(36.0, 48.0);
     let stepper_total = step_btn_w * 2.0 + step_val_w + 8.0;
-    let presets_w = (avail_w - stepper_total - 10.0).max(110.0);
-    let t_gap = 4.0;
-    let t_w = ((presets_w - t_gap * 4.0) / 5.0).max(20.0);
-    let t_x0 = timer_lbl_r.right + 6.0;
+    let min_presets_with_steppers = 126.0;
+    let show_steppers = avail_w >= min_presets_with_steppers + stepper_total + 10.0;
+
+    let (t_gap, presets_w) = if show_steppers {
+        (4.0, (avail_w - stepper_total - 10.0).max(0.0))
+    } else {
+        (if avail_w >= 110.0 { 4.0 } else { 2.0 }, avail_w)
+    };
+    let t_w = ((presets_w - t_gap * 4.0) / 5.0).max(0.0);
     let timer_btns = std::array::from_fn(|i| {
         rect_f(t_x0 + i as f32 * (t_w + t_gap), row2_y, t_w, row2_h)
     });
 
-    let step_x = timer_btns[4].right + 10.0;
-    let step_minus_r = rect_f(step_x, row2_y + 3.0, step_btn_w, 28.0);
-    let step_val_r = rect_f(step_minus_r.right + 4.0, row2_y + 3.0, step_val_w, 28.0);
-    let step_plus_r = rect_f(step_val_r.right + 4.0, row2_y + 3.0, step_btn_w, 28.0);
+    let (step_minus_r, step_val_r, step_plus_r) = if show_steppers {
+        let step_x = timer_btns[4].right + 10.0;
+        let minus = rect_f(step_x, row2_y + 3.0, step_btn_w, 28.0);
+        let val = rect_f(minus.right + 4.0, row2_y + 3.0, step_val_w, 28.0);
+        let plus = rect_f(val.right + 4.0, row2_y + 3.0, step_btn_w, 28.0);
+        (minus, val, plus)
+    } else {
+        let z = rect_f(actions_left, row2_y + 3.0, 0.0, 0.0);
+        (z, z, z)
+    };
 
     TickerLayout {
         preview_well_r,
@@ -661,12 +844,17 @@ pub(super) fn ticker_layout(x0: f32, content_y: f32, w: f32, is_active: bool) ->
         input_box_r,
         input_clear_r,
         preset_btns,
+        icon_lbl_r,
+        icon_btns,
+        mood_lbl_r,
+        mood_btns,
         font_lbl_r,
         font_btns,
         motion_lbl_r,
         motion_btns,
         timer_lbl_r,
         timer_btns,
+        show_steppers,
         step_minus_r,
         step_val_r,
         step_plus_r,
@@ -775,7 +963,7 @@ const FONT_5X7: [[u8; 7]; 95] = [
 ];
 
 impl DynamicIslandView {
-    pub(super) fn draw_ticker_icon(
+    pub(super) fn draw_ticker_module_icon(
         &self,
         cx: f32,
         cy: f32,
@@ -830,6 +1018,354 @@ impl DynamicIslandView {
             84.0,
             1.2,
             (col.0, col.1, col.2, col.3 * 0.82),
+        );
+    }
+
+    /// Crisp Direct2D geometric stroke icon renderer for all 10 `TickerIcon` variants (ZERO emojis).
+    pub(super) fn draw_ticker_icon(
+        &self,
+        icon: TickerIcon,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        col: (f32, f32, f32, f32),
+    ) {
+        let s = scale;
+        let sw = (1.3 * s).max(1.0);
+        match icon {
+            TickerIcon::None => {
+                // Subtle slash circle (picker only)
+                self.surface
+                    .stroke_ellipse(cx, cy, 4.7 * s, 4.7 * s, sw, col);
+                self.surface.draw_line(
+                    cx - 3.2 * s,
+                    cy + 3.2 * s,
+                    cx + 3.2 * s,
+                    cy - 3.2 * s,
+                    sw,
+                    col,
+                );
+            }
+            TickerIcon::Target => {
+                // Concentric circles + center dot
+                self.surface
+                    .stroke_ellipse(cx, cy, 5.0 * s, 5.0 * s, sw, col);
+                self.surface
+                    .stroke_ellipse(cx, cy, 2.7 * s, 2.7 * s, (sw * 0.9).max(0.95), col);
+                self.surface
+                    .fill_ellipse(cx, cy, 1.15 * s, 1.15 * s, col);
+            }
+            TickerIcon::Headphones => {
+                // Arch headband + dual earcups
+                self.surface
+                    .draw_arc(cx, cy + 0.6 * s, 4.5 * s, 180.0, 180.0, sw, col);
+                self.surface.fill_rounded_rect(
+                    rect_f(cx - 5.4 * s, cy + 0.2 * s, 2.2 * s, 4.1 * s),
+                    1.0 * s,
+                    col,
+                );
+                self.surface.fill_rounded_rect(
+                    rect_f(cx + 3.2 * s, cy + 0.2 * s, 2.2 * s, 4.1 * s),
+                    1.0 * s,
+                    col,
+                );
+            }
+            TickerIcon::Coffee => {
+                // Cup body + right handle + 2 subtle steam curves
+                let cup = rect_f(cx - 4.3 * s, cy - 0.8 * s, 6.7 * s, 5.2 * s);
+                self.surface.fill_rounded_rect(
+                    cup,
+                    1.3 * s,
+                    (col.0, col.1, col.2, col.3 * 0.16),
+                );
+                self.surface.stroke_rounded_rect(cup, 1.3 * s, sw, col);
+                self.surface.draw_arc(
+                    cup.right,
+                    cup.top + 2.4 * s,
+                    1.65 * s,
+                    -90.0,
+                    180.0,
+                    (sw * 0.9).max(0.95),
+                    col,
+                );
+                // Two subtle steam arcs
+                self.surface.draw_arc(
+                    cx - 1.6 * s,
+                    cup.top - 2.2 * s,
+                    1.1 * s,
+                    -65.0,
+                    130.0,
+                    (sw * 0.85).max(0.9),
+                    (col.0, col.1, col.2, col.3 * 0.85),
+                );
+                self.surface.draw_arc(
+                    cx + 0.8 * s,
+                    cup.top - 2.2 * s,
+                    1.1 * s,
+                    -65.0,
+                    130.0,
+                    (sw * 0.85).max(0.9),
+                    (col.0, col.1, col.2, col.3 * 0.85),
+                );
+            }
+            TickerIcon::Flame => {
+                // Clean tapered teardrop flame via Direct2D cubic Beziers
+                self.draw_flame_vector(cx, cy, s, sw, col);
+            }
+            TickerIcon::Code => {
+                // Crisp < /> chevrons + slash
+                self.surface.draw_line(
+                    cx - 2.6 * s,
+                    cy - 2.8 * s,
+                    cx - 5.4 * s,
+                    cy,
+                    sw,
+                    col,
+                );
+                self.surface.draw_line(
+                    cx - 5.4 * s,
+                    cy,
+                    cx - 2.6 * s,
+                    cy + 2.8 * s,
+                    sw,
+                    col,
+                );
+                self.surface.draw_line(
+                    cx + 1.0 * s,
+                    cy - 3.8 * s,
+                    cx - 1.0 * s,
+                    cy + 3.8 * s,
+                    sw,
+                    col,
+                );
+                self.surface.draw_line(
+                    cx + 2.6 * s,
+                    cy - 2.8 * s,
+                    cx + 5.4 * s,
+                    cy,
+                    sw,
+                    col,
+                );
+                self.surface.draw_line(
+                    cx + 5.4 * s,
+                    cy,
+                    cx + 2.6 * s,
+                    cy + 2.8 * s,
+                    sw,
+                    col,
+                );
+            }
+            TickerIcon::Phone => {
+                // Clean minimal curved handset stroke
+                self.draw_phone_vector(cx, cy, s, sw, col);
+            }
+            TickerIcon::Moon => {
+                // Crisp crescent arc using existing Direct2D crescent glyph
+                self.draw_crescent_moon_glyph(cx + 0.3 * s, cy, 4.9 * s, 1.55 * s, col, None);
+            }
+            TickerIcon::Bolt => {
+                // Sharp lightning zig-zag
+                let bsw = (1.35 * s).max(1.05);
+                self.surface.draw_line(
+                    cx + 1.1 * s,
+                    cy - 5.1 * s,
+                    cx - 2.6 * s,
+                    cy + 0.3 * s,
+                    bsw,
+                    col,
+                );
+                self.surface.draw_line(
+                    cx - 2.6 * s,
+                    cy + 0.3 * s,
+                    cx + 1.4 * s,
+                    cy + 0.3 * s,
+                    bsw,
+                    col,
+                );
+                self.surface.draw_line(
+                    cx + 1.4 * s,
+                    cy + 0.3 * s,
+                    cx - 1.2 * s,
+                    cy + 5.2 * s,
+                    bsw,
+                    col,
+                );
+            }
+            TickerIcon::BellOff => {
+                // Bell silhouette with crisp diagonal slash
+                self.draw_bell_icon_colored(
+                    cx,
+                    cy,
+                    0.76 * s,
+                    (col.0, col.1, col.2, col.3 * 0.90),
+                );
+                self.surface.draw_line(
+                    cx - 4.8 * s,
+                    cy - 4.4 * s,
+                    cx + 4.8 * s,
+                    cy + 4.4 * s,
+                    (1.45 * s).max(1.1),
+                    col,
+                );
+            }
+        }
+    }
+
+    fn draw_flame_vector(
+        &self,
+        cx: f32,
+        cy: f32,
+        s: f32,
+        sw: f32,
+        col: (f32, f32, f32, f32),
+    ) {
+        unsafe {
+            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+            let tip = D2D_POINT_2F {
+                x: cx + 0.2 * s,
+                y: cy - 5.3 * s,
+            };
+            let base = D2D_POINT_2F {
+                x: cx,
+                y: cy + 5.0 * s,
+            };
+            sink.BeginFigure(tip, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: cx + 4.2 * s,
+                    y: cy - 1.6 * s,
+                },
+                point2: D2D_POINT_2F {
+                    x: cx + 4.6 * s,
+                    y: cy + 4.6 * s,
+                },
+                point3: base,
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: cx - 4.6 * s,
+                    y: cy + 4.6 * s,
+                },
+                point2: D2D_POINT_2F {
+                    x: cx - 4.0 * s,
+                    y: cy - 1.4 * s,
+                },
+                point3: tip,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            if let Ok(fill_brush) = self.surface.dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: col.0,
+                    g: col.1,
+                    b: col.2,
+                    a: col.3 * 0.20,
+                },
+                None,
+            ) {
+                self.surface.dc.FillGeometry(&geom, &fill_brush, None);
+            }
+            if let Ok(stroke_brush) = self.surface.dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: col.0,
+                    g: col.1,
+                    b: col.2,
+                    a: col.3,
+                },
+                None,
+            ) {
+                self.surface
+                    .dc
+                    .DrawGeometry(&geom, &stroke_brush, sw, None);
+            }
+        }
+        // Subtle inner flame core dot
+        self.surface.fill_ellipse(
+            cx,
+            cy + 2.0 * s,
+            1.2 * s,
+            1.6 * s,
+            (col.0, col.1, col.2, col.3 * 0.62),
+        );
+    }
+
+    fn draw_phone_vector(
+        &self,
+        cx: f32,
+        cy: f32,
+        s: f32,
+        sw: f32,
+        col: (f32, f32, f32, f32),
+    ) {
+        unsafe {
+            let Ok(geom) = self.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+            // Minimal handset arc from top-left earpiece to bottom-right mouthpiece
+            let p0 = D2D_POINT_2F {
+                x: cx - 3.6 * s,
+                y: cy - 4.4 * s,
+            };
+            let p_end = D2D_POINT_2F {
+                x: cx + 4.4 * s,
+                y: cy + 3.6 * s,
+            };
+            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F {
+                    x: cx - 5.2 * s,
+                    y: cy + 0.8 * s,
+                },
+                point2: D2D_POINT_2F {
+                    x: cx - 0.8 * s,
+                    y: cy + 5.2 * s,
+                },
+                point3: p_end,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_err() {
+                return;
+            }
+            if let Ok(brush) = self.surface.dc.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: col.0,
+                    g: col.1,
+                    b: col.2,
+                    a: col.3,
+                },
+                None,
+            ) {
+                self.surface
+                    .dc
+                    .DrawGeometry(&geom, &brush, (sw * 1.15).max(1.2), None);
+            }
+        }
+        // Earpiece & mouthpiece caps
+        self.surface.draw_line(
+            cx - 3.8 * s,
+            cy - 4.5 * s,
+            cx - 1.5 * s,
+            cy - 2.2 * s,
+            (sw * 1.15).max(1.2),
+            col,
+        );
+        self.surface.draw_line(
+            cx + 2.2 * s,
+            cy + 1.5 * s,
+            cx + 4.5 * s,
+            cy + 3.8 * s,
+            (sw * 1.15).max(1.2),
+            col,
         );
     }
 
@@ -943,6 +1479,8 @@ impl DynamicIslandView {
         text: &str,
         font: TickerFont,
         motion: TickerMotion,
+        icon: TickerIcon,
+        accent: TickerAccent,
         countdown: Option<&str>,
         offset_dip: f32,
         muted: bool,
@@ -958,22 +1496,78 @@ impl DynamicIslandView {
         }
         let radius = h * 0.5;
         let mid_y = pill_r.top + h * 0.5;
+        let tok = ticker_accent_tokens(accent);
+
+        // Subtle glass mood accent top-rim sheen
+        let sheen_inset = (radius * 0.72).min(w * 0.3);
+        self.surface.draw_line(
+            pill_r.left + sheen_inset,
+            pill_r.top + 0.9,
+            pill_r.right - sheen_inset,
+            pill_r.top + 0.9,
+            0.95,
+            (
+                tok.rim_glow_rgba.0,
+                tok.rim_glow_rgba.1,
+                tok.rim_glow_rgba.2,
+                tok.rim_glow_rgba.3 * a,
+            ),
+        );
 
         if hovered {
             self.surface.stroke_rounded_rect(
                 rect_f(pill_r.left + 0.75, pill_r.top + 0.75, w - 1.5, h - 1.5),
                 (radius - 0.75).max(0.0),
                 1.0,
-                (1.0, 1.0, 1.0, 0.16 * a),
+                (
+                    tok.stroke_rgb.0,
+                    tok.stroke_rgb.1,
+                    tok.stroke_rgb.2,
+                    0.26 * a,
+                ),
             );
         }
 
-        // Left luminous platinum status indicator dot
-        let dot_cx = pill_r.left + 14.0;
-        self.surface
-            .fill_ellipse(dot_cx, mid_y, 5.2, 5.2, (0.90, 0.93, 0.98, 0.16 * a));
-        self.surface
-            .fill_ellipse(dot_cx, mid_y, 2.4, 2.4, (0.95, 0.96, 0.99, if muted { 0.55 } else { 0.95 } * a));
+        // Left frosted 20x20 circular badge tinted by accent holding the Direct2D vector icon
+        // (completely omitted when icon == TickerIcon::None)
+        if let Some(badge_r) = ticker_pill_badge_rect(pill_r, icon) {
+            let bcx = (badge_r.left + badge_r.right) * 0.5;
+            let bcy = (badge_r.top + badge_r.bottom) * 0.5;
+            let br = (badge_r.right - badge_r.left) * 0.5;
+            self.surface.fill_ellipse(
+                bcx,
+                bcy,
+                br,
+                br,
+                (
+                    tok.badge_bg_rgba.0,
+                    tok.badge_bg_rgba.1,
+                    tok.badge_bg_rgba.2,
+                    tok.badge_bg_rgba.3 * a,
+                ),
+            );
+            self.surface.stroke_ellipse(
+                bcx,
+                bcy,
+                (br - 0.4).max(1.0),
+                (br - 0.4).max(1.0),
+                0.8,
+                (
+                    tok.stroke_rgb.0,
+                    tok.stroke_rgb.1,
+                    tok.stroke_rgb.2,
+                    0.34 * a,
+                ),
+            );
+            let icon_a = if muted { 0.68 * a } else { 0.96 * a };
+            self.draw_ticker_icon(
+                icon,
+                bcx,
+                bcy,
+                0.86,
+                (tok.stroke_rgb.0, tok.stroke_rgb.1, tok.stroke_rgb.2, icon_a),
+            );
+        }
 
         // Optional icon-only circular 'x' Stop button on the collapsed live Idle Pill
         let mut right_edge = pill_r.right - 6.0;
@@ -1034,7 +1628,7 @@ impl DynamicIslandView {
             vp_right = chip_r.left - 8.0;
         }
 
-        let vp_left = dot_cx + 10.0;
+        let vp_left = ticker_pill_text_left(pill_r, icon);
         let vp_w = (vp_right - vp_left).max(20.0);
         let vp_r = rect_f(vp_left, pill_r.top + 2.0, vp_w, h - 4.0);
         let text_a = if muted { 0.56 * a } else { 0.96 * a };
@@ -1117,6 +1711,8 @@ impl DynamicIslandView {
             .map(format_ticker_countdown);
         let font = self.ticker_ui.font;
         let motion = self.ticker_ui.motion;
+        let icon = self.ticker_ui.icon;
+        let accent = self.ticker_ui.accent;
         let offset = self.ticker_ui.marquee_offset_dip;
         let hovered = self.mouse_pos.is_some();
         self.draw_ticker_pill_contents(
@@ -1125,6 +1721,8 @@ impl DynamicIslandView {
             &text,
             font,
             motion,
+            icon,
+            accent,
             countdown_str.as_deref(),
             offset,
             false,
@@ -1145,6 +1743,9 @@ impl DynamicIslandView {
         let a = alpha.clamp(0.0, 1.0);
         let is_active = self.ticker_ui.is_active();
         let layout = ticker_layout(x0, content_y, w, is_active);
+        let active_icon = self.ticker_ui.icon;
+        let active_accent = self.ticker_ui.accent;
+        let accent_tok = ticker_accent_tokens(active_accent);
 
         // 1. Top Card — Live Miniature Idle Pill Preview
         self.draw_glass_plate(layout.preview_well_r, 14.0, a, 0.24);
@@ -1192,6 +1793,8 @@ impl DynamicIslandView {
             &prev_text_owned,
             font,
             preview_motion,
+            active_icon,
+            active_accent,
             prev_cd.as_deref(),
             offset,
             prev_muted,
@@ -1200,7 +1803,7 @@ impl DynamicIslandView {
             a,
         );
 
-        // 2. Middle Card — Message Input Box + 4 Quick Preset Chips
+        // 2. Middle Card — Message Input Box + 4 Icon-Paired Quick Preset Chips
         self.draw_glass_plate(layout.input_card_r, 14.0, a, 0.28);
         let ib = layout.input_box_r;
         let ib_hov = self
@@ -1305,10 +1908,11 @@ impl DynamicIslandView {
             });
         }
 
-        // 4 One-Click Preset Chips
-        for (i, &preset) in TICKER_PRESETS.iter().enumerate() {
+        // 4 One-Click Icon-Paired Preset Chips
+        for (i, &(preset, preset_icon)) in TICKER_PRESETS.iter().enumerate() {
             let r = layout.preset_btns[i];
-            let active = self.ticker_ui.draft_text.eq_ignore_ascii_case(preset);
+            let active = self.ticker_ui.draft_text.eq_ignore_ascii_case(preset)
+                && active_icon == preset_icon;
             let hov = self
                 .mouse_pos
                 .is_some_and(|(mx, my)| point_in_rect(mx, my, r));
@@ -1325,22 +1929,175 @@ impl DynamicIslandView {
                 r,
                 10.0,
                 0.85,
-                (1.0, 1.0, 1.0, if active { 0.28 } else if hov { 0.20 } else { 0.10 } * a),
+                if active {
+                    (
+                        accent_tok.stroke_rgb.0,
+                        accent_tok.stroke_rgb.1,
+                        accent_tok.stroke_rgb.2,
+                        0.42 * a,
+                    )
+                } else {
+                    (1.0, 1.0, 1.0, if hov { 0.20 } else { 0.10 } * a)
+                },
             );
-            self.surface.draw_text_themed(
-                cfg,
-                preset,
-                &self.fmt_tiny_center,
-                r,
-                (0.92, 0.94, 0.98, if active || hov { 0.98 } else { 0.84 } * a),
-            );
+            let rw = r.right - r.left;
+            let mid_y = (r.top + r.bottom) * 0.5;
+            let ic_col = if active {
+                (
+                    accent_tok.stroke_rgb.0,
+                    accent_tok.stroke_rgb.1,
+                    accent_tok.stroke_rgb.2,
+                    0.98 * a,
+                )
+            } else {
+                (0.86, 0.89, 0.95, if hov { 0.98 } else { 0.82 } * a)
+            };
+            if rw >= 74.0 {
+                let text_est = preset.len() as f32 * 5.6;
+                let group_w = (16.0 + text_est).min(rw - 12.0);
+                let gx = r.left + (rw - group_w) * 0.5;
+                self.draw_ticker_icon(preset_icon, gx + 5.5, mid_y, 0.82, ic_col);
+                self.surface.draw_text_themed(
+                    cfg,
+                    preset,
+                    &self.fmt_tiny,
+                    rect_f(gx + 15.0, r.top, (r.right - (gx + 15.0) - 4.0).max(20.0), r.bottom - r.top),
+                    (0.92, 0.94, 0.98, if active || hov { 0.98 } else { 0.86 } * a),
+                );
+            } else {
+                self.draw_ticker_icon(preset_icon, (r.left + r.right) * 0.5, mid_y, 0.82, ic_col);
+            }
             self.hits.push(HitBox {
                 rect: r,
-                target: HitTarget::TickerApplyPreset(preset),
+                target: HitTarget::TickerApplyPreset(preset, preset_icon),
             });
         }
 
-        // 3. Row 1 — Font & Motion controls
+        // 3. Row 1 — Icon Picker (10 icon-only circular pills) & Mood Swatches (5 tinted circles)
+        self.surface.draw_text_themed(
+            cfg,
+            "Icon",
+            &self.fmt_sub,
+            layout.icon_lbl_r,
+            (0.74, 0.78, 0.86, 0.90 * a),
+        );
+        for (i, &icon) in TickerIcon::ALL.iter().enumerate() {
+            let r = layout.icon_btns[i];
+            let active = active_icon == icon;
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, r));
+            let cx = (r.left + r.right) * 0.5;
+            let cy = (r.top + r.bottom) * 0.5;
+            let rad = (r.right - r.left) * 0.5;
+            let fill = if active {
+                (
+                    accent_tok.badge_bg_rgba.0,
+                    accent_tok.badge_bg_rgba.1,
+                    accent_tok.badge_bg_rgba.2,
+                    (accent_tok.badge_bg_rgba.3 + 0.08).min(0.32) * a,
+                )
+            } else {
+                (
+                    22.0 / 255.0,
+                    24.0 / 255.0,
+                    30.0 / 255.0,
+                    if hov { 0.64 } else { 0.42 } * a,
+                )
+            };
+            self.surface.fill_ellipse(cx, cy, rad, rad, fill);
+            self.surface.stroke_ellipse(
+                cx,
+                cy,
+                (rad - 0.5).max(1.0),
+                (rad - 0.5).max(1.0),
+                if active { 1.1 } else { 0.85 },
+                if active {
+                    (
+                        accent_tok.stroke_rgb.0,
+                        accent_tok.stroke_rgb.1,
+                        accent_tok.stroke_rgb.2,
+                        0.68 * a,
+                    )
+                } else {
+                    (1.0, 1.0, 1.0, if hov { 0.24 } else { 0.10 } * a)
+                },
+            );
+            let ic_scale = (rad / 13.0).clamp(0.55, 0.92);
+            let ic_col = if active {
+                (
+                    accent_tok.stroke_rgb.0,
+                    accent_tok.stroke_rgb.1,
+                    accent_tok.stroke_rgb.2,
+                    0.98 * a,
+                )
+            } else if icon == TickerIcon::None {
+                (0.68, 0.72, 0.80, if hov { 0.94 } else { 0.66 } * a)
+            } else {
+                (0.86, 0.89, 0.95, if hov { 0.98 } else { 0.82 } * a)
+            };
+            self.draw_ticker_icon(icon, cx, cy, ic_scale, ic_col);
+            self.hits.push(HitBox {
+                rect: r,
+                target: HitTarget::TickerIcon(icon),
+            });
+        }
+
+        self.surface.draw_text_themed(
+            cfg,
+            "Mood",
+            &self.fmt_sub_right,
+            layout.mood_lbl_r,
+            (0.74, 0.78, 0.86, 0.90 * a),
+        );
+        for (i, &accent) in TickerAccent::ALL.iter().enumerate() {
+            let r = layout.mood_btns[i];
+            let active = active_accent == accent;
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, r));
+            let tok = ticker_accent_tokens(accent);
+            let cx = (r.left + r.right) * 0.5;
+            let cy = (r.top + r.bottom) * 0.5;
+            let rad = (r.right - r.left) * 0.5;
+            if active {
+                self.surface.stroke_ellipse(
+                    cx,
+                    cy,
+                    rad + 1.4,
+                    rad + 1.4,
+                    1.3,
+                    (0.94, 0.95, 0.98, 0.92 * a),
+                );
+            } else if hov {
+                self.surface.stroke_ellipse(
+                    cx,
+                    cy,
+                    rad + 0.8,
+                    rad + 0.8,
+                    1.0,
+                    (1.0, 1.0, 1.0, 0.34 * a),
+                );
+            }
+            self.surface.fill_ellipse(
+                cx,
+                cy,
+                (rad - 1.6).max(3.0),
+                (rad - 1.6).max(3.0),
+                (
+                    tok.stroke_rgb.0,
+                    tok.stroke_rgb.1,
+                    tok.stroke_rgb.2,
+                    if active || hov { 0.96 } else { 0.78 } * a,
+                ),
+            );
+            self.hits.push(HitBox {
+                rect: r,
+                target: HitTarget::TickerAccent(accent),
+            });
+        }
+
+        // 4. Row 2 — Font & Motion controls
         self.surface.draw_text_themed(
             cfg,
             "Font",
@@ -1412,84 +2169,86 @@ impl DynamicIslandView {
             );
         }
 
-        // Fine duration steppers (- / val / +)
-        let timed = !self.ticker_ui.untimed;
-        let minus_en = timed && self.ticker_ui.duration_mins > 1;
-        let plus_en = timed && self.ticker_ui.duration_mins < 240;
+        // Fine duration steppers (- / val / +) — omitted automatically on narrow spring widths
+        if layout.show_steppers {
+            let timed = !self.ticker_ui.untimed;
+            let minus_en = timed && self.ticker_ui.duration_mins > 1;
+            let plus_en = timed && self.ticker_ui.duration_mins < 240;
 
-        let mr = layout.step_minus_r;
-        let m_hov = minus_en
-            && self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, mr));
-        self.surface.draw_glass_button_capsule(
-            cfg,
-            mr,
-            9.0,
-            GlassButtonStyle::DarkGlass,
-            if m_hov { 1.0 } else { 0.0 },
-            0.0,
-            if minus_en { a } else { 0.38 * a },
-        );
-        self.draw_minus_icon(
-            (mr.left + mr.right) * 0.5,
-            (mr.top + mr.bottom) * 0.5,
-            4.2,
-            (0.92, 0.94, 0.98, if minus_en { 0.94 } else { 0.40 } * a),
-        );
-        if minus_en {
-            self.hits.push(HitBox {
-                rect: mr,
-                target: HitTarget::TickerStepMins(-1),
-            });
-        }
+            let mr = layout.step_minus_r;
+            let m_hov = minus_en
+                && self
+                    .mouse_pos
+                    .is_some_and(|(mx, my)| point_in_rect(mx, my, mr));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                mr,
+                9.0,
+                GlassButtonStyle::DarkGlass,
+                if m_hov { 1.0 } else { 0.0 },
+                0.0,
+                if minus_en { a } else { 0.38 * a },
+            );
+            self.draw_minus_icon(
+                (mr.left + mr.right) * 0.5,
+                (mr.top + mr.bottom) * 0.5,
+                4.2,
+                (0.92, 0.94, 0.98, if minus_en { 0.94 } else { 0.40 } * a),
+            );
+            if minus_en {
+                self.hits.push(HitBox {
+                    rect: mr,
+                    target: HitTarget::TickerStepMins(-1),
+                });
+            }
 
-        let vr = layout.step_val_r;
-        self.surface.fill_rounded_rect(
-            vr,
-            8.0,
-            (22.0 / 255.0, 24.0 / 255.0, 30.0 / 255.0, if timed { 0.65 } else { 0.35 } * a),
-        );
-        self.surface
-            .stroke_rounded_rect(vr, 8.0, 0.8, (1.0, 1.0, 1.0, 0.09 * a));
-        let val_str = if self.ticker_ui.untimed {
-            "∞".to_string()
-        } else {
-            format!("{}m", self.ticker_ui.duration_mins)
-        };
-        self.surface.draw_text_themed(
-            cfg,
-            &val_str,
-            &self.fmt_tiny_center,
-            vr,
-            (0.94, 0.95, 0.98, if timed { 0.96 } else { 0.58 } * a),
-        );
+            let vr = layout.step_val_r;
+            self.surface.fill_rounded_rect(
+                vr,
+                8.0,
+                (22.0 / 255.0, 24.0 / 255.0, 30.0 / 255.0, if timed { 0.65 } else { 0.35 } * a),
+            );
+            self.surface
+                .stroke_rounded_rect(vr, 8.0, 0.8, (1.0, 1.0, 1.0, 0.09 * a));
+            let val_str = if self.ticker_ui.untimed {
+                "∞".to_string()
+            } else {
+                format!("{}m", self.ticker_ui.duration_mins)
+            };
+            self.surface.draw_text_themed(
+                cfg,
+                &val_str,
+                &self.fmt_tiny_center,
+                vr,
+                (0.94, 0.95, 0.98, if timed { 0.96 } else { 0.58 } * a),
+            );
 
-        let pr = layout.step_plus_r;
-        let p_hov = plus_en
-            && self
-                .mouse_pos
-                .is_some_and(|(mx, my)| point_in_rect(mx, my, pr));
-        self.surface.draw_glass_button_capsule(
-            cfg,
-            pr,
-            9.0,
-            GlassButtonStyle::DarkGlass,
-            if p_hov { 1.0 } else { 0.0 },
-            0.0,
-            if plus_en { a } else { 0.38 * a },
-        );
-        self.draw_plus_icon(
-            (pr.left + pr.right) * 0.5,
-            (pr.top + pr.bottom) * 0.5,
-            4.2,
-            (0.92, 0.94, 0.98, if plus_en { 0.94 } else { 0.40 } * a),
-        );
-        if plus_en {
-            self.hits.push(HitBox {
-                rect: pr,
-                target: HitTarget::TickerStepMins(1),
-            });
+            let pr = layout.step_plus_r;
+            let p_hov = plus_en
+                && self
+                    .mouse_pos
+                    .is_some_and(|(mx, my)| point_in_rect(mx, my, pr));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                pr,
+                9.0,
+                GlassButtonStyle::DarkGlass,
+                if p_hov { 1.0 } else { 0.0 },
+                0.0,
+                if plus_en { a } else { 0.38 * a },
+            );
+            self.draw_plus_icon(
+                (pr.left + pr.right) * 0.5,
+                (pr.top + pr.bottom) * 0.5,
+                4.2,
+                (0.92, 0.94, 0.98, if plus_en { 0.94 } else { 0.40 } * a),
+            );
+            if plus_en {
+                self.hits.push(HitBox {
+                    rect: pr,
+                    target: HitTarget::TickerStepMins(1),
+                });
+            }
         }
 
         // Icon-only Stop button when active
@@ -1630,7 +2389,7 @@ mod tests {
 
     #[test]
     fn ticker_editor_layout_bounds_and_controls_hit_test_cleanly() {
-        for width in [340.0f32, 480.0, DETAIL_W] {
+        for width in [0.0f32, 78.0, 308.0, 340.0, 480.0, DETAIL_W] {
             for active in [false, true] {
                 let x0 = (ISLAND_HOST_W as f32 - width) * 0.5;
                 let y0 = TOP_MARGIN;
@@ -1639,14 +2398,34 @@ mod tests {
                 assert!(pill_bottom <= ISLAND_HOST_H as f32);
 
                 let l = ticker_layout(x0, content_y, width, active);
+                assert!(l.preview_pill_r.left.is_finite() && l.preview_pill_r.right.is_finite());
                 assert!(l.preview_pill_r.left >= l.preview_well_r.left);
                 assert!(l.preview_pill_r.right <= l.preview_well_r.right);
                 assert!(l.input_card_r.top > l.preview_well_r.bottom);
+                assert!(l.icon_btns[0].top > l.input_card_r.bottom);
+                for pair in l.icon_btns.windows(2) {
+                    assert!(pair[0].right < pair[1].left);
+                }
+                assert!(l.icon_btns[9].right < l.mood_lbl_r.left);
+                for pair in l.mood_btns.windows(2) {
+                    assert!(pair[0].right < pair[1].left);
+                }
+                assert!(l.font_btns[0].top > l.icon_btns[0].bottom);
                 assert!(l.font_btns[3].right < l.motion_lbl_r.left);
                 assert!(l.motion_btns[0].right < l.motion_btns[1].left);
-                assert!(l.timer_btns[4].right < l.step_minus_r.left);
-                assert!(l.step_minus_r.right < l.step_val_r.left);
-                assert!(l.step_val_r.right < l.step_plus_r.left);
+                let actions_left = if active {
+                    l.stop_btn_r.left
+                } else {
+                    l.show_btn_r.left
+                };
+                if l.show_steppers {
+                    assert!(l.timer_btns[4].right < l.step_minus_r.left);
+                    assert!(l.step_minus_r.right < l.step_val_r.left);
+                    assert!(l.step_val_r.right < l.step_plus_r.left);
+                    assert!(l.step_plus_r.right < actions_left);
+                } else {
+                    assert!(l.timer_btns[4].right < actions_left);
+                }
                 if active {
                     assert!(l.stop_btn_r.right < l.show_btn_r.left);
                 }
@@ -1654,13 +2433,31 @@ mod tests {
             }
         }
 
-        // Hit-test Font, Motion, Timer Presets, and -/+ Steppers at DETAIL_W
+        // Hit-test all 10 TickerIcons, 5 TickerAccents, Presets, Font, Motion, Timer Presets, and Steppers at DETAIL_W
         let x0 = (ISLAND_HOST_W as f32 - DETAIL_W) * 0.5;
         let y0 = TOP_MARGIN;
         let content_y = y0 + CONTENT_TOP_OFFSET;
         let l = ticker_layout(x0, content_y, DETAIL_W, true);
         let pill = rect_f(x0, y0, DETAIL_W, TICKER_EXPANDED_H);
         let mut hits = Vec::new();
+        for (i, &(preset, p_icon)) in TICKER_PRESETS.iter().enumerate() {
+            hits.push(HitBox {
+                rect: l.preset_btns[i],
+                target: HitTarget::TickerApplyPreset(preset, p_icon),
+            });
+        }
+        for (i, &icon) in TickerIcon::ALL.iter().enumerate() {
+            hits.push(HitBox {
+                rect: l.icon_btns[i],
+                target: HitTarget::TickerIcon(icon),
+            });
+        }
+        for (i, &accent) in TickerAccent::ALL.iter().enumerate() {
+            hits.push(HitBox {
+                rect: l.mood_btns[i],
+                target: HitTarget::TickerAccent(accent),
+            });
+        }
         for (i, &f) in TickerFont::ALL.iter().enumerate() {
             hits.push(HitBox {
                 rect: l.font_btns[i],
@@ -1687,6 +2484,63 @@ mod tests {
             rect: l.step_plus_r,
             target: HitTarget::TickerStepMins(1),
         });
+
+        // Every one of the 10 TickerIcons hit-tests cleanly
+        for (i, &expected_icon) in TickerIcon::ALL.iter().enumerate() {
+            let r = l.icon_btns[i];
+            assert!(matches!(
+                resolve_island_click(
+                    (r.left + r.right) * 0.5,
+                    (r.top + r.bottom) * 0.5,
+                    true,
+                    false,
+                    false,
+                    pill,
+                    &hits
+                ),
+                Some(HitTarget::TickerIcon(ic)) if ic == expected_icon
+            ));
+        }
+
+        // Every one of the 5 TickerAccents hit-tests cleanly
+        for (i, &expected_accent) in TickerAccent::ALL.iter().enumerate() {
+            let r = l.mood_btns[i];
+            assert!(matches!(
+                resolve_island_click(
+                    (r.left + r.right) * 0.5,
+                    (r.top + r.bottom) * 0.5,
+                    true,
+                    false,
+                    false,
+                    pill,
+                    &hits
+                ),
+                Some(HitTarget::TickerAccent(ac)) if ac == expected_accent
+            ));
+        }
+
+        // Preset-to-icon pairing check
+        let expected_pairs = [
+            ("Focus mode", TickerIcon::Target),
+            ("On a call", TickerIcon::Phone),
+            ("Back in 5", TickerIcon::Coffee),
+            ("Deep work", TickerIcon::Flame),
+        ];
+        for (i, &(exp_text, exp_icon)) in expected_pairs.iter().enumerate() {
+            let r = l.preset_btns[i];
+            assert!(matches!(
+                resolve_island_click(
+                    (r.left + r.right) * 0.5,
+                    (r.top + r.bottom) * 0.5,
+                    true,
+                    false,
+                    false,
+                    pill,
+                    &hits
+                ),
+                Some(HitTarget::TickerApplyPreset(txt, ic)) if txt == exp_text && ic == exp_icon
+            ));
+        }
 
         let dot_r = l.font_btns[3];
         assert!(matches!(
@@ -1750,13 +2604,33 @@ mod tests {
     }
 
     #[test]
+    fn ticker_icon_none_omits_pill_badge_and_shifts_viewport_left() {
+        let pill = rect_f(180.0, TOP_MARGIN, 320.0, IDLE_PILL_H);
+        assert!(ticker_pill_badge_rect(pill, TickerIcon::None).is_none());
+        let badge = ticker_pill_badge_rect(pill, TickerIcon::Target).expect("badge rect");
+        assert!((badge.right - badge.left - 20.0).abs() < 0.01);
+        assert!((badge.bottom - badge.top - 20.0).abs() < 0.01);
+
+        let left_none = ticker_pill_text_left(pill, TickerIcon::None);
+        let left_icon = ticker_pill_text_left(pill, TickerIcon::Target);
+        assert!(left_none < left_icon);
+        assert_eq!(left_none, pill.left + 14.0);
+    }
+
+    #[test]
     fn ticker_countdown_formatting_auto_expiry_and_idle_animation_gating() {
         assert_eq!(format_ticker_countdown(0), "00:00");
         assert_eq!(format_ticker_countdown(65), "01:05");
         assert_eq!(format_ticker_countdown(3661), "1:01:01");
 
         let t0 = Instant::now();
-        let mut st = TickerUiState::new(TickerFont::CleanSans, TickerMotion::Marquee, 1);
+        let mut st = TickerUiState::new(
+            TickerFont::CleanSans,
+            TickerMotion::Marquee,
+            TickerIcon::Target,
+            TickerAccent::Platinum,
+            1,
+        );
         st.draft_text = "Deep work".into();
         assert!(st.start_at(t0));
         assert!(st.is_active());
@@ -1914,7 +2788,13 @@ mod tests {
 
     #[test]
     fn ticker_escape_blurs_immediately_even_with_non_empty_draft() {
-        let mut st = TickerUiState::new(TickerFont::CleanSans, TickerMotion::Marquee, 15);
+        let mut st = TickerUiState::new(
+            TickerFont::CleanSans,
+            TickerMotion::Marquee,
+            TickerIcon::Target,
+            TickerAccent::Platinum,
+            15,
+        );
         st.draft_text = "In a meeting".into();
         st.focus_input();
         assert!(st.input_focused);
@@ -1970,10 +2850,81 @@ mod tests {
     }
 
     #[test]
+    fn ticker_expanded_hitboxes_have_zero_overlap_at_308_dip_and_detail_width() {
+        for width in [308.0f32, 340.0, DETAIL_W] {
+            for active in [false, true] {
+                let x0 = (ISLAND_HOST_W as f32 - width) * 0.5;
+                let y0 = TOP_MARGIN;
+                let content_y = y0 + CONTENT_TOP_OFFSET;
+                let l = ticker_layout(x0, content_y, width, active);
+
+                if width <= 308.0 {
+                    assert!(!l.show_steppers, "steppers should omit cleanly at 308 DIP");
+                }
+                if width >= DETAIL_W {
+                    assert!(l.show_steppers, "steppers should display at DETAIL_W");
+                }
+
+                let mut rects: Vec<(&str, D2D_RECT_F)> = Vec::new();
+                // Input box (left of clear) + clear button
+                let focus_r = rect_f(
+                    l.input_box_r.left,
+                    l.input_box_r.top,
+                    (l.input_clear_r.left - 2.0 - l.input_box_r.left).max(40.0),
+                    l.input_box_r.bottom - l.input_box_r.top,
+                );
+                rects.push(("input_focus", focus_r));
+                rects.push(("input_clear", l.input_clear_r));
+                for r in l.preset_btns {
+                    rects.push(("preset", r));
+                }
+                for r in l.icon_btns {
+                    rects.push(("icon", r));
+                }
+                for r in l.mood_btns {
+                    rects.push(("mood", r));
+                }
+                for r in l.font_btns {
+                    rects.push(("font", r));
+                }
+                for r in l.motion_btns {
+                    rects.push(("motion", r));
+                }
+                for r in l.timer_btns {
+                    rects.push(("timer", r));
+                }
+                if l.show_steppers {
+                    rects.push(("step_minus", l.step_minus_r));
+                    rects.push(("step_plus", l.step_plus_r));
+                }
+                if active {
+                    rects.push(("stop", l.stop_btn_r));
+                }
+                rects.push(("show", l.show_btn_r));
+
+                for (i, (na, a)) in rects.iter().enumerate() {
+                    assert!(a.right > a.left && a.bottom > a.top, "{na} degenerate at {width}");
+                    for (nb, b) in rects.iter().skip(i + 1) {
+                        let overlaps = a.left < b.right
+                            && a.right > b.left
+                            && a.top < b.bottom
+                            && a.bottom > b.top;
+                        assert!(
+                            !overlaps,
+                            "hitbox overlap between {na} and {nb} at width={width}, active={active}: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dot_matrix_supports_ascii_and_falls_back_on_non_ascii() {
         assert!(is_dot_matrix_supported("Focus mode 14:22!"));
         assert!(!is_dot_matrix_supported(""));
-        assert!(!is_dot_matrix_supported("Focus 🔥"));
+        assert!(!is_dot_matrix_supported("Focus — 25m"));
+        assert!(!is_dot_matrix_supported("Café"));
         assert!(!is_dot_matrix_supported("会議中"));
         assert!(dot_matrix_text_width("ABC", 2.0) > 0.0);
         assert_eq!(dot_matrix_text_width("", 2.0), 0.0);

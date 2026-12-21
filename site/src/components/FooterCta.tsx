@@ -100,7 +100,7 @@ export function FooterCta() {
               rel="noopener noreferrer"
               className="transition-colors duration-150 hover:text-[#F4F4F5]"
             >
-              LICENSE (GPL-3.0)
+              LICENSE (GPL-3.0-only)
             </a>
           </div>
         </div>

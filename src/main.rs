@@ -26,8 +26,8 @@ use crate::gfx::dcomp::{
     CompositionSurface, GfxContext,
 };
 use crate::island::{
-    DropRoute, DynamicIslandView, IslandAction, IslandPage, LockKeyKind, ISLAND_HOST_H,
-    ISLAND_HOST_W,
+    visible_shelf_file_paths, DropRoute, DynamicIslandView, IslandAction, IslandPage, LockKeyKind,
+    ISLAND_HOST_H, ISLAND_HOST_W,
 };
 use crate::overlays::alt_tab_3d::{
     capture_window_bgra, AltTab3DView, AltTabWindowEntry, MAX_ALT_TAB_CARDS,
@@ -87,7 +87,10 @@ use crate::sys::updater::{
 };
 use crate::sys::media::{MediaCommand, MediaService};
 use crate::sys::notifications::{NotificationService, SystemNotification};
-use crate::sys::power::{BatteryHealth, PowerEvent, PowerMonitor};
+use crate::sys::power::{
+    BatteryHealth, ConnectedBatteryDevice, ConnectedPeripheral, PowerEvent, PowerMonitor,
+};
+use crate::sys::qr_transfer::{QrMode, QrTransferService};
 use crate::sys::screentime::{ScreenTimeRange, ScreenTimeService};
 use crate::sys::shelf::{ShelfKind, ShelfStore};
 use crate::sys::stats::StatsWorker;
@@ -649,18 +652,25 @@ fn should_sample_heavy_stats(
 }
 
 fn apply_power_event_to_battery(bh: &mut BatteryHealth, ev: PowerEvent) {
+    let prev_ac = bh.ac_online;
+    let prev_charging = bh.charging;
     bh.has_battery = true;
     match ev {
         PowerEvent::PluggedIn(pct) => {
             bh.percent = pct.min(100);
             bh.ac_online = true;
-            bh.charging = bh.percent < 100;
+            bh.charging = false;
         }
         PowerEvent::Unplugged(pct) | PowerEvent::LowBattery(pct) => {
             bh.percent = pct.min(100);
             bh.ac_online = false;
             bh.charging = false;
         }
+    }
+    if bh.ac_online != prev_ac || bh.charging != prev_charging {
+        bh.rate_mw = None;
+        bh.voltage_mv = None;
+        bh.current_capacity_mwh = None;
     }
 }
 
@@ -3106,6 +3116,175 @@ fn poll_convert_output_dir_picker_rx(
     }
 }
 
+fn pick_qr_files_dialog(owner: HWND) -> Vec<PathBuf> {
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+        return Vec::new();
+    }
+    let _com = ComGuard;
+
+    unsafe {
+        let Ok(dialog) =
+            CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+        else {
+            return Vec::new();
+        };
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(
+            opts | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_FILEMUSTEXIST,
+        );
+        let _ = dialog.SetTitle(w!("Select Files for QR Drop"));
+        if dialog.Show(owner).is_err() {
+            return Vec::new();
+        }
+        let Ok(results) = dialog.GetResults() else {
+            return Vec::new();
+        };
+        let count = results.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(item) = results.GetItemAt(i) {
+                if let Ok(raw) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    let path_str = raw.to_string().ok();
+                    CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
+                    if let Some(s) = path_str {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            out.push(PathBuf::from(trimmed));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn spawn_qr_files_picker(
+    owner: HWND,
+    slot: &mut Option<mpsc::Receiver<Vec<PathBuf>>>,
+) {
+    if slot.is_some() {
+        return;
+    }
+    let owner_raw = owner.0 as isize;
+    let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+    if std::thread::Builder::new()
+        .name("qr-files-picker".into())
+        .spawn(move || {
+            let owner_hwnd = HWND(owner_raw as *mut std::ffi::c_void);
+            let _ = tx.send(pick_qr_files_dialog(owner_hwnd));
+        })
+        .is_ok()
+    {
+        *slot = Some(rx);
+    }
+}
+
+fn pick_qr_output_dir_dialog(owner: HWND) -> Option<PathBuf> {
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .ok()?;
+    let _com = ComGuard;
+
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let _ = dialog.SetTitle(w!("Choose QR Drop Save Folder"));
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
+        let path_str = path_str?;
+        let trimmed = path_str.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+}
+
+fn spawn_qr_output_dir_picker(
+    owner: HWND,
+    slot: &mut Option<mpsc::Receiver<Option<Result<PathBuf, String>>>>,
+) {
+    if slot.is_some() {
+        return;
+    }
+    let owner_raw = owner.0 as isize;
+    let (tx, rx) = mpsc::channel::<Option<Result<PathBuf, String>>>();
+    if std::thread::Builder::new()
+        .name("qr-dir-picker".into())
+        .spawn(move || {
+            let owner_hwnd = HWND(owner_raw as *mut std::ffi::c_void);
+            let validated =
+                pick_qr_output_dir_dialog(owner_hwnd).map(|dir| validate_local_output_dir(&dir));
+            let _ = tx.send(validated);
+        })
+        .is_ok()
+    {
+        *slot = Some(rx);
+    }
+}
+
+fn poll_qr_output_dir_picker_rx(
+    slot: &mut Option<mpsc::Receiver<Option<Result<PathBuf, String>>>>,
+) -> Option<Option<Result<PathBuf, String>>> {
+    match slot.as_ref()?.try_recv() {
+        Ok(picked) => {
+            *slot = None;
+            Some(picked)
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            *slot = None;
+            Some(None)
+        }
+        Err(mpsc::TryRecvError::Empty) => None,
+    }
+}
+
+fn spawn_qr_open_dir(dir: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("qr-open-dir".into())
+        .spawn(move || {
+            if dir.is_dir() {
+                let _ = Command::new("explorer.exe").arg(&dir).spawn();
+            }
+        });
+}
+
+fn spawn_qr_reveal_file(path: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("qr-reveal-file".into())
+        .spawn(move || {
+            if path.exists() {
+                let mut cmd = Command::new("explorer.exe");
+                cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+                let _ = cmd.spawn();
+            } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+                let _ = Command::new("explorer.exe").arg(parent).spawn();
+            }
+        });
+}
+
 fn pick_icon_file_dialog(owner: HWND) -> Option<PathBuf> {
     struct ComGuard;
     impl Drop for ComGuard {
@@ -5262,8 +5441,15 @@ fn main() {
     let mut icon_picker_rx: Option<PendingIconPicker> = None;
     let mut convert_picker_rx: Option<mpsc::Receiver<Vec<PathBuf>>> = None;
     let mut convert_dir_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>> = None;
+    let mut qr_files_picker_rx: Option<mpsc::Receiver<Vec<PathBuf>>> = None;
+    let mut qr_dir_picker_rx: Option<mpsc::Receiver<Option<Result<PathBuf, String>>>> = None;
+    let (qr_shelf_icon_tx, qr_shelf_icon_rx) = mpsc::channel::<(u64, RawIcon)>();
     let file_converter = FileConverter::new();
     let mut last_converter_version: u64 = file_converter.version();
+    let qr_transfer = QrTransferService::new();
+    let mut last_qr_version: u64 = qr_transfer.version();
+    let mut last_qr_countdown_tick = Instant::now();
+    island_view.set_qr_snapshot(qr_transfer.snapshot());
     let mut stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
     let mut weather_prev_fg: Option<HWND> = None;
 
@@ -5369,9 +5555,7 @@ fn main() {
     let mut startup_gpu_trim_pending = true;
     let startup_time = Instant::now();
     let stats_worker = StatsWorker::new();
-    if cfg.dock_battery_enabled {
-        stats_worker.request_battery_basic();
-    }
+    stats_worker.request_battery_basic();
     let (mut stats_snap, mut last_stats_version) = stats_worker.snapshot_with_version();
     let storage_svc = StorageService::start();
     let mut storage_snap = StorageSnapshot::default();
@@ -5379,7 +5563,11 @@ fn main() {
     let mut power_mon = PowerMonitor::new();
     let mut last_dock_awake_sync = Instant::now();
     let mut last_dock_battery_sync = Instant::now();
+    let mut last_battery_history_sync = Instant::now();
+    let mut prev_sample_battery_rate = false;
     let mut battery_health = BatteryHealth::default();
+    let mut cached_connected_batteries: Vec<ConnectedBatteryDevice> = Vec::new();
+    let mut cached_connected_peripherals: Vec<ConnectedPeripheral> = Vec::new();
     let mut last_power_poll = Instant::now();
     let mut last_dock_stats = (
         stats_snap.cpu_pct,
@@ -5599,6 +5787,31 @@ fn main() {
                                 island_view.set_converter_batch(file_converter.snapshot_batch());
                             }
                             island_view.open_converter_with_files(conv_paths);
+                        }
+                        DropRoute::QrDrop(qr_paths) => {
+                            let on_qr_page = island_view.expanded
+                                && island_view.current_page() == IslandPage::QrTransfer;
+                            if on_qr_page
+                                && qr_transfer.is_active()
+                                && qr_transfer.snapshot().mode == QrMode::Send
+                            {
+                                qr_transfer.add_send_files(qr_paths);
+                                island_view.finish_qr_drop_keep_open();
+                            } else if on_qr_page
+                                && island_view.qr_selected_mode() == QrMode::Send
+                                && !island_view.qr_staged_paths().is_empty()
+                            {
+                                island_view.add_qr_staged_files(&qr_paths);
+                                let combined = island_view.qr_staged_paths().to_vec();
+                                island_view.finish_qr_drop_keep_open();
+                                qr_transfer.start_send(combined);
+                            } else {
+                                island_view.open_qr_with_send_files(qr_paths.clone());
+                                qr_transfer.start_send(qr_paths);
+                            }
+                            last_qr_version = qr_transfer.version();
+                            last_qr_countdown_tick = Instant::now();
+                            island_view.set_qr_snapshot(qr_transfer.snapshot());
                         }
                         DropRoute::Shelf => {
                             let added = shelf_store.push_files(&paths);
@@ -5927,6 +6140,20 @@ fn main() {
                                         let now_awake = Instant::now();
                                         av.set_awake_badge(awake_ctrl.badge_label(now_awake));
                                         av.set_mic_usage(mic_usage.clone());
+                                        av.set_battery_devices(
+                                            battery_health,
+                                            cached_connected_batteries.clone(),
+                                        );
+                                        av.set_connected_peripherals(
+                                            cached_connected_peripherals.clone(),
+                                        );
+                                        if av.is_devices_tab() {
+                                            stats_worker.request_sample_with(
+                                                false, false, false, true,
+                                            );
+                                            last_stats_poll = Instant::now();
+                                            prev_sample_battery_rate = true;
+                                        }
                                         mic_mon.request_refresh();
                                         last_awake_badge_sync = now_awake;
                                         brightness.request_refresh();
@@ -6492,6 +6719,13 @@ fn main() {
                     force_island_render = true;
                 }
                 UiEvent::IslandWheel(delta) => {
+                    let had_detailed_battery =
+                        dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+                            && island_view.expanded
+                            && matches!(
+                                island_view.current_page(),
+                                IslandPage::Stats | IslandPage::Battery
+                            );
                     if island_view.on_wheel(delta) {
                         if !island_view.expanded {
                             match island_view.current_page() {
@@ -6501,8 +6735,26 @@ fn main() {
                                 IslandPage::Stats => {
                                     stats_worker.request_sample(false, false);
                                 }
+                                IslandPage::Battery => {
+                                    stats_worker.request_battery_basic();
+                                }
                                 _ => {}
                             }
+                        }
+                        let is_detailed_battery_now =
+                            (dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+                                && island_view.expanded
+                                && matches!(
+                                    island_view.current_page(),
+                                    IslandPage::Stats | IslandPage::Battery
+                                ))
+                                || stats_pop.as_mut().is_some_and(|v| {
+                                    v.visible && v.current_tab() == StatsTab::Monitor
+                                })
+                                || audio_pop.is_visible(|v| v.visible && v.is_devices_tab());
+                        if had_detailed_battery && !is_detailed_battery_now {
+                            stats_worker.cancel_battery_rate_request();
+                            prev_sample_battery_rate = false;
                         }
                         force_island_render = true;
                     }
@@ -6519,12 +6771,83 @@ fn main() {
                     if island_view.handle_mouse_up(x, y) {
                         sync_island_slider_capture(island_hwnd, island_view.is_slider_dragging());
                         force_island_render = true;
-                    } else if let Some(act) = island_view.handle_click(x, y) {
-                        match act {
-                            IslandAction::ToggleExpand => {
-                                island_view.expanded = !island_view.expanded;
-                                if island_view.expanded {
+                    } else {
+                        let had_detailed_battery =
+                            dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+                                && island_view.expanded
+                                && matches!(
+                                    island_view.current_page(),
+                                    IslandPage::Stats | IslandPage::Battery
+                                );
+                        if let Some(act) = island_view.handle_click(x, y) {
+                            match act {
+                                IslandAction::ToggleExpand => {
+                                    island_view.expanded = !island_view.expanded;
+                                    if island_view.expanded {
+                                        match island_view.current_page() {
+                                            IslandPage::Hub => {
+                                                last_screentime_query = None;
+                                                stats_worker.request_battery_basic();
+                                            }
+                                            IslandPage::ScreenTime => {
+                                                last_screentime_query = None;
+                                            }
+                                            IslandPage::Stats => {
+                                                stats_worker.request_sample_with(
+                                                    true, true, false, true,
+                                                );
+                                                last_stats_poll = Instant::now();
+                                                prev_sample_battery_rate = true;
+                                            }
+                                            IslandPage::Battery => {
+                                                stats_worker.request_sample_with(
+                                                    false, false, false, true,
+                                                );
+                                                last_stats_poll = Instant::now();
+                                                prev_sample_battery_rate = true;
+                                            }
+                                            IslandPage::Ai => {
+                                                ai_analytics.request_refresh();
+                                                last_ai_analytics_poll = Some(Instant::now());
+                                                last_ai_analytics_query = None;
+                                            }
+                                            _ => {}
+                                        }
+                                    } else {
+                                        ai_analytics.cancel_pending();
+                                        last_ai_analytics_poll = None;
+                                    }
+                                }
+                                IslandAction::OpenAppSettings => {
+                                    ai_analytics.cancel_pending();
+                                    last_ai_analytics_poll = None;
+                                    set_island_keyboard_focus(
+                                        island_hwnd,
+                                        false,
+                                        &mut weather_prev_fg,
+                                    );
+                                    weather_svc.clear_search();
+                                    last_weather_search_version = u64::MAX;
+                                    push_event(UiEvent::OpenSettingsWindow);
+                                }
+                                IslandAction::SelectPage(i) => {
+                                    let was_ai = island_view.current_page() == IslandPage::Ai;
+                                    island_view.select_page(i);
                                     match island_view.current_page() {
+                                        IslandPage::Stats => {
+                                            stats_worker.request_sample_with(
+                                                true, true, false, true,
+                                            );
+                                            last_stats_poll = Instant::now();
+                                            prev_sample_battery_rate = true;
+                                        }
+                                        IslandPage::Battery => {
+                                            stats_worker.request_sample_with(
+                                                false, false, false, true,
+                                            );
+                                            last_stats_poll = Instant::now();
+                                            prev_sample_battery_rate = true;
+                                        }
                                         IslandPage::Hub | IslandPage::ScreenTime => {
                                             last_screentime_query = None;
                                         }
@@ -6535,42 +6858,11 @@ fn main() {
                                         }
                                         _ => {}
                                     }
-                                } else {
-                                    ai_analytics.cancel_pending();
-                                    last_ai_analytics_poll = None;
-                                }
-                            }
-                            IslandAction::OpenAppSettings => {
-                                ai_analytics.cancel_pending();
-                                last_ai_analytics_poll = None;
-                                set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
-                                weather_svc.clear_search();
-                                last_weather_search_version = u64::MAX;
-                                push_event(UiEvent::OpenSettingsWindow);
-                            }
-                            IslandAction::SelectPage(i) => {
-                                let was_ai = island_view.current_page() == IslandPage::Ai;
-                                island_view.select_page(i);
-                                match island_view.current_page() {
-                                    IslandPage::Stats => {
-                                        stats_worker.request_sample_with(true, true, false, true);
-                                        last_stats_poll = Instant::now();
+                                    if was_ai && island_view.current_page() != IslandPage::Ai {
+                                        ai_analytics.cancel_pending();
+                                        last_ai_analytics_poll = None;
                                     }
-                                    IslandPage::Hub | IslandPage::ScreenTime => {
-                                        last_screentime_query = None;
-                                    }
-                                    IslandPage::Ai => {
-                                        ai_analytics.request_refresh();
-                                        last_ai_analytics_poll = Some(Instant::now());
-                                        last_ai_analytics_query = None;
-                                    }
-                                    _ => {}
                                 }
-                                if was_ai && island_view.current_page() != IslandPage::Ai {
-                                    ai_analytics.cancel_pending();
-                                    last_ai_analytics_poll = None;
-                                }
-                            }
                             IslandAction::MediaToggle => {
                                 media_svc.send(MediaCommand::TogglePlayPause);
                             }
@@ -6780,6 +7072,20 @@ fn main() {
                                     island_view.sync_converter_and_ticker_config(&cfg);
                                 }
                             }
+                            IslandAction::SetTickerIcon(icon) => {
+                                if cfg.ticker_icon != icon {
+                                    cfg.ticker_icon = icon;
+                                    cfg.save();
+                                    island_view.sync_converter_and_ticker_config(&cfg);
+                                }
+                            }
+                            IslandAction::SetTickerAccent(accent) => {
+                                if cfg.ticker_accent != accent {
+                                    cfg.ticker_accent = accent;
+                                    cfg.save();
+                                    island_view.sync_converter_and_ticker_config(&cfg);
+                                }
+                            }
                             IslandAction::SetTickerDefaultMins(mins) => {
                                 let clamped = mins.clamp(1, 240);
                                 if cfg.ticker_default_mins != clamped {
@@ -6871,6 +7177,84 @@ fn main() {
                                 shelf_store.remove(id);
                             }
                             IslandAction::ShelfClearAll => shelf_store.clear(),
+                            IslandAction::ShelfShareQr => {
+                                let paths = visible_shelf_file_paths(shelf_store.items());
+                                if !paths.is_empty() {
+                                    island_view.open_qr_with_send_files(paths.clone());
+                                    qr_transfer.start_send(paths);
+                                    last_qr_version = qr_transfer.version();
+                                    last_qr_countdown_tick = Instant::now();
+                                    island_view.set_qr_snapshot(qr_transfer.snapshot());
+                                }
+                            }
+                            IslandAction::QrStartSend(paths) => {
+                                qr_transfer.start_send(paths);
+                                last_qr_version = qr_transfer.version();
+                                last_qr_countdown_tick = Instant::now();
+                                island_view.set_qr_snapshot(qr_transfer.snapshot());
+                            }
+                            IslandAction::QrStartReceive => {
+                                qr_transfer.start_receive(None);
+                                last_qr_version = qr_transfer.version();
+                                last_qr_countdown_tick = Instant::now();
+                                island_view.set_qr_snapshot(qr_transfer.snapshot());
+                            }
+                            IslandAction::QrStop => {
+                                qr_transfer.stop();
+                                last_qr_version = qr_transfer.version();
+                                island_view.set_qr_snapshot(qr_transfer.snapshot());
+                            }
+                            IslandAction::QrClearSendFiles => {
+                                qr_transfer.clear_send_files();
+                                last_qr_version = qr_transfer.version();
+                                island_view.set_qr_snapshot(qr_transfer.snapshot());
+                            }
+                            IslandAction::QrAddFiles => {
+                                spawn_qr_files_picker(island_hwnd, &mut qr_files_picker_rx);
+                            }
+                            IslandAction::QrAddSendPaths(paths) => {
+                                qr_transfer.add_send_files(paths);
+                            }
+                            IslandAction::QrRemoveSendFile(index) => {
+                                qr_transfer.remove_send_file(index);
+                                last_qr_version = qr_transfer.version();
+                                island_view.set_qr_snapshot(qr_transfer.snapshot());
+                            }
+                            IslandAction::QrPickOutputDir => {
+                                spawn_qr_output_dir_picker(island_hwnd, &mut qr_dir_picker_rx);
+                            }
+                            IslandAction::QrOpenOutputDir => {
+                                spawn_qr_open_dir(qr_transfer.snapshot().output_dir);
+                            }
+                            IslandAction::QrRevealFile(path) => {
+                                spawn_qr_reveal_file(path);
+                            }
+                            IslandAction::QrAddReceivedToShelf {
+                                path,
+                                name,
+                                size_bytes,
+                            } => {
+                                // Insert immediately with known metadata (zero UI-thread fs::metadata)
+                                if let Some(item_id) = shelf_store.push_known_file(
+                                    path.clone(),
+                                    name,
+                                    size_bytes,
+                                    None,
+                                ) {
+                                    island_view.mark_qr_received_added_to_shelf(&path);
+                                    // Hydrate shell icon asynchronously by ID only (never resurrects removed items)
+                                    let icon_tx = qr_shelf_icon_tx.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("qr-shelf-icon".into())
+                                        .spawn(move || {
+                                            if let Some(icon) =
+                                                extract_icon(&path.to_string_lossy(), 32)
+                                            {
+                                                let _ = icon_tx.send((item_id, icon));
+                                            }
+                                        });
+                                }
+                            }
                             IslandAction::OpenNotificationsFromToast => {
                                 island_view.expanded = true;
                                 island_view.dismiss_toast();
@@ -6966,6 +7350,22 @@ fn main() {
                             }
                         }
                         force_island_render = true;
+                        }
+                        let is_detailed_battery_now =
+                            (dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+                                && island_view.expanded
+                                && matches!(
+                                    island_view.current_page(),
+                                    IslandPage::Stats | IslandPage::Battery
+                                ))
+                                || stats_pop.as_mut().is_some_and(|v| {
+                                    v.visible && v.current_tab() == StatsTab::Monitor
+                                })
+                                || audio_pop.is_visible(|v| v.visible && v.is_devices_tab());
+                        if had_detailed_battery && !is_detailed_battery_now {
+                            stats_worker.cancel_battery_rate_request();
+                            prev_sample_battery_rate = false;
+                        }
                     }
                 }
                 UiEvent::IslandChar(ch) => {
@@ -8949,7 +9349,34 @@ fn main() {
                     let Some(av) = audio_pop.as_mut().filter(|v| v.visible) else {
                         continue;
                     };
+                    let was_devices_tab = av.is_devices_tab();
                     let outcome = av.on_mouse_up(x, y, &mut audio, &quick_controls);
+                    let now_devices_tab = av.is_devices_tab();
+                    if !was_devices_tab && now_devices_tab {
+                        av.set_battery_devices(
+                            battery_health,
+                            cached_connected_batteries.clone(),
+                        );
+                        av.set_connected_peripherals(cached_connected_peripherals.clone());
+                        stats_worker.request_sample_with(false, false, false, true);
+                        last_stats_poll = Instant::now();
+                        prev_sample_battery_rate = true;
+                    } else if was_devices_tab && !now_devices_tab {
+                        let other_detailed_open =
+                            (dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+                                && island_view.expanded
+                                && matches!(
+                                    island_view.current_page(),
+                                    IslandPage::Stats | IslandPage::Battery
+                                ))
+                                || stats_pop.as_mut().is_some_and(|v| {
+                                    v.visible && v.current_tab() == StatsTab::Monitor
+                                });
+                        if !other_detailed_open {
+                            stats_worker.cancel_battery_rate_request();
+                            prev_sample_battery_rate = false;
+                        }
+                    }
                     let actions = av.drain_actions();
                     if !actions.is_empty() {
                         handle_audio_actions(
@@ -10060,14 +10487,17 @@ fn main() {
                         let monitor_open = stats_pop
                             .as_mut()
                             .is_some_and(|v| v.visible && v.current_tab() == StatsTab::Monitor);
-                        let island_stats_now =
+                        let island_battery_or_stats_now =
                             dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
                                 && island_view.expanded
-                                && island_view.current_page() == IslandPage::Stats;
-                        if monitor_open || island_stats_now {
+                                && matches!(
+                                    island_view.current_page(),
+                                    IslandPage::Stats | IslandPage::Battery
+                                );
+                        stats_worker.request_battery_basic();
+                        last_battery_history_sync = Instant::now();
+                        if monitor_open || island_battery_or_stats_now {
                             stats_worker.request_sample_with(false, false, false, true);
-                        } else if cfg.dock_battery_enabled {
-                            stats_worker.request_battery_basic();
                         }
                         if island_hud_allowed(&cfg) {
                             requeue_interrupted_notification(
@@ -10309,6 +10739,16 @@ fn main() {
                             let now_awake = Instant::now();
                             av.set_awake_badge(awake_ctrl.badge_label(now_awake));
                             av.set_mic_usage(mic_usage.clone());
+                            av.set_battery_devices(
+                                battery_health,
+                                cached_connected_batteries.clone(),
+                            );
+                            av.set_connected_peripherals(cached_connected_peripherals.clone());
+                            if av.is_devices_tab() {
+                                stats_worker.request_sample_with(false, false, false, true);
+                                last_stats_poll = Instant::now();
+                                prev_sample_battery_rate = true;
+                            }
                             mic_mon.request_refresh();
                             last_awake_badge_sync = now_awake;
                             brightness.request_refresh();
@@ -11503,15 +11943,31 @@ fn main() {
         let island_stats_open = dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
             && island_view.expanded
             && island_view.current_page() == IslandPage::Stats;
+        let island_battery_open = dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
+            && island_view.expanded
+            && island_view.current_page() == IslandPage::Battery;
         let island_hub_open = dynamic_island_effectively_visible(&cfg, suppressed_fullscreen)
             && island_view.expanded
             && island_view.current_page() == IslandPage::Hub;
         let sample_heavy_stats =
             should_sample_heavy_stats(island_stats_open, stats_visible, stats_pop_tab);
         let sample_top_mem = stats_monitor_visible;
-        let sample_battery_rate = island_stats_open || stats_monitor_visible;
+        let audio_devices_tab_visible =
+            audio_pop.is_visible(|v| v.visible && v.is_devices_tab());
+        let sample_battery_rate = island_stats_open
+            || island_battery_open
+            || stats_monitor_visible
+            || audio_devices_tab_visible;
+        if prev_sample_battery_rate && !sample_battery_rate {
+            stats_worker.cancel_battery_rate_request();
+        }
+        prev_sample_battery_rate = sample_battery_rate;
         let clock_visible = clock_pop.is_visible(|v| v.visible);
-        let stats_interval = if sample_heavy_stats || stats_visible || clock_visible || island_hub_open
+        let stats_interval = if sample_heavy_stats
+            || sample_battery_rate
+            || stats_visible
+            || clock_visible
+            || island_hub_open
         {
             Duration::from_millis(1000)
         } else {
@@ -11521,6 +11977,7 @@ fn main() {
             last_stats_poll = Instant::now();
             stats_tick_count = stats_tick_count.wrapping_add(1);
             if sample_heavy_stats
+                || sample_battery_rate
                 || !dock_view.is_fully_hidden()
                 || clock_visible
                 || island_hub_open
@@ -11546,13 +12003,39 @@ fn main() {
         if stats_ver != last_stats_version {
             let (next_snap, next_ver) = stats_worker.snapshot_with_version();
             if let Some(bh) = next_snap.battery_health {
+                let is_detailed =
+                    next_snap.battery_details.is_some() || next_snap.battery_history.is_some();
+                let mut audio_battery_changed = false;
                 if bh != battery_health {
                     battery_health = bh;
+                    audio_battery_changed = true;
                     if cfg.dock_battery_enabled {
                         force_dock_render = true;
                     }
                 }
-                island_view.set_battery_health(bh);
+                if is_detailed && cached_connected_batteries != next_snap.connected_batteries {
+                    cached_connected_batteries = next_snap.connected_batteries.clone();
+                    audio_battery_changed = true;
+                }
+                if let Some(ref peripherals) = next_snap.connected_peripherals {
+                    if cached_connected_peripherals != *peripherals {
+                        cached_connected_peripherals = peripherals.clone();
+                        audio_battery_changed = true;
+                    }
+                }
+                island_view.set_battery_telemetry(
+                    bh,
+                    next_snap.battery_details.clone(),
+                    next_snap.battery_history.clone(),
+                    next_snap.connected_batteries.clone(),
+                );
+                if let Some(av) = audio_pop.as_mut() {
+                    av.set_battery_devices(battery_health, cached_connected_batteries.clone());
+                    av.set_connected_peripherals(cached_connected_peripherals.clone());
+                    if av.visible && audio_battery_changed {
+                        audio_dirty = true;
+                    }
+                }
             }
             if let Some(sv) = stats_pop.as_mut() {
                 sv.set_processes(next_snap.top_memory_apps.clone());
@@ -11569,7 +12052,7 @@ fn main() {
                 last_dock_stats = cur_dock_stats;
                 force_dock_render = true;
             }
-            if island_stats_open || island_hub_open {
+            if island_stats_open || island_battery_open || island_hub_open {
                 force_island_render = true;
             }
             if stats_visible {
@@ -11708,16 +12191,22 @@ fn main() {
             if let Some(ev) = power_mon.poll() {
                 apply_power_event_to_battery(&mut battery_health, ev);
                 island_view.set_battery_health(battery_health);
+                if let Some(av) = audio_pop.as_mut() {
+                    av.set_battery_devices(battery_health, cached_connected_batteries.clone());
+                    if av.visible {
+                        audio_dirty = true;
+                    }
+                }
                 if cfg.dock_battery_enabled {
                     force_dock_render = true;
                 }
                 if stats_visible {
                     stats_dirty = true;
                 }
+                stats_worker.request_battery_basic();
+                last_battery_history_sync = Instant::now();
                 if sample_battery_rate {
                     stats_worker.request_sample_with(false, false, false, true);
-                } else if cfg.dock_battery_enabled {
-                    stats_worker.request_battery_basic();
                 }
                 if island_hud_allowed(&cfg) {
                     requeue_interrupted_notification(
@@ -11734,6 +12223,10 @@ fn main() {
 
         if cfg.dock_battery_enabled && last_dock_battery_sync.elapsed() >= Duration::from_secs(30) {
             last_dock_battery_sync = Instant::now();
+            last_battery_history_sync = Instant::now();
+            stats_worker.request_battery_basic();
+        } else if last_battery_history_sync.elapsed() >= Duration::from_secs(300) {
+            last_battery_history_sync = Instant::now();
             stats_worker.request_battery_basic();
         }
 
@@ -11905,6 +12398,54 @@ fn main() {
         if conv_ver != last_converter_version {
             last_converter_version = conv_ver;
             island_view.set_converter_batch(file_converter.snapshot_batch());
+            force_island_render = true;
+        }
+
+        if let Some(paths) = poll_convert_files_picker_rx(&mut qr_files_picker_rx) {
+            if !paths.is_empty() {
+                if qr_transfer.is_active() && qr_transfer.snapshot().mode == QrMode::Send {
+                    qr_transfer.add_send_files(paths);
+                } else {
+                    island_view.add_qr_staged_files(&paths);
+                }
+                force_island_render = true;
+            }
+        }
+
+        if let Some(Some(folder_res)) = poll_qr_output_dir_picker_rx(&mut qr_dir_picker_rx) {
+            match folder_res {
+                Ok(valid_dir) => {
+                    qr_transfer.set_validated_output_dir(valid_dir);
+                    last_qr_version = qr_transfer.version();
+                    island_view.set_qr_snapshot(qr_transfer.snapshot());
+                }
+                Err(err) => {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_toast("Invalid Save Folder".into(), err, 3000);
+                }
+            }
+            force_island_render = true;
+        }
+
+        while let Ok((item_id, icon)) = qr_shelf_icon_rx.try_recv() {
+            if shelf_store.update_file_icon(item_id, icon) {
+                force_island_render = true;
+            }
+        }
+
+        let qr_ver = qr_transfer.version();
+        let qr_active = qr_transfer.is_active();
+        if qr_ver != last_qr_version
+            || (qr_active && last_qr_countdown_tick.elapsed() >= Duration::from_secs(1))
+        {
+            last_qr_version = qr_ver;
+            last_qr_countdown_tick = Instant::now();
+            island_view.set_qr_snapshot(qr_transfer.snapshot());
             force_island_render = true;
         }
 
@@ -12909,6 +13450,7 @@ fn main() {
             let _ = DestroyWindow(hwnd);
         }
     }
+    qr_transfer.shutdown();
     stats_worker.shutdown_and_flush(Duration::from_millis(250));
     screen_time.shutdown_and_flush(Duration::from_millis(250));
     if wts_session_registered {
@@ -17315,5 +17857,46 @@ mod tests {
         assert!(should_sample_heavy_stats(false, true, Some(StatsTab::Monitor)));
         assert!(should_sample_heavy_stats(true, false, None));
         assert!(should_sample_heavy_stats(true, true, Some(StatsTab::Storage)));
+    }
+
+    #[test]
+    fn power_event_unplug_clears_live_battery_fields_before_subsequent_basic_poll() {
+        let mut bh = BatteryHealth {
+            has_battery: true,
+            percent: 82,
+            ac_online: true,
+            charging: true,
+            rate_mw: Some(18_800),
+            voltage_mv: Some(12_150),
+            current_capacity_mwh: Some(39_770),
+            ..Default::default()
+        };
+
+        // Unplugging flips ac_online & charging -> must clear stale charging live telemetry immediately
+        apply_power_event_to_battery(&mut bh, PowerEvent::Unplugged(82));
+        assert!(!bh.ac_online && !bh.charging);
+        assert_eq!(bh.rate_mw, None);
+        assert_eq!(bh.voltage_mv, None);
+        assert_eq!(bh.current_capacity_mwh, None);
+
+        // LowBattery while already discharging preserves discharging live readings
+        bh.rate_mw = Some(-11_500);
+        bh.voltage_mv = Some(11_200);
+        bh.current_capacity_mwh = Some(9_200);
+        apply_power_event_to_battery(&mut bh, PowerEvent::LowBattery(18));
+        assert_eq!(bh.percent, 18);
+        assert_eq!(bh.rate_mw, Some(-11_500));
+        assert_eq!(bh.voltage_mv, Some(11_200));
+        assert_eq!(bh.current_capacity_mwh, Some(9_200));
+
+        // Plugging back in flips ac_online -> sets ac_online = true, charging = false
+        // (waits for the real Windows snapshot to confirm active charging on charge-limited laptops)
+        // and clears stale discharging telemetry
+        apply_power_event_to_battery(&mut bh, PowerEvent::PluggedIn(86));
+        assert_eq!(bh.percent, 86);
+        assert!(bh.ac_online && !bh.charging);
+        assert_eq!(bh.rate_mw, None);
+        assert_eq!(bh.voltage_mv, None);
+        assert_eq!(bh.current_capacity_mwh, None);
     }
 }

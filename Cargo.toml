@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "chalz-dock"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Hardware-accelerated macOS-inspired Dock and Dynamic Island for Windows 10/11 in pure Rust"
@@ -21,6 +21,7 @@ serde_json = "1"
 sha2 = "0.10"
 base64 = "0.22"
 getrandom = "0.2"
+qrcode = { version = "0.14", default-features = false }
 windows-core = "0.58"
 
 [dependencies.windows]
@@ -43,8 +44,10 @@ features = [
     "Media_Ocr",
     "Storage_Streams",
     "Win32_Devices_Bluetooth",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

@@ -7,6 +7,7 @@ use crate::sys::converter::{
     is_convertible_file, probe_local_source_file_size, ConvertBatchRequest, ConvertBatchSnapshot,
     ConvertFormat, ConvertItemResult, ConvertSizePreset, FileConverter, MAX_BATCH_FILES,
 };
+use crate::sys::qr_transfer::MAX_QR_SEND_FILES;
 use crate::sys::shelf::{ShelfKind, ShelfStore};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::sync::mpsc;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 pub(super) const CONVERTER_EXPANDED_H: f32 = 380.0;
-pub(super) const DRAG_OVERLAY_W: f32 = 500.0;
+pub(super) const DRAG_OVERLAY_W: f32 = 540.0;
 pub(super) const DRAG_OVERLAY_H: f32 = 176.0;
 
 const QUEUE_ROW_H: f32 = 40.0;
@@ -26,12 +27,40 @@ pub enum DropZone {
     #[default]
     Shelf,
     Convert,
+    QrDrop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DropRoute {
     Shelf,
     Convert(Vec<PathBuf>),
+    QrDrop(Vec<PathBuf>),
+}
+
+/// Exact card-rectangle hit-test rejecting outer margins and inter-card gaps
+/// along both X and Y axes.
+pub fn hit_drop_zone_card(
+    pill_rect: D2D_RECT_F,
+    cursor_dip: Option<(f32, f32)>,
+    allow_convert: bool,
+) -> Option<DropZone> {
+    let (x, y) = cursor_dip?;
+    let (shelf_rect, convert_opt, qr_rect) = split_drop_zone_rects(
+        pill_rect.left,
+        pill_rect.top,
+        pill_rect.right - pill_rect.left,
+        pill_rect.bottom - pill_rect.top,
+        allow_convert,
+    )?;
+    if point_in_rect(x, y, shelf_rect) {
+        Some(DropZone::Shelf)
+    } else if convert_opt.is_some_and(|r| point_in_rect(x, y, r)) {
+        Some(DropZone::Convert)
+    } else if point_in_rect(x, y, qr_rect) {
+        Some(DropZone::QrDrop)
+    } else {
+        None
+    }
 }
 
 pub fn drop_zone_for_cursor(
@@ -39,38 +68,32 @@ pub fn drop_zone_for_cursor(
     cursor_dip: Option<(f32, f32)>,
     allow_convert: bool,
 ) -> DropZone {
-    let Some((x, y)) = cursor_dip else {
-        return DropZone::Shelf;
-    };
-    let (_, Some(convert_rect)) = split_drop_zone_rects(
-        pill_rect.left,
-        pill_rect.top,
-        pill_rect.right - pill_rect.left,
-        pill_rect.bottom - pill_rect.top,
-        allow_convert,
-    ) else {
-        return DropZone::Shelf;
-    };
-    if point_in_rect(x, y, convert_rect) {
-        DropZone::Convert
-    } else {
-        DropZone::Shelf
-    }
+    hit_drop_zone_card(pill_rect, cursor_dip, allow_convert).unwrap_or(DropZone::Shelf)
 }
 
 pub fn route_dropped_files(paths: &[PathBuf], zone: DropZone) -> DropRoute {
-    if zone == DropZone::Convert {
-        let convertible: Vec<PathBuf> = paths
-            .iter()
-            .filter(|p| is_convertible_file(p))
-            .take(MAX_BATCH_FILES)
-            .cloned()
-            .collect();
-        if !convertible.is_empty() {
-            return DropRoute::Convert(convertible);
+    match zone {
+        DropZone::Convert => {
+            let convertible: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| is_convertible_file(p))
+                .take(MAX_BATCH_FILES)
+                .cloned()
+                .collect();
+            if !convertible.is_empty() {
+                return DropRoute::Convert(convertible);
+            }
+            DropRoute::Shelf
         }
+        DropZone::QrDrop => {
+            let files: Vec<PathBuf> = paths.iter().take(MAX_QR_SEND_FILES).cloned().collect();
+            if !files.is_empty() {
+                return DropRoute::QrDrop(files);
+            }
+            DropRoute::Shelf
+        }
+        DropZone::Shelf => DropRoute::Shelf,
     }
-    DropRoute::Shelf
 }
 
 pub fn resolve_drop_route_at_point(
@@ -605,21 +628,36 @@ pub(super) fn split_drop_zone_rects(
     w: f32,
     h: f32,
     allow_convert: bool,
-) -> (D2D_RECT_F, Option<D2D_RECT_F>) {
-    let pad = 14.0;
+) -> Option<(D2D_RECT_F, Option<D2D_RECT_F>, D2D_RECT_F)> {
+    if !w.is_finite() || !h.is_finite() || w < 96.0 || h < 64.0 {
+        return None;
+    }
+    let pad = 14.0f32.min(w * 0.08).min(h * 0.14).max(0.0);
     let inner_x = x0 + pad;
     let inner_y = y0 + pad;
-    let inner_w = (w - pad * 2.0).max(120.0);
-    let inner_h = (h - pad * 2.0).max(80.0);
+    let inner_w = (w - pad * 2.0).max(0.0);
+    let inner_h = (h - pad * 2.0).max(0.0);
+    let gap = 10.0f32.min(inner_w * 0.08).max(0.0);
     if !allow_convert {
-        return (rect_f(inner_x, inner_y, inner_w, inner_h), None);
+        let card_w = ((inner_w - gap) * 0.5).max(0.0);
+        if card_w < 12.0 {
+            return None;
+        }
+        return Some((
+            rect_f(inner_x, inner_y, card_w, inner_h),
+            None,
+            rect_f(inner_x + card_w + gap, inner_y, card_w, inner_h),
+        ));
     }
-    let gap = 10.0;
-    let half_w = (inner_w - gap) * 0.5;
-    (
-        rect_f(inner_x, inner_y, half_w, inner_h),
-        Some(rect_f(inner_x + half_w + gap, inner_y, half_w, inner_h)),
-    )
+    let card_w = ((inner_w - gap * 2.0) / 3.0).max(0.0);
+    if card_w < 12.0 {
+        return None;
+    }
+    Some((
+        rect_f(inner_x, inner_y, card_w, inner_h),
+        Some(rect_f(inner_x + card_w + gap, inner_y, card_w, inner_h)),
+        rect_f(inner_x + (card_w + gap) * 2.0, inner_y, card_w, inner_h),
+    ))
 }
 
 impl DynamicIslandView {
@@ -766,16 +804,20 @@ impl DynamicIslandView {
     ) {
         let a = alpha.clamp(0.0, 1.0);
         let allow_convert = self.drag_allows_convert();
-        let (shelf_r, convert_opt) = split_drop_zone_rects(x0, y0, w, h, allow_convert);
+        let Some((shelf_r, convert_opt, qr_r)) =
+            split_drop_zone_rects(x0, y0, w, h, allow_convert)
+        else {
+            return;
+        };
 
-        let shelf_active = self.drag_drop_zone == DropZone::Shelf || convert_opt.is_none();
+        let shelf_active = self.drag_drop_zone == DropZone::Shelf;
         self.draw_drop_zone_panel(
             cfg,
             shelf_r,
             shelf_active,
-            false,
-            "Drop to Quick Shelf",
-            "Pin files for instant drag & copy",
+            DropZone::Shelf,
+            "Quick Shelf",
+            "Pin for drag & copy",
             a,
         );
 
@@ -785,12 +827,23 @@ impl DynamicIslandView {
                 cfg,
                 conv_r,
                 conv_active,
-                true,
-                "Drop to Prism Studio",
-                "Batch convert up to 12 files",
+                DropZone::Convert,
+                "Convert",
+                "JPG · PNG · PDF",
                 a,
             );
         }
+
+        let qr_active = self.drag_drop_zone == DropZone::QrDrop;
+        self.draw_drop_zone_panel(
+            cfg,
+            qr_r,
+            qr_active,
+            DropZone::QrDrop,
+            "QR Drop",
+            "Send to phone over Wi-Fi",
+            a,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -799,25 +852,23 @@ impl DynamicIslandView {
         cfg: &AppConfig,
         rect: D2D_RECT_F,
         active: bool,
-        is_convert: bool,
+        zone: DropZone,
         title: &str,
         subtitle: &str,
         a: f32,
     ) {
         let fill = if active {
-            if is_convert {
-                (0.20, 0.22, 0.28, 0.62 * a)
-            } else {
-                (0.18, 0.20, 0.26, 0.56 * a)
+            match zone {
+                DropZone::Convert | DropZone::QrDrop => (0.20, 0.22, 0.28, 0.62 * a),
+                DropZone::Shelf => (0.18, 0.20, 0.26, 0.56 * a),
             }
         } else {
             (0.08, 0.09, 0.12, 0.34 * a)
         };
         let rim = if active {
-            if is_convert {
-                (0.92, 0.94, 0.99, 0.68 * a)
-            } else {
-                (0.92, 0.94, 0.98, 0.46 * a)
+            match zone {
+                DropZone::Convert | DropZone::QrDrop => (0.92, 0.94, 0.99, 0.68 * a),
+                DropZone::Shelf => (0.92, 0.94, 0.98, 0.46 * a),
             }
         } else {
             (1.0, 1.0, 1.0, 0.12 * a)
@@ -839,13 +890,13 @@ impl DynamicIslandView {
         } else {
             (0.78, 0.82, 0.88, 0.86 * a)
         };
-        if is_convert {
-            self.draw_convert_icon(cx, cy, 1.35, icon_col);
-        } else {
-            self.draw_shelf_tray_icon(cx, cy, 1.25, icon_col);
+        match zone {
+            DropZone::Convert => self.draw_convert_icon(cx, cy, 1.35, icon_col),
+            DropZone::QrDrop => self.draw_qr_icon(cx, cy, 1.25, icon_col),
+            DropZone::Shelf => self.draw_shelf_tray_icon(cx, cy, 1.25, icon_col),
         }
 
-        let rw = (rect.right - rect.left - 16.0).max(60.0);
+        let rw = (rect.right - rect.left - 16.0).max(40.0);
         self.surface.draw_text_themed(
             cfg,
             title,
@@ -2023,64 +2074,145 @@ mod tests {
     }
 
     #[test]
-    fn dual_drop_zone_routing_collects_multi_file_batch_up_to_12_and_filters_non_convertible() {
-        let pill = rect_f(90.0, TOP_MARGIN, DRAG_OVERLAY_W, DRAG_OVERLAY_H);
-        let (shelf_r, convert_r_opt) =
-            split_drop_zone_rects(pill.left, pill.top, DRAG_OVERLAY_W, DRAG_OVERLAY_H, true);
-        let convert_r = convert_r_opt.expect("split mode returns convert card rect");
-        let conv_cx = (convert_r.left + convert_r.right) * 0.5;
-        let conv_cy = (convert_r.top + convert_r.bottom) * 0.5;
-        let shelf_cx = (shelf_r.left + shelf_r.right) * 0.5;
-        let shelf_cy = (shelf_r.top + shelf_r.bottom) * 0.5;
+    fn two_and_three_zone_drop_routing_enforces_exact_card_bounds_and_rejects_padding_and_gaps() {
+        let x0 = (ISLAND_HOST_W as f32 - DRAG_OVERLAY_W) * 0.5;
+        let pill = rect_f(x0, TOP_MARGIN, DRAG_OVERLAY_W, DRAG_OVERLAY_H);
+        assert!(pill.left >= 0.0 && pill.right <= ISLAND_HOST_W as f32);
 
-        assert_eq!(
-            drop_zone_for_cursor(pill, Some((shelf_cx, shelf_cy)), true),
-            DropZone::Shelf
-        );
-        assert_eq!(
-            drop_zone_for_cursor(pill, Some((conv_cx, conv_cy)), true),
-            DropZone::Convert
-        );
-        assert_eq!(
-            drop_zone_for_cursor(pill, Some((conv_cx, conv_cy)), false),
-            DropZone::Shelf
-        );
+        // 3-zone convertible layout: Quick Shelf | Convert | QR Drop
+        let (shelf_r, convert_r_opt, qr_r) =
+            split_drop_zone_rects(pill.left, pill.top, DRAG_OVERLAY_W, DRAG_OVERLAY_H, true)
+                .expect("3-zone layout fits inside DRAG_OVERLAY_W x DRAG_OVERLAY_H");
+        let convert_r = convert_r_opt.expect("3-zone layout returns convert card rect");
+        assert!(shelf_r.right < convert_r.left);
+        assert!(convert_r.right < qr_r.left);
+        let w1 = shelf_r.right - shelf_r.left;
+        let w2 = convert_r.right - convert_r.left;
+        let w3 = qr_r.right - qr_r.left;
+        assert!((w1 - w2).abs() < 0.01 && (w2 - w3).abs() < 0.01);
 
+        let shelf_c = ((shelf_r.left + shelf_r.right) * 0.5, (shelf_r.top + shelf_r.bottom) * 0.5);
+        let conv_c = ((convert_r.left + convert_r.right) * 0.5, (convert_r.top + convert_r.bottom) * 0.5);
+        let qr_c = ((qr_r.left + qr_r.right) * 0.5, (qr_r.top + qr_r.bottom) * 0.5);
+
+        assert_eq!(hit_drop_zone_card(pill, Some(shelf_c), true), Some(DropZone::Shelf));
+        assert_eq!(hit_drop_zone_card(pill, Some(conv_c), true), Some(DropZone::Convert));
+        assert_eq!(hit_drop_zone_card(pill, Some(qr_c), true), Some(DropZone::QrDrop));
+
+        // Reject outer margins (X and Y) and inter-card gaps
+        let gap_1_x = (shelf_r.right + convert_r.left) * 0.5;
+        let gap_2_x = (convert_r.right + qr_r.left) * 0.5;
+        assert_eq!(hit_drop_zone_card(pill, Some((gap_1_x, shelf_c.1)), true), None);
+        assert_eq!(hit_drop_zone_card(pill, Some((gap_2_x, shelf_c.1)), true), None);
+        assert_eq!(hit_drop_zone_card(pill, Some((pill.left + 4.0, shelf_c.1)), true), None);
+        assert_eq!(hit_drop_zone_card(pill, Some((pill.right - 4.0, shelf_c.1)), true), None);
+        assert_eq!(hit_drop_zone_card(pill, Some((conv_c.0, pill.top + 4.0)), true), None);
+        assert_eq!(hit_drop_zone_card(pill, Some((qr_c.0, pill.bottom - 4.0)), true), None);
+
+        // 2-zone non-convertible layout: Quick Shelf | QR Drop
+        let (s2, c2_opt, q2) =
+            split_drop_zone_rects(pill.left, pill.top, DRAG_OVERLAY_W, DRAG_OVERLAY_H, false)
+                .expect("2-zone layout fits inside DRAG_OVERLAY_W x DRAG_OVERLAY_H");
+        assert!(c2_opt.is_none());
+        assert!(s2.right < q2.left);
+        assert!(((s2.right - s2.left) - (q2.right - q2.left)).abs() < 0.01);
+        let s2_c = ((s2.left + s2.right) * 0.5, (s2.top + s2.bottom) * 0.5);
+        let q2_c = ((q2.left + q2.right) * 0.5, (q2.top + q2.bottom) * 0.5);
+        let gap2 = (s2.right + q2.left) * 0.5;
+
+        assert_eq!(hit_drop_zone_card(pill, Some(s2_c), false), Some(DropZone::Shelf));
+        assert_eq!(hit_drop_zone_card(pill, Some(q2_c), false), Some(DropZone::QrDrop));
+        assert_eq!(hit_drop_zone_card(pill, Some((gap2, s2_c.1)), false), None);
+        assert_eq!(hit_drop_zone_card(pill, Some((q2_c.0, pill.top + 3.0)), false), None);
+
+        // Routing checks
         let img1 = PathBuf::from(r"C:\tmp\photo1.png");
         let img2 = PathBuf::from(r"C:\tmp\photo2.jpg");
-        let txt = PathBuf::from(r"C:\tmp\notes.txt");
+        let zip = PathBuf::from(r"C:\tmp\archive.zip");
         assert_eq!(
-            route_dropped_files(&[txt.clone(), img1.clone(), img2.clone()], DropZone::Convert),
+            route_dropped_files(&[zip.clone(), img1.clone(), img2.clone()], DropZone::Convert),
             DropRoute::Convert(vec![img1.clone(), img2.clone()])
         );
         assert_eq!(
-            route_dropped_files(&[txt.clone(), img1.clone()], DropZone::Shelf),
-            DropRoute::Shelf
+            route_dropped_files(&[zip.clone(), img1.clone()], DropZone::QrDrop),
+            DropRoute::QrDrop(vec![zip.clone(), img1.clone()])
         );
         assert_eq!(
-            route_dropped_files(std::slice::from_ref(&txt), DropZone::Convert),
+            route_dropped_files(&[zip.clone(), img1.clone()], DropZone::Shelf),
             DropRoute::Shelf
         );
 
-        // Multi-file cap at MAX_BATCH_FILES (12)
+        // Non-convertible files dropped on right half route to QrDrop
+        assert_eq!(
+            resolve_drop_route_at_point(pill, std::slice::from_ref(&zip), false, Some(q2_c)),
+            DropRoute::QrDrop(vec![zip.clone()])
+        );
+
+        // Multi-file cap at MAX_BATCH_FILES / MAX_QR_SEND_FILES (12)
         let batch_15: Vec<PathBuf> = (0..15)
             .map(|i| PathBuf::from(format!(r"C:\tmp\img_{i}.jpg")))
             .collect();
-        match resolve_drop_route_at_point(pill, &batch_15, true, Some((conv_cx, conv_cy))) {
+        match resolve_drop_route_at_point(pill, &batch_15, true, Some(conv_c)) {
             DropRoute::Convert(paths) => assert_eq!(paths.len(), MAX_BATCH_FILES),
             other => panic!("expected Convert batch, got {other:?}"),
         }
+        match resolve_drop_route_at_point(pill, &batch_15, true, Some(qr_c)) {
+            DropRoute::QrDrop(paths) => assert_eq!(paths.len(), MAX_QR_SEND_FILES),
+            other => panic!("expected QrDrop batch, got {other:?}"),
+        }
 
-        // Left half routes to Shelf
+        // Left card routes to Shelf
         assert_eq!(
-            resolve_drop_route_at_point(
-                pill,
-                &[txt, img1],
-                true,
-                Some((shelf_cx, shelf_cy))
-            ),
+            resolve_drop_route_at_point(pill, &[zip, img1], true, Some(shelf_c)),
             DropRoute::Shelf
         );
+    }
+
+    #[test]
+    fn drop_overlay_cards_stay_strictly_contained_across_narrow_and_full_widths() {
+        for allow_convert in [false, true] {
+            for w in [0.0f32, 78.0, 148.0, 308.0, DRAG_OVERLAY_W, DETAIL_W] {
+                for h in [0.0f32, 40.0, 64.0, DRAG_OVERLAY_H] {
+                    let x0 = 10.0;
+                    let y0 = TOP_MARGIN;
+                    let res = split_drop_zone_rects(x0, y0, w, h, allow_convert);
+                    if w < 96.0 || h < 64.0 {
+                        assert!(
+                            res.is_none(),
+                            "narrow overlay ({w}x{h}) must omit cards instead of overflowing"
+                        );
+                        continue;
+                    }
+                    let (shelf_r, conv_opt, qr_r) = res.expect("valid drop cards");
+                    let mut cards = vec![shelf_r];
+                    if let Some(c) = conv_opt {
+                        cards.push(c);
+                    }
+                    cards.push(qr_r);
+                    for r in &cards {
+                        assert!(
+                            r.left >= x0 && r.right <= x0 + w + 0.001,
+                            "X overflow at {w}x{h}: {r:?} vs [{x0}..{}]",
+                            x0 + w
+                        );
+                        assert!(
+                            r.top >= y0 && r.bottom <= y0 + h + 0.001,
+                            "Y overflow at {w}x{h}: {r:?} vs [{y0}..{}]",
+                            y0 + h
+                        );
+                        assert!(r.left < r.right && r.top < r.bottom);
+                    }
+                    for pair in cards.windows(2) {
+                        assert!(
+                            pair[0].right <= pair[1].left + 0.001,
+                            "overlapping cards at {w}x{h}: {:?} vs {:?}",
+                            pair[0],
+                            pair[1]
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

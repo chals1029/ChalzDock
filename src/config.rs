@@ -67,6 +67,85 @@ impl TickerMotion {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TickerIcon {
+    None,
+    #[default]
+    Target,
+    Headphones,
+    Coffee,
+    Flame,
+    Code,
+    Phone,
+    Moon,
+    Bolt,
+    BellOff,
+}
+
+impl TickerIcon {
+    pub const ALL: [Self; 10] = [
+        Self::None,
+        Self::Target,
+        Self::Headphones,
+        Self::Coffee,
+        Self::Flame,
+        Self::Code,
+        Self::Phone,
+        Self::Moon,
+        Self::Bolt,
+        Self::BellOff,
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Target => "Target",
+            Self::Headphones => "Headphones",
+            Self::Coffee => "Coffee",
+            Self::Flame => "Flame",
+            Self::Code => "Code",
+            Self::Phone => "Phone",
+            Self::Moon => "Moon",
+            Self::Bolt => "Bolt",
+            Self::BellOff => "Bell Off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TickerAccent {
+    #[default]
+    Platinum,
+    Amber,
+    Emerald,
+    Rose,
+    Sky,
+}
+
+impl TickerAccent {
+    pub const ALL: [Self; 5] = [
+        Self::Platinum,
+        Self::Amber,
+        Self::Emerald,
+        Self::Rose,
+        Self::Sky,
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Platinum => "Platinum",
+            Self::Amber => "Amber",
+            Self::Emerald => "Emerald",
+            Self::Rose => "Rose",
+            Self::Sky => "Sky",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IslandVisibilityMode {
     #[default]
     FollowDock,
@@ -473,6 +552,10 @@ pub struct AppConfig {
     pub ticker_font: TickerFont,
     #[serde(default)]
     pub ticker_motion: TickerMotion,
+    #[serde(default)]
+    pub ticker_icon: TickerIcon,
+    #[serde(default)]
+    pub ticker_accent: TickerAccent,
     #[serde(default = "default_ticker_default_mins")]
     pub ticker_default_mins: u32,
     pub island_notifications_enabled: bool,
@@ -571,6 +654,8 @@ impl Default for AppConfig {
             converter_output_dir: None,
             ticker_font: TickerFont::default(),
             ticker_motion: TickerMotion::default(),
+            ticker_icon: TickerIcon::default(),
+            ticker_accent: TickerAccent::default(),
             ticker_default_mins: default_ticker_default_mins(),
             island_notifications_enabled: true,
             island_suppress_native_toasts: true,
@@ -787,6 +872,8 @@ mod tests {
             assert_eq!(cfg.converter_output_dir, None);
             assert_eq!(cfg.ticker_font, TickerFont::CleanSans);
             assert_eq!(cfg.ticker_motion, TickerMotion::Marquee);
+            assert_eq!(cfg.ticker_icon, TickerIcon::Target);
+            assert_eq!(cfg.ticker_accent, TickerAccent::Platinum);
             assert_eq!(cfg.ticker_default_mins, 15);
         }
     }
@@ -797,17 +884,37 @@ mod tests {
             converter_output_dir: Some(r"D:\Exports".into()),
             ticker_font: TickerFont::DotMatrix,
             ticker_motion: TickerMotion::Static,
+            ticker_icon: TickerIcon::BellOff,
+            ticker_accent: TickerAccent::Sky,
             ticker_default_mins: 37,
             ..Default::default()
         };
         let json = serde_json::to_value(&cfg).unwrap();
         assert_eq!(json["ticker_font"], "dot_matrix");
         assert_eq!(json["ticker_motion"], "static");
+        assert_eq!(json["ticker_icon"], "bell_off");
+        assert_eq!(json["ticker_accent"], "sky");
         let restored: AppConfig = serde_json::from_value(json).unwrap();
         assert_eq!(restored.converter_output_dir, cfg.converter_output_dir);
         assert_eq!(restored.ticker_font, cfg.ticker_font);
         assert_eq!(restored.ticker_motion, cfg.ticker_motion);
+        assert_eq!(restored.ticker_icon, cfg.ticker_icon);
+        assert_eq!(restored.ticker_accent, cfg.ticker_accent);
         assert_eq!(restored.ticker_default_mins, 37);
+    }
+
+    #[test]
+    fn ticker_icons_and_accents_have_labels_and_round_trip() {
+        for icon in TickerIcon::ALL {
+            assert!(!icon.label().is_empty());
+            let json = serde_json::to_string(&icon).unwrap();
+            assert_eq!(serde_json::from_str::<TickerIcon>(&json).unwrap(), icon);
+        }
+        for accent in TickerAccent::ALL {
+            assert!(!accent.label().is_empty());
+            let json = serde_json::to_string(&accent).unwrap();
+            assert_eq!(serde_json::from_str::<TickerAccent>(&json).unwrap(), accent);
+        }
     }
 
     #[test]

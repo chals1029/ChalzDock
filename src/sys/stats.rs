@@ -1,10 +1,14 @@
-use super::power::{BatteryHealth, PowerMonitor};
+use super::power::{
+    BatteryDetails, BatteryHealth, BatteryHistory7d, BatteryHistoryStore, ConnectedBatteryDevice,
+    ConnectedPeripheral, PowerMonitor,
+};
+use super::weather::now_unix_secs;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,10 +33,15 @@ use windows::Win32::System::SystemInformation::{
     GetLocalTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+use windows::Win32::System::SystemServices::{
+    TIME_ZONE_ID_DAYLIGHT, TIME_ZONE_ID_STANDARD, TIME_ZONE_ID_UNKNOWN,
+};
 use windows::Win32::System::Threading::{
     GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::System::Time::SystemTimeToFileTime;
+use windows::Win32::System::Time::{
+    GetTimeZoneInformation, SystemTimeToFileTime, TIME_ZONE_INFORMATION,
+};
 
 const HISTORY_CAP: usize = 45;
 
@@ -85,6 +94,13 @@ pub struct SystemSnapshot {
     pub top_memory_apps: Vec<ProcessMemoryRow>,
     /// Present only on a sample that explicitly requested battery telemetry.
     pub battery_health: Option<BatteryHealth>,
+    /// Only detailed battery samples build the local seven-day chart.
+    pub battery_details: Option<BatteryDetails>,
+    pub battery_history: Option<BatteryHistory7d>,
+    /// Empty unless the worker received a detailed battery request.
+    pub connected_batteries: Vec<ConnectedBatteryDevice>,
+    /// Present only when peripheral enumeration ran without mid-flight cancellation.
+    pub connected_peripherals: Option<Vec<ConnectedPeripheral>>,
     pub peak_hours: PeakHoursHeatmap,
 }
 
@@ -100,6 +116,7 @@ const SAMPLE_BATTERY_BASIC: u8 = 1 << 7;
 #[derive(Default)]
 struct WorkerState {
     pending: AtomicU8,
+    detailed_battery_allowed: AtomicBool,
     published: Mutex<(SystemSnapshot, u64)>,
 }
 
@@ -113,10 +130,26 @@ pub struct StatsWorker {
 
 impl StatsWorker {
     pub fn new() -> Self {
-        Self::start(StatsMonitor::new)
+        Self::start(
+            StatsMonitor::new,
+            BatteryHistoryStore::load_default,
+            PowerMonitor::health_with_rate,
+            PowerMonitor::connected_devices,
+            PowerMonitor::connected_peripherals,
+        )
     }
 
-    fn start(create_monitor: impl FnOnce() -> StatsMonitor + Send + 'static) -> Self {
+    fn start(
+        create_monitor: impl FnOnce() -> StatsMonitor + Send + 'static,
+        load_history: impl FnOnce() -> BatteryHistoryStore + Send + 'static,
+        mut health_with_rate: impl FnMut(&mut PowerMonitor) -> BatteryHealth + Send + 'static,
+        mut connected_devices: impl FnMut(&mut PowerMonitor) -> Vec<ConnectedBatteryDevice>
+            + Send
+            + 'static,
+        mut connected_peripherals: impl FnMut(&mut PowerMonitor) -> Vec<ConnectedPeripheral>
+            + Send
+            + 'static,
+    ) -> Self {
         let state = Arc::new(WorkerState::default());
         let shared = Arc::clone(&state);
         let (wake, requests) = mpsc::sync_channel(1);
@@ -131,11 +164,25 @@ impl StatsWorker {
             .spawn(move || {
                 let mut monitor = create_monitor();
                 let mut power = PowerMonitor::new();
-                while requests.recv().is_ok() {
+                let mut battery_history = load_history();
+                loop {
+                    // Check completion only during the one-off import. A slow
+                    // powercfg must never hold up sampling or the shutdown signal.
+                    if battery_history.report_pending() {
+                        if matches!(
+                            requests.recv_timeout(Duration::from_millis(50)),
+                            Err(mpsc::RecvTimeoutError::Disconnected)
+                        ) {
+                            break;
+                        }
+                    } else if requests.recv().is_err() {
+                        break;
+                    }
                     let flags = shared.pending.swap(0, Ordering::AcqRel);
                     if flags & SHUTDOWN != 0 {
                         break;
                     }
+                    battery_history.finish_report(now_unix_secs() as i64, false);
                     if flags & SAMPLE != 0 {
                         let poll_gpu = flags & POLL_GPU != 0;
                         let mut sample = if flags & SAMPLE_HEAVY != 0 {
@@ -147,10 +194,37 @@ impl StatsWorker {
                         if refresh_memory {
                             sample.top_memory_apps = sample_top_processes(5);
                         }
-                        if flags & SAMPLE_BATTERY_RATE != 0 {
-                            sample.battery_health = Some(power.health_with_rate());
-                        } else if flags & SAMPLE_BATTERY_BASIC != 0 {
-                            sample.battery_health = Some(power.health());
+                        // Closing the view can cancel a request after pending.swap().
+                        let detailed = flags & SAMPLE_BATTERY_RATE != 0
+                            && shared.detailed_battery_allowed.load(Ordering::Acquire);
+                        if detailed || flags & SAMPLE_BATTERY_BASIC != 0 {
+                            let health = if detailed {
+                                health_with_rate(&mut power)
+                            } else {
+                                power.health()
+                            };
+                            let now_unix = now_unix_secs() as i64;
+                            if health.has_battery {
+                                battery_history.record(
+                                    now_unix,
+                                    health.percent,
+                                    health.charging,
+                                    health.ac_online,
+                                );
+                            }
+                            sample.battery_health = Some(health);
+                            if detailed && shared.detailed_battery_allowed.load(Ordering::Acquire) {
+                                sample.connected_batteries = connected_devices(&mut power);
+                                // The view may have closed during Bluetooth enumeration.
+                                if shared.detailed_battery_allowed.load(Ordering::Acquire) {
+                                    sample.connected_peripherals =
+                                        Some(connected_peripherals(&mut power));
+                                }
+                                sample.battery_details = Some(power.details());
+                                sample.battery_history = Some(
+                                    battery_history.snapshot_7d(now_unix, local_utc_offset_secs()),
+                                );
+                            }
                         }
                         // No native queries under the publication lock. Move the
                         // last ranking forward without reallocating on Dock polls.
@@ -164,9 +238,18 @@ impl StatsWorker {
                     if flags & FLUSH != 0 {
                         // A failed write stays dirty for the next flush or shutdown.
                         let _ = monitor.flush_peaks();
+                        battery_history.prune(now_unix_secs() as i64);
+                        let _ = battery_history.flush();
+                    } else {
+                        battery_history.flush_if_due(now_unix_secs() as i64);
                     }
                 }
-                // StatsMonitor::drop flushes dirty peaks before closing PDH.
+                // Cancel first so child cleanup overlaps the higher-priority writes.
+                battery_history.cancel_report();
+                let _ = monitor.flush_peaks();
+                battery_history.prune(now_unix_secs() as i64);
+                let _ = battery_history.flush();
+                battery_history.finish_report(now_unix_secs() as i64, true);
                 drop(monitor);
                 let _ = done.send(());
             });
@@ -180,6 +263,11 @@ impl StatsWorker {
     }
 
     fn signal(&self, flags: u8) {
+        if flags & SHUTDOWN != 0 {
+            self.state
+                .detailed_battery_allowed
+                .store(false, Ordering::Release);
+        }
         self.state.pending.fetch_or(flags, Ordering::AcqRel);
         let _ = self.wake.try_send(());
     }
@@ -193,6 +281,16 @@ impl StatsWorker {
     /// without live discharge-rate IOCTLs) for ordinary Dock updates.
     pub fn request_battery_basic(&self) {
         self.signal(SAMPLE | SAMPLE_BATTERY_BASIC);
+    }
+
+    /// Cancel queued detail requests and skip any native reads not yet started.
+    pub fn cancel_battery_rate_request(&self) {
+        self.state
+            .detailed_battery_allowed
+            .store(false, Ordering::Release);
+        self.state
+            .pending
+            .fetch_and(!SAMPLE_BATTERY_RATE, Ordering::AcqRel);
     }
 
     /// Request memory rankings only for the Monitor tab. Battery rate is
@@ -215,6 +313,9 @@ impl StatsWorker {
             flags |= SAMPLE_TOP_MEM;
         }
         if sample_battery_rate {
+            self.state
+                .detailed_battery_allowed
+                .store(true, Ordering::Release);
             flags |= SAMPLE_BATTERY_RATE;
         }
         self.signal(flags);
@@ -719,6 +820,18 @@ fn local_day_hour() -> Option<(u64, u16)> {
     Some((ft_to_u64(ft) / 864_000_000_000, local.wHour))
 }
 
+fn local_utc_offset_secs() -> i64 {
+    let mut zone = TIME_ZONE_INFORMATION::default();
+    let adjustment = match unsafe { GetTimeZoneInformation(&mut zone) } {
+        TIME_ZONE_ID_DAYLIGHT => zone.DaylightBias,
+        TIME_ZONE_ID_STANDARD => zone.StandardBias,
+        TIME_ZONE_ID_UNKNOWN => 0,
+        _ => return 0,
+    };
+    // Windows bias is the number of minutes added to local time to get UTC.
+    -60 * (i64::from(zone.Bias) + i64::from(adjustment))
+}
+
 #[derive(Default, Copy, Clone, Serialize, Deserialize)]
 struct Bucket {
     total: u64,
@@ -794,43 +907,239 @@ impl PeakStore {
             return Ok(());
         }
         self.last_attempt = Instant::now();
-        let path = self
-            .path
-            .as_ref()
-            .ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let data = serde_json::to_vec(&self.days)?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = fs::File::create_new(&tmp)?;
-        let result = file.write_all(&data).and_then(|_| file.sync_all());
-        drop(file);
-        let mut rename_res = result.and_then(|_| fs::rename(&tmp, path));
-        if rename_res.is_err() {
-            for _ in 0..5 {
-                if !tmp.exists() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-                rename_res = fs::rename(&tmp, path);
-                if rename_res.is_ok() {
-                    break;
-                }
-            }
-        }
-        if let Err(e) = rename_res {
-            let _ = fs::remove_file(tmp);
-            return Err(e);
-        }
+        write_json_atomic(self.path.as_deref(), &self.days)?;
         self.dirty = false;
         Ok(())
     }
 }
 
+pub(super) fn write_json_atomic(path: Option<&Path>, value: &impl Serialize) -> io::Result<()> {
+    let path = path.ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let data = serde_json::to_vec(value)?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let written = file.write_all(&data).and_then(|_| file.sync_all());
+    drop(file);
+    // Retry sharing violations only after a complete, synced write.
+    let result = written.and_then(|_| {
+        for _ in 0..5 {
+            if fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::rename(&tmp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_history() -> BatteryHistoryStore {
+        BatteryHistoryStore::load(None, 0)
+    }
+
+    fn seeded_history(path: PathBuf) -> BatteryHistoryStore {
+        let now = now_unix_secs() as i64;
+        let mut store = BatteryHistoryStore::load(Some(path), now);
+        // Exercise persistence even when the machine has no physical pack.
+        store.record(now - 600, 47, true, true);
+        store
+    }
+
+    #[test]
+    fn stats_worker_cancels_queued_battery_rate_and_preserves_basic_poll() {
+        let (release, gate) = mpsc::channel();
+        let worker = StatsWorker::start(
+            move || {
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                StatsMonitor::new()
+            },
+            empty_history,
+            PowerMonitor::health_with_rate,
+            |_| panic!("a cancelled rate request must not query Bluetooth"),
+            |_| panic!("a cancelled rate request must not query peripherals"),
+        );
+        worker.request_battery_basic();
+        worker.request_sample_with(false, false, false, true);
+        worker.request_flush_peaks();
+        let queued = worker.state.pending.load(Ordering::Acquire);
+        assert_eq!(
+            queued,
+            SAMPLE | POLL_GPU | SAMPLE_BATTERY_BASIC | SAMPLE_BATTERY_RATE | FLUSH
+        );
+        worker.cancel_battery_rate_request();
+        assert_eq!(
+            worker.state.pending.load(Ordering::Acquire),
+            queued & !SAMPLE_BATTERY_RATE
+        );
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while worker.version() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (snapshot, version) = worker.snapshot_with_version();
+        assert_eq!(version, 1);
+        assert!(snapshot.battery_health.is_some());
+        assert!(snapshot.battery_details.is_none());
+        assert!(snapshot.battery_history.is_none());
+        assert!(snapshot.connected_batteries.is_empty());
+        assert!(snapshot.connected_peripherals.is_none());
+        worker.shutdown_and_flush(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stats_worker_cancels_consumed_request_before_bluetooth_enumeration() {
+        let (entered, started) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let (queried, calls) = mpsc::channel();
+        let worker = StatsWorker::start(
+            StatsMonitor::new,
+            empty_history,
+            move |_| {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                BatteryHealth::default()
+            },
+            move |_| {
+                queried.send(()).unwrap();
+                Vec::new()
+            },
+            |_| Vec::new(),
+        );
+        worker.request_sample_with(false, false, false, true);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            worker.state.pending.load(Ordering::Acquire) & SAMPLE_BATTERY_RATE,
+            0
+        );
+        let previous = worker.version();
+        worker.cancel_battery_rate_request();
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.version() == previous && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (snapshot, version) = worker.snapshot_with_version();
+        assert_eq!(version, previous + 1);
+        assert!(calls.try_recv().is_err());
+        assert!(snapshot.connected_batteries.is_empty());
+        assert!(snapshot.connected_peripherals.is_none());
+        assert!(snapshot.battery_details.is_none() && snapshot.battery_history.is_none());
+
+        // Opening the view again explicitly permits the next detailed poll.
+        worker.request_sample_with(false, false, false, true);
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        resume.send(()).unwrap();
+        calls.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.shutdown_and_flush(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stats_worker_skips_peripherals_when_cancelled_during_bluetooth_scan() {
+        let (entered, started) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let worker = StatsWorker::start(
+            StatsMonitor::new,
+            empty_history,
+            |_| BatteryHealth::default(),
+            move |_| {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                Vec::new()
+            },
+            |_| panic!("cancelled during Bluetooth enumeration"),
+        );
+        worker.request_sample_with(false, false, false, true);
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let previous = worker.version();
+        worker.cancel_battery_rate_request();
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.version() == previous && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (snapshot, version) = worker.snapshot_with_version();
+        assert_eq!(version, previous + 1);
+        assert!(snapshot.connected_peripherals.is_none());
+        worker.shutdown_and_flush(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stats_worker_flushes_both_stores_while_a_cancelled_importer_is_blocked() {
+        let mut nonce = [0u8; 8];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("shutdown-peaks-{}.json", u64::from_le_bytes(nonce)));
+        let history_path = path.with_extension("battery.json");
+        let worker_peaks = path.clone();
+        let worker_history = history_path.clone();
+        let (cancelled, acknowledged) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (exited, finished) = mpsc::channel();
+        let worker = StatsWorker::start(
+            move || {
+                let mut monitor = StatsMonitor::new();
+                let mut peaks = PeakStore::load(Some(worker_peaks));
+                peaks.record(700, 2, 42);
+                monitor.extended = Some(Box::new(ExtendedState::with_peaks(peaks)));
+                monitor
+            },
+            move || {
+                let mut store = seeded_history(worker_history);
+                let now = now_unix_secs() as i64;
+                store.start_report(now, move |cancel| {
+                    cancel.recv_timeout(Duration::from_secs(10)).unwrap();
+                    cancelled.send(()).unwrap();
+                    // Model an OS call still unwinding after cancellation.
+                    let _ = gate.recv_timeout(Duration::from_secs(5));
+                    let _ = exited.send(());
+                    None
+                });
+                store.record(now - 300, 53, false, true);
+                store
+            },
+            PowerMonitor::health_with_rate,
+            |_| Vec::new(),
+            |_| Vec::new(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while worker.version() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.version(), 1);
+        let persisted = || {
+            let now = now_unix_secs() as i64;
+            BatteryHistoryStore::load(Some(history_path.clone()), now).snapshot_7d(now, 0)
+        };
+        assert_eq!(persisted().sample_count, 1);
+        assert!(!path.exists());
+
+        let start = Instant::now();
+        worker.shutdown_and_flush(Duration::from_millis(250));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "shutdown took {elapsed:?}"
+        );
+        acknowledged.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(finished.try_recv().is_err());
+        assert_eq!(PeakStore::load(Some(path.clone())).days[&700][0].total, 42);
+        assert_eq!(persisted().points[1].percent, 53);
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_file(history_path).unwrap();
+    }
 
     #[test]
     fn stats_worker_coalesces_requests_and_flushes_its_last_sample_on_shutdown() {
@@ -839,16 +1148,24 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("worker-peaks-{}.json", u64::from_le_bytes(nonce)));
         let worker_path = path.clone();
+        let history_path = path.with_extension("battery.json");
+        let worker_history_path = history_path.clone();
         let caller = thread::current().id();
         let (release, gate) = mpsc::channel();
-        let worker = StatsWorker::start(move || {
-            assert_ne!(thread::current().id(), caller);
-            gate.recv_timeout(Duration::from_secs(5)).unwrap();
-            let mut monitor = StatsMonitor::new();
-            let state = ExtendedState::with_peaks(PeakStore::load(Some(worker_path)));
-            monitor.extended = Some(Box::new(state));
-            monitor
-        });
+        let worker = StatsWorker::start(
+            move || {
+                assert_ne!(thread::current().id(), caller);
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                let mut monitor = StatsMonitor::new();
+                let state = ExtendedState::with_peaks(PeakStore::load(Some(worker_path)));
+                monitor.extended = Some(Box::new(state));
+                monitor
+            },
+            move || seeded_history(worker_history_path),
+            PowerMonitor::health_with_rate,
+            |_| Vec::new(),
+            |_| Vec::new(),
+        );
         worker.request_sample_with(false, true, true, false);
         worker.request_sample_with(true, false, false, true);
         for _ in 0..1000 {
@@ -868,19 +1185,101 @@ mod tests {
         assert_eq!(version, 1);
         assert_eq!(snapshot.cpu_history.len(), 1);
         assert!(snapshot.cpu_cores > 0);
-        assert!(snapshot.battery_health.is_some());
+        let health = snapshot.battery_health.unwrap();
+        assert!(snapshot.battery_details.is_some());
+        let history = snapshot.battery_history.unwrap();
+        assert_eq!(history.sample_count, 1 + usize::from(health.has_battery));
+        assert_eq!(history.points[0].percent, 47);
+        if health.has_battery {
+            assert_eq!(history.points[1].percent, health.percent);
+            assert_eq!(history.points[1].charging, health.charging);
+            assert_eq!(history.points[1].ac_online, health.ac_online);
+        }
         assert!(!snapshot.top_memory_apps.is_empty());
         assert!(!path.exists());
+        assert!(history_path.exists()); // First sample is durable before shutdown.
         worker.shutdown_and_flush(Duration::from_secs(10));
         assert_eq!(worker.version(), version);
         let peaks = PeakStore::load(Some(path.clone()));
         assert_eq!(peaks.days.len(), 1);
+        let now = now_unix_secs() as i64;
+        let restored = BatteryHistoryStore::load(Some(history_path.clone()), now);
+        assert_eq!(restored.snapshot_7d(now, local_utc_offset_secs()), history);
+        fs::remove_file(history_path).unwrap();
         fs::remove_file(path).unwrap();
     }
 
     #[test]
+    fn stats_worker_flushes_battery_history_on_explicit_flush_and_drop() {
+        for explicit in [true, false] {
+            let mut nonce = [0u8; 8];
+            getrandom::getrandom(&mut nonce).unwrap();
+            let path = std::env::temp_dir()
+                .join(format!("worker-battery-{}.json", u64::from_le_bytes(nonce)));
+            let worker_path = path.clone();
+            let worker = StatsWorker::start(
+                StatsMonitor::new,
+                move || {
+                    let mut store = seeded_history(worker_path);
+                    store.record(now_unix_secs() as i64 - 300, 53, false, true);
+                    store
+                },
+                PowerMonitor::health_with_rate,
+                |_| Vec::new(),
+                |_| Vec::new(),
+            );
+            if explicit {
+                worker.request_flush_peaks();
+            } else {
+                drop(worker);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let now = now_unix_secs() as i64;
+            let history = loop {
+                let store = BatteryHistoryStore::load(Some(path.clone()), now);
+                let history = store.snapshot_7d(now, 0);
+                if history.sample_count == 2 || Instant::now() >= deadline {
+                    break history;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(history.sample_count, 2);
+            assert_eq!(history.points[0].percent, 47);
+            assert!(history.points[0].charging);
+            assert_eq!(history.points[1].percent, 53);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn stats_worker_only_refreshes_memory_and_battery_on_request() {
-        let worker = StatsWorker::new();
+        let (queried, calls) = mpsc::channel();
+        let device = ConnectedBatteryDevice {
+            name: "MX Keys".to_owned(),
+            percent: 67,
+            kind: super::super::power::BatteryDeviceKind::Keyboard,
+        };
+        let reading = device.clone();
+        let peripheral = ConnectedPeripheral {
+            name: "X11 Mouse".into(),
+            kind: super::super::power::BatteryDeviceKind::Mouse,
+            transport: super::super::power::PeripheralTransport::Usb,
+        };
+        let input = peripheral.clone();
+        let peripheral_queried = queried.clone();
+        let worker = StatsWorker::start(
+            StatsMonitor::new,
+            empty_history,
+            PowerMonitor::health_with_rate,
+            move |_| {
+                queried.send(thread::current().id()).unwrap();
+                vec![reading.clone()]
+            },
+            move |_| {
+                peripheral_queried.send(thread::current().id()).unwrap();
+                vec![input.clone()]
+            },
+        );
         let next = |version| {
             let deadline = Instant::now() + Duration::from_secs(10);
             while worker.version() == version && Instant::now() < deadline {
@@ -893,31 +1292,64 @@ mod tests {
         let initial = next(0);
         assert!(initial.top_memory_apps.is_empty());
         assert!(initial.battery_health.is_none());
+        assert!(initial.battery_details.is_none() && initial.battery_history.is_none());
+        assert!(initial.connected_batteries.is_empty());
+        assert!(initial.connected_peripherals.is_none());
+        assert!(calls.try_recv().is_err());
 
         worker.request_sample_with(false, false, false, true);
         let battery = next(1);
         assert!(battery.top_memory_apps.is_empty());
-        assert!(battery.battery_health.is_some());
+        assert!(battery.battery_details.is_some());
+        assert_eq!(battery.connected_batteries, [device]);
+        assert_eq!(battery.connected_peripherals.as_deref(), Some(&[peripheral][..]));
+        let worker_id = calls.try_recv().unwrap();
+        assert_ne!(worker_id, thread::current().id());
+        assert_eq!(calls.try_recv().unwrap(), worker_id);
+        assert_eq!(
+            battery.battery_history.unwrap().sample_count,
+            usize::from(battery.battery_health.unwrap().has_battery)
+        );
+
+        worker.request_battery_basic();
+        let basic = next(2);
+        let health = basic.battery_health.unwrap();
+        assert!(health.rate_mw.is_none());
+        assert!(health.voltage_mv.is_none() && health.current_capacity_mwh.is_none());
+        assert!(basic.battery_details.is_none() && basic.battery_history.is_none());
+        assert!(basic.connected_batteries.is_empty());
+        assert!(basic.connected_peripherals.is_none());
 
         worker.request_sample_with(false, false, true, false);
-        let memory = next(2);
+        let memory = next(3);
         assert!((1..=5).contains(&memory.top_memory_apps.len()));
         assert!(memory.battery_health.is_none());
+        assert!(memory.connected_batteries.is_empty());
+        assert!(memory.connected_peripherals.is_none());
 
         worker.request_sample(false, false);
-        let light = next(3);
+        let light = next(4);
         assert_eq!(light.top_memory_apps, memory.top_memory_apps);
         assert!(light.battery_health.is_none());
+        assert!(light.connected_batteries.is_empty());
+        assert!(light.connected_peripherals.is_none());
+        assert!(calls.try_recv().is_err());
         worker.shutdown_and_flush(Duration::from_secs(2));
     }
 
     #[test]
     fn stats_worker_shutdown_is_bounded_even_during_startup() {
         let (release, gate) = mpsc::channel();
-        let worker = StatsWorker::start(move || {
-            gate.recv_timeout(Duration::from_secs(5)).unwrap();
-            StatsMonitor::new()
-        });
+        let worker = StatsWorker::start(
+            move || {
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                StatsMonitor::new()
+            },
+            empty_history,
+            PowerMonitor::health_with_rate,
+            |_| Vec::new(),
+            |_| Vec::new(),
+        );
         worker.request_flush_peaks();
         let start = Instant::now();
         worker.shutdown_and_flush(Duration::from_millis(20));

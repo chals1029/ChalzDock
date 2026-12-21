@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 250" width="860" height="250" role="img" aria-labelledby="ovh-title ovh-desc">
+  <title id="ovh-title">ChalzDock Binary Size and Runtime Engine Profile (v1.8.0)</title>
+  <desc id="ovh-desc">Two-panel technical schematic comparing ChalzDock executable footprint against .NET Desktop and Electron bundles, alongside ChalzDock 3-tier adaptive pacing and GPU surface lifecycle.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+      .title { font-size: 15px; font-weight: 600; fill: #F0F6FC; letter-spacing: -0.2px; }
+      .subtitle { font-size: 11.5px; fill: #8B949E; }
+      .panel-hdr { font-size: 10px; font-weight: 600; fill: #8B949E; letter-spacing: 0.9px; }
+      .item-hi { font-size: 11.5px; font-weight: 600; fill: #F0F6FC; }
+      .item { font-size: 11.5px; fill: #C9D1D9; }
+      .sub { font-size: 10px; fill: #8B949E; }
+      .val-hi { font-size: 11.5px; font-weight: 700; fill: #F4F4F5; }
+      .val { font-size: 11px; font-weight: 600; fill: #9CA3AF; }
+      .pill-hi { font-size: 10.5px; font-weight: 600; fill: #F4F4F5; }
+      .pill { font-size: 10.5px; fill: #C9D1D9; }
+      .footnote { font-size: 10px; fill: #7D8590; }
+    </style>
+  </defs>
+
+  <!-- Card Background -->
+  <rect x="0.5" y="0.5" width="859" height="249" rx="12" fill="#0D1117" stroke="#21262D" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="26" y="33" class="sans title">Binary Size &amp; Runtime Engine Profile (v1.8.0)</text>
+  <text x="26" y="51" class="sans subtitle">Single native Rust executable · Direct3D 11 HLSL · Adaptive event pacing</text>
+  <line x1="26" y1="64" x2="834" y2="64" stroke="#21262D" stroke-width="1"/>
+
+  <!-- LEFT PANEL: Executable Footprint -->
+  <rect x="24" y="76" width="396" height="148" rx="8" fill="#11161E" stroke="#21262D" stroke-width="1"/>
+  <text x="40" y="96" class="mono panel-hdr">EXECUTABLE FOOTPRINT</text>
+  <text x="404" y="96" text-anchor="end" class="sans sub">Lower is Better</text>
+  <line x1="40" y1="104" x2="404" y2="104" stroke="#21262D" stroke-width="1"/>
+
+  <!-- Bar 1: ChalzDock.exe (~4.05 MiB out of 150 MiB -> ~10px crisp bar) -->
+  <text x="40" y="123" class="sans item-hi">ChalzDock.exe</text>
+  <text x="404" y="123" text-anchor="end" class="mono val-hi">~4.05 MiB</text>
+  <rect x="40" y="129" width="364" height="9" rx="3" fill="#1B212B"/>
+  <rect x="40" y="129" width="11" height="9" rx="3" fill="#E4E4E7"/>
+  <text x="40" y="148" class="sans sub">1 standalone EXE · zero Chromium, WebView2, or .NET</text>
+
+  <!-- Bar 2: .NET Desktop (~65+ MiB -> 158px) -->
+  <text x="40" y="167" class="sans item">.NET Desktop</text>
+  <text x="404" y="167" text-anchor="end" class="mono val">~65+ MiB runtime</text>
+  <rect x="40" y="173" width="364" height="8" rx="3" fill="#1B212B"/>
+  <rect x="40" y="173" width="158" height="8" rx="3" fill="#4B535D"/>
+
+  <!-- Bar 3: Electron / Chromium (~140+ MiB -> 340px) -->
+  <text x="40" y="200" class="sans item">Electron / Chromium</text>
+  <text x="404" y="200" text-anchor="end" class="mono val">~140+ MiB bundle</text>
+  <rect x="40" y="206" width="364" height="8" rx="3" fill="#1B212B"/>
+  <rect x="40" y="206" width="340" height="8" rx="3" fill="#3B434D"/>
+
+  <!-- RIGHT PANEL: 3-Tier Adaptive Pacing & GPU Lifecycle -->
+  <rect x="434" y="76" width="402" height="148" rx="8" fill="#11161E" stroke="#21262D" stroke-width="1"/>
+  <text x="450" y="96" class="mono panel-hdr">3-TIER ADAPTIVE PACING &amp; GPU LIFECYCLE</text>
+  <line x1="450" y1="104" x2="820" y2="104" stroke="#21262D" stroke-width="1"/>
+
+  <!-- Row 1 -->
+  <circle cx="456" cy="120" r="3" fill="#E4E4E7"/>
+  <text x="467" y="123.5" class="sans item-hi">Active Springs / Drag</text>
+  <rect x="694" y="110" width="126" height="18" rx="4" fill="#1D232E" stroke="#30363D" stroke-width="1"/>
+  <text x="757" y="122.5" text-anchor="middle" class="mono pill-hi">DwmFlush VSync</text>
+
+  <!-- Row 2 -->
+  <circle cx="456" cy="143" r="3" fill="#A1A5B2"/>
+  <text x="467" y="146.5" class="sans item">Media Visualizers</text>
+  <text x="820" y="146.5" text-anchor="end" class="mono pill">55 ms / ~18 Hz</text>
+  <line x1="450" y1="154" x2="820" y2="154" stroke="#1C2128" stroke-width="1"/>
+
+  <!-- Row 3 -->
+  <circle cx="456" cy="166" r="3" fill="#6E7681"/>
+  <text x="467" y="169.5" class="sans item">Static Idle</text>
+  <text x="820" y="169.5" text-anchor="end" class="mono pill">150 ms MsgWait</text>
+  <line x1="450" y1="177" x2="820" y2="177" stroke="#1C2128" stroke-width="1"/>
+
+  <!-- Row 4 -->
+  <circle cx="456" cy="189" r="3" fill="#6E7681"/>
+  <text x="467" y="192.5" class="sans item">Fullscreen Game-Mode</text>
+  <text x="820" y="192.5" text-anchor="end" class="mono pill">0% overlay GPU</text>
+  <line x1="450" y1="200" x2="820" y2="200" stroke="#1C2128" stroke-width="1"/>
+
+  <!-- Row 5 -->
+  <circle cx="456" cy="212" r="3" fill="#E4E4E7"/>
+  <text x="467" y="215.5" class="sans item">Popup Close</text>
+  <text x="820" y="215.5" text-anchor="end" class="mono pill-hi">10s LazyPopup&lt;T&gt; GPU reap</text>
+
+  <!-- Footer Note -->
+  <text x="26" y="240" class="sans footnote">HLSL Liquid Glass shaders compile at build time (.cso); .NET Desktop and Electron footprint bars are illustrative packaging baselines.</text>
+</svg>

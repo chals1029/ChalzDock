@@ -1,5 +1,7 @@
 mod ai_view;
+mod battery_view;
 mod converter_view;
+mod qr_view;
 mod screentime_view;
 mod stats_view;
 mod ticker_view;
@@ -11,7 +13,10 @@ use crate::ai::analytics::{AiActivityRange, ProviderAnalyticsSnapshot};
 use crate::ai::oauth::{start_sign_in, AuthToastEvent};
 use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AccountSlot, AiAccountStore, AiProvider, DEFAULT_SLOT_ID};
-use crate::config::{AppConfig, IslandVisibilityMode, TickerFont, TickerMotion, WidgetPlacement};
+use crate::config::{
+    AppConfig, IslandVisibilityMode, TickerAccent, TickerFont, TickerIcon, TickerMotion,
+    WidgetPlacement,
+};
 use crate::gfx::dcomp::{
     point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, GlassButtonStyle,
     SurfaceRole, TextAlign,
@@ -21,22 +26,27 @@ use crate::shell::windows::launch_target;
 use crate::sys::audio::{AudioDeviceInfo, AudioState, MicUsageState};
 use crate::sys::converter::{
     heic_encoder_available, ConvertBatchRequest, ConvertBatchSnapshot, ConvertFormat,
-    ConvertSizePreset,
+    ConvertSizePreset, FileConverter,
 };
 use crate::sys::media::MediaSnapshot;
 use crate::sys::notifications::SystemNotification;
-use crate::sys::power::{BatteryHealth, PowerEvent};
+use crate::sys::power::{
+    BatteryDetails, BatteryHealth, BatteryHistory7d, ConnectedBatteryDevice, PowerEvent,
+};
+use crate::sys::qr_transfer::{QrMode, QrSessionState, QrSnapshot, MAX_QR_SEND_FILES};
 use crate::sys::screentime::{ScreenTimeRange, ScreenTimeViewData};
-use crate::sys::shelf::{ShelfKind, ShelfStore, MAX_SHELF_ITEMS};
+use crate::sys::shelf::{ShelfItem, ShelfKind, ShelfStore, MAX_SHELF_ITEMS};
 use crate::sys::stats::SystemSnapshot;
 use crate::sys::updater::UpdateStatus;
 pub use crate::sys::weather::{WeatherLocation, WeatherSearchState};
 use crate::sys::weather::{format_temp, WeatherKind, WeatherSnapshot};
 use ai_view::{format_hub_ai_subtitle, provider_tab_label, AI_EXPANDED_H};
+use battery_view::{format_hub_battery_subtitle, BATTERY_EXPANDED_H};
 use converter_view::{
     drop_zone_for_cursor, quality_pct_from_x, resolve_drop_route_at_point, ConverterUiState,
     CONVERTER_EXPANDED_H, DRAG_OVERLAY_H, DRAG_OVERLAY_W,
 };
+use qr_view::{format_qr_countdown, QrUiState, QR_EXPANDED_H};
 use screentime_view::{
     format_duration_short, format_hub_screentime_subtitle, MostUsedMode, ScreenTimeIconCache,
     SCREENTIME_EXPANDED_H, SCREENTIME_VISIBLE_APPS,
@@ -120,10 +130,12 @@ pub enum IslandPage {
     Converter,
     ScreenTime,
     Ticker,
+    Battery,
+    QrTransfer,
 }
 
 impl IslandPage {
-    pub const ALL: [IslandPage; 12] = [
+    pub const ALL: [IslandPage; 14] = [
         IslandPage::Hub,
         IslandPage::Media,
         IslandPage::Notifications,
@@ -136,6 +148,8 @@ impl IslandPage {
         IslandPage::Converter,
         IslandPage::ScreenTime,
         IslandPage::Ticker,
+        IslandPage::Battery,
+        IslandPage::QrTransfer,
     ];
 
     pub const HUB_INDEX: usize = 0;
@@ -155,6 +169,8 @@ impl IslandPage {
             Self::Converter => "Convert",
             Self::ScreenTime => "Screen Time",
             Self::Ticker => "Ticker",
+            Self::Battery => "Battery",
+            Self::QrTransfer => "QR Drop",
         }
     }
 }
@@ -319,14 +335,14 @@ fn build_power_toast(ev: PowerEvent, now: Instant) -> IslandToast {
             "Fully Charged".to_string(),
             "Connected to power".to_string(),
             p,
-            true,
+            false,
             (0.24, 0.84, 0.52),
         ),
         PowerEvent::PluggedIn(p) => (
-            "Charging".to_string(),
+            "Plugged In".to_string(),
             "Power adapter connected".to_string(),
             p,
-            true,
+            false,
             (0.24, 0.84, 0.52),
         ),
         PowerEvent::Unplugged(p) => (
@@ -747,6 +763,8 @@ pub enum IslandAction {
     RevealConvertedFile(PathBuf),
     SetTickerFont(TickerFont),
     SetTickerMotion(TickerMotion),
+    SetTickerIcon(TickerIcon),
+    SetTickerAccent(TickerAccent),
     SetTickerDefaultMins(u32),
     TickerInputFocusChanged(bool),
     SearchWeatherLocations(String),
@@ -766,6 +784,22 @@ pub enum IslandAction {
     ShelfActivateItem(u64),
     ShelfRemoveItem(u64),
     ShelfClearAll,
+    ShelfShareQr,
+    QrStartSend(Vec<PathBuf>),
+    QrStartReceive,
+    QrStop,
+    QrClearSendFiles,
+    QrAddFiles,
+    QrAddSendPaths(Vec<PathBuf>),
+    QrRemoveSendFile(usize),
+    QrPickOutputDir,
+    QrOpenOutputDir,
+    QrRevealFile(PathBuf),
+    QrAddReceivedToShelf {
+        path: PathBuf,
+        name: String,
+        size_bytes: u64,
+    },
     TriggerAppUpdate,
     OpenNotificationsFromToast,
     DismissToast,
@@ -796,7 +830,9 @@ enum HitTarget {
     ConverterAddFile(PathBuf),
     ConverterRemoveAt(usize),
     ConverterClear,
-    TickerApplyPreset(&'static str),
+    TickerApplyPreset(&'static str, TickerIcon),
+    TickerIcon(TickerIcon),
+    TickerAccent(TickerAccent),
     TickerClearDraft,
     TickerSetTimerPreset(Option<u32>),
     TickerStepMins(i32),
@@ -807,6 +843,12 @@ enum HitTarget {
     ScreenTimeSetMostUsedMode(MostUsedMode),
     AiSetActivityRange(AiActivityRange),
     AiToggleAccountBar,
+    ShelfShareQr,
+    QrSelectMode(QrMode),
+    QrRetry,
+    QrAddShelfFile(PathBuf),
+    QrRemoveStaged(usize),
+    QrClearSend,
 }
 
 struct HitBox {
@@ -1051,11 +1093,16 @@ pub struct DynamicIslandView {
     effectively_visible: bool,
     stats_selected_metric: StatsMetric,
     battery_health: BatteryHealth,
+    battery_details: Option<BatteryDetails>,
+    battery_history: Option<BatteryHistory7d>,
+    connected_batteries: Vec<ConnectedBatteryDevice>,
     converter_ui: ConverterUiState,
+    qr_ui: QrUiState,
     ticker_ui: TickerUiState,
     ticker_fonts: TickerFonts,
     drag_drop_zone: DropZone,
     drag_has_convertible: Option<bool>,
+    drag_onto_qr_page: bool,
     screentime_data: ScreenTimeViewData,
     screentime_today_total_secs: u64,
     screentime_range: ScreenTimeRange,
@@ -1298,11 +1345,35 @@ impl DynamicIslandView {
             effectively_visible: true,
             stats_selected_metric: StatsMetric::default(),
             battery_health: BatteryHealth::default(),
+            battery_details: None,
+            battery_history: None,
+            connected_batteries: Vec::new(),
             converter_ui: ConverterUiState::new(heic_encoder_available()),
-            ticker_ui: TickerUiState::new(TickerFont::default(), TickerMotion::default(), 15),
+            qr_ui: QrUiState::new(QrSnapshot {
+                mode: QrMode::Send,
+                state: QrSessionState::Idle,
+                url: None,
+                display_host: None,
+                qr: None,
+                remaining_secs: 0,
+                send_files: Vec::new(),
+                received_files: Vec::new(),
+                output_dir: FileConverter::default_output_dir(),
+                active_transfer_name: None,
+                active_transfer_bytes: 0,
+                active_transfer_total: 0,
+            }),
+            ticker_ui: TickerUiState::new(
+                TickerFont::default(),
+                TickerMotion::default(),
+                TickerIcon::default(),
+                TickerAccent::default(),
+                15,
+            ),
             ticker_fonts: TickerFonts::new(&gfx.dwrite)?,
             drag_drop_zone: DropZone::Shelf,
             drag_has_convertible: None,
+            drag_onto_qr_page: false,
             screentime_data: ScreenTimeViewData::default(),
             screentime_today_total_secs: 0,
             screentime_range: ScreenTimeRange::Day,
@@ -2162,6 +2233,14 @@ impl DynamicIslandView {
                     }
                     return false;
                 }
+                IslandPage::QrTransfer if self.qr_ui.list_max_scroll > 0.5 => {
+                    if self.qr_ui.scroll_list(step_dir) {
+                        self.hits_dirty = true;
+                        self.render_dirty = true;
+                        return true;
+                    }
+                    return false;
+                }
                 IslandPage::ScreenTime
                     if self.screentime_most_used_mode == MostUsedMode::Apps
                         && self.screentime_data.top_apps.len() > SCREENTIME_VISIBLE_APPS =>
@@ -2270,11 +2349,66 @@ impl DynamicIslandView {
     }
 
     pub fn set_battery_health(&mut self, health: BatteryHealth) {
+        let health = merge_battery_health_preserving_live(self.battery_health, health, false);
         if self.battery_health != health {
             self.battery_health = health;
-            if self.expanded && self.current_page() == IslandPage::Stats {
+            if !health.has_battery {
+                self.battery_details = None;
+                self.battery_history = None;
+            }
+            if matches!(
+                self.current_page(),
+                IslandPage::Stats | IslandPage::Battery | IslandPage::Hub
+            ) {
                 self.render_dirty = true;
             }
+        }
+    }
+
+    pub fn set_battery_telemetry(
+        &mut self,
+        health: BatteryHealth,
+        details: Option<BatteryDetails>,
+        history: Option<BatteryHistory7d>,
+        connected_batteries: Vec<ConnectedBatteryDevice>,
+    ) {
+        let is_detailed = details.is_some() || history.is_some();
+        let health = merge_battery_health_preserving_live(self.battery_health, health, is_detailed);
+        let mut changed = false;
+        if self.battery_health != health {
+            self.battery_health = health;
+            changed = true;
+        }
+        let next_connected =
+            merge_connected_batteries(&self.connected_batteries, connected_batteries, is_detailed);
+        if self.connected_batteries != next_connected {
+            self.connected_batteries = next_connected;
+            changed = true;
+        }
+        if !health.has_battery {
+            if self.battery_details.take().is_some() {
+                changed = true;
+            }
+            if self.battery_history.take().is_some() {
+                changed = true;
+            }
+        } else {
+            if details.is_some() && self.battery_details != details {
+                self.battery_details = details;
+                changed = true;
+            }
+            if history.is_some() && self.battery_history != history {
+                self.battery_history = history;
+                changed = true;
+            }
+        }
+        if changed
+            && matches!(
+                self.current_page(),
+                IslandPage::Stats | IslandPage::Battery | IslandPage::Hub
+            )
+        {
+            self.render_dirty = true;
         }
     }
 
@@ -2309,10 +2443,61 @@ impl DynamicIslandView {
 
     pub fn open_converter_with_files(&mut self, paths: Vec<PathBuf>) {
         self.drag_in_progress = false;
+        self.drag_onto_qr_page = false;
         self.auto_expanded_for_drag = false;
         self.drag_has_convertible = None;
         self.converter_ui.add_files(&paths);
         self.open_to_page(IslandPage::Converter);
+    }
+
+    pub fn set_qr_snapshot(&mut self, snap: QrSnapshot) {
+        if self.qr_ui.snapshot != snap {
+            self.qr_ui.set_snapshot(snap);
+            self.hits_dirty = true;
+            self.render_dirty = true;
+        }
+    }
+
+    pub fn add_qr_staged_files(&mut self, paths: &[PathBuf]) -> usize {
+        let added = self.qr_ui.add_staged_files(paths);
+        if added > 0 {
+            self.hits_dirty = true;
+            self.render_dirty = true;
+        }
+        added
+    }
+
+    pub fn open_qr_with_send_files(&mut self, paths: Vec<PathBuf>) {
+        self.drag_in_progress = false;
+        self.drag_onto_qr_page = false;
+        self.auto_expanded_for_drag = false;
+        self.drag_has_convertible = None;
+        self.qr_ui.set_mode(QrMode::Send);
+        self.qr_ui.replace_staged_files(&paths);
+        self.open_to_page(IslandPage::QrTransfer);
+    }
+
+    pub fn finish_qr_drop_keep_open(&mut self) {
+        self.drag_in_progress = false;
+        self.drag_onto_qr_page = false;
+        self.auto_expanded_for_drag = false;
+        self.drag_has_convertible = None;
+        self.drag_drop_zone = DropZone::Shelf;
+        self.hits_dirty = true;
+        self.render_dirty = true;
+    }
+
+    pub fn qr_staged_paths(&self) -> &[PathBuf] {
+        &self.qr_ui.staged_paths
+    }
+
+    pub fn qr_selected_mode(&self) -> QrMode {
+        self.qr_ui.selected_mode
+    }
+
+    pub fn mark_qr_received_added_to_shelf(&mut self, path: &std::path::Path) {
+        self.qr_ui.mark_added_to_shelf(path);
+        self.render_dirty = true;
     }
 
     pub(super) fn drag_allows_convert(&self) -> bool {
@@ -2321,6 +2506,9 @@ impl DynamicIslandView {
 
     pub fn update_drag_cursor(&mut self, cursor_dip: Option<(f32, f32)>) -> bool {
         if !self.drag_in_progress {
+            return false;
+        }
+        if self.drag_onto_qr_page {
             return false;
         }
         let next = drop_zone_for_cursor(self.pill_rect, cursor_dip, self.drag_allows_convert());
@@ -2339,6 +2527,13 @@ impl DynamicIslandView {
         has_convertible: bool,
         drop_dip: Option<(f32, f32)>,
     ) -> DropRoute {
+        if self.drag_onto_qr_page {
+            let files: Vec<PathBuf> = paths.iter().take(MAX_QR_SEND_FILES).cloned().collect();
+            if !files.is_empty() {
+                return DropRoute::QrDrop(files);
+            }
+            return DropRoute::Shelf;
+        }
         resolve_drop_route_at_point(self.pill_rect, paths, has_convertible, drop_dip)
     }
 
@@ -2356,6 +2551,15 @@ impl DynamicIslandView {
     ) {
         self.drag_in_progress = true;
         self.drag_has_convertible = Some(has_convertible);
+        // Dropping additional files directly onto the expanded QR Drop page appends to Send
+        if self.expanded && self.current_page() == IslandPage::QrTransfer && self.toast.is_none() {
+            self.drag_onto_qr_page = true;
+            self.drag_drop_zone = DropZone::QrDrop;
+            self.auto_expanded_for_drag = false;
+            self.render_dirty = true;
+            return;
+        }
+        self.drag_onto_qr_page = false;
         let target_x0 = (self.host_w - DRAG_OVERLAY_W) * 0.5;
         let target_rect = rect_f(target_x0, TOP_MARGIN, DRAG_OVERLAY_W, DRAG_OVERLAY_H);
         self.drag_drop_zone = drop_zone_for_cursor(target_rect, cursor_dip, has_convertible);
@@ -2379,6 +2583,7 @@ impl DynamicIslandView {
 
     pub fn collapse_after_drag_leave_if_auto(&mut self) {
         self.drag_in_progress = false;
+        self.drag_onto_qr_page = false;
         self.drag_drop_zone = DropZone::Shelf;
         self.drag_has_convertible = None;
         if apply_drag_leave(&mut self.expanded, &mut self.auto_expanded_for_drag) {
@@ -2588,13 +2793,26 @@ impl DynamicIslandView {
                 self.render_dirty = true;
                 Some(IslandAction::ClearConvertBatch)
             }
-            HitTarget::TickerApplyPreset(preset) => {
+            HitTarget::TickerApplyPreset(preset, icon) => {
                 self.ticker_ui.draft_text = preset.to_string();
+                self.ticker_ui.icon = icon;
                 self.ticker_ui.caret_epoch = Instant::now();
                 self.ticker_ui.caret_on = true;
                 self.hits_dirty = true;
                 self.render_dirty = true;
-                None
+                Some(IslandAction::SetTickerIcon(icon))
+            }
+            HitTarget::TickerIcon(icon) => {
+                self.ticker_ui.icon = icon;
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                Some(IslandAction::SetTickerIcon(icon))
+            }
+            HitTarget::TickerAccent(accent) => {
+                self.ticker_ui.accent = accent;
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                Some(IslandAction::SetTickerAccent(accent))
             }
             HitTarget::TickerClearDraft => {
                 self.ticker_ui.draft_text.clear();
@@ -2676,6 +2894,73 @@ impl DynamicIslandView {
                 self.render_dirty = true;
                 None
             }
+            HitTarget::ShelfShareQr => {
+                self.qr_ui.set_mode(QrMode::Send);
+                self.open_to_page(IslandPage::QrTransfer);
+                Some(IslandAction::ShelfShareQr)
+            }
+            HitTarget::QrSelectMode(mode) => {
+                let was_active_receive =
+                    self.qr_ui.is_active() && self.qr_ui.snapshot.mode == QrMode::Receive;
+                self.qr_ui.set_mode(mode);
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                match mode {
+                    QrMode::Receive => {
+                        if !(self.qr_ui.is_active() && self.qr_ui.snapshot.mode == QrMode::Receive)
+                        {
+                            Some(IslandAction::QrStartReceive)
+                        } else {
+                            None
+                        }
+                    }
+                    QrMode::Send => {
+                        if was_active_receive {
+                            Some(IslandAction::QrStop)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            HitTarget::QrRetry => {
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                match self.qr_ui.selected_mode {
+                    QrMode::Receive => Some(IslandAction::QrStartReceive),
+                    QrMode::Send => {
+                        if !self.qr_ui.staged_paths.is_empty() {
+                            Some(IslandAction::QrStartSend(self.qr_ui.staged_paths.clone()))
+                        } else {
+                            Some(IslandAction::QrStop)
+                        }
+                    }
+                }
+            }
+            HitTarget::QrAddShelfFile(path) => {
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                if self.qr_ui.is_active_send() {
+                    Some(IslandAction::QrAddSendPaths(vec![path]))
+                } else {
+                    self.qr_ui.add_staged_files(&[path]);
+                    None
+                }
+            }
+            HitTarget::QrRemoveStaged(idx) => {
+                if self.qr_ui.remove_staged_at(idx) {
+                    self.hits_dirty = true;
+                    self.render_dirty = true;
+                    return Some(IslandAction::QrStop);
+                }
+                None
+            }
+            HitTarget::QrClearSend => {
+                self.qr_ui.clear_staged();
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                Some(IslandAction::QrClearSendFiles)
+            }
             HitTarget::External(action) => {
                 match action {
                     IslandAction::DismissToast => {
@@ -2723,6 +3008,14 @@ impl DynamicIslandView {
                     IslandAction::SetTickerMotion(motion) => {
                         self.ticker_ui.motion = motion;
                         self.ticker_ui.marquee_offset_dip = 0.0;
+                        self.render_dirty = true;
+                    }
+                    IslandAction::SetTickerIcon(icon) => {
+                        self.ticker_ui.icon = icon;
+                        self.render_dirty = true;
+                    }
+                    IslandAction::SetTickerAccent(accent) => {
+                        self.ticker_ui.accent = accent;
                         self.render_dirty = true;
                     }
                     IslandAction::SetTickerDefaultMins(mins) => {
@@ -2827,7 +3120,7 @@ impl DynamicIslandView {
             let (w, h) = toast_target_size(t);
             return (w, h, TOP_MARGIN);
         }
-        if self.drag_in_progress {
+        if self.drag_in_progress && !self.drag_onto_qr_page {
             return (DRAG_OVERLAY_W, DRAG_OVERLAY_H, TOP_MARGIN);
         }
         if self.expanded {
@@ -3085,6 +3378,9 @@ impl DynamicIslandView {
         if self.converter_ui.poll_metadata() {
             self.render_dirty = true;
         }
+        if self.qr_ui.poll_metadata() {
+            self.render_dirty = true;
+        }
 
         // Subtle refractive prism shimmer only while batch conversion is actively running and visible
         if self.effectively_visible
@@ -3172,6 +3468,7 @@ impl DynamicIslandView {
             self.render_dirty = true;
         }
         self.converter_ui.poll_metadata();
+        self.qr_ui.poll_metadata();
         self.shelf_len = shelf.items().len().min(ISLAND_SHELF_VISIBLE_MAX);
         let (_, _, _) = shelf_visible_range(self.shelf_len, self.shelf_scroll, SHELF_VISIBLE_ROWS);
         self.shelf_scroll = self
@@ -3231,11 +3528,19 @@ impl DynamicIslandView {
 
         if let Some(toast) = self.toast.clone() {
             self.draw_toast(cfg, &toast, x0, y0, w, h);
-        } else if self.drag_in_progress {
+        } else if self.drag_in_progress && !self.drag_onto_qr_page {
             self.draw_drag_drop_overlay(cfg, x0, y0, w, h, 1.0);
         } else {
             let page = self.current_page();
             let (compact_alpha, expanded_alpha) = crossfade_alphas(self.expand_alpha.value);
+            let effective_battery = if self.battery_health.has_battery
+                || self.battery_health.ac_online
+                || self.battery_health.rate_mw.is_some()
+            {
+                self.battery_health
+            } else {
+                *battery
+            };
 
             // Compact layer: fades out cleanly before expanded layer fades in
             if compact_alpha > 0.01 {
@@ -3257,6 +3562,7 @@ impl DynamicIslandView {
                         weather,
                         shelf,
                         stats,
+                        &effective_battery,
                         compact_alpha,
                     );
                 }
@@ -3284,6 +3590,7 @@ impl DynamicIslandView {
                         weather,
                         shelf,
                         stats,
+                        &effective_battery,
                     ),
                     IslandPage::Media => self.draw_expanded_media(
                         x0,
@@ -3329,14 +3636,6 @@ impl DynamicIslandView {
                         self.draw_expanded_timer(cfg, x0, content_y, w, expanded_alpha);
                     }
                     IslandPage::Stats => {
-                        let effective_battery = if self.battery_health.has_battery
-                            || self.battery_health.ac_online
-                            || self.battery_health.rate_mw.is_some()
-                        {
-                            self.battery_health
-                        } else {
-                            *battery
-                        };
                         self.draw_expanded_stats(
                             cfg,
                             x0,
@@ -3362,6 +3661,26 @@ impl DynamicIslandView {
                     }
                     IslandPage::Ticker => {
                         self.draw_expanded_ticker(cfg, x0, content_y, w, expanded_alpha);
+                    }
+                    IslandPage::Battery => {
+                        self.draw_expanded_battery(
+                            cfg,
+                            x0,
+                            content_y,
+                            w,
+                            expanded_alpha,
+                            &effective_battery,
+                        );
+                    }
+                    IslandPage::QrTransfer => {
+                        self.draw_expanded_qr(
+                            cfg,
+                            x0,
+                            content_y,
+                            w,
+                            expanded_alpha,
+                            shelf,
+                        );
                     }
                 }
                 if content_clipped {
@@ -3395,6 +3714,7 @@ impl DynamicIslandView {
                         w,
                         expanded_alpha,
                         weather,
+                        &effective_battery,
                         self.update_available,
                     );
                 }
@@ -3613,7 +3933,8 @@ impl DynamicIslandView {
         let bcx = badge.left + 14.0;
         let bcy = badge.top + 14.0;
         let is_low_alert = !charging && accent.0 > 0.93 && accent.2 < 0.50;
-        if charging || is_low_alert {
+        let is_plugged_green = accent.1 > 0.80 && accent.0 < 0.30;
+        if charging || is_plugged_green || is_low_alert {
             self.surface.fill_ellipse(
                 bcx,
                 bcy,
@@ -4896,6 +5217,7 @@ impl DynamicIslandView {
         weather: &WeatherSnapshot,
         shelf: &ShelfStore,
         stats: &SystemSnapshot,
+        battery: &BatteryHealth,
         alpha: f32,
     ) {
         let h = COMPACT_H;
@@ -5206,7 +5528,7 @@ impl DynamicIslandView {
                 );
             }
             IslandPage::Ticker => {
-                self.draw_ticker_icon(x0 + 24.0, mid_y, 0.95, (0.94, 0.96, 1.0, 0.95 * a));
+                self.draw_ticker_module_icon(x0 + 24.0, mid_y, 0.95, (0.94, 0.96, 1.0, 0.95 * a));
                 self.surface.draw_text(
                     "Ticker",
                     &self.fmt_title,
@@ -5225,6 +5547,48 @@ impl DynamicIslandView {
                     &right_lbl,
                     &self.fmt_right,
                     rect_f(x0 + w - 118.0, y0, 102.0, h),
+                    (0.76, 0.82, 0.92, 0.90 * a),
+                );
+            }
+            IslandPage::Battery => {
+                self.draw_battery_module_icon(
+                    x0 + 24.0,
+                    mid_y,
+                    1.0,
+                    (0.92, 0.94, 0.98, 0.95 * a),
+                    battery,
+                );
+                self.surface.draw_text(
+                    "Battery",
+                    &self.fmt_title,
+                    rect_f(x0 + 44.0, y0, 100.0, h),
+                    (0.97, 0.98, 1.0, 0.98 * a),
+                );
+                let right_lbl = format_hub_battery_subtitle(battery);
+                self.surface.draw_text(
+                    &right_lbl,
+                    &self.fmt_right,
+                    rect_f(x0 + w - 134.0, y0, 118.0, h),
+                    (0.76, 0.82, 0.92, 0.90 * a),
+                );
+            }
+            IslandPage::QrTransfer => {
+                self.draw_qr_icon(x0 + 24.0, mid_y, 0.96, (0.92, 0.94, 0.98, 0.95 * a));
+                self.surface.draw_text(
+                    "QR Drop",
+                    &self.fmt_title,
+                    rect_f(x0 + 44.0, y0, 110.0, h),
+                    (0.97, 0.98, 1.0, 0.98 * a),
+                );
+                let right_lbl = if self.qr_ui.is_active() {
+                    format_qr_countdown(self.qr_ui.snapshot.remaining_secs)
+                } else {
+                    "Send · Receive".to_string()
+                };
+                self.surface.draw_text(
+                    &right_lbl,
+                    &self.fmt_right,
+                    rect_f(x0 + w - 134.0, y0, 118.0, h),
                     (0.76, 0.82, 0.92, 0.90 * a),
                 );
             }
@@ -5312,7 +5676,46 @@ impl DynamicIslandView {
         );
 
         let gear_r = detail_header_settings_rect(x0, y0, w);
-        let mut pill_right = gear_r.left - 8.0;
+        let qr_btn_r = hub_header_qr_rect(x0, y0, w);
+        let qr_hov = self
+            .mouse_pos
+            .is_some_and(|(mx, my)| point_in_rect(mx, my, qr_btn_r));
+        let qr_rad = (qr_btn_r.right - qr_btn_r.left) * 0.5;
+        self.surface.draw_glass_button_capsule(
+            cfg,
+            qr_btn_r,
+            qr_rad,
+            GlassButtonStyle::DarkGlass,
+            if qr_hov { 1.0 } else { 0.0 },
+            0.0,
+            a,
+        );
+        self.draw_qr_icon(
+            (qr_btn_r.left + qr_btn_r.right) * 0.5,
+            (qr_btn_r.top + qr_btn_r.bottom) * 0.5,
+            0.94,
+            if qr_hov {
+                (0.98, 0.99, 1.0, 0.98 * a)
+            } else {
+                (0.88, 0.90, 0.95, 0.92 * a)
+            },
+        );
+        if self.qr_ui.is_active() {
+            let dot_x = qr_btn_r.right - 4.5;
+            let dot_y = qr_btn_r.top + 4.5;
+            self.surface
+                .fill_ellipse(dot_x, dot_y, 4.0, 4.0, (0.04, 0.05, 0.08, 0.72 * a));
+            self.surface
+                .fill_ellipse(dot_x, dot_y, 2.6, 2.6, (0.24, 0.88, 0.54, 0.98 * a));
+        }
+        self.hits.push(HitBox {
+            rect: qr_btn_r,
+            target: HitTarget::External(IslandAction::SelectPage(page_index_of(
+                IslandPage::QrTransfer,
+            ))),
+        });
+
+        let mut pill_right = qr_btn_r.left - 8.0;
 
         if self.timer.running {
             let timer_str = format_mmss(self.timer.remaining as f64);
@@ -5377,7 +5780,7 @@ impl DynamicIslandView {
         self.draw_header_settings_button(cfg, gear_r, a, update_available);
     }
 
-    /// Home Hub 5x2 Bento tile grid (`600 x 246 DIP`) for all 10 modules.
+    /// Home Hub 4x3 Bento tile grid (`600 x 306 DIP`) for all 12 modules.
     #[allow(clippy::too_many_arguments)]
     fn draw_expanded_hub_grid(
         &mut self,
@@ -5391,6 +5794,7 @@ impl DynamicIslandView {
         weather: &WeatherSnapshot,
         shelf: &ShelfStore,
         stats: &SystemSnapshot,
+        battery: &BatteryHealth,
     ) {
         let a = alpha.clamp(0.0, 1.0);
         let tiles = hub_tile_rects(x0, content_y, w);
@@ -5467,7 +5871,9 @@ impl DynamicIslandView {
             "Idle pill banner".to_string()
         };
 
-        let entries: [(IslandPage, &str, String); 11] = [
+        let battery_sub = format_hub_battery_subtitle(battery);
+
+        let entries: [(IslandPage, &str, String); 12] = [
             (IslandPage::Media, "Media", media_sub),
             (IslandPage::Weather, "Weather", weather_sub),
             (IslandPage::Stats, "Stats", stats_sub),
@@ -5479,6 +5885,7 @@ impl DynamicIslandView {
             (IslandPage::Notifications, "Alerts", alerts_sub),
             (IslandPage::Search, "Search", "Web & URLs".to_string()),
             (IslandPage::Ticker, "Ticker", ticker_sub),
+            (IslandPage::Battery, "Battery", battery_sub),
         ];
 
         for (tile_r, (target_page, title, subtitle)) in tiles.iter().zip(entries.iter()) {
@@ -5531,7 +5938,7 @@ impl DynamicIslandView {
             } else {
                 (0.90, 0.92, 0.96, 0.92 * a)
             };
-            self.draw_module_icon(*target_page, icx, icy, ic, weather, unread);
+            self.draw_module_icon(*target_page, icx, icy, ic, weather, battery, unread);
 
             let tx = tile_r.left + 10.0;
             let tw = (tile_r.right - 10.0 - tx).max(40.0);
@@ -5570,35 +5977,38 @@ impl DynamicIslandView {
         w: f32,
         alpha: f32,
         weather: &WeatherSnapshot,
+        battery: &BatteryHealth,
         update_available: bool,
     ) {
         let a = alpha.clamp(0.0, 1.0);
         let back_r = detail_header_back_rect(x0, y0);
-        let back_hov = self
-            .mouse_pos
-            .is_some_and(|(mx, my)| point_in_rect(mx, my, back_r));
-        self.surface.draw_glass_button_capsule(
-            cfg,
-            back_r,
-            14.0,
-            GlassButtonStyle::DarkGlass,
-            if back_hov { 1.0 } else { 0.0 },
-            0.0,
-            a,
-        );
-        self.draw_back_chevron_icon(
-            (back_r.left + back_r.right) * 0.5,
-            (back_r.top + back_r.bottom) * 0.5,
-            if back_hov {
-                (0.98, 0.99, 1.0, a)
-            } else {
-                (0.88, 0.90, 0.95, 0.92 * a)
-            },
-        );
-        self.hits.push(HitBox {
-            rect: back_r,
-            target: HitTarget::External(IslandAction::SelectPage(IslandPage::HUB_INDEX)),
-        });
+        if back_r.right <= x0 + w {
+            let back_hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, back_r));
+            self.surface.draw_glass_button_capsule(
+                cfg,
+                back_r,
+                14.0,
+                GlassButtonStyle::DarkGlass,
+                if back_hov { 1.0 } else { 0.0 },
+                0.0,
+                a,
+            );
+            self.draw_back_chevron_icon(
+                (back_r.left + back_r.right) * 0.5,
+                (back_r.top + back_r.bottom) * 0.5,
+                if back_hov {
+                    (0.98, 0.99, 1.0, a)
+                } else {
+                    (0.88, 0.90, 0.95, 0.92 * a)
+                },
+            );
+            self.hits.push(HitBox {
+                rect: back_r,
+                target: HitTarget::External(IslandAction::SelectPage(IslandPage::HUB_INDEX)),
+            });
+        }
 
         if page == IslandPage::Ai {
             self.draw_ai_header_controls(cfg, x0, y0, w, a);
@@ -5612,6 +6022,7 @@ impl DynamicIslandView {
                 mid_y,
                 (0.94, 0.96, 1.0, 0.95 * a),
                 weather,
+                battery,
                 unread,
             );
 
@@ -5640,13 +6051,20 @@ impl DynamicIslandView {
                 IslandPage::Ticker => {
                     self.draw_ticker_header_right(cfg, x0, y0, w, a);
                 }
+                IslandPage::Battery => {
+                    self.draw_battery_header_right(cfg, x0, y0, w, a, battery);
+                }
+                IslandPage::QrTransfer => {
+                    self.draw_qr_header_right(cfg, x0, y0, w, a);
+                }
                 _ => {}
             }
         }
 
-        // Rightmost icon-only Settings gear button
-        let gear_r = detail_header_settings_rect(x0, y0, w);
-        self.draw_header_settings_button(cfg, gear_r, a, update_available);
+        // Rightmost icon-only Settings gear button (omitted when too narrow to keep >= 6 DIP clearance)
+        if let Some(gear_r) = detail_header_settings_rect_opt(x0, y0, w) {
+            self.draw_header_settings_button(cfg, gear_r, a, update_available);
+        }
     }
 
     fn draw_settings_gear_icon(&self, cx: f32, cy: f32, rgba: (f32, f32, f32, f32)) {
@@ -5675,6 +6093,7 @@ impl DynamicIslandView {
         icy: f32,
         ic: (f32, f32, f32, f32),
         weather: &WeatherSnapshot,
+        battery: &BatteryHealth,
         unread_count: usize,
     ) {
         match page {
@@ -5752,7 +6171,13 @@ impl DynamicIslandView {
                 );
             }
             IslandPage::Ticker => {
-                self.draw_ticker_icon(icx, icy, 0.96, ic);
+                self.draw_ticker_module_icon(icx, icy, 0.96, ic);
+            }
+            IslandPage::Battery => {
+                self.draw_battery_module_icon(icx, icy, 1.0, ic, battery);
+            }
+            IslandPage::QrTransfer => {
+                self.draw_qr_icon(icx, icy, 0.96, ic);
             }
         }
     }
@@ -6901,8 +7326,9 @@ impl DynamicIslandView {
                 .cloned()
                 .collect();
             for term in recents {
-                let chip_w = (term.chars().count() as f32 * 6.4 + 34.0)
-                    .clamp(68.0, (inner_w - gap) * 0.5);
+                let Some(chip_w) = search_recent_chip_width(&term, inner_w, gap) else {
+                    break;
+                };
                 if cx + chip_w > max_right + 0.5 && cx > x0 + pad {
                     cx = x0 + pad;
                     cy += chip_h + gap;
@@ -6910,7 +7336,7 @@ impl DynamicIslandView {
                         break;
                     }
                 }
-                let chip_r = rect_f(cx, cy, chip_w.min(max_right - cx), chip_h);
+                let chip_r = rect_f(cx, cy, chip_w.min((max_right - cx).max(0.0)), chip_h);
                 let hov = self
                     .mouse_pos
                     .is_some_and(|(mx, my)| point_in_rect(mx, my, chip_r));
@@ -7023,6 +7449,38 @@ impl DynamicIslandView {
                 rect: clear_r,
                 target: HitTarget::External(IslandAction::ShelfClearAll),
             });
+
+            let has_shelf_files = items.iter().any(|item| {
+                matches!(
+                    item.kind,
+                    ShelfKind::File { is_dir: false, .. }
+                )
+            });
+            if has_shelf_files {
+                let qr_r = shelf_header_qr_rect(x0, content_y, w);
+                let qr_hov = self
+                    .mouse_pos
+                    .is_some_and(|(mx, my)| point_in_rect(mx, my, qr_r));
+                self.surface.draw_glass_button_capsule(
+                    cfg,
+                    qr_r,
+                    13.0,
+                    GlassButtonStyle::DarkGlass,
+                    if qr_hov { 1.0 } else { 0.0 },
+                    0.0,
+                    a,
+                );
+                self.draw_qr_icon(
+                    (qr_r.left + qr_r.right) * 0.5,
+                    (qr_r.top + qr_r.bottom) * 0.5,
+                    0.88,
+                    (0.90, 0.92, 0.96, if qr_hov { 1.0 } else { 0.88 } * a),
+                );
+                self.hits.push(HitBox {
+                    rect: qr_r,
+                    target: HitTarget::ShelfShareQr,
+                });
+            }
         }
 
         if items.is_empty() {
@@ -7805,7 +8263,9 @@ fn expanded_width_for_page(page: IslandPage) -> f32 {
         | IslandPage::Converter
         | IslandPage::ScreenTime
         | IslandPage::Ai
-        | IslandPage::Ticker => DETAIL_W,
+        | IslandPage::Ticker
+        | IslandPage::Battery
+        | IslandPage::QrTransfer => DETAIL_W,
         IslandPage::Media
         | IslandPage::Notifications
         | IslandPage::Search
@@ -7832,6 +8292,8 @@ fn expanded_height_for_page(
         IslandPage::Converter => CONVERTER_EXPANDED_H,
         IslandPage::ScreenTime => SCREENTIME_EXPANDED_H,
         IslandPage::Ticker => TICKER_EXPANDED_H,
+        IslandPage::Battery => BATTERY_EXPANDED_H,
+        IslandPage::QrTransfer => QR_EXPANDED_H,
     };
     if page == IslandPage::Media && output_picker_open {
         let rows = output_count.clamp(1, 4) as f32;
@@ -7935,7 +8397,47 @@ fn detail_header_settings_rect(x0: f32, y0: f32, w: f32) -> D2D_RECT_F {
     rect_f(x0 + w - 14.0 - btn_sz, cy, btn_sz, btn_sz)
 }
 
-fn hub_tile_rects(x0: f32, content_y: f32, w: f32) -> [D2D_RECT_F; 11] {
+/// Returns the right-side Settings gear rect only when `w` leaves at least
+/// `6 DIP` clearance from the left-side Back button and fits strictly inside `[x0..x0+w]`.
+pub(super) fn detail_header_settings_rect_opt(x0: f32, y0: f32, w: f32) -> Option<D2D_RECT_F> {
+    if !w.is_finite() {
+        return None;
+    }
+    let back_r = detail_header_back_rect(x0, y0);
+    let gear_r = detail_header_settings_rect(x0, y0, w);
+    (gear_r.left >= back_r.right + 6.0 && gear_r.right <= x0 + w).then_some(gear_r)
+}
+
+/// Returns local file paths strictly within the visible Dynamic Island Shelf slice
+/// (capped at `ISLAND_SHELF_VISIBLE_MAX = 8`) so QR Share never shares hidden files.
+pub fn visible_shelf_file_paths(items: &[ShelfItem]) -> Vec<PathBuf> {
+    island_shelf_visible_items(items)
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ShelfKind::File {
+                path,
+                is_dir: false,
+                ..
+            } => Some(PathBuf::from(path)),
+            _ => None,
+        })
+        .take(MAX_QR_SEND_FILES)
+        .collect()
+}
+
+fn hub_header_qr_rect(x0: f32, y0: f32, w: f32) -> D2D_RECT_F {
+    let gear_r = detail_header_settings_rect(x0, y0, w);
+    let btn_sz = 28.0;
+    rect_f(gear_r.left - 6.0 - btn_sz, gear_r.top, btn_sz, btn_sz)
+}
+
+fn shelf_header_qr_rect(x0: f32, content_y: f32, w: f32) -> D2D_RECT_F {
+    let pad = 16.0;
+    let clear_left = x0 + w - pad - 26.0;
+    rect_f(clear_left - 6.0 - 26.0, content_y + 1.0, 26.0, 26.0)
+}
+
+fn hub_tile_rects(x0: f32, content_y: f32, w: f32) -> [D2D_RECT_F; 12] {
     let pad = 14.0;
     let gap = 8.0;
     let inner_x = x0 + pad;
@@ -7955,6 +8457,36 @@ fn hub_tile_rects(x0: f32, content_y: f32, w: f32) -> [D2D_RECT_F; 11] {
     })
 }
 
+fn merge_battery_health_preserving_live(
+    prev: BatteryHealth,
+    mut incoming: BatteryHealth,
+    is_detailed: bool,
+) -> BatteryHealth {
+    if !is_detailed
+        && incoming.has_battery
+        && prev.has_battery
+        && prev.ac_online == incoming.ac_online
+        && prev.charging == incoming.charging
+    {
+        incoming.rate_mw = prev.rate_mw;
+        incoming.voltage_mv = prev.voltage_mv;
+        incoming.current_capacity_mwh = prev.current_capacity_mwh;
+    }
+    incoming
+}
+
+pub(super) fn merge_connected_batteries(
+    prev: &[ConnectedBatteryDevice],
+    incoming: Vec<ConnectedBatteryDevice>,
+    is_detailed: bool,
+) -> Vec<ConnectedBatteryDevice> {
+    if is_detailed {
+        incoming
+    } else {
+        prev.to_vec()
+    }
+}
+
 fn push_recent_web_search(recent: &mut VecDeque<String>, query: &str) {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -7963,6 +8495,15 @@ fn push_recent_web_search(recent: &mut VecDeque<String>, query: &str) {
     recent.retain(|s| !s.eq_ignore_ascii_case(trimmed));
     recent.push_front(trimmed.to_string());
     recent.truncate(MAX_RECENT_WEB_SEARCHES);
+}
+
+fn search_recent_chip_width(term: &str, inner_w: f32, gap: f32) -> Option<f32> {
+    let max_w = (inner_w - gap) * 0.5;
+    if !max_w.is_finite() || max_w <= 24.0 {
+        return None;
+    }
+    let min_w = 68.0f32.min(max_w);
+    Some((term.chars().count() as f32 * 6.4 + 34.0).clamp(min_w, max_w))
 }
 
 fn web_search_on_char(query: &mut String, ch: char) -> bool {
@@ -8225,6 +8766,7 @@ fn collapsed_cycle_pages(
     }
     pages.push(IslandPage::Stats);
     pages.push(IslandPage::ScreenTime);
+    pages.push(IslandPage::Battery);
     if show_idle_timer {
         pages.push(IslandPage::Timer);
     }
@@ -8788,8 +9330,8 @@ mod tests {
     }
 
     #[test]
-    fn page_order_and_indices_match_12_page_hub_and_detail_spec() {
-        assert_eq!(IslandPage::ALL.len(), 12);
+    fn page_order_and_indices_match_14_page_hub_and_detail_spec() {
+        assert_eq!(IslandPage::ALL.len(), 14);
         assert_eq!(page_index_of(IslandPage::Hub), 0);
         assert_eq!(IslandPage::HUB_INDEX, 0);
         assert_eq!(page_index_of(IslandPage::Media), 1);
@@ -8804,6 +9346,132 @@ mod tests {
         assert_eq!(page_index_of(IslandPage::Converter), 9);
         assert_eq!(page_index_of(IslandPage::ScreenTime), 10);
         assert_eq!(page_index_of(IslandPage::Ticker), 11);
+        assert_eq!(page_index_of(IslandPage::Battery), 12);
+        assert_eq!(page_index_of(IslandPage::QrTransfer), 13);
+    }
+
+    #[test]
+    fn qr_transfer_entry_points_hit_test_in_hub_and_shelf_headers() {
+        // Home Hub header QR button sits left of Settings gear and routes to QrTransfer
+        let hub_x0 = (ISLAND_HOST_W as f32 - HUB_W) * 0.5;
+        let y0 = TOP_MARGIN;
+        let hub_pill = rect_f(hub_x0, y0, HUB_W, HUB_EXPANDED_H);
+        let gear_r = detail_header_settings_rect(hub_x0, y0, HUB_W);
+        let qr_r = hub_header_qr_rect(hub_x0, y0, HUB_W);
+        assert!(qr_r.right < gear_r.left);
+        assert!(qr_r.left >= hub_x0 + 180.0);
+        let hub_hits = vec![
+            HitBox {
+                rect: qr_r,
+                target: HitTarget::External(IslandAction::SelectPage(page_index_of(
+                    IslandPage::QrTransfer,
+                ))),
+            },
+            HitBox {
+                rect: gear_r,
+                target: HitTarget::External(IslandAction::OpenAppSettings),
+            },
+        ];
+        assert!(matches!(
+            resolve_island_click(
+                (qr_r.left + qr_r.right) * 0.5,
+                (qr_r.top + qr_r.bottom) * 0.5,
+                true,
+                false,
+                false,
+                hub_pill,
+                &hub_hits
+            ),
+            Some(HitTarget::External(IslandAction::SelectPage(idx)))
+                if idx == page_index_of(IslandPage::QrTransfer)
+        ));
+
+        // Shelf header QR button sits left of Clear All and emits HitTarget::ShelfShareQr
+        let shelf_x0 = (ISLAND_HOST_W as f32 - EXPANDED_W) * 0.5;
+        let content_y = y0 + CONTENT_TOP_OFFSET;
+        let shelf_pill = rect_f(shelf_x0, y0, EXPANDED_W, SHELF_EXPANDED_H);
+        let clear_r = rect_f(shelf_x0 + EXPANDED_W - 16.0 - 26.0, content_y + 1.0, 26.0, 26.0);
+        let shelf_qr_r = shelf_header_qr_rect(shelf_x0, content_y, EXPANDED_W);
+        assert!(shelf_qr_r.right < clear_r.left);
+        assert!(shelf_qr_r.left > shelf_x0 + 120.0);
+        let shelf_hits = vec![
+            HitBox {
+                rect: shelf_qr_r,
+                target: HitTarget::ShelfShareQr,
+            },
+            HitBox {
+                rect: clear_r,
+                target: HitTarget::External(IslandAction::ShelfClearAll),
+            },
+        ];
+        assert!(matches!(
+            resolve_island_click(
+                (shelf_qr_r.left + shelf_qr_r.right) * 0.5,
+                (shelf_qr_r.top + shelf_qr_r.bottom) * 0.5,
+                true,
+                false,
+                false,
+                shelf_pill,
+                &shelf_hits
+            ),
+            Some(HitTarget::ShelfShareQr)
+        ));
+
+        // QrTransfer page expands to 660 x 388 DIP cleanly inside host bounds
+        assert_eq!(expanded_width_for_page(IslandPage::QrTransfer), DETAIL_W);
+        assert_eq!(expanded_target_height(IslandPage::QrTransfer), QR_EXPANDED_H);
+        assert!(TOP_MARGIN + QR_EXPANDED_H <= ISLAND_HOST_H as f32);
+    }
+
+    #[test]
+    fn detail_header_omits_settings_at_78_dip_so_back_and_settings_never_overlap() {
+        for w in [0.0f32, 40.0, 78.0, 86.0, 89.0] {
+            let x0 = (ISLAND_HOST_W as f32 - w) * 0.5;
+            assert!(
+                detail_header_settings_rect_opt(x0, TOP_MARGIN, w).is_none(),
+                "width {w} must omit Settings gear to prevent Back/Settings overlap"
+            );
+        }
+        for w in [90.0f32, 148.0, 308.0, DETAIL_W] {
+            let x0 = (ISLAND_HOST_W as f32 - w) * 0.5;
+            let back_r = detail_header_back_rect(x0, TOP_MARGIN);
+            let gear_r = detail_header_settings_rect_opt(x0, TOP_MARGIN, w)
+                .expect("settings gear fits with >= 6 DIP clearance");
+            assert!(
+                gear_r.left >= back_r.right + 6.0,
+                "width {w}: clearance {} < 6.0",
+                gear_r.left - back_r.right
+            );
+            assert!(gear_r.right <= x0 + w);
+        }
+    }
+
+    #[test]
+    fn shelf_qr_share_only_includes_files_within_first_8_visible_shelf_slots() {
+        let mut items = Vec::new();
+        for i in 0..10u64 {
+            let path = format!(r"C:\tmp\file_{i}.bin");
+            items.push(ShelfItem {
+                id: i + 1,
+                kind: ShelfKind::File {
+                    path: path.clone(),
+                    name: format!("file_{i}.bin"),
+                    size_bytes: 1024 + i,
+                    is_dir: false,
+                    icon: None,
+                },
+                hash: i + 1,
+                meta_label: "1 KB".into(),
+                pinned: false,
+            });
+        }
+        let shared = visible_shelf_file_paths(&items);
+        assert_eq!(shared.len(), ISLAND_SHELF_VISIBLE_MAX);
+        for (i, path) in shared.iter().enumerate() {
+            assert_eq!(*path, PathBuf::from(format!(r"C:\tmp\file_{i}.bin")));
+        }
+        assert!(!shared.contains(&PathBuf::from(r"C:\tmp\file_8.bin")));
+        assert!(!shared.contains(&PathBuf::from(r"C:\tmp\file_9.bin")));
     }
 
     #[test]
@@ -8902,7 +9570,7 @@ mod tests {
             );
         }
 
-        // Hub 4x3 grid (11 tiles) fits inside HUB_W x HUB_EXPANDED_H without overlap
+        // Hub 4x3 grid (12 tiles) fits inside HUB_W x HUB_EXPANDED_H without overlap
         let x0 = (ISLAND_HOST_W as f32 - HUB_W) * 0.5;
         let y0 = TOP_MARGIN;
         let content_y = y0 + CONTENT_TOP_OFFSET;
@@ -8920,6 +9588,7 @@ mod tests {
             IslandPage::Notifications,
             IslandPage::Search,
             IslandPage::Ticker,
+            IslandPage::Battery,
         ];
         let mut hits = Vec::new();
         for (i, r) in tiles.iter().enumerate() {
@@ -9603,17 +10272,17 @@ mod tests {
 
         // Power HUD backward-compatible variants
         let p_in = build_power_toast(PowerEvent::PluggedIn(85), base);
-        assert_eq!(p_in.hud_kind, HudKind::Power { charging: true });
-        assert_eq!(p_in.title, "Charging");
+        assert_eq!(p_in.hud_kind, HudKind::Power { charging: false });
+        assert_eq!(p_in.title, "Plugged In");
         assert_eq!(p_in.subtitle, "Power adapter connected");
-        assert!(p_in.is_power() && p_in.is_charging());
+        assert!(p_in.is_power() && !p_in.is_charging());
         assert_eq!(p_in.accent, (0.24, 0.84, 0.52));
 
         let p_full = build_power_toast(PowerEvent::PluggedIn(100), base);
-        assert_eq!(p_full.hud_kind, HudKind::Power { charging: true });
+        assert_eq!(p_full.hud_kind, HudKind::Power { charging: false });
         assert_eq!(p_full.title, "Fully Charged");
         assert_eq!(p_full.subtitle, "Connected to power");
-        assert!(p_full.is_power() && p_full.is_charging());
+        assert!(p_full.is_power() && !p_full.is_charging());
         assert_eq!(p_full.accent, (0.24, 0.84, 0.52));
 
         let p_out = build_power_toast(PowerEvent::Unplugged(60), base);
@@ -11248,6 +11917,129 @@ mod tests {
     }
 
     #[test]
+    fn basic_battery_poll_preserves_live_fields_until_power_state_changes() {
+        let live = BatteryHealth {
+            has_battery: true,
+            percent: 82,
+            ac_online: true,
+            charging: true,
+            design_capacity_mwh: 56_300,
+            full_charge_mwh: 48_500,
+            health_pct: Some(86),
+            cycle_count: Some(120),
+            life_secs: None,
+            rate_mw: Some(18_800),
+            voltage_mv: Some(12_150),
+            current_capacity_mwh: Some(39_770),
+            ..Default::default()
+        };
+
+        // Basic poll (is_detailed = false) with matching ac_online + charging preserves live V/Wh/W
+        let basic_same = BatteryHealth {
+            has_battery: true,
+            percent: 83,
+            ac_online: true,
+            charging: true,
+            design_capacity_mwh: 56_300,
+            full_charge_mwh: 48_500,
+            health_pct: Some(86),
+            cycle_count: Some(120),
+            ..Default::default()
+        };
+        let merged = merge_battery_health_preserving_live(live, basic_same, false);
+        assert_eq!(merged.percent, 83);
+        assert_eq!(merged.rate_mw, Some(18_800));
+        assert_eq!(merged.voltage_mv, Some(12_150));
+        assert_eq!(merged.current_capacity_mwh, Some(39_770));
+
+        // Failed detailed poll (is_detailed = true with None live fields) MUST clear stale readings
+        let failed_detailed = BatteryHealth {
+            has_battery: true,
+            percent: 83,
+            ac_online: true,
+            charging: true,
+            rate_mw: None,
+            voltage_mv: None,
+            current_capacity_mwh: None,
+            ..Default::default()
+        };
+        let cleared_failed = merge_battery_health_preserving_live(live, failed_detailed, true);
+        assert_eq!(cleared_failed.rate_mw, None);
+        assert_eq!(cleared_failed.voltage_mv, None);
+        assert_eq!(cleared_failed.current_capacity_mwh, None);
+
+        // Flipping ac_online clears live fields cleanly (and subsequent basic poll keeps them cleared)
+        let basic_unplugged = BatteryHealth {
+            has_battery: true,
+            percent: 83,
+            ac_online: false,
+            charging: false,
+            ..Default::default()
+        };
+        let cleared_ac = merge_battery_health_preserving_live(live, basic_unplugged, false);
+        assert_eq!(cleared_ac.rate_mw, None);
+        assert_eq!(cleared_ac.voltage_mv, None);
+        assert_eq!(cleared_ac.current_capacity_mwh, None);
+        let later_basic = merge_battery_health_preserving_live(cleared_ac, basic_unplugged, false);
+        assert_eq!(later_basic.rate_mw, None);
+        assert_eq!(later_basic.voltage_mv, None);
+        assert_eq!(later_basic.current_capacity_mwh, None);
+
+        // Flipping charging while ac_online stays true also clears live fields
+        let basic_not_charging = BatteryHealth {
+            has_battery: true,
+            percent: 100,
+            ac_online: true,
+            charging: false,
+            ..Default::default()
+        };
+        let cleared_chg = merge_battery_health_preserving_live(live, basic_not_charging, false);
+        assert_eq!(cleared_chg.rate_mw, None);
+        assert_eq!(cleared_chg.voltage_mv, None);
+        assert_eq!(cleared_chg.current_capacity_mwh, None);
+
+        // No battery clears live fields
+        let desktop = BatteryHealth::default();
+        let cleared_desktop = merge_battery_health_preserving_live(live, desktop, false);
+        assert!(!cleared_desktop.has_battery);
+        assert_eq!(cleared_desktop.rate_mw, None);
+        assert_eq!(cleared_desktop.voltage_mv, None);
+        assert_eq!(cleared_desktop.current_capacity_mwh, None);
+
+        // Detailed poll updates live fields directly
+        let detailed_next = BatteryHealth {
+            has_battery: true,
+            percent: 84,
+            ac_online: true,
+            charging: true,
+            rate_mw: Some(15_200),
+            voltage_mv: Some(12_210),
+            current_capacity_mwh: Some(40_740),
+            ..Default::default()
+        };
+        let updated = merge_battery_health_preserving_live(live, detailed_next, true);
+        assert_eq!(updated.rate_mw, Some(15_200));
+        assert_eq!(updated.voltage_mv, Some(12_210));
+        assert_eq!(updated.current_capacity_mwh, Some(40_740));
+    }
+
+    #[test]
+    fn search_recent_chip_width_clamps_safely_below_175_dip() {
+        let pad = 16.0;
+        let gap = 7.0;
+        for width in [0.0f32, 50.0, 120.0, 174.0, 175.0, EXPANDED_W] {
+            let inner_w = width - pad * 2.0;
+            let res = search_recent_chip_width("rust direct2d docs", inner_w, gap);
+            if (inner_w - gap) * 0.5 <= 24.0 {
+                assert!(res.is_none());
+            } else {
+                let cw = res.expect("chip width");
+                assert!(cw.is_finite() && cw > 0.0 && cw <= (inner_w - gap) * 0.5);
+            }
+        }
+    }
+
+    #[test]
     fn collapsed_scroll_cycle_visits_enabled_widgets_and_hub_uses_idle_pill_when_paused() {
         // Full cycle with all glanceable widgets enabled
         assert_eq!(
@@ -11259,6 +12051,7 @@ mod tests {
                 IslandPage::Ai,
                 IslandPage::Stats,
                 IslandPage::ScreenTime,
+                IslandPage::Battery,
                 IslandPage::Timer,
             ]
         );
@@ -11268,7 +12061,7 @@ mod tests {
         let next2 = step_collapsed_page(next, 1, true, false, false, false);
         assert_eq!(next2, IslandPage::Stats);
         let prev = step_collapsed_page(IslandPage::Hub, -1, true, false, false, false);
-        assert_eq!(prev, IslandPage::ScreenTime);
+        assert_eq!(prev, IslandPage::Battery);
 
         // Hub shows Idle Pill when media is paused (show_compact_media = false),
         // and compact Music pill only when media is actively playing (show_compact_media = true).
