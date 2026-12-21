@@ -45,7 +45,7 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
         >
           <span className="h-1.5 w-1.5 rounded-full bg-[var(--ink-platinum)]" />
           <span className="font-mono-tabular text-[11px] font-medium tracking-wide text-[var(--ink-badge)]">
-            Windows 10 &amp; 11 · {WINDOWS_RELEASE.version}
+            Windows 10 &amp; 11 · Open Source
           </span>
         </motion.div>
 

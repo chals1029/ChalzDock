@@ -57,9 +57,6 @@ export function Navbar({ stats, theme, onToggleTheme }: NavbarProps) {
             className="h-[30px] w-[30px] rounded-[8px] object-cover shadow-[var(--shadow-logo-nav)]"
           />
           <span>ChalzDock</span>
-          <span className="font-mono-tabular hidden rounded-full border border-[var(--rim-subtle)] bg-[var(--bg-pill)] px-2 py-0.5 text-[10px] font-medium text-[var(--ink-muted)] sm:inline-block">
-            {WINDOWS_RELEASE.version}
-          </span>
         </a>
 
         <div className="hidden items-center gap-1 md:flex">
