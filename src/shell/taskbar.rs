@@ -1,9 +1,9 @@
 use crate::config::DockPosition;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
+    CloseHandle, BOOL, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -15,8 +15,9 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY, NULLREGION, RGN_COPY, RGN_ERROR,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenEventW, OpenProcess, ResetEvent, SetEvent, WaitForSingleObject,
-    EVENT_MODIFY_STATE, INFINITE, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_ACCESS_RIGHTS,
+    CreateEventW, GetCurrentProcessId, OpenEventW, OpenProcess, QueryFullProcessImageNameW,
+    ResetEvent, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
@@ -24,12 +25,61 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
+    EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     IsZoomed, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, MONITORINFOF_PRIMARY,
     SW_HIDE, SW_SHOW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
+
+/// Shell_TrayWnd is also used by tray listeners. Never change their regions or forward to them.
+pub fn find_explorer_shell_tray_wnd() -> Option<HWND> {
+    let mut previous = HWND::default();
+    let mut fallback = None;
+    unsafe {
+        let own_pid = GetCurrentProcessId();
+        for _ in 0..32 {
+            let Ok(hwnd) = FindWindowExW(None, previous, w!("Shell_TrayWnd"), None) else {
+                break;
+            };
+            previous = hwnd;
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == own_pid {
+                continue;
+            }
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(process) => {
+                    let mut path = [0u16; 520];
+                    let mut len = path.len() as u32;
+                    let queried = QueryFullProcessImageNameW(
+                        process,
+                        PROCESS_NAME_FORMAT(0),
+                        PWSTR(path.as_mut_ptr()),
+                        &mut len,
+                    );
+                    let _ = CloseHandle(process);
+                    if queried.is_ok()
+                        && String::from_utf16_lossy(&path[..len as usize])
+                            .to_ascii_lowercase()
+                            .ends_with(r"\explorer.exe")
+                    {
+                        return Some(hwnd);
+                    }
+                }
+                Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                    if fallback.is_none()
+                        && FindWindowExW(hwnd, None, w!("TrayNotifyWnd"), None).is_ok()
+                    {
+                        fallback = Some(hwnd);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    fallback
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct MonitorMetrics {
@@ -224,39 +274,37 @@ impl NativeTaskbarGuard {
             return;
         };
         unsafe {
-            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-                if !tray.0.is_null() {
-                    if release_work_area {
-                        if self.original_appbar_state.is_some() {
-                            let mut abd = APPBARDATA {
-                                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                                hWnd: tray,
-                                lParam: LPARAM(ABS_AUTOHIDE as isize),
-                                ..Default::default()
-                            };
-                            SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                            self.changed_appbar_state = true;
-                            if let Some(ev) = self.appbar_dirty_ev {
-                                let _ = SetEvent(ev);
-                            }
-                        }
-                    } else if self.changed_appbar_state {
-                        if let Some(orig) = self.original_appbar_state {
-                            let mut abd = APPBARDATA {
-                                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                                hWnd: tray,
-                                lParam: LPARAM(orig as isize),
-                                ..Default::default()
-                            };
-                            SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                        }
-                        self.changed_appbar_state = false;
+            if let Some(tray) = find_explorer_shell_tray_wnd() {
+                if release_work_area {
+                    if self.original_appbar_state.is_some() {
+                        let mut abd = APPBARDATA {
+                            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                            hWnd: tray,
+                            lParam: LPARAM(ABS_AUTOHIDE as isize),
+                            ..Default::default()
+                        };
+                        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                        self.changed_appbar_state = true;
                         if let Some(ev) = self.appbar_dirty_ev {
-                            let _ = ResetEvent(ev);
+                            let _ = SetEvent(ev);
                         }
                     }
-                    hide_taskbar_window(tray);
+                } else if self.changed_appbar_state {
+                    if let Some(orig) = self.original_appbar_state {
+                        let mut abd = APPBARDATA {
+                            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                            hWnd: tray,
+                            lParam: LPARAM(orig as isize),
+                            ..Default::default()
+                        };
+                        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                    }
+                    self.changed_appbar_state = false;
+                    if let Some(ev) = self.appbar_dirty_ev {
+                        let _ = ResetEvent(ev);
+                    }
                 }
+                hide_taskbar_window(tray);
             }
             let _ = EnumWindows(Some(hide_secondary_proc), LPARAM(1));
         }
@@ -277,10 +325,8 @@ impl NativeTaskbarGuard {
             KeepHiddenAction::KeepHidden => {}
         }
         unsafe {
-            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-                if !tray.0.is_null() {
-                    ensure_taskbar_window_hidden(tray);
-                }
+            if let Some(tray) = find_explorer_shell_tray_wnd() {
+                ensure_taskbar_window_hidden(tray);
             }
             let _ = EnumWindows(Some(keep_hidden_secondary_proc), LPARAM(1));
         }
@@ -294,10 +340,8 @@ impl NativeTaskbarGuard {
         }
         self.pause.pause_for(duration, Instant::now());
         unsafe {
-            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-                if !tray.0.is_null() {
-                    restore_taskbar_window(tray, self.saved_tray_rgn);
-                }
+            if let Some(tray) = find_explorer_shell_tray_wnd() {
+                restore_taskbar_window(tray, self.saved_tray_rgn);
             }
         }
     }
@@ -312,25 +356,23 @@ impl NativeTaskbarGuard {
             return;
         }
         unsafe {
-            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-                if !tray.0.is_null() {
-                    if self.changed_appbar_state {
-                        if let Some(orig) = self.original_appbar_state {
-                            let mut abd = APPBARDATA {
-                                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                                hWnd: tray,
-                                lParam: LPARAM(orig as isize),
-                                ..Default::default()
-                            };
-                            SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                        }
-                        self.changed_appbar_state = false;
-                        if let Some(ev) = self.appbar_dirty_ev {
-                            let _ = ResetEvent(ev);
-                        }
+            if let Some(tray) = find_explorer_shell_tray_wnd() {
+                if self.changed_appbar_state {
+                    if let Some(orig) = self.original_appbar_state {
+                        let mut abd = APPBARDATA {
+                            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                            hWnd: tray,
+                            lParam: LPARAM(orig as isize),
+                            ..Default::default()
+                        };
+                        SHAppBarMessage(ABM_SETSTATE, &mut abd);
                     }
-                    restore_taskbar_window(tray, self.saved_tray_rgn);
+                    self.changed_appbar_state = false;
+                    if let Some(ev) = self.appbar_dirty_ev {
+                        let _ = ResetEvent(ev);
+                    }
                 }
+                restore_taskbar_window(tray, self.saved_tray_rgn);
             }
             let _ = EnumWindows(Some(show_secondary_proc), LPARAM(0));
             if let Some(ev) = self.clean_exit_ev {
@@ -359,10 +401,7 @@ impl Drop for NativeTaskbarGuard {
 
 fn capture_original_primary_tray_region() -> Option<HRGN> {
     unsafe {
-        let tray = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
-        if tray.0.is_null() {
-            return None;
-        }
+        let tray = find_explorer_shell_tray_wnd()?;
         let rgn = CreateRectRgn(0, 0, 0, 0);
         if rgn.0.is_null() {
             return None;
@@ -384,15 +423,13 @@ fn capture_original_primary_tray_region() -> Option<HRGN> {
 
 fn query_original_appbar_state() -> Option<usize> {
     unsafe {
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.0.is_null() {
-                let mut abd = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: tray,
-                    ..Default::default()
-                };
-                return Some(SHAppBarMessage(ABM_GETSTATE, &mut abd));
-            }
+        if let Some(tray) = find_explorer_shell_tray_wnd() {
+            let mut abd = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                hWnd: tray,
+                ..Default::default()
+            };
+            return Some(SHAppBarMessage(ABM_GETSTATE, &mut abd));
         }
     }
     None
@@ -622,19 +659,17 @@ fn signal_ready_event(event_name: &str) {
 
 fn restore_native_taskbar_on_crash(restore_appbar_state: Option<usize>) {
     unsafe {
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.0.is_null() {
-                if let Some(orig_state) = restore_appbar_state {
-                    let mut abd = APPBARDATA {
-                        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                        hWnd: tray,
-                        lParam: LPARAM(orig_state as isize),
-                        ..Default::default()
-                    };
-                    SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                }
-                restore_taskbar_window(tray, None);
+        if let Some(tray) = find_explorer_shell_tray_wnd() {
+            if let Some(orig_state) = restore_appbar_state {
+                let mut abd = APPBARDATA {
+                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                    hWnd: tray,
+                    lParam: LPARAM(orig_state as isize),
+                    ..Default::default()
+                };
+                SHAppBarMessage(ABM_SETSTATE, &mut abd);
             }
+            restore_taskbar_window(tray, None);
         }
         let _ = EnumWindows(Some(show_secondary_proc), LPARAM(0));
     }
@@ -908,6 +943,16 @@ pub fn any_maximized_app_on_primary() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_tray_never_belongs_to_this_process() {
+        if let Some(hwnd) = find_explorer_shell_tray_wnd() {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            assert_ne!(pid, 0);
+            assert_ne!(pid, std::process::id());
+        }
+    }
 
     fn monitor(left: i32, top: i32) -> MonitorMetrics {
         let bounds = RECT {

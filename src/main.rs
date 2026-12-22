@@ -63,7 +63,9 @@ use crate::shell::taskbar::{
     enumerate_monitors, is_any_true_fullscreen_on_monitor, is_any_true_fullscreen_on_primary,
     monitor_at_dock_edge, monitor_dpi_for_rect, primary_monitor, MonitorMetrics, NativeTaskbarGuard,
 };
-use crate::shell::tray::{force_stop_tray_app, open_tray_app};
+use crate::shell::tray::{
+    force_stop_tray_app, invoke_native_tray_context_menu, open_tray_app, TrayProxyService,
+};
 use crate::shell::win_key::{
     WinKeyHook, WM_CHALZDOCK_ALT_TAB_CANCEL, WM_CHALZDOCK_ALT_TAB_COMMIT,
     WM_CHALZDOCK_ALT_TAB_STEP, WM_CHALZDOCK_CONTROL_CENTER, WM_CHALZDOCK_RUN_DIALOG,
@@ -303,8 +305,10 @@ enum UiEvent {
     TrayClick(f32, f32),
     TrayRightClick(f32, f32),
     TrayWheel(i32),
+    TrayKey(u16),
     TrayPaint,
     TrayDeactivate,
+    TrayClose,
     AudioMouseMove(f32, f32),
     AudioMouseLeave,
     AudioMouseDown(f32, f32),
@@ -1730,6 +1734,10 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             push_event(UiEvent::TrayWheel(unpack_wheel(wp)));
             return LRESULT(0);
         }
+        WM_KEYDOWN => {
+            push_event(UiEvent::TrayKey(wp.0 as u16));
+            return LRESULT(0);
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
@@ -1738,9 +1746,15 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             return LRESULT(0);
         }
         WM_ACTIVATE => {
-            if (wp.0 & 0xFFFF) == 0 {
+            if (wp.0 & 0xFFFF) == WA_INACTIVE as usize {
                 push_event(UiEvent::TrayDeactivate);
+            } else {
+                let _ = SetFocus(hwnd);
             }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            push_event(UiEvent::TrayClose);
             return LRESULT(0);
         }
         _ => {}
@@ -3747,6 +3761,15 @@ fn close_stats_popup(stats_pop: &mut LazyPopup<StatsPopupView>, stats_hwnd: HWND
     });
 }
 
+fn close_tray_popup(tray_pop: &mut LazyPopup<TrayPopupView>, tray_hwnd: HWND) {
+    tray_pop.close(tray_hwnd, |v| {
+        v.reset_context_menu();
+        v.set_mouse(None);
+        v.visible = false;
+        v.surface.release_refract_snap();
+    });
+}
+
 fn try_begin_storage_clean(
     current_tab: StatsTab,
     storage_snap: &mut StorageSnapshot,
@@ -4564,6 +4587,9 @@ fn show_sized_tray_popup(
         dpi_scale,
     );
     show_overlay(tray_hwnd, tx, ty, tray_w_px, card_h_px, cfg);
+    unsafe {
+        let _ = SetFocus(tray_hwnd);
+    }
 }
 
 fn install_panic_log() {
@@ -5222,6 +5248,8 @@ fn main() {
     let (mut cfg, is_first_run) = AppConfig::load_with_first_run();
     let open_settings_on_start = !just_updated && (open_settings_on_start || is_first_run);
     let mut taskbar_guard = NativeTaskbarGuard::acquire(cfg.smart_auto_hide);
+    // Reverse drop order stops forwarding before the guard restores Explorer's appbar.
+    let _tray_proxy = TrayProxyService::start();
 
     let gfx = match GfxContext::new() {
         Ok(g) => g,
@@ -6196,7 +6224,7 @@ fn main() {
                 clip_pending_deactivate = false;
                 clipboard_prev_fg = None;
                 close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                tray_pop.close(tray_hwnd, |v| v.visible = false);
+                close_tray_popup(&mut tray_pop, tray_hwnd);
                 close_audio_popup(&mut audio_pop, audio_hwnd);
                 clock_pop.close(clock_hwnd, |v| v.visible = false);
                 close_stats_popup(&mut stats_pop, stats_hwnd);
@@ -6432,7 +6460,7 @@ fn main() {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                                     close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                                    tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                    close_tray_popup(&mut tray_pop, tray_hwnd);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                                     close_stats_popup(&mut stats_pop, stats_hwnd);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
@@ -6529,7 +6557,7 @@ fn main() {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                                     close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                                    tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                    close_tray_popup(&mut tray_pop, tray_hwnd);
                                     close_audio_popup(&mut audio_pop, audio_hwnd);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
@@ -6597,7 +6625,7 @@ fn main() {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                                     close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                                    tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                    close_tray_popup(&mut tray_pop, tray_hwnd);
                                     close_audio_popup(&mut audio_pop, audio_hwnd);
                                     close_stats_popup(&mut stats_pop, stats_hwnd);
                                     app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
@@ -6654,7 +6682,7 @@ fn main() {
                             }
                             DockAction::ToggleTrayPopup => {
                                 if tray_pop.is_visible(|v| v.visible) {
-                                    tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                    close_tray_popup(&mut tray_pop, tray_hwnd);
                                 } else {
                                     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
                                     close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
@@ -6891,7 +6919,7 @@ fn main() {
                                                 run_hwnd,
                                                 &mut browse_generation,
                                             );
-                                            tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                            close_tray_popup(&mut tray_pop, tray_hwnd);
                                             close_audio_popup(&mut audio_pop, audio_hwnd);
                                             clock_pop.close(clock_hwnd, |v| v.visible = false);
                                             close_stats_popup(&mut stats_pop, stats_hwnd);
@@ -6981,7 +7009,7 @@ fn main() {
                                     start_pop.close(start_hwnd, |v| v.visible = false);
                                     spot_pop.close(spot_hwnd, |v| v.visible = false);
                                     close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                                    tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                    close_tray_popup(&mut tray_pop, tray_hwnd);
                                     close_audio_popup(&mut audio_pop, audio_hwnd);
                                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                                     close_stats_popup(&mut stats_pop, stats_hwnd);
@@ -7048,7 +7076,7 @@ fn main() {
                             start_pop.close(start_hwnd, |v| v.visible = false);
                             spot_pop.close(spot_hwnd, |v| v.visible = false);
                             close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                            tray_pop.close(tray_hwnd, |v| v.visible = false);
+                            close_tray_popup(&mut tray_pop, tray_hwnd);
                             close_audio_popup(&mut audio_pop, audio_hwnd);
                             clock_pop.close(clock_hwnd, |v| v.visible = false);
                             close_stats_popup(&mut stats_pop, stats_hwnd);
@@ -8269,7 +8297,7 @@ fn main() {
                                 start_pop.close(start_hwnd, |v| v.visible = false);
                                 spot_pop.close(spot_hwnd, |v| v.visible = false);
                                 close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                                tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                close_tray_popup(&mut tray_pop, tray_hwnd);
                                 close_audio_popup(&mut audio_pop, audio_hwnd);
                                 clock_pop.close(clock_hwnd, |v| v.visible = false);
                                 close_stats_popup(&mut stats_pop, stats_hwnd);
@@ -8962,7 +8990,7 @@ fn main() {
                         close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
                         close_stack_popup(&mut stack_pop, stack_hwnd);
                         start_pop.close(start_hwnd, |v| v.visible = false);
-                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
                         close_audio_popup(&mut audio_pop, audio_hwnd);
                         clock_pop.close(clock_hwnd, |v| v.visible = false);
                         close_stats_popup(&mut stats_pop, stats_hwnd);
@@ -9618,9 +9646,10 @@ fn main() {
                     if let Some(act) = act {
                         match act {
                             TrayAction::OpenApp(path) => {
-                                tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                close_tray_popup(&mut tray_pop, tray_hwnd);
                                 open_tray_app(&path);
                             }
+                            TrayAction::InvokeNativeContextMenu { .. } => {}
                             TrayAction::ForceStopApp(path, name) => {
                                 let count = force_stop_tray_app(&path);
                                 std::thread::sleep(Duration::from_millis(120));
@@ -9656,23 +9685,83 @@ fn main() {
                                 force_island_render = true;
                             }
                             TrayAction::OpenNativeOverflow => {
-                                tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                close_tray_popup(&mut tray_pop, tray_hwnd);
                                 taskbar_guard.pause_hide_for(Duration::from_secs(6));
                                 send_win_b();
                             }
                             TrayAction::Dismiss => {
-                                tray_pop.close(tray_hwnd, |v| v.visible = false);
+                                close_tray_popup(&mut tray_pop, tray_hwnd);
                             }
                         }
                     } else if let Some(tv) = tray_pop.as_mut() {
                         if tv.visible {
+                            if (tv.desired_height() - tv.h).abs() > 0.5 {
+                                show_sized_tray_popup(
+                                    tray_hwnd,
+                                    tv,
+                                    mon.work,
+                                    mon.bounds,
+                                    (dock_origin_x, dock_origin_y),
+                                    &dock_view,
+                                    &cfg,
+                                    dpi_scale,
+                                    tray_w_px,
+                                );
+                            }
                             tv.render(&gfx, &cfg);
                         }
                     }
                 }
                 UiEvent::TrayRightClick(x, y) => {
-                    if let Some(tv) = tray_pop.as_mut() {
-                        if tv.on_right_click(x, y) && tv.visible {
+                    let act = tray_pop.as_mut().and_then(|tv| tv.on_right_click(x, y));
+                    if let Some(TrayAction::InvokeNativeContextMenu {
+                        target,
+                        exe_path,
+                        app_idx,
+                    }) = act
+                    {
+                        let mut pt = POINT::default();
+                        if unsafe { GetCursorPos(&mut pt).is_err() } {
+                            let mut rect = RECT::default();
+                            if unsafe { GetWindowRect(tray_hwnd, &mut rect).is_ok() } {
+                                pt.x = rect.left + (x * dpi_scale).round() as i32;
+                                pt.y = rect.top + (y * dpi_scale).round() as i32;
+                            }
+                        }
+                        if invoke_native_tray_context_menu(&target, &exe_path, pt.x, pt.y) {
+                            close_tray_popup(&mut tray_pop, tray_hwnd);
+                        } else if let Some(tv) = tray_pop.as_mut() {
+                            tv.open_context_menu(app_idx);
+                            if tv.visible {
+                                show_sized_tray_popup(
+                                    tray_hwnd,
+                                    tv,
+                                    mon.work,
+                                    mon.bounds,
+                                    (dock_origin_x, dock_origin_y),
+                                    &dock_view,
+                                    &cfg,
+                                    dpi_scale,
+                                    tray_w_px,
+                                );
+                                tv.render(&gfx, &cfg);
+                            }
+                        }
+                    } else if let Some(tv) = tray_pop.as_mut() {
+                        if tv.visible {
+                            if (tv.desired_height() - tv.h).abs() > 0.5 {
+                                show_sized_tray_popup(
+                                    tray_hwnd,
+                                    tv,
+                                    mon.work,
+                                    mon.bounds,
+                                    (dock_origin_x, dock_origin_y),
+                                    &dock_view,
+                                    &cfg,
+                                    dpi_scale,
+                                    tray_w_px,
+                                );
+                            }
                             tv.render(&gfx, &cfg);
                         }
                     }
@@ -9685,6 +9774,29 @@ fn main() {
                         }
                     }
                 }
+                UiEvent::TrayKey(vk) => {
+                    let act = tray_pop.as_mut().and_then(|tv| tv.on_key_down(vk));
+                    if matches!(act, Some(TrayAction::Dismiss)) {
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
+                    } else if vk == VK_ESCAPE.0 {
+                        if let Some(tv) = tray_pop.as_mut().filter(|v| v.visible) {
+                            if (tv.desired_height() - tv.h).abs() > 0.5 {
+                                show_sized_tray_popup(
+                                    tray_hwnd,
+                                    tv,
+                                    mon.work,
+                                    mon.bounds,
+                                    (dock_origin_x, dock_origin_y),
+                                    &dock_view,
+                                    &cfg,
+                                    dpi_scale,
+                                    tray_w_px,
+                                );
+                            }
+                            tv.render(&gfx, &cfg);
+                        }
+                    }
+                }
                 UiEvent::TrayPaint => {
                     if let Some(tv) = tray_pop.as_mut() {
                         if tv.visible {
@@ -9693,9 +9805,14 @@ fn main() {
                     }
                 }
                 UiEvent::TrayDeactivate => {
-                    if overlay_opened_at.elapsed() >= Duration::from_millis(260) {
-                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                    if tray_pop.is_visible(|v| v.visible)
+                        && unsafe { GetForegroundWindow() != tray_hwnd }
+                    {
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
                     }
+                }
+                UiEvent::TrayClose => {
+                    close_tray_popup(&mut tray_pop, tray_hwnd);
                 }
                 UiEvent::AudioMouseMove(x, y) => {
                     if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
@@ -11321,7 +11438,7 @@ fn main() {
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
                         close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
                         clock_pop.close(clock_hwnd, |v| v.visible = false);
                         close_stats_popup(&mut stats_pop, stats_hwnd);
                         app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
@@ -11391,7 +11508,7 @@ fn main() {
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
                         close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
                         clock_pop.close(clock_hwnd, |v| v.visible = false);
                         close_stats_popup(&mut stats_pop, stats_hwnd);
                         app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
@@ -11478,7 +11595,7 @@ fn main() {
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
                         close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
                         close_audio_popup(&mut audio_pop, audio_hwnd);
                         clock_pop.close(clock_hwnd, |v| v.visible = false);
                         app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
@@ -11540,7 +11657,7 @@ fn main() {
                         start_pop.close(start_hwnd, |v| v.visible = false);
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
                         close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
-                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
                         close_audio_popup(&mut audio_pop, audio_hwnd);
                         close_stats_popup(&mut stats_pop, stats_hwnd);
                         app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
@@ -11763,7 +11880,7 @@ fn main() {
                     alt_tab_pop = LazyPopup::default();
                     start_pop.close(start_hwnd, |v| v.visible = false);
                     spot_pop.close(spot_hwnd, |v| v.visible = false);
-                    tray_pop.close(tray_hwnd, |v| v.visible = false);
+                    close_tray_popup(&mut tray_pop, tray_hwnd);
                     close_audio_popup(&mut audio_pop, audio_hwnd);
                     clock_pop.close(clock_hwnd, |v| v.visible = false);
                     close_stats_popup(&mut stats_pop, stats_hwnd);
@@ -11822,7 +11939,7 @@ fn main() {
                         close_audio_popup(&mut audio_pop, audio_hwnd);
                         clock_pop.close(clock_hwnd, |v| v.visible = false);
                         close_stats_popup(&mut stats_pop, stats_hwnd);
-                        tray_pop.close(tray_hwnd, |v| v.visible = false);
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
                         app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
 
                         let entries: Vec<AltTabWindowEntry> = running_windows
@@ -14617,7 +14734,7 @@ fn toggle_start_menu(
         start_pop.close(start_hwnd, |v| v.visible = false);
     } else {
         spot_pop.close(spot_hwnd, |v| v.visible = false);
-        tray_pop.close(tray_hwnd, |v| v.visible = false);
+        close_tray_popup(tray_pop, tray_hwnd);
         close_audio_popup(audio_pop, audio_hwnd);
         clock_pop.close(clock_hwnd, |v| v.visible = false);
         close_stats_popup(stats_pop, stats_hwnd);
@@ -14697,7 +14814,7 @@ fn toggle_spotlight(
         spot_pop.close(spot_hwnd, |v| v.visible = false);
     } else {
         start_pop.close(start_hwnd, |v| v.visible = false);
-        tray_pop.close(tray_hwnd, |v| v.visible = false);
+        close_tray_popup(tray_pop, tray_hwnd);
         if let Some(sv) = spot_pop.get_or_init(|| {
             SpotlightView::new(gfx, spot_hwnd, dpi_scale, cfg.acrylic_backdrop)
         }) {
@@ -15705,7 +15822,7 @@ fn start_screen_tool(mode: ScreenToolMode, just_hid_popup: bool, ctx: &mut Scree
         any_popup_was_visible = true;
     }
     if ctx.tray_pop.is_visible(|v| v.visible) {
-        ctx.tray_pop.close(ctx.tray_hwnd, |v| v.visible = false);
+        close_tray_popup(ctx.tray_pop, ctx.tray_hwnd);
         any_popup_was_visible = true;
     }
     if ctx.app_menu_pop.is_visible(|v| v.visible) {

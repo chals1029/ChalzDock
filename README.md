@@ -16,11 +16,11 @@
   <img src="site/public/screens/v170_dock_bar.png" alt="ChalzDock Liquid Glass Dock Bar on Windows 11" width="100%" />
 </p>
 <p align="center">
-  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.9.0 12-Module Dynamic Island Bento Home Hub" width="66%" />
+  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.9.1 12-Module Dynamic Island Bento Home Hub" width="66%" />
 </p>
 
 - Native **Direct3D 11 HLSL Liquid Glass Dock** with **Floating App Exposé** (click any multi-window Dock icon to fan out live zero-copy DWM previews over your wallpaper) + **12-module Dynamic Island** plus **QR Drop** local Wi-Fi file transfer.
-- Ships as a single **~4.08 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
+- Ships as a single **~4.09 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
 - Automatically reaps idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
 - Free, open-source (`GPL-3.0-only`), and local-first — zero telemetry, zero cloud accounts, zero ads.
 
@@ -78,7 +78,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ---
 
-## Visual Showcase (v1.9.0)
+## Visual Showcase (v1.9.1)
 
 <table>
   <tr>
@@ -142,7 +142,8 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ## Features & Keyboard Shortcuts
 
-**Flagship in `v1.9.0`:**
+**Flagship in `v1.9.1`:**
+- **System Tray Native Context Menus (Windows 11 &amp; 10, Zero DLL Injection):** Right-clicking any System Tray icon now opens the app's real native tray context menu directly via a lightweight local `Shell_TrayWnd` proxy (supporting legacy and `NOTIFYICON_VERSION_4` apps like Discord, Edge, Steam, and Yappity), with a clean Liquid Glass context menu (`Open App`, `Windows Tray Menu`, and 2-step `Quit App`) as automatic fallback — no accidental instant Stop prompts.
 - **Floating App Exposé (Multi-Window Dock Click):** Click any Dock icon with 2+ open windows to fan out live zero-copy DWM window previews directly over your wallpaper (`2-up`, `1+2 pyramid`, `2×2`, `2+3 pyramid`, `2×3`) with frosted title pills, hover/selection `×` close, and full keyboard navigation (`Arrows`/`Tab`/`Enter`/`Esc`).
 - **Battery 7-Day Curve &amp; BT Rings:** Tracks laptop battery health, voltage, wattage, cycle count, 7-day local charge history, and live Bluetooth device battery rings.
 - **QR Drop Wi-Fi Transfer:** Ephemeral two-way PC ↔ Phone file transfer over local Wi-Fi — scan with your phone camera, no app or cable needed.
@@ -203,7 +204,7 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 <summary>Runtime &amp; worker architecture</summary>
 
 ```text
-ChalzDock.exe (~4.08 MiB · Single Native Rust EXE)
+ChalzDock.exe (~4.09 MiB · Single Native Rust EXE)
  ├── --watchdog mode     -> Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
  └── Main UI thread
       ├── Win32 Event Loop  (DwmFlush VSync -> 55ms Visualizers -> 150ms MsgWait idle sleep)
@@ -226,8 +227,7 @@ ChalzDock.exe (~4.08 MiB · Single Native Rust EXE)
 ## Privacy & License
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
-- **Release verification (`v1.9.0`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
-  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,282,880` bytes (`4.08 MiB`)
-  - **SHA-256:** `5BAB621BA944FE2150C1842BE6B42F31E5C31D642897117B4C75DFAFBAF82F87` ([GitHub Releases `v1.9.0`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.0))
+- **Release verification (`v1.9.1`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** Verify exact size and `SHA256SUMS.txt` published alongside the binary on [GitHub Releases `v1.9.1`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.1).
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).
