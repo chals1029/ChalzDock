@@ -16,6 +16,6 @@
     }
   ],
   "rewrites": [
-    { "source": "/((?!ChalzDock\\.exe|brand/|screens/|media/|favicon\\.png|assets/).*)", "destination": "/index.html" }
+    { "source": "/((?!ChalzDock\\.exe|robots\\.txt|og-landing-v2\\.png|brand/|screens/|media/|favicon\\.png|assets/).*)", "destination": "/index.html" }
   ]
 }
