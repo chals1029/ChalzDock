@@ -741,6 +741,7 @@ pub enum IslandAction {
     ToggleExpand,
     SelectPage(usize),
     OpenAppSettings,
+    OpenIslandHubSettings,
     MediaToggle,
     MediaPrev,
     MediaNext,
@@ -1082,6 +1083,206 @@ impl CachedAiAccounts {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IslandModuleVisibility {
+    media: bool,
+    weather: bool,
+    stats: bool,
+    screentime: bool,
+    ai: bool,
+    converter: bool,
+    shelf: bool,
+    timer: bool,
+    alerts: bool,
+    search: bool,
+    ticker: bool,
+    battery: bool,
+    dock_media: bool,
+    dock_weather: bool,
+    dock_ai: bool,
+    dock_shelf: bool,
+    dock_timer: bool,
+}
+
+impl Default for IslandModuleVisibility {
+    fn default() -> Self {
+        Self {
+            media: true,
+            weather: true,
+            stats: true,
+            screentime: true,
+            ai: true,
+            converter: true,
+            shelf: true,
+            timer: true,
+            alerts: true,
+            search: true,
+            ticker: true,
+            battery: true,
+            dock_media: false,
+            dock_weather: false,
+            dock_ai: false,
+            dock_shelf: false,
+            dock_timer: false,
+        }
+    }
+}
+
+impl IslandModuleVisibility {
+    fn from_cfg(cfg: &AppConfig) -> Self {
+        Self {
+            media: cfg.widget_media.on_island(),
+            weather: cfg.widget_weather.on_island(),
+            stats: cfg.island_mod_stats,
+            screentime: cfg.island_mod_screentime,
+            ai: cfg.widget_ai.on_island(),
+            converter: cfg.island_mod_converter,
+            shelf: cfg.widget_shelf.on_island(),
+            timer: cfg.widget_timer.on_island(),
+            alerts: cfg.island_mod_alerts,
+            search: cfg.island_mod_search,
+            ticker: cfg.island_mod_ticker,
+            battery: cfg.island_mod_battery,
+            dock_media: cfg.widget_media.on_dock(),
+            dock_weather: cfg.widget_weather.on_dock(),
+            dock_ai: cfg.widget_ai.on_dock(),
+            dock_shelf: cfg.widget_shelf.on_dock(),
+            dock_timer: cfg.widget_timer.on_dock(),
+        }
+    }
+
+    fn is_page_visible(self, page: IslandPage) -> bool {
+        match page {
+            IslandPage::Hub | IslandPage::QrTransfer => true,
+            IslandPage::Media => self.media,
+            IslandPage::Weather => self.weather,
+            IslandPage::Stats => self.stats,
+            IslandPage::ScreenTime => self.screentime,
+            IslandPage::Ai => self.ai,
+            IslandPage::Converter => self.converter,
+            IslandPage::Shelf => self.shelf,
+            IslandPage::Timer => self.timer,
+            IslandPage::Notifications => self.alerts,
+            IslandPage::Search => self.search,
+            IslandPage::Ticker => self.ticker,
+            IslandPage::Battery => self.battery,
+        }
+    }
+
+    fn is_dock_accessible(self, page: IslandPage) -> bool {
+        match page {
+            IslandPage::Media => self.dock_media,
+            IslandPage::Weather => self.dock_weather,
+            IslandPage::Ai => self.dock_ai,
+            IslandPage::Shelf => self.dock_shelf,
+            IslandPage::Timer => self.dock_timer,
+            _ => false,
+        }
+    }
+
+    fn visible_hub_count(self) -> usize {
+        [
+            self.media,
+            self.weather,
+            self.stats,
+            self.screentime,
+            self.ai,
+            self.converter,
+            self.shelf,
+            self.timer,
+            self.alerts,
+            self.search,
+            self.ticker,
+            self.battery,
+        ]
+        .into_iter()
+        .filter(|&v| v)
+        .count()
+    }
+}
+
+fn resolve_hub_page_selection(vis: IslandModuleVisibility, idx: usize) -> usize {
+    let next = idx % IslandPage::ALL.len();
+    if vis.is_page_visible(IslandPage::ALL[next]) {
+        next
+    } else {
+        IslandPage::HUB_INDEX
+    }
+}
+
+fn resolve_dock_detail_open(
+    vis: IslandModuleVisibility,
+    page: IslandPage,
+) -> Option<(usize, Option<IslandPage>)> {
+    if !vis.is_dock_accessible(page) {
+        return None;
+    }
+    let dock_only_tag = (!vis.is_page_visible(page)).then_some(page);
+    Some((page_index_of(page), dock_only_tag))
+}
+
+fn reconcile_page_for_visibility(
+    vis: IslandModuleVisibility,
+    page_index: &mut usize,
+    expanded: bool,
+    dock_detail_page: &mut Option<IslandPage>,
+) -> bool {
+    let page = IslandPage::ALL[*page_index % IslandPage::ALL.len()];
+    if vis.is_page_visible(page) {
+        *dock_detail_page = None;
+        false
+    } else if expanded && *dock_detail_page == Some(page) && vis.is_dock_accessible(page) {
+        false
+    } else {
+        *dock_detail_page = None;
+        let changed = *page_index != IslandPage::HUB_INDEX;
+        *page_index = IslandPage::HUB_INDEX;
+        changed
+    }
+}
+
+fn notification_toast_body_action(is_update_notif: bool, alerts_visible: bool) -> IslandAction {
+    if is_update_notif {
+        IslandAction::TriggerAppUpdate
+    } else if alerts_visible {
+        IslandAction::OpenNotificationsFromToast
+    } else {
+        IslandAction::DismissToast
+    }
+}
+
+#[cfg(test)]
+fn apply_island_toast_click_state(
+    action: IslandAction,
+    vis: IslandModuleVisibility,
+    expanded: &mut bool,
+    page_index: &mut usize,
+    dock_detail_page: &mut Option<IslandPage>,
+    toast: &mut Option<IslandToast>,
+    notif_history: &mut VecDeque<NotifHistoryEntry>,
+) -> Option<IslandAction> {
+    match action {
+        IslandAction::DismissToast => {
+            *toast = None;
+            Some(IslandAction::DismissToast)
+        }
+        IslandAction::OpenNotificationsFromToast => {
+            if !vis.alerts {
+                return None;
+            }
+            *toast = None;
+            *expanded = true;
+            *dock_detail_page = None;
+            *page_index = resolve_hub_page_selection(vis, page_index_of(IslandPage::Notifications));
+            for entry in notif_history.iter_mut() {
+                entry.unread = false;
+            }
+            Some(IslandAction::OpenNotificationsFromToast)
+        }
+        other => Some(other),
+    }
+}
+
 pub struct DynamicIslandView {
     pub surface: CompositionSurface,
     d2d_factory: ID2D1Factory1,
@@ -1128,6 +1329,8 @@ pub struct DynamicIslandView {
     show_idle_awake: bool,
     show_idle_ai: bool,
     show_idle_shelf: bool,
+    module_vis: IslandModuleVisibility,
+    dock_detail_page: Option<IslandPage>,
     audio_outputs: Vec<AudioDeviceInfo>,
     output_picker_open: bool,
     output_scroll: usize,
@@ -1395,6 +1598,8 @@ impl DynamicIslandView {
             show_idle_awake: true,
             show_idle_ai: true,
             show_idle_shelf: true,
+            module_vis: IslandModuleVisibility::default(),
+            dock_detail_page: None,
             audio_outputs: Vec::new(),
             output_picker_open: false,
             output_scroll: 0,
@@ -1864,7 +2069,7 @@ impl DynamicIslandView {
                     .ok()
             });
         let viewing_notifications =
-            self.expanded && self.current_page() == IslandPage::Notifications;
+            self.expanded && self.current_page() == IslandPage::Notifications && self.module_vis.alerts;
         if self
             .notif_feed()
             .record_notification(notif, viewing_notifications, avatar)
@@ -1952,12 +2157,68 @@ impl DynamicIslandView {
 
     pub fn move_page(&mut self, delta: isize) {
         let n = IslandPage::ALL.len() as isize;
-        let next = ((self.page_index as isize + delta).rem_euclid(n)) as usize;
-        self.select_page(next);
+        let step = if delta >= 0 { 1 } else { -1 };
+        let mut cursor = self.page_index as isize;
+        for _ in 0..IslandPage::ALL.len() {
+            cursor = (cursor + step).rem_euclid(n);
+            let candidate = IslandPage::ALL[cursor as usize];
+            if self.module_vis.is_page_visible(candidate) {
+                self.select_page(cursor as usize);
+                return;
+            }
+        }
+        self.select_page(IslandPage::HUB_INDEX);
     }
 
-    pub fn select_page(&mut self, idx: usize) {
-        let next = idx % IslandPage::ALL.len();
+    pub fn sync_module_visibility(&mut self, cfg: &AppConfig) {
+        let next_vis = IslandModuleVisibility::from_cfg(cfg);
+        let next_show_media = cfg.widget_media.on_island();
+        let next_show_weather = cfg.widget_weather.on_island();
+        let next_show_timer = cfg.widget_timer.on_island();
+        let next_show_awake = cfg.widget_awake.on_island();
+        let next_show_ai = cfg.widget_ai.on_island();
+        let next_show_shelf = cfg.widget_shelf.on_island();
+        if next_vis != self.module_vis
+            || next_show_media != self.show_idle_media
+            || next_show_weather != self.show_idle_weather
+            || next_show_timer != self.show_idle_timer
+            || next_show_awake != self.show_idle_awake
+            || next_show_ai != self.show_idle_ai
+            || next_show_shelf != self.show_idle_shelf
+        {
+            self.module_vis = next_vis;
+            self.show_idle_media = next_show_media;
+            self.show_idle_weather = next_show_weather;
+            self.show_idle_timer = next_show_timer;
+            self.show_idle_awake = next_show_awake;
+            self.show_idle_ai = next_show_ai;
+            self.show_idle_shelf = next_show_shelf;
+            self.hits_dirty = true;
+            self.render_dirty = true;
+        }
+        self.reconcile_active_page();
+    }
+
+    fn reconcile_active_page(&mut self) {
+        if reconcile_page_for_visibility(
+            self.module_vis,
+            &mut self.page_index,
+            self.expanded,
+            &mut self.dock_detail_page,
+        ) {
+            self.tab_lens_slot.target = self.page_index as f32;
+            self.close_weather_search();
+            self.close_output_picker();
+            self.end_slider_drag(true);
+            self.close_ticker_input();
+            self.web_search_focused = false;
+            self.hits.clear();
+            self.hits_dirty = true;
+            self.render_dirty = true;
+        }
+    }
+
+    fn apply_page_transition(&mut self, next: usize) {
         if next != self.page_index {
             self.page_index = next;
             self.tab_lens_slot.target = next as f32;
@@ -1979,15 +2240,24 @@ impl DynamicIslandView {
             } else {
                 self.web_search_focused = false;
             }
-            if page == IslandPage::Notifications && self.expanded {
+            if page == IslandPage::Notifications && self.expanded && self.module_vis.alerts {
                 self.mark_all_notifications_read();
             }
             self.hits.clear();
             self.hits_dirty = true;
             self.render_dirty = true;
-        } else if self.current_page() == IslandPage::Notifications && self.expanded {
+        } else if self.current_page() == IslandPage::Notifications
+            && self.expanded
+            && self.module_vis.alerts
+        {
             self.mark_all_notifications_read();
         }
+    }
+
+    pub fn select_page(&mut self, idx: usize) {
+        self.dock_detail_page = None;
+        let next = resolve_hub_page_selection(self.module_vis, idx);
+        self.apply_page_transition(next);
     }
 
     pub fn is_weather_search_open(&self) -> bool {
@@ -2269,13 +2539,10 @@ impl DynamicIslandView {
         }
 
         if !self.expanded && self.toast.is_none() {
-            let next_page = step_collapsed_page(
+            let next_page = step_collapsed_page_with_modules(
                 self.current_page(),
                 step_dir,
-                self.show_idle_media,
-                self.show_idle_weather,
-                self.show_idle_ai,
-                self.show_idle_timer,
+                self.module_vis,
             );
             self.select_page(page_index_of(next_page));
             self.render_dirty = true;
@@ -2291,7 +2558,7 @@ impl DynamicIslandView {
         self.select_page(IslandPage::SHELF_INDEX);
     }
 
-    /// Expands the Dynamic Island directly to the specified `IslandPage`.
+    /// Expands the Dynamic Island directly to the specified `IslandPage` (Hub/Island-eligible).
     #[allow(dead_code)]
     pub fn open_to_page(&mut self, page: IslandPage) {
         self.dismiss_toast();
@@ -2305,29 +2572,48 @@ impl DynamicIslandView {
         self.render_dirty = true;
     }
 
-    /// Expands the Dynamic Island directly to the Media tab.
-    pub fn expand_to_media(&mut self) {
-        self.open_to_page(IslandPage::Media);
+    /// Explicitly opens a Dock-accessible detail view (allowing Dock-only widgets without
+    /// exposing them in Hub tiles, wheel cycling, or stale SelectPage inputs).
+    fn open_to_dock_page(&mut self, page: IslandPage) -> bool {
+        let Some((idx, dock_only_tag)) = resolve_dock_detail_open(self.module_vis, page) else {
+            return false;
+        };
+        self.dismiss_toast();
+        self.is_hidden = false;
+        self.hide_spring.target = 0.0;
+        self.expanded = true;
+        self.auto_expanded_for_drag = false;
+        self.dock_detail_page = dock_only_tag;
+        self.apply_page_transition(idx);
+        self.hits.clear();
+        self.hits_dirty = true;
+        self.render_dirty = true;
+        true
     }
 
-    /// Expands the Dynamic Island directly to the Weather tab.
-    pub fn expand_to_weather(&mut self) {
-        self.open_to_page(IslandPage::Weather);
+    /// Expands the Dynamic Island directly to the Media tab from a Dock widget click.
+    pub fn expand_to_media(&mut self) -> bool {
+        self.open_to_dock_page(IslandPage::Media)
     }
 
-    /// Expands the Dynamic Island directly to the AI tab.
-    pub fn expand_to_ai(&mut self) {
-        self.open_to_page(IslandPage::Ai);
+    /// Expands the Dynamic Island directly to the Weather tab from a Dock widget click.
+    pub fn expand_to_weather(&mut self) -> bool {
+        self.open_to_dock_page(IslandPage::Weather)
     }
 
-    /// Expands the Dynamic Island directly to the Shelf tab.
-    pub fn expand_to_shelf(&mut self) {
-        self.open_to_page(IslandPage::Shelf);
+    /// Expands the Dynamic Island directly to the AI tab from a Dock widget click.
+    pub fn expand_to_ai(&mut self) -> bool {
+        self.open_to_dock_page(IslandPage::Ai)
     }
 
-    /// Expands the Dynamic Island directly to the Timer tab.
-    pub fn expand_to_timer(&mut self) {
-        self.open_to_page(IslandPage::Timer);
+    /// Expands the Dynamic Island directly to the Shelf tab from a Dock widget click.
+    pub fn expand_to_shelf(&mut self) -> bool {
+        self.open_to_dock_page(IslandPage::Shelf)
+    }
+
+    /// Expands the Dynamic Island directly to the Timer tab from a Dock widget click.
+    pub fn expand_to_timer(&mut self) -> bool {
+        self.open_to_dock_page(IslandPage::Timer)
     }
 
     /// Expands the Dynamic Island to the Home Hub.
@@ -2967,6 +3253,11 @@ impl DynamicIslandView {
                         self.dismiss_toast();
                     }
                     IslandAction::OpenNotificationsFromToast => {
+                        if !self.module_vis.alerts {
+                            // Guard stale action after Alerts was hidden: never expand Hub
+                            // or mark notifications read.
+                            return None;
+                        }
                         self.dismiss_toast();
                         self.expanded = true;
                         self.select_page(page_index_of(IslandPage::Notifications));
@@ -3077,8 +3368,11 @@ impl DynamicIslandView {
                         self.close_ticker_input();
                         self.close_output_picker();
                         self.end_slider_drag(true);
-                        // Keep the active page selected so collapsing from AI / Weather /
-                        // Stats / Screen Time minimizes directly into that widget's compact pill.
+                        // Keep Island-visible pages selected so collapsing minimizes into their
+                        // compact pill; return Dock-only detail views cleanly to Hub.
+                        if !self.module_vis.is_page_visible(self.current_page()) {
+                            self.select_page(IslandPage::HUB_INDEX);
+                        }
                     }
                     IslandAction::ToggleExpand if !self.expanded => {
                         if self.ticker_ui.is_active()
@@ -3086,7 +3380,9 @@ impl DynamicIslandView {
                             && !self.drag_in_progress
                         {
                             self.select_page(page_index_of(IslandPage::Ticker));
-                        } else if self.current_page() == IslandPage::Notifications {
+                        } else if self.current_page() == IslandPage::Notifications
+                            && self.module_vis.alerts
+                        {
                             self.mark_all_notifications_read();
                         } else if self.current_page() == IslandPage::Search {
                             self.focus_web_search();
@@ -3126,11 +3422,15 @@ impl DynamicIslandView {
         if self.expanded {
             let page = self.current_page();
             let w = expanded_width_for_page(page);
-            let h = expanded_height_for_page(
-                page,
-                self.output_picker_open,
-                self.audio_outputs.len(),
-            );
+            let h = if page == IslandPage::Hub {
+                hub_expanded_height_for_count(self.module_vis.visible_hub_count())
+            } else {
+                expanded_height_for_page(
+                    page,
+                    self.output_picker_open,
+                    self.audio_outputs.len(),
+                )
+            };
             return (w, h, TOP_MARGIN);
         }
         if let Some(active_text) = self.ticker_ui.active_text.as_deref() {
@@ -3311,6 +3611,7 @@ impl DynamicIslandView {
         }
 
         // Auto-sync page-bound modes
+        self.reconcile_active_page();
         if !self.expanded || self.current_page() != IslandPage::Weather || self.toast.is_some() {
             self.close_weather_search();
         }
@@ -3331,7 +3632,10 @@ impl DynamicIslandView {
         if !self.expanded || self.current_page() != IslandPage::Media || self.toast.is_some() {
             self.close_output_picker();
         }
-        if self.expanded && self.current_page() == IslandPage::Notifications && self.toast.is_none()
+        if self.expanded
+            && self.current_page() == IslandPage::Notifications
+            && self.module_vis.alerts
+            && self.toast.is_none()
         {
             self.mark_all_notifications_read();
         }
@@ -3435,27 +3739,7 @@ impl DynamicIslandView {
         self.set_visibility_mode(cfg.island_visibility_mode);
         self.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
         self.update_available = matches!(update_status, UpdateStatus::Available(_));
-        let next_show_media = cfg.widget_media.on_island();
-        let next_show_weather = cfg.widget_weather.on_island();
-        let next_show_timer = cfg.widget_timer.on_island();
-        let next_show_awake = cfg.widget_awake.on_island();
-        let next_show_ai = cfg.widget_ai.on_island();
-        let next_show_shelf = cfg.widget_shelf.on_island();
-        if next_show_media != self.show_idle_media
-            || next_show_weather != self.show_idle_weather
-            || next_show_timer != self.show_idle_timer
-            || next_show_awake != self.show_idle_awake
-            || next_show_ai != self.show_idle_ai
-            || next_show_shelf != self.show_idle_shelf
-        {
-            self.show_idle_media = next_show_media;
-            self.show_idle_weather = next_show_weather;
-            self.show_idle_timer = next_show_timer;
-            self.show_idle_awake = next_show_awake;
-            self.show_idle_ai = next_show_ai;
-            self.show_idle_shelf = next_show_shelf;
-            self.render_dirty = true;
-        }
+        self.sync_module_visibility(cfg);
         self.sync_shelf_bitmaps(gfx, shelf);
         if self.expanded
             && self.current_page() == IslandPage::ScreenTime
@@ -4639,17 +4923,13 @@ impl DynamicIslandView {
             .map(|(mx, my)| point_in_rect(mx, my, self.pill_rect))
             .unwrap_or(false);
 
-        if toast.is_update_notif {
-            self.hits.push(HitBox {
-                rect: self.pill_rect,
-                target: HitTarget::External(IslandAction::TriggerAppUpdate),
-            });
-        } else {
-            self.hits.push(HitBox {
-                rect: self.pill_rect,
-                target: HitTarget::External(IslandAction::OpenNotificationsFromToast),
-            });
-        }
+        self.hits.push(HitBox {
+            rect: self.pill_rect,
+            target: HitTarget::External(notification_toast_body_action(
+                toast.is_update_notif,
+                self.module_vis.alerts,
+            )),
+        });
 
         let avatar_y = y0 + (h - 34.0) * 0.5;
         let avatar_r = rect_f(x0 + 13.0, avatar_y, 34.0, 34.0);
@@ -5715,9 +5995,10 @@ impl DynamicIslandView {
             ))),
         });
 
-        let mut pill_right = qr_btn_r.left - 8.0;
+        let pill_right = qr_btn_r.left - 8.0;
+        let vis = IslandModuleVisibility::from_cfg(cfg);
 
-        if self.timer.running {
+        if vis.timer && self.timer.running {
             let timer_str = format_mmss(self.timer.remaining as f64);
             let pill_w = 56.0;
             let pill_r = rect_f(pill_right - pill_w, header_y + 4.0, pill_w, 24.0);
@@ -5744,14 +6025,18 @@ impl DynamicIslandView {
                     IslandPage::Timer,
                 ))),
             });
-            pill_right = pill_r.left - 6.0;
         }
 
         let unread = self.unread_notification_count();
-        if unread > 0 {
+        if let Some(pill_r) = hub_header_alerts_pill_rect(
+            x0,
+            y0,
+            w,
+            vis,
+            self.timer.running,
+            unread,
+        ) {
             let lbl = format!("{unread} new");
-            let pill_w = 54.0;
-            let pill_r = rect_f(pill_right - pill_w, header_y + 4.0, pill_w, 24.0);
             let hov = self
                 .mouse_pos
                 .is_some_and(|(mx, my)| point_in_rect(mx, my, pill_r));
@@ -5780,7 +6065,7 @@ impl DynamicIslandView {
         self.draw_header_settings_button(cfg, gear_r, a, update_available);
     }
 
-    /// Home Hub 4x3 Bento tile grid (`600 x 306 DIP`) for all 12 modules.
+    /// Home Hub adaptive Bento tile grid (auto-reflows cleanly when modules are hidden).
     #[allow(clippy::too_many_arguments)]
     fn draw_expanded_hub_grid(
         &mut self,
@@ -5797,7 +6082,7 @@ impl DynamicIslandView {
         battery: &BatteryHealth,
     ) {
         let a = alpha.clamp(0.0, 1.0);
-        let tiles = hub_tile_rects(x0, content_y, w);
+        let vis = IslandModuleVisibility::from_cfg(cfg);
         let unread = self.unread_notification_count();
 
         let media_sub = if media.has_session && !media.title.is_empty() {
@@ -5868,12 +6153,12 @@ impl DynamicIslandView {
                 active.to_string()
             }
         } else {
-            "Idle pill banner".to_string()
+            "Custom pill banner".to_string()
         };
 
         let battery_sub = format_hub_battery_subtitle(battery);
 
-        let entries: [(IslandPage, &str, String); 12] = [
+        let all_entries: [(IslandPage, &str, String); 12] = [
             (IslandPage::Media, "Media", media_sub),
             (IslandPage::Weather, "Weather", weather_sub),
             (IslandPage::Stats, "Stats", stats_sub),
@@ -5887,6 +6172,64 @@ impl DynamicIslandView {
             (IslandPage::Ticker, "Ticker", ticker_sub),
             (IslandPage::Battery, "Battery", battery_sub),
         ];
+
+        let entries: Vec<(IslandPage, &str, String)> = all_entries
+            .into_iter()
+            .filter(|(page, _, _)| vis.is_page_visible(*page))
+            .collect();
+
+        if entries.is_empty() {
+            let empty_r = rect_f(x0 + 14.0, content_y + 4.0, (w - 28.0).max(200.0), 74.0);
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, empty_r));
+            self.surface.fill_rounded_rect(
+                empty_r,
+                13.0,
+                if cfg.is_liquid_glass() {
+                    (
+                        16.0 / 255.0,
+                        18.0 / 255.0,
+                        24.0 / 255.0,
+                        if hov { 0.44 } else { 0.30 } * a,
+                    )
+                } else {
+                    (
+                        22.0 / 255.0,
+                        23.0 / 255.0,
+                        28.0 / 255.0,
+                        if hov { 0.88 } else { 0.68 } * a,
+                    )
+                },
+            );
+            self.surface.stroke_rounded_rect(
+                empty_r,
+                13.0,
+                0.9,
+                (1.0, 1.0, 1.0, if hov { 0.18 } else { 0.08 } * a),
+            );
+            self.surface.draw_text_themed(
+                cfg,
+                "All Hub modules hidden",
+                &self.fmt_title,
+                rect_f(empty_r.left + 16.0, empty_r.top + 18.0, empty_r.right - empty_r.left - 32.0, 18.0),
+                (0.94, 0.96, 0.99, 0.92 * a),
+            );
+            self.surface.draw_text_themed(
+                cfg,
+                "Click to open Settings \u{2192} Widgets and enable modules.",
+                &self.fmt_tiny,
+                rect_f(empty_r.left + 16.0, empty_r.top + 38.0, empty_r.right - empty_r.left - 32.0, 16.0),
+                (0.64, 0.68, 0.76, 0.88 * a),
+            );
+            self.hits.push(HitBox {
+                rect: empty_r,
+                target: HitTarget::External(hub_empty_state_action()),
+            });
+            return;
+        }
+
+        let tiles = hub_tile_rects_for_count(x0, content_y, w, entries.len());
 
         for (tile_r, (target_page, title, subtitle)) in tiles.iter().zip(entries.iter()) {
             let hov = self
@@ -8437,24 +8780,81 @@ fn shelf_header_qr_rect(x0: f32, content_y: f32, w: f32) -> D2D_RECT_F {
     rect_f(clear_left - 6.0 - 26.0, content_y + 1.0, 26.0, 26.0)
 }
 
-fn hub_tile_rects(x0: f32, content_y: f32, w: f32) -> [D2D_RECT_F; 12] {
+fn hub_header_alerts_pill_rect(
+    x0: f32,
+    y0: f32,
+    w: f32,
+    vis: IslandModuleVisibility,
+    timer_running: bool,
+    unread: usize,
+) -> Option<D2D_RECT_F> {
+    if !vis.alerts || unread == 0 {
+        return None;
+    }
+    let header_y = y0 + DETAIL_HEADER_TOP;
+    let qr_btn_r = hub_header_qr_rect(x0, y0, w);
+    let mut pill_right = qr_btn_r.left - 8.0;
+    if vis.timer && timer_running {
+        pill_right -= 56.0 + 6.0;
+    }
+    let pill_w = 54.0;
+    Some(rect_f(pill_right - pill_w, header_y + 4.0, pill_w, 24.0))
+}
+
+fn hub_empty_state_action() -> IslandAction {
+    IslandAction::OpenIslandHubSettings
+}
+
+fn hub_columns_for_count(count: usize) -> usize {
+    match count {
+        0 => 0,
+        1..=4 => count,
+        5..=6 => 3,
+        _ => 4,
+    }
+}
+
+fn hub_expanded_height_for_count(count: usize) -> f32 {
+    let cols = hub_columns_for_count(count).max(1);
+    let rows = count.div_ceil(cols).max(1) as f32;
+    CONTENT_TOP_OFFSET + 4.0 + rows * 74.0 + (rows - 1.0) * 8.0 + 14.0
+}
+
+fn hub_tile_rects_for_count(
+    x0: f32,
+    content_y: f32,
+    w: f32,
+    count: usize,
+) -> Vec<D2D_RECT_F> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let cols = hub_columns_for_count(count).max(1);
     let pad = 14.0;
     let gap = 8.0;
     let inner_x = x0 + pad;
     let inner_w = (w - pad * 2.0).max(260.0);
-    let col_w = (inner_w - gap * 3.0) / 4.0;
+    let col_w = (inner_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
     let row_h = 74.0;
     let top_y = content_y + 4.0;
-    std::array::from_fn(|idx| {
-        let col = (idx % 4) as f32;
-        let row = (idx / 4) as f32;
-        rect_f(
-            inner_x + col * (col_w + gap),
-            top_y + row * (row_h + gap),
-            col_w,
-            row_h,
-        )
-    })
+    (0..count)
+        .map(|idx| {
+            let col = (idx % cols) as f32;
+            let row = (idx / cols) as f32;
+            rect_f(
+                inner_x + col * (col_w + gap),
+                top_y + row * (row_h + gap),
+                col_w,
+                row_h,
+            )
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
+fn hub_tile_rects(x0: f32, content_y: f32, w: f32) -> [D2D_RECT_F; 12] {
+    let v = hub_tile_rects_for_count(x0, content_y, w, 12);
+    std::array::from_fn(|idx| v[idx])
 }
 
 fn merge_battery_health_preserving_live(
@@ -8748,45 +9148,54 @@ fn should_animate_media_waveform(
     }
 }
 
+fn collapsed_cycle_pages_with_modules(vis: IslandModuleVisibility) -> Vec<IslandPage> {
+    let mut pages = vec![IslandPage::Hub];
+    if vis.media {
+        pages.push(IslandPage::Media);
+    }
+    if vis.weather {
+        pages.push(IslandPage::Weather);
+    }
+    if vis.ai {
+        pages.push(IslandPage::Ai);
+    }
+    if vis.stats {
+        pages.push(IslandPage::Stats);
+    }
+    if vis.screentime {
+        pages.push(IslandPage::ScreenTime);
+    }
+    if vis.battery {
+        pages.push(IslandPage::Battery);
+    }
+    if vis.timer {
+        pages.push(IslandPage::Timer);
+    }
+    pages
+}
+
+#[allow(dead_code)]
 fn collapsed_cycle_pages(
     show_idle_media: bool,
     show_idle_weather: bool,
     show_idle_ai: bool,
     show_idle_timer: bool,
 ) -> Vec<IslandPage> {
-    let mut pages = vec![IslandPage::Hub];
-    if show_idle_media {
-        pages.push(IslandPage::Media);
-    }
-    if show_idle_weather {
-        pages.push(IslandPage::Weather);
-    }
-    if show_idle_ai {
-        pages.push(IslandPage::Ai);
-    }
-    pages.push(IslandPage::Stats);
-    pages.push(IslandPage::ScreenTime);
-    pages.push(IslandPage::Battery);
-    if show_idle_timer {
-        pages.push(IslandPage::Timer);
-    }
-    pages
+    collapsed_cycle_pages_with_modules(IslandModuleVisibility {
+        media: show_idle_media,
+        weather: show_idle_weather,
+        ai: show_idle_ai,
+        timer: show_idle_timer,
+        ..IslandModuleVisibility::default()
+    })
 }
 
-fn step_collapsed_page(
+fn step_collapsed_page_with_modules(
     current: IslandPage,
     step_dir: isize,
-    show_idle_media: bool,
-    show_idle_weather: bool,
-    show_idle_ai: bool,
-    show_idle_timer: bool,
+    vis: IslandModuleVisibility,
 ) -> IslandPage {
-    let pages = collapsed_cycle_pages(
-        show_idle_media,
-        show_idle_weather,
-        show_idle_ai,
-        show_idle_timer,
-    );
+    let pages = collapsed_cycle_pages_with_modules(vis);
     let len = pages.len() as isize;
     if len == 0 {
         return IslandPage::Hub;
@@ -8799,6 +9208,28 @@ fn step_collapsed_page(
     } else {
         pages[pages.len() - 1]
     }
+}
+
+#[allow(dead_code)]
+fn step_collapsed_page(
+    current: IslandPage,
+    step_dir: isize,
+    show_idle_media: bool,
+    show_idle_weather: bool,
+    show_idle_ai: bool,
+    show_idle_timer: bool,
+) -> IslandPage {
+    step_collapsed_page_with_modules(
+        current,
+        step_dir,
+        IslandModuleVisibility {
+            media: show_idle_media,
+            weather: show_idle_weather,
+            ai: show_idle_ai,
+            timer: show_idle_timer,
+            ..IslandModuleVisibility::default()
+        },
+    )
 }
 
 fn compact_mode_shows_idle_pill(
@@ -12083,5 +12514,287 @@ mod tests {
             true,
             true,
         ));
+    }
+
+    #[test]
+    fn hub_auto_reflow_and_module_visibility_hide_unused_tiles_and_compact_height() {
+        let mut cfg = AppConfig::default();
+        let all_vis = IslandModuleVisibility::from_cfg(&cfg);
+        assert_eq!(all_vis.visible_hub_count(), 12);
+        assert_eq!(hub_expanded_height_for_count(12), HUB_EXPANDED_H);
+
+        // Hide AI (via WidgetPlacement::Off), Convert, Ticker, Alerts -> 8 tiles = 4x2 grid (224 DIP)
+        cfg.widget_ai = crate::config::WidgetPlacement::Off;
+        cfg.island_mod_converter = false;
+        cfg.island_mod_ticker = false;
+        cfg.island_mod_alerts = false;
+        let vis = IslandModuleVisibility::from_cfg(&cfg);
+        assert_eq!(vis.visible_hub_count(), 8);
+        assert!(!vis.is_page_visible(IslandPage::Ai));
+        assert!(!vis.is_page_visible(IslandPage::Converter));
+        assert!(!vis.is_page_visible(IslandPage::Ticker));
+        assert!(!vis.is_page_visible(IslandPage::Notifications));
+        assert_eq!(hub_expanded_height_for_count(8), 224.0);
+        let rects8 = hub_tile_rects_for_count(40.0, 60.0, HUB_W, 8);
+        assert_eq!(rects8.len(), 8);
+        assert!(rects8[7].bottom < rects8[0].top + 200.0);
+
+        // 6 tiles -> balanced 3x2 grid (224 DIP); 3 tiles -> 3x1 row (142 DIP); 0 tiles -> 142 DIP
+        assert_eq!(hub_columns_for_count(6), 3);
+        assert_eq!(hub_expanded_height_for_count(6), 224.0);
+        assert_eq!(hub_columns_for_count(3), 3);
+        assert_eq!(hub_expanded_height_for_count(3), 142.0);
+        assert_eq!(hub_expanded_height_for_count(0), 142.0);
+        assert!(hub_tile_rects_for_count(40.0, 60.0, HUB_W, 0).is_empty());
+
+        // Collapsed wheel cycle skips disabled Stats, ScreenTime, and Battery modules too
+        cfg.island_mod_stats = false;
+        cfg.island_mod_screentime = false;
+        cfg.island_mod_battery = false;
+        let vis2 = IslandModuleVisibility::from_cfg(&cfg);
+        let cycle = collapsed_cycle_pages_with_modules(vis2);
+        assert!(!cycle.contains(&IslandPage::Ai));
+        assert!(!cycle.contains(&IslandPage::Stats));
+        assert!(!cycle.contains(&IslandPage::ScreenTime));
+        assert!(!cycle.contains(&IslandPage::Battery));
+        assert_eq!(cycle[0], IslandPage::Hub);
+    }
+
+    #[test]
+    fn hidden_alerts_cannot_render_or_trigger_from_hub_and_empty_hub_routes_to_island_modules() {
+        let mut cfg = AppConfig::default();
+        let vis_on = IslandModuleVisibility::from_cfg(&cfg);
+        let x0 = (ISLAND_HOST_W as f32 - HUB_W) * 0.5;
+        let y0 = TOP_MARGIN;
+        let qr_r = hub_header_qr_rect(x0, y0, HUB_W);
+
+        // Alerts enabled with unread notifications: badge renders cleanly left of QR button
+        let badge_on = hub_header_alerts_pill_rect(x0, y0, HUB_W, vis_on, true, 3)
+            .expect("alerts header badge should render when alerts enabled");
+        assert!(badge_on.right < qr_r.left);
+
+        // Alerts hidden: Hub header omits Alerts badge & hitbox completely even with unread alerts
+        cfg.island_mod_alerts = false;
+        let vis_off = IslandModuleVisibility::from_cfg(&cfg);
+        assert_eq!(
+            hub_header_alerts_pill_rect(x0, y0, HUB_W, vis_off, false, 5),
+            None
+        );
+        assert!(!vis_off.is_page_visible(IslandPage::Notifications));
+
+        // Empty Hub recovery card routes directly to Settings -> Widgets -> Island Hub Modules
+        assert!(matches!(
+            hub_empty_state_action(),
+            IslandAction::OpenIslandHubSettings
+        ));
+    }
+
+    #[test]
+    fn dock_only_widgets_open_detail_and_survive_render_without_exposing_hub_wheel_or_stale_select() {
+        let mut cfg = AppConfig {
+            widget_media: WidgetPlacement::Dock,
+            widget_weather: WidgetPlacement::Dock,
+            widget_ai: WidgetPlacement::Dock,
+            widget_timer: WidgetPlacement::Dock,
+            widget_shelf: WidgetPlacement::Dock,
+            ..AppConfig::default()
+        };
+        let vis = IslandModuleVisibility::from_cfg(&cfg);
+        let dock_only_pages = [
+            IslandPage::Media,
+            IslandPage::Weather,
+            IslandPage::Ai,
+            IslandPage::Timer,
+            IslandPage::Shelf,
+        ];
+
+        // 1. Dock-only widgets are hidden from Hub, collapsed scroll cycle, and stale SelectPage
+        assert_eq!(vis.visible_hub_count(), 7);
+        let collapsed_cycle = collapsed_cycle_pages_with_modules(vis);
+        for page in dock_only_pages {
+            assert!(!vis.is_page_visible(page), "{page:?} must stay hidden from Hub/scroll");
+            assert!(vis.is_dock_accessible(page), "{page:?} must allow explicit Dock open");
+            assert!(!collapsed_cycle.contains(&page));
+            assert_eq!(
+                resolve_hub_page_selection(vis, page_index_of(page)),
+                IslandPage::HUB_INDEX,
+                "stale SelectPage for Dock-only {page:?} must fall back to Hub"
+            );
+        }
+
+        // 2. Explicit Dock open lands on exact detail and survives render/visibility reconciliation
+        for page in dock_only_pages {
+            let (mut page_index, mut dock_detail_page) =
+                resolve_dock_detail_open(vis, page).expect("Dock-only widget should open detail");
+            assert_eq!(IslandPage::ALL[page_index], page);
+            assert_eq!(dock_detail_page, Some(page));
+
+            // Subsequent renders / visibility syncs keep the Dock-only detail open
+            assert!(!reconcile_page_for_visibility(
+                vis,
+                &mut page_index,
+                true,
+                &mut dock_detail_page
+            ));
+            assert_eq!(IslandPage::ALL[page_index], page);
+            assert_eq!(dock_detail_page, Some(page));
+
+            // Back button (<) returns cleanly to Hub and clears Dock-only grant
+            dock_detail_page = None;
+            page_index = resolve_hub_page_selection(vis, IslandPage::HUB_INDEX);
+            assert_eq!(page_index, IslandPage::HUB_INDEX);
+            assert_eq!(dock_detail_page, None);
+            assert_eq!(
+                resolve_hub_page_selection(vis, page_index_of(page)),
+                IslandPage::HUB_INDEX
+            );
+
+            // Re-open from Dock, then collapse -> reconciles cleanly back to Hub
+            let (mut page_index2, mut dock_detail2) =
+                resolve_dock_detail_open(vis, page).expect("reopen should succeed");
+            assert!(reconcile_page_for_visibility(
+                vis,
+                &mut page_index2,
+                false,
+                &mut dock_detail2
+            ));
+            assert_eq!(page_index2, IslandPage::HUB_INDEX);
+            assert_eq!(dock_detail2, None);
+        }
+
+        // 3. Visibility change (Dock -> Off) while open kicks back to Hub and blocks stale Dock open
+        let (mut weather_idx, mut weather_tag) =
+            resolve_dock_detail_open(vis, IslandPage::Weather).unwrap();
+        cfg.widget_weather = WidgetPlacement::Off;
+        let vis_off = IslandModuleVisibility::from_cfg(&cfg);
+        assert!(reconcile_page_for_visibility(
+            vis_off,
+            &mut weather_idx,
+            true,
+            &mut weather_tag
+        ));
+        assert_eq!(weather_idx, IslandPage::HUB_INDEX);
+        assert_eq!(weather_tag, None);
+        assert!(resolve_dock_detail_open(vis_off, IslandPage::Weather).is_none());
+
+        // Visibility change (Dock -> Island): stale Dock open blocked, Hub selection allowed
+        cfg.widget_weather = WidgetPlacement::Island;
+        let vis_island = IslandModuleVisibility::from_cfg(&cfg);
+        assert!(resolve_dock_detail_open(vis_island, IslandPage::Weather).is_none());
+        assert_eq!(
+            resolve_hub_page_selection(vis_island, page_index_of(IslandPage::Weather)),
+            page_index_of(IslandPage::Weather)
+        );
+    }
+
+    #[test]
+    fn hidden_alerts_toast_creation_and_stale_execution_never_expand_or_mark_read() {
+        // 1. Event creation guards: hidden Alerts body maps to DismissToast (never OpenNotificationsFromToast)
+        assert!(matches!(
+            notification_toast_body_action(false, true),
+            IslandAction::OpenNotificationsFromToast
+        ));
+        assert!(matches!(
+            notification_toast_body_action(false, false),
+            IslandAction::DismissToast
+        ));
+        assert!(matches!(
+            notification_toast_body_action(true, false),
+            IslandAction::TriggerAppUpdate
+        ));
+
+        let now = Instant::now();
+        let make_toast = || {
+            Some(IslandToast {
+                title: "Ping".into(),
+                subtitle: "Hello".into(),
+                progress: None,
+                muted_speaker: false,
+                hud_kind: HudKind::Notification,
+                app_name: Some("Discord".into()),
+                accent: (0.4, 0.6, 1.0),
+                is_update_notif: false,
+                expires_at: now + Duration::from_secs(5),
+            })
+        };
+        let make_history = || {
+            let mut h = VecDeque::new();
+            h.push_back(NotifHistoryEntry {
+                seq_id: 1,
+                notif_id: 101,
+                app_name: "Discord".into(),
+                title: "Ping".into(),
+                body: "Hello".into(),
+                avatar: None,
+                received_unix: 1000,
+                unread: true,
+                is_update_notif: false,
+            });
+            h
+        };
+
+        let mut cfg = AppConfig {
+            island_mod_alerts: false,
+            ..AppConfig::default()
+        };
+        let vis_hidden = IslandModuleVisibility::from_cfg(&cfg);
+
+        // 2. Stale OpenNotificationsFromToast (enqueued while Alerts visible, handled after Alerts hidden)
+        let mut expanded = false;
+        let mut page_index = IslandPage::HUB_INDEX;
+        let mut dock_tag = None;
+        let mut toast = make_toast();
+        let mut history = make_history();
+        let res = apply_island_toast_click_state(
+            IslandAction::OpenNotificationsFromToast,
+            vis_hidden,
+            &mut expanded,
+            &mut page_index,
+            &mut dock_tag,
+            &mut toast,
+            &mut history,
+        );
+        assert!(res.is_none(), "stale OpenNotificationsFromToast must be ignored when Alerts hidden");
+        assert!(!expanded, "hidden Alerts toast click must never expand Hub");
+        assert_eq!(page_index, IslandPage::HUB_INDEX);
+        assert!(toast.is_some(), "stale ignored action must not silently consume unrelated toast");
+        assert!(history[0].unread, "hidden Alerts toast click must never mark notifications read");
+
+        // 3. Intentional DismissToast still dismisses toast without expanding Hub or marking read
+        let dismiss_res = apply_island_toast_click_state(
+            IslandAction::DismissToast,
+            vis_hidden,
+            &mut expanded,
+            &mut page_index,
+            &mut dock_tag,
+            &mut toast,
+            &mut history,
+        );
+        assert!(matches!(dismiss_res, Some(IslandAction::DismissToast)));
+        assert!(!expanded);
+        assert!(toast.is_none());
+        assert!(history[0].unread, "dismissing toast must not mark notifications read");
+
+        // 4. When Alerts IS visible, OpenNotificationsFromToast still expands to Alerts and marks read
+        cfg.island_mod_alerts = true;
+        let vis_shown = IslandModuleVisibility::from_cfg(&cfg);
+        let mut toast_vis = make_toast();
+        let open_res = apply_island_toast_click_state(
+            IslandAction::OpenNotificationsFromToast,
+            vis_shown,
+            &mut expanded,
+            &mut page_index,
+            &mut dock_tag,
+            &mut toast_vis,
+            &mut history,
+        );
+        assert!(matches!(
+            open_res,
+            Some(IslandAction::OpenNotificationsFromToast)
+        ));
+        assert!(expanded);
+        assert_eq!(page_index, page_index_of(IslandPage::Notifications));
+        assert!(toast_vis.is_none());
+        assert!(!history[0].unread);
     }
 }

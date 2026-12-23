@@ -614,6 +614,8 @@ impl TickerUiState {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TickerLayout {
     pub preview_well_r: D2D_RECT_F,
+    pub preview_label_r: D2D_RECT_F,
+    pub preview_caption_r: D2D_RECT_F,
     pub preview_pill_r: D2D_RECT_F,
     pub input_card_r: D2D_RECT_F,
     pub input_box_r: D2D_RECT_F,
@@ -657,12 +659,18 @@ pub(super) fn ticker_layout(x0: f32, content_y: f32, w: f32, is_active: bool) ->
     let inner_w = (safe_w - pad * 2.0).max(260.0);
     let top_y = content_y + 4.0;
 
-    // Top Card — Live Idle Pill Preview (66 DIP)
-    let preview_well_r = rect_f(inner_x, top_y, inner_w, 66.0);
+    // Top Card — Live Idle Pill Preview (74 DIP: 14 DIP header row + 10 DIP gap + 30 DIP pill)
+    let preview_well_r = rect_f(inner_x, top_y, inner_w, 74.0);
+    let preview_hdr_y = preview_well_r.top + 8.0;
+    let preview_hdr_h = 14.0;
+    let preview_label_r = rect_f(preview_well_r.left + 12.0, preview_hdr_y, 82.0, preview_hdr_h);
+    let preview_cap_x = preview_label_r.right + 8.0;
+    let preview_cap_w = (preview_well_r.right - 12.0 - preview_cap_x).max(0.0);
+    let preview_caption_r = rect_f(preview_cap_x, preview_hdr_y, preview_cap_w, preview_hdr_h);
     let pill_w = (inner_w - 40.0).clamp(180.0, 340.0);
     let preview_pill_r = rect_f(
         preview_well_r.left + (inner_w - pill_w) * 0.5,
-        preview_well_r.top + (66.0 - IDLE_PILL_H) * 0.5,
+        preview_label_r.bottom + 10.0,
         pill_w,
         IDLE_PILL_H,
     );
@@ -839,6 +847,8 @@ pub(super) fn ticker_layout(x0: f32, content_y: f32, w: f32, is_active: bool) ->
 
     TickerLayout {
         preview_well_r,
+        preview_label_r,
+        preview_caption_r,
         preview_pill_r,
         input_card_r,
         input_box_r,
@@ -1752,10 +1762,19 @@ impl DynamicIslandView {
         self.surface.draw_text_themed(
             cfg,
             "LIVE PREVIEW",
-            &self.fmt_micro,
-            rect_f(layout.preview_well_r.left + 12.0, layout.preview_well_r.top + 8.0, 74.0, 14.0),
-            (0.62, 0.66, 0.74, 0.72 * a),
+            &self.fmt_tiny,
+            layout.preview_label_r,
+            (0.62, 0.66, 0.74, 0.76 * a),
         );
+        if layout.preview_caption_r.right - layout.preview_caption_r.left > 24.0 {
+            self.surface.draw_text_themed(
+                cfg,
+                "Pins a status banner & countdown on the top pill",
+                &self.fmt_tiny_right,
+                layout.preview_caption_r,
+                (0.56, 0.60, 0.68, 0.76 * a),
+            );
+        }
         let pill_r = layout.preview_pill_r;
         let pill_rad = (pill_r.bottom - pill_r.top) * 0.5;
         self.surface.fill_rounded_rect(
@@ -1848,7 +1867,7 @@ impl DynamicIslandView {
         } else if focused && self.ticker_ui.caret_on {
             "|".to_string()
         } else {
-            "Type a banner message (up to 80 chars)...".to_string()
+            "Pin a status or reminder on the top pill (up to 80 chars)...".to_string()
         };
         self.surface.draw_text_themed(
             cfg,
@@ -2928,5 +2947,53 @@ mod tests {
         assert!(!is_dot_matrix_supported("会議中"));
         assert!(dot_matrix_text_width("ABC", 2.0) > 0.0);
         assert_eq!(dot_matrix_text_width("", 2.0), 0.0);
+    }
+
+    #[test]
+    fn ticker_preview_caption_and_pill_have_clean_vertical_separation() {
+        let y0 = TOP_MARGIN;
+        let content_y = y0 + CONTENT_TOP_OFFSET;
+        let pill_bottom = y0 + TICKER_EXPANDED_H;
+
+        for width in [288.0, 360.0, 440.0, 560.0, DETAIL_W] {
+            for active in [false, true] {
+                let x0 = (ISLAND_HOST_W as f32 - width) * 0.5;
+                let l = ticker_layout(x0, content_y, width, active);
+
+                // Header label and helper caption sit cleanly inside preview_well_r with horizontal gap
+                assert!(l.preview_label_r.left >= l.preview_well_r.left + 10.0);
+                assert!(l.preview_label_r.top >= l.preview_well_r.top + 6.0);
+                assert!(l.preview_caption_r.left >= l.preview_label_r.right + 6.0);
+                assert!(l.preview_caption_r.right <= l.preview_well_r.right - 10.0);
+
+                // Preview pill sits strictly below header & caption with comfortable vertical gap
+                assert!(
+                    l.preview_pill_r.top >= l.preview_label_r.bottom + 8.0,
+                    "preview_pill_r overlaps LIVE PREVIEW label at width={width}"
+                );
+                assert!(
+                    l.preview_pill_r.top >= l.preview_caption_r.bottom + 8.0,
+                    "preview_pill_r overlaps helper caption at width={width}"
+                );
+                assert!(
+                    l.preview_pill_r.bottom <= l.preview_well_r.bottom - 10.0,
+                    "preview_pill_r clips bottom of preview_well_r at width={width}"
+                );
+
+                // Adjacent cards and bottom row remain well inside TICKER_EXPANDED_H
+                assert!(l.input_card_r.top >= l.preview_well_r.bottom + 8.0);
+                assert!(
+                    l.show_btn_r.bottom <= pill_bottom - 14.0,
+                    "bottom controls crowd pill bottom at width={width}: bottom={} vs pill_bottom={pill_bottom}",
+                    l.show_btn_r.bottom
+                );
+            }
+        }
+
+        // At settled DETAIL_W, caption rect easily fits full helper explanation without clipping
+        let x0 = (ISLAND_HOST_W as f32 - DETAIL_W) * 0.5;
+        let settled = ticker_layout(x0, content_y, DETAIL_W, false);
+        assert!(settled.preview_label_r.right - settled.preview_label_r.left >= 80.0);
+        assert!(settled.preview_caption_r.right - settled.preview_caption_r.left >= 300.0);
     }
 }

@@ -194,9 +194,22 @@ pub enum SettingsAction {
     SetWidgetShelf(WidgetPlacement),
     SetWidgetAwake(WidgetPlacement),
     ToggleDockStats,
+    ToggleDockStart,
+    ToggleDockSearch,
+    ToggleDockAudio,
+    ToggleDockClock,
+    ToggleDockTray,
+    ToggleDockRecycleBin,
     ToggleDockBattery,
     ToggleDockQuickTools,
     ToggleDockDnd,
+    ToggleIslandModStats,
+    ToggleIslandModScreenTime,
+    ToggleIslandModConverter,
+    ToggleIslandModAlerts,
+    ToggleIslandModSearch,
+    ToggleIslandModTicker,
+    ToggleIslandModBattery,
     ResetDefaults,
     ExitChalzDock,
 }
@@ -436,6 +449,12 @@ enum RowIcon {
     Battery,
     QuickTools,
     FocusDnd,
+    Clock,
+    Search,
+    Tray,
+    RecycleBin,
+    Converter,
+    Ticker,
 }
 
 pub fn is_header_drag_point(lx: f32, ly: f32) -> bool {
@@ -539,6 +558,13 @@ pub struct SettingsWindowView {
     fmt_monogram: IDWriteTextFormat,
     fmt_cat_tag: IDWriteTextFormat,
     fmt_stage_tag: IDWriteTextFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetsScrollTarget {
+    Top,
+    DockElements,
+    IslandHubModules,
 }
 
 impl SettingsWindowView {
@@ -689,6 +715,14 @@ impl SettingsWindowView {
 
     pub fn is_header_drag(&self, lx: f32, ly: f32) -> bool {
         is_header_drag_point(lx, ly)
+    }
+
+    pub fn select_widgets_tab(&mut self, target: WidgetsScrollTarget) {
+        self.tab = SettingsTab::Widgets;
+        self.dragging_slider = None;
+        self.pressed_toggle = None;
+        self.pressed_segmented = None;
+        self.widgets_scroll = widgets_scroll_for_target(target);
     }
 
     pub fn step_animations(&mut self, dt: f32) -> bool {
@@ -3019,6 +3053,7 @@ impl SettingsWindowView {
 
     fn draw_widgets_preview(&self, cfg: &AppConfig) {
         let (stage, clipped) = self.draw_preview_stage_shell(PREVIEW_Y + PREVIEW_H * 0.5);
+        let preview = widgets_preview_layout(stage, cfg);
 
         // Subtle top bezel edge hint
         self.surface.draw_line(
@@ -3031,42 +3066,12 @@ impl SettingsWindowView {
         );
 
         // 1. Miniature Dynamic Island pill (top of preview)
-        let island_h = 20.0;
-        let island_y = stage.top + 8.0;
+        let island_r = preview.island_r;
+        let island_x = island_r.left;
+        let island_y = island_r.top;
+        let island_w = island_r.right - island_r.left;
+        let island_h = island_r.bottom - island_r.top;
         let island_cy = island_y + island_h * 0.5;
-        let media_w = 32.0;
-        let weather_w = 28.0;
-        let ai_w = 24.0;
-        let timer_w = 28.0;
-        let shelf_w = 12.0;
-        let awake_w = 12.0;
-        let island_gap = 4.0;
-
-        let mut island_items_w = 0.0_f32;
-        let mut island_count = 0;
-        for (on, w) in [
-            (cfg.widget_media.on_island(), media_w),
-            (cfg.widget_weather.on_island(), weather_w),
-            (cfg.widget_ai.on_island(), ai_w),
-            (cfg.widget_timer.on_island(), timer_w),
-            (cfg.widget_shelf.on_island(), shelf_w),
-            (cfg.widget_awake.on_island(), awake_w),
-        ] {
-            if on {
-                if island_count > 0 {
-                    island_items_w += island_gap;
-                }
-                island_items_w += w;
-                island_count += 1;
-            }
-        }
-        let island_w = if island_count == 0 {
-            104.0
-        } else {
-            (20.0 + island_items_w + 18.0).max(104.0)
-        };
-        let island_x = stage.left + (CONTENT_W - island_w) * 0.5;
-        let island_r = rect_f(island_x, island_y, island_w, island_h);
         let island_rad = island_h * 0.5;
 
         self.surface.fill_rounded_rect(
@@ -3083,8 +3088,8 @@ impl SettingsWindowView {
             (1.0, 1.0, 1.0, 0.20),
         );
 
-        let mut ix = island_x + 10.0;
-        if cfg.widget_media.on_island() {
+        if let Some(r) = preview.island_media {
+            let ix = r.left;
             self.surface
                 .fill_ellipse(ix + 3.8, island_cy, 3.6, 3.6, (0.45, 0.86, 0.62, 0.94));
             let eq_heights = [4.5_f32, 8.5, 5.5, 9.0];
@@ -3096,42 +3101,32 @@ impl SettingsWindowView {
                     (0.88, 0.91, 0.96, if idx % 2 == 1 { 0.92 } else { 0.58 }),
                 );
             }
-            ix += media_w + island_gap;
         }
 
-        if cfg.widget_ai.on_island() {
-            self.surface.fill_rounded_rect(
-                rect_f(ix, island_cy - 5.5, ai_w, 11.0),
-                4.0,
-                (1.0, 1.0, 1.0, 0.12),
-            );
-            self.surface.draw_text(
-                "84%",
-                &self.fmt_stage_tag,
-                rect_f(ix + 1.5, island_y + 2.0, ai_w - 2.0, 16.0),
-                TEXT_PRIMARY,
-            );
-            ix += ai_w + island_gap;
+        if let Some((pill, text_r)) = preview.island_ai {
+            self.surface
+                .fill_rounded_rect(pill, 4.0, (1.0, 1.0, 1.0, 0.12));
+            self.surface
+                .draw_text("84%", &self.fmt_stage_tag, text_r, TEXT_PRIMARY);
         }
 
-        if cfg.widget_timer.on_island() {
-            self.surface.fill_rounded_rect(
-                rect_f(ix, island_cy - 5.5, timer_w, 11.0),
-                4.0,
-                (0.76, 0.84, 0.96, 0.16),
+        if let Some((pill, text_r)) = preview.island_timer {
+            self.surface
+                .fill_rounded_rect(pill, 4.0, (0.76, 0.84, 0.96, 0.16));
+            self.surface.stroke_ellipse(
+                pill.left + 6.0,
+                island_cy,
+                2.5,
+                2.5,
+                1.0,
+                (0.86, 0.91, 0.98, 0.90),
             );
             self.surface
-                .stroke_ellipse(ix + 5.5, island_cy, 2.5, 2.5, 1.0, (0.86, 0.91, 0.98, 0.90));
-            self.surface.draw_text(
-                "25m",
-                &self.fmt_stage_tag,
-                rect_f(ix + 9.0, island_y + 2.0, 20.0, 16.0),
-                TEXT_PRIMARY,
-            );
-            ix += timer_w + island_gap;
+                .draw_text("25m", &self.fmt_stage_tag, text_r, TEXT_PRIMARY);
         }
 
-        if cfg.widget_shelf.on_island() {
+        if let Some(r) = preview.island_shelf {
+            let ix = r.left;
             self.surface.fill_rounded_rect(
                 rect_f(ix + 1.0, island_cy - 4.0, 10.0, 8.0),
                 2.5,
@@ -3139,28 +3134,27 @@ impl SettingsWindowView {
             );
             self.surface
                 .fill_ellipse(ix + 6.0, island_cy, 2.2, 2.2, (0.90, 0.92, 0.96, 0.92));
-            ix += shelf_w + island_gap;
         }
 
-        if cfg.widget_awake.on_island() {
-            self.surface
-                .fill_ellipse(ix + 6.0, island_cy, 3.2, 3.2, (0.96, 0.78, 0.42, 0.94));
-            ix += awake_w + island_gap;
-        }
-
-        if cfg.widget_weather.on_island() {
-            let sun_x = ix + 3.0;
-            self.surface
-                .fill_ellipse(sun_x, island_cy, 2.8, 2.8, (0.96, 0.84, 0.45, 0.94));
-            self.surface.draw_text(
-                "21°",
-                &self.fmt_stage_tag,
-                rect_f(sun_x + 4.5, island_y + 2.0, 24.0, 16.0),
-                TEXT_PRIMARY,
+        if let Some(r) = preview.island_awake {
+            self.surface.fill_ellipse(
+                r.left + (r.right - r.left) * 0.5,
+                island_cy,
+                3.2,
+                3.2,
+                (0.96, 0.78, 0.42, 0.94),
             );
         }
 
-        if island_count == 0 {
+        if let Some((slot_r, text_r)) = preview.island_weather {
+            let sun_x = slot_r.left + 4.0;
+            self.surface
+                .fill_ellipse(sun_x, island_cy, 2.8, 2.8, (0.96, 0.84, 0.45, 0.94));
+            self.surface
+                .draw_text("21°", &self.fmt_stage_tag, text_r, TEXT_PRIMARY);
+        }
+
+        if preview.island_count == 0 {
             self.surface.fill_ellipse(
                 stage.left + CONTENT_W * 0.5,
                 island_cy,
@@ -3171,46 +3165,12 @@ impl SettingsWindowView {
         }
 
         // 2. Miniature Dock capsule (bottom of preview)
-        let dock_h = 21.0;
-        let dock_y = stage.bottom - dock_h - 8.0;
+        let dock_r = preview.dock_r;
+        let dock_x = dock_r.left;
+        let dock_y = dock_r.top;
+        let dock_w = dock_r.right - dock_r.left;
+        let dock_h = dock_r.bottom - dock_r.top;
         let dock_cy = dock_y + dock_h * 0.5;
-        let tile_sz = 11.0;
-        let tile_gap = 4.0;
-        let tiles_w = 4.0 * tile_sz + 3.0 * tile_gap;
-
-        let media_dock_w = 30.0;
-        let weather_dock_w = 26.0;
-        let ai_dock_w = 22.0;
-        let timer_dock_w = 22.0;
-        let shelf_dock_w = 11.0;
-        let awake_dock_w = 11.0;
-        let stats_dock_w = 14.0;
-        let battery_dock_w = 22.0;
-        let tools_dock_w = 14.0;
-        let dnd_dock_w = 12.0;
-        let mod_gap = 4.0;
-
-        let mut extra_w = 0.0;
-        for (on, w) in [
-            (cfg.widget_media.on_dock(), media_dock_w),
-            (cfg.widget_weather.on_dock(), weather_dock_w),
-            (cfg.widget_ai.on_dock(), ai_dock_w),
-            (cfg.widget_timer.on_dock(), timer_dock_w),
-            (cfg.widget_shelf.on_dock(), shelf_dock_w),
-            (cfg.widget_awake.on_dock(), awake_dock_w),
-            (cfg.dock_stats_enabled, stats_dock_w),
-            (cfg.dock_battery_enabled, battery_dock_w),
-            (cfg.dock_quick_tools_enabled, tools_dock_w),
-            (cfg.dock_dnd_enabled, dnd_dock_w),
-        ] {
-            if on {
-                extra_w += mod_gap + w;
-            }
-        }
-
-        let dock_w = 14.0 + tiles_w + extra_w;
-        let dock_x = stage.left + (CONTENT_W - dock_w) * 0.5;
-        let dock_r = rect_f(dock_x, dock_y, dock_w, dock_h);
 
         self.surface.fill_rounded_rect(
             rect_f(dock_x + 2.0, dock_y + 2.5, dock_w - 4.0, dock_h),
@@ -3226,20 +3186,18 @@ impl SettingsWindowView {
             (1.0, 1.0, 1.0, 0.20),
         );
 
-        let mut cursor_x = dock_x + 7.0;
         let tones: [(f32, f32, f32, f32); 4] = [
             (0.50, 0.52, 0.58, 0.92),
             (0.88, 0.90, 0.94, 0.98),
             (0.68, 0.70, 0.76, 0.94),
             (0.50, 0.52, 0.58, 0.92),
         ];
-        for (i, tone) in tones.into_iter().enumerate() {
-            let tx = cursor_x + i as f32 * (tile_sz + tile_gap);
-            let tr = rect_f(tx, dock_cy - tile_sz * 0.5, tile_sz, tile_sz);
+        for (i, (tr, tone)) in preview.dock_tiles.into_iter().zip(tones).enumerate() {
+            let tile_sz = tr.right - tr.left;
             if i == 1 && cfg.liquid_lens_enabled {
                 let lens_d = tile_sz + 5.0;
                 let lens_r = rect_f(
-                    tx + tile_sz * 0.5 - lens_d * 0.5,
+                    tr.left + tile_sz * 0.5 - lens_d * 0.5,
                     dock_cy - lens_d * 0.5,
                     lens_d,
                     lens_d,
@@ -3258,158 +3216,113 @@ impl SettingsWindowView {
             }
             self.surface.fill_rounded_rect(tr, 2.8, tone);
         }
-        cursor_x += tiles_w;
 
-        if cfg.widget_media.on_dock() {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 6.5, media_dock_w, 13.0);
+        if let Some(pill) = preview.dock_media {
+            let x = pill.left;
             self.surface
                 .fill_rounded_rect(pill, 4.5, (1.0, 1.0, 1.0, 0.10));
-            self.surface.fill_ellipse(
-                cursor_x + 6.5,
-                dock_cy,
-                2.8,
-                2.8,
-                (0.45, 0.86, 0.62, 0.94),
-            );
+            self.surface
+                .fill_ellipse(x + 6.5, dock_cy, 2.8, 2.8, (0.45, 0.86, 0.62, 0.94));
             self.surface.fill_rounded_rect(
-                rect_f(cursor_x + 12.0, dock_cy - 2.5, 2.0, 5.0),
+                rect_f(x + 12.0, dock_cy - 2.5, 2.0, 5.0),
                 0.8,
                 TEXT_PRIMARY,
             );
             self.surface.fill_rounded_rect(
-                rect_f(cursor_x + 15.5, dock_cy - 3.5, 2.0, 7.0),
+                rect_f(x + 15.5, dock_cy - 3.5, 2.0, 7.0),
                 0.8,
                 TEXT_PRIMARY,
             );
             self.surface.fill_rounded_rect(
-                rect_f(cursor_x + 19.0, dock_cy - 2.0, 2.0, 4.0),
+                rect_f(x + 19.0, dock_cy - 2.0, 2.0, 4.0),
                 0.8,
                 TEXT_MUTED,
             );
-            cursor_x += media_dock_w;
         }
 
-        if cfg.widget_weather.on_dock() {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 6.5, weather_dock_w, 13.0);
+        if let Some((pill, text_r)) = preview.dock_weather {
             self.surface
                 .fill_rounded_rect(pill, 4.5, (1.0, 1.0, 1.0, 0.10));
             self.surface.fill_ellipse(
-                cursor_x + 5.5,
+                pill.left + 6.0,
                 dock_cy,
                 2.3,
                 2.3,
                 (0.96, 0.84, 0.45, 0.94),
             );
-            self.surface.draw_text(
-                "21°",
-                &self.fmt_stage_tag,
-                rect_f(cursor_x + 9.0, dock_cy - 7.5, 18.0, 15.0),
-                TEXT_PRIMARY,
-            );
-            cursor_x += weather_dock_w;
+            self.surface
+                .draw_text("21°", &self.fmt_stage_tag, text_r, TEXT_PRIMARY);
         }
 
-        if cfg.widget_ai.on_dock() {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 6.5, ai_dock_w, 13.0);
+        if let Some((pill, text_r)) = preview.dock_ai {
             self.surface
                 .fill_rounded_rect(pill, 4.5, (1.0, 1.0, 1.0, 0.11));
-            self.surface.draw_text(
-                "84%",
-                &self.fmt_stage_tag,
-                rect_f(cursor_x + 1.5, dock_cy - 7.5, ai_dock_w - 2.0, 15.0),
-                TEXT_PRIMARY,
-            );
-            cursor_x += ai_dock_w;
+            self.surface
+                .draw_text("84%", &self.fmt_stage_tag, text_r, TEXT_PRIMARY);
         }
 
-        if cfg.widget_timer.on_dock() {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 6.5, timer_dock_w, 13.0);
+        if let Some((pill, text_r)) = preview.dock_timer {
             self.surface
                 .fill_rounded_rect(pill, 4.5, (0.76, 0.84, 0.96, 0.14));
-            self.surface.draw_text(
-                "25m",
-                &self.fmt_stage_tag,
-                rect_f(cursor_x + 1.5, dock_cy - 7.5, timer_dock_w - 2.0, 15.0),
-                TEXT_PRIMARY,
-            );
-            cursor_x += timer_dock_w;
+            self.surface
+                .draw_text("25m", &self.fmt_stage_tag, text_r, TEXT_PRIMARY);
         }
 
-        if cfg.widget_shelf.on_dock() {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 5.5, shelf_dock_w, 11.0);
+        if let Some(pill) = preview.dock_shelf {
             self.surface
                 .fill_rounded_rect(pill, 3.5, (1.0, 1.0, 1.0, 0.10));
             self.surface.fill_ellipse(
-                cursor_x + shelf_dock_w * 0.5,
+                (pill.left + pill.right) * 0.5,
                 dock_cy,
                 2.2,
                 2.2,
                 (0.86, 0.89, 0.95, 0.90),
             );
-            cursor_x += shelf_dock_w;
         }
 
-        if cfg.widget_awake.on_dock() {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 5.5, awake_dock_w, 11.0);
+        if let Some(pill) = preview.dock_awake {
             self.surface
                 .fill_rounded_rect(pill, 3.5, (0.96, 0.78, 0.42, 0.16));
             self.surface.fill_ellipse(
-                cursor_x + awake_dock_w * 0.5,
+                (pill.left + pill.right) * 0.5,
                 dock_cy,
                 2.4,
                 2.4,
                 (0.96, 0.78, 0.42, 0.94),
             );
-            cursor_x += awake_dock_w;
         }
 
-        if cfg.dock_stats_enabled {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 6.5, stats_dock_w, 13.0);
+        if let Some(pill) = preview.dock_stats {
+            let x = pill.left;
             self.surface
                 .fill_rounded_rect(pill, 4.0, (1.0, 1.0, 1.0, 0.08));
             self.surface.fill_rounded_rect(
-                rect_f(cursor_x + 3.5, dock_cy - 2.5, 2.5, 6.0),
+                rect_f(x + 3.5, dock_cy - 2.5, 2.5, 6.0),
                 0.9,
                 (0.84, 0.88, 0.95, 0.90),
             );
             self.surface.fill_rounded_rect(
-                rect_f(cursor_x + 8.0, dock_cy - 4.0, 2.5, 7.5),
+                rect_f(x + 8.0, dock_cy - 4.0, 2.5, 7.5),
                 0.9,
                 (0.68, 0.74, 0.84, 0.80),
             );
-            cursor_x += stats_dock_w;
         }
 
-        if cfg.dock_battery_enabled {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 6.5, battery_dock_w, 13.0);
+        if let Some((pill, text_r)) = preview.dock_battery {
             self.surface
                 .fill_rounded_rect(pill, 4.0, (0.45, 0.86, 0.62, 0.14));
-            self.surface.draw_text(
-                "92%",
-                &self.fmt_stage_tag,
-                rect_f(cursor_x + 1.5, dock_cy - 7.5, battery_dock_w - 2.0, 15.0),
-                TEXT_PRIMARY,
-            );
-            cursor_x += battery_dock_w;
+            self.surface
+                .draw_text("92%", &self.fmt_stage_tag, text_r, TEXT_PRIMARY);
         }
 
-        if cfg.dock_quick_tools_enabled {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 6.5, tools_dock_w, 13.0);
+        if let Some(pill) = preview.dock_quick_tools {
+            let cx = (pill.left + pill.right) * 0.5;
             self.surface
                 .fill_rounded_rect(pill, 4.0, (1.0, 1.0, 1.0, 0.09));
             for dy in [-2.2_f32, 2.2] {
                 for dx in [-2.2_f32, 2.2] {
                     self.surface.fill_ellipse(
-                        cursor_x + tools_dock_w * 0.5 + dx,
+                        cx + dx,
                         dock_cy + dy,
                         1.1,
                         1.1,
@@ -3417,16 +3330,13 @@ impl SettingsWindowView {
                     );
                 }
             }
-            cursor_x += tools_dock_w;
         }
 
-        if cfg.dock_dnd_enabled {
-            cursor_x += mod_gap;
-            let pill = rect_f(cursor_x, dock_cy - 6.5, dnd_dock_w, 13.0);
+        if let Some(pill) = preview.dock_dnd {
             self.surface
                 .fill_rounded_rect(pill, 4.0, (0.68, 0.72, 0.94, 0.16));
             self.surface.draw_arc(
-                cursor_x + dnd_dock_w * 0.5 + 0.8,
+                (pill.left + pill.right) * 0.5 + 0.8,
                 dock_cy,
                 3.0,
                 125.0,
@@ -3587,12 +3497,12 @@ impl SettingsWindowView {
             );
         }
 
-        // Section 2: DOCK MODULES (3 x 36px rows: 2 paired + 1 full-width)
-        self.draw_section_label(cfg, "DOCK MODULES", geom.modules_label_y - scroll);
+        // Section 2: DOCK ELEMENTS (6 x 36px rows: 5 paired + 1 full-width)
+        self.draw_section_label(cfg, "DOCK ELEMENTS", geom.modules_label_y - scroll);
         let modules_card_y = geom.modules_card_y - scroll;
         self.draw_card(
             cfg,
-            rect_f(CONTENT_X, modules_card_y, CONTENT_W, 3.0 * geom.modules_row_h),
+            rect_f(CONTENT_X, modules_card_y, CONTENT_W, 6.0 * geom.modules_row_h),
         );
         self.draw_paired_toggle_row(
             cfg,
@@ -3600,9 +3510,63 @@ impl SettingsWindowView {
             geom.modules_row_h,
             (
                 RowIcon::DockStats,
-                "System Stats",
+                "System Monitor",
                 cfg.dock_stats_enabled,
                 SettingsAction::ToggleDockStats,
+            ),
+            (
+                RowIcon::Clock,
+                "Clock",
+                cfg.dock_clock_enabled,
+                SettingsAction::ToggleDockClock,
+            ),
+        );
+        self.draw_row_divider(cfg, modules_card_y + geom.modules_row_h);
+        self.draw_paired_toggle_row(
+            cfg,
+            modules_card_y + geom.modules_row_h,
+            geom.modules_row_h,
+            (
+                RowIcon::WinKey,
+                "Start Button",
+                cfg.dock_start_enabled,
+                SettingsAction::ToggleDockStart,
+            ),
+            (
+                RowIcon::Search,
+                "Search",
+                cfg.dock_search_enabled,
+                SettingsAction::ToggleDockSearch,
+            ),
+        );
+        self.draw_row_divider(cfg, modules_card_y + 2.0 * geom.modules_row_h);
+        self.draw_paired_toggle_row(
+            cfg,
+            modules_card_y + 2.0 * geom.modules_row_h,
+            geom.modules_row_h,
+            (
+                RowIcon::ControlCenter,
+                "Control Center",
+                cfg.dock_audio_enabled,
+                SettingsAction::ToggleDockAudio,
+            ),
+            (
+                RowIcon::Tray,
+                "System Tray",
+                cfg.dock_tray_enabled,
+                SettingsAction::ToggleDockTray,
+            ),
+        );
+        self.draw_row_divider(cfg, modules_card_y + 3.0 * geom.modules_row_h);
+        self.draw_paired_toggle_row(
+            cfg,
+            modules_card_y + 3.0 * geom.modules_row_h,
+            geom.modules_row_h,
+            (
+                RowIcon::RecycleBin,
+                "Recycle Bin",
+                cfg.dock_recycle_bin_enabled,
+                SettingsAction::ToggleDockRecycleBin,
             ),
             (
                 RowIcon::Battery,
@@ -3611,10 +3575,10 @@ impl SettingsWindowView {
                 SettingsAction::ToggleDockBattery,
             ),
         );
-        self.draw_row_divider(cfg, modules_card_y + geom.modules_row_h);
+        self.draw_row_divider(cfg, modules_card_y + 4.0 * geom.modules_row_h);
         self.draw_paired_toggle_row(
             cfg,
-            modules_card_y + geom.modules_row_h,
+            modules_card_y + 4.0 * geom.modules_row_h,
             geom.modules_row_h,
             (
                 RowIcon::QuickTools,
@@ -3629,10 +3593,10 @@ impl SettingsWindowView {
                 SettingsAction::ToggleDockDnd,
             ),
         );
-        self.draw_row_divider(cfg, modules_card_y + 2.0 * geom.modules_row_h);
+        self.draw_row_divider(cfg, modules_card_y + 5.0 * geom.modules_row_h);
         self.draw_toggle_row(
             cfg,
-            modules_card_y + 2.0 * geom.modules_row_h,
+            modules_card_y + 5.0 * geom.modules_row_h,
             geom.modules_row_h,
             RowIcon::LiquidLens,
             "Glass Bubble Lens",
@@ -3640,10 +3604,81 @@ impl SettingsWindowView {
             SettingsAction::ToggleLiquidLens,
         );
 
+        // Section 3: ISLAND HUB MODULES (4 x 36px rows: 3 paired + 1 full-width)
+        self.draw_section_label(cfg, "ISLAND HUB MODULES", geom.island_label_y - scroll);
+        let island_card_y = geom.island_card_y - scroll;
+        self.draw_card(
+            cfg,
+            rect_f(CONTENT_X, island_card_y, CONTENT_W, 4.0 * geom.island_row_h),
+        );
+        self.draw_paired_toggle_row(
+            cfg,
+            island_card_y,
+            geom.island_row_h,
+            (
+                RowIcon::DockStats,
+                "System Stats",
+                cfg.island_mod_stats,
+                SettingsAction::ToggleIslandModStats,
+            ),
+            (
+                RowIcon::ScreenTime,
+                "Screen Time",
+                cfg.island_mod_screentime,
+                SettingsAction::ToggleIslandModScreenTime,
+            ),
+        );
+        self.draw_row_divider(cfg, island_card_y + geom.island_row_h);
+        self.draw_paired_toggle_row(
+            cfg,
+            island_card_y + geom.island_row_h,
+            geom.island_row_h,
+            (
+                RowIcon::Converter,
+                "File Converter",
+                cfg.island_mod_converter,
+                SettingsAction::ToggleIslandModConverter,
+            ),
+            (
+                RowIcon::Notifications,
+                "Alerts",
+                cfg.island_mod_alerts,
+                SettingsAction::ToggleIslandModAlerts,
+            ),
+        );
+        self.draw_row_divider(cfg, island_card_y + 2.0 * geom.island_row_h);
+        self.draw_paired_toggle_row(
+            cfg,
+            island_card_y + 2.0 * geom.island_row_h,
+            geom.island_row_h,
+            (
+                RowIcon::Search,
+                "Web Search",
+                cfg.island_mod_search,
+                SettingsAction::ToggleIslandModSearch,
+            ),
+            (
+                RowIcon::Ticker,
+                "Status Ticker",
+                cfg.island_mod_ticker,
+                SettingsAction::ToggleIslandModTicker,
+            ),
+        );
+        self.draw_row_divider(cfg, island_card_y + 3.0 * geom.island_row_h);
+        self.draw_toggle_row(
+            cfg,
+            island_card_y + 3.0 * geom.island_row_h,
+            geom.island_row_h,
+            RowIcon::Battery,
+            "Battery Health",
+            cfg.island_mod_battery,
+            SettingsAction::ToggleIslandModBattery,
+        );
+
         // Helper caption
         self.surface.draw_text_themed(
             cfg,
-            "Enable as many as you like — narrow Docks auto-fit without clipping.",
+            "Hide unused elements to compact your Dock and Island Hub.",
             &self.fmt_cat_tag,
             rect_f(CONTENT_X + 2.0, geom.caption_y - scroll, CONTENT_W - 4.0, 18.0),
             if tokens.is_liquid {
@@ -6559,6 +6594,63 @@ impl SettingsWindowView {
                 self.surface
                     .draw_arc(x + 10.2, y + 6.7, 3.6, 130.0, 190.0, 1.15, scale_alpha(col, 0.7));
             }
+            RowIcon::Clock => {
+                self.surface
+                    .stroke_ellipse(x + 7.5, y + 7.5, 5.2, 5.2, 1.25, col);
+                self.surface
+                    .draw_line(x + 7.5, y + 7.5, x + 7.5, y + 4.3, 1.2, col);
+                self.surface
+                    .draw_line(x + 7.5, y + 7.5, x + 10.0, y + 8.8, 1.2, col);
+            }
+            RowIcon::Search => {
+                self.surface
+                    .stroke_ellipse(x + 6.4, y + 6.4, 4.0, 4.0, 1.25, col);
+                self.surface
+                    .draw_line(x + 9.4, y + 9.4, x + 12.6, y + 12.6, 1.35, col);
+            }
+            RowIcon::Tray => {
+                self.surface
+                    .draw_line(x + 3.4, y + 9.2, x + 7.5, y + 5.2, 1.35, col);
+                self.surface
+                    .draw_line(x + 7.5, y + 5.2, x + 11.6, y + 9.2, 1.35, col);
+            }
+            RowIcon::RecycleBin => {
+                self.surface
+                    .draw_line(x + 3.0, y + 4.2, x + 12.0, y + 4.2, 1.2, col);
+                self.surface
+                    .draw_line(x + 5.8, y + 2.6, x + 9.2, y + 2.6, 1.2, col);
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 4.2, y + 4.5, 6.6, 8.0),
+                    1.2,
+                    1.2,
+                    col,
+                );
+            }
+            RowIcon::Converter => {
+                self.surface
+                    .draw_line(x + 2.8, y + 5.2, x + 11.8, y + 5.2, 1.25, col);
+                self.surface
+                    .draw_line(x + 9.4, y + 3.0, x + 11.8, y + 5.2, 1.25, col);
+                self.surface
+                    .draw_line(x + 9.4, y + 7.4, x + 11.8, y + 5.2, 1.25, col);
+                self.surface
+                    .draw_line(x + 12.2, y + 10.2, x + 3.2, y + 10.2, 1.25, col);
+                self.surface
+                    .draw_line(x + 5.6, y + 8.0, x + 3.2, y + 10.2, 1.25, col);
+                self.surface
+                    .draw_line(x + 5.6, y + 12.4, x + 3.2, y + 10.2, 1.25, col);
+            }
+            RowIcon::Ticker => {
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.6, y + 4.5, 11.8, 6.0),
+                    3.0,
+                    1.2,
+                    col,
+                );
+                self.surface.fill_ellipse(x + 4.4, y + 7.5, 1.2, 1.2, col);
+                self.surface
+                    .draw_line(x + 6.8, y + 7.5, x + 11.0, y + 7.5, 1.2, scale_alpha(col, 0.85));
+            }
         }
     }
 
@@ -6688,6 +6780,274 @@ fn switcher_tab_geometry() -> SwitcherTabGeometry {
     }
 }
 
+struct WidgetsPreviewLayout {
+    island_r: D2D_RECT_F,
+    island_count: usize,
+    island_media: Option<D2D_RECT_F>,
+    island_ai: Option<(D2D_RECT_F, D2D_RECT_F)>,
+    island_timer: Option<(D2D_RECT_F, D2D_RECT_F)>,
+    island_shelf: Option<D2D_RECT_F>,
+    island_awake: Option<D2D_RECT_F>,
+    island_weather: Option<(D2D_RECT_F, D2D_RECT_F)>,
+    dock_r: D2D_RECT_F,
+    dock_tiles: [D2D_RECT_F; 4],
+    dock_media: Option<D2D_RECT_F>,
+    dock_weather: Option<(D2D_RECT_F, D2D_RECT_F)>,
+    dock_ai: Option<(D2D_RECT_F, D2D_RECT_F)>,
+    dock_timer: Option<(D2D_RECT_F, D2D_RECT_F)>,
+    dock_shelf: Option<D2D_RECT_F>,
+    dock_awake: Option<D2D_RECT_F>,
+    dock_stats: Option<D2D_RECT_F>,
+    dock_battery: Option<(D2D_RECT_F, D2D_RECT_F)>,
+    dock_quick_tools: Option<D2D_RECT_F>,
+    dock_dnd: Option<D2D_RECT_F>,
+}
+
+fn widgets_preview_layout(stage: D2D_RECT_F, cfg: &AppConfig) -> WidgetsPreviewLayout {
+    // 1. Miniature Dynamic Island pill (top of preview)
+    let island_h = 20.0;
+    let island_y = stage.top + 8.0;
+    let island_cy = island_y + island_h * 0.5;
+    let media_w = 32.0;
+    let ai_w = 30.0;
+    let timer_w = 39.0;
+    let shelf_w = 12.0;
+    let awake_w = 12.0;
+    let weather_w = 32.0;
+    let island_gap = 4.0;
+    let island_pad_x = 10.0;
+
+    let mut island_items_w = 0.0_f32;
+    let mut island_count = 0usize;
+    for (on, w) in [
+        (cfg.widget_media.on_island(), media_w),
+        (cfg.widget_ai.on_island(), ai_w),
+        (cfg.widget_timer.on_island(), timer_w),
+        (cfg.widget_shelf.on_island(), shelf_w),
+        (cfg.widget_awake.on_island(), awake_w),
+        (cfg.widget_weather.on_island(), weather_w),
+    ] {
+        if on {
+            if island_count > 0 {
+                island_items_w += island_gap;
+            }
+            island_items_w += w;
+            island_count += 1;
+        }
+    }
+    let stage_w = stage.right - stage.left;
+    let island_w = if island_count == 0 {
+        104.0
+    } else {
+        (2.0 * island_pad_x + island_items_w).max(104.0)
+    };
+    let island_x = stage.left + (stage_w - island_w) * 0.5;
+    let island_r = rect_f(island_x, island_y, island_w, island_h);
+
+    let mut ix = island_x + (island_w - island_items_w) * 0.5;
+    let island_media = if cfg.widget_media.on_island() {
+        let r = rect_f(ix, island_cy - 6.0, media_w, 12.0);
+        ix += media_w + island_gap;
+        Some(r)
+    } else {
+        None
+    };
+    let island_ai = if cfg.widget_ai.on_island() {
+        let pill = rect_f(ix, island_cy - 6.5, ai_w, 13.0);
+        let text_r = rect_f(ix + 1.0, island_y + 2.0, ai_w - 2.0, 16.0);
+        ix += ai_w + island_gap;
+        Some((pill, text_r))
+    } else {
+        None
+    };
+    let island_timer = if cfg.widget_timer.on_island() {
+        let pill = rect_f(ix, island_cy - 6.5, timer_w, 13.0);
+        let text_r = rect_f(ix + 10.0, island_y + 2.0, timer_w - 11.5, 16.0);
+        ix += timer_w + island_gap;
+        Some((pill, text_r))
+    } else {
+        None
+    };
+    let island_shelf = if cfg.widget_shelf.on_island() {
+        let r = rect_f(ix, island_cy - 6.0, shelf_w, 12.0);
+        ix += shelf_w + island_gap;
+        Some(r)
+    } else {
+        None
+    };
+    let island_awake = if cfg.widget_awake.on_island() {
+        let r = rect_f(ix, island_cy - 6.0, awake_w, 12.0);
+        ix += awake_w + island_gap;
+        Some(r)
+    } else {
+        None
+    };
+    let island_weather = if cfg.widget_weather.on_island() {
+        let slot_r = rect_f(ix, island_cy - 6.5, weather_w, 13.0);
+        let text_r = rect_f(ix + 8.0, island_y + 2.0, weather_w - 9.0, 16.0);
+        Some((slot_r, text_r))
+    } else {
+        None
+    };
+
+    // 2. Miniature Dock capsule (bottom of preview)
+    let dock_h = 21.0;
+    let dock_y = stage.bottom - dock_h - 8.0;
+    let dock_cy = dock_y + dock_h * 0.5;
+    let tile_sz = 11.0;
+    let tile_gap = 4.0;
+    let tiles_w = 4.0 * tile_sz + 3.0 * tile_gap;
+
+    let media_dock_w = 30.0;
+    let weather_dock_w = 34.0;
+    let ai_dock_w = 30.0;
+    let timer_dock_w = 31.0;
+    let shelf_dock_w = 11.0;
+    let awake_dock_w = 11.0;
+    let stats_dock_w = 14.0;
+    let battery_dock_w = 30.0;
+    let tools_dock_w = 14.0;
+    let dnd_dock_w = 12.0;
+    let mod_gap = 4.0;
+    let dock_pad_x = 7.0;
+
+    let mut extra_w = 0.0_f32;
+    for (on, w) in [
+        (cfg.widget_media.on_dock(), media_dock_w),
+        (cfg.widget_weather.on_dock(), weather_dock_w),
+        (cfg.widget_ai.on_dock(), ai_dock_w),
+        (cfg.widget_timer.on_dock(), timer_dock_w),
+        (cfg.widget_shelf.on_dock(), shelf_dock_w),
+        (cfg.widget_awake.on_dock(), awake_dock_w),
+        (cfg.dock_stats_enabled, stats_dock_w),
+        (cfg.dock_battery_enabled, battery_dock_w),
+        (cfg.dock_quick_tools_enabled, tools_dock_w),
+        (cfg.dock_dnd_enabled, dnd_dock_w),
+    ] {
+        if on {
+            extra_w += mod_gap + w;
+        }
+    }
+
+    let dock_w = 2.0 * dock_pad_x + tiles_w + extra_w;
+    let dock_x = stage.left + (stage_w - dock_w) * 0.5;
+    let dock_r = rect_f(dock_x, dock_y, dock_w, dock_h);
+
+    let mut cursor_x = dock_x + dock_pad_x;
+    let dock_tiles = std::array::from_fn(|i| {
+        let tx = cursor_x + i as f32 * (tile_sz + tile_gap);
+        rect_f(tx, dock_cy - tile_sz * 0.5, tile_sz, tile_sz)
+    });
+    cursor_x += tiles_w;
+
+    let dock_media = if cfg.widget_media.on_dock() {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 6.5, media_dock_w, 13.0);
+        cursor_x += media_dock_w;
+        Some(pill)
+    } else {
+        None
+    };
+    let dock_weather = if cfg.widget_weather.on_dock() {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 6.5, weather_dock_w, 13.0);
+        let text_r = rect_f(cursor_x + 9.5, dock_cy - 7.5, weather_dock_w - 11.0, 15.0);
+        cursor_x += weather_dock_w;
+        Some((pill, text_r))
+    } else {
+        None
+    };
+    let dock_ai = if cfg.widget_ai.on_dock() {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 6.5, ai_dock_w, 13.0);
+        let text_r = rect_f(cursor_x + 1.0, dock_cy - 7.5, ai_dock_w - 2.0, 15.0);
+        cursor_x += ai_dock_w;
+        Some((pill, text_r))
+    } else {
+        None
+    };
+    let dock_timer = if cfg.widget_timer.on_dock() {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 6.5, timer_dock_w, 13.0);
+        let text_r = rect_f(cursor_x + 1.0, dock_cy - 7.5, timer_dock_w - 2.0, 15.0);
+        cursor_x += timer_dock_w;
+        Some((pill, text_r))
+    } else {
+        None
+    };
+    let dock_shelf = if cfg.widget_shelf.on_dock() {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 5.5, shelf_dock_w, 11.0);
+        cursor_x += shelf_dock_w;
+        Some(pill)
+    } else {
+        None
+    };
+    let dock_awake = if cfg.widget_awake.on_dock() {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 5.5, awake_dock_w, 11.0);
+        cursor_x += awake_dock_w;
+        Some(pill)
+    } else {
+        None
+    };
+    let dock_stats = if cfg.dock_stats_enabled {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 6.5, stats_dock_w, 13.0);
+        cursor_x += stats_dock_w;
+        Some(pill)
+    } else {
+        None
+    };
+    let dock_battery = if cfg.dock_battery_enabled {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 6.5, battery_dock_w, 13.0);
+        let text_r = rect_f(cursor_x + 1.0, dock_cy - 7.5, battery_dock_w - 2.0, 15.0);
+        cursor_x += battery_dock_w;
+        Some((pill, text_r))
+    } else {
+        None
+    };
+    let dock_quick_tools = if cfg.dock_quick_tools_enabled {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 6.5, tools_dock_w, 13.0);
+        cursor_x += tools_dock_w;
+        Some(pill)
+    } else {
+        None
+    };
+    let dock_dnd = if cfg.dock_dnd_enabled {
+        cursor_x += mod_gap;
+        let pill = rect_f(cursor_x, dock_cy - 6.5, dnd_dock_w, 13.0);
+        Some(pill)
+    } else {
+        None
+    };
+
+    WidgetsPreviewLayout {
+        island_r,
+        island_count,
+        island_media,
+        island_ai,
+        island_timer,
+        island_shelf,
+        island_awake,
+        island_weather,
+        dock_r,
+        dock_tiles,
+        dock_media,
+        dock_weather,
+        dock_ai,
+        dock_timer,
+        dock_shelf,
+        dock_awake,
+        dock_stats,
+        dock_battery,
+        dock_quick_tools,
+        dock_dnd,
+    }
+}
+
 struct WidgetsTabGeometry {
     scroll_top: f32,
     scroll_h: f32,
@@ -6697,6 +7057,9 @@ struct WidgetsTabGeometry {
     modules_label_y: f32,
     modules_card_y: f32,
     modules_row_h: f32,
+    island_label_y: f32,
+    island_card_y: f32,
+    island_row_h: f32,
     caption_y: f32,
     #[cfg_attr(not(test), allow(dead_code))]
     caption_bottom: f32,
@@ -6713,6 +7076,18 @@ impl WidgetsTabGeometry {
     }
 }
 
+fn widgets_scroll_for_target(target: WidgetsScrollTarget) -> f32 {
+    let geom = widgets_tab_geometry();
+    let max_scroll = geom.max_scroll();
+    match target {
+        WidgetsScrollTarget::Top => 0.0,
+        WidgetsScrollTarget::DockElements => (geom.modules_label_y - geom.scroll_top).clamp(0.0, max_scroll),
+        WidgetsScrollTarget::IslandHubModules => {
+            (geom.island_label_y - geom.scroll_top).clamp(0.0, max_scroll)
+        }
+    }
+}
+
 fn widgets_tab_geometry() -> WidgetsTabGeometry {
     let header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
     let scroll_top = 148.0;
@@ -6724,7 +7099,10 @@ fn widgets_tab_geometry() -> WidgetsTabGeometry {
     let modules_label_y = live_card_y + 6.0 * live_row_h + GROUP_GAP;
     let modules_card_y = modules_label_y + header_span;
     let modules_row_h = 36.0;
-    let caption_y = modules_card_y + 3.0 * modules_row_h + 10.0;
+    let island_label_y = modules_card_y + 6.0 * modules_row_h + GROUP_GAP;
+    let island_card_y = island_label_y + header_span;
+    let island_row_h = 36.0;
+    let caption_y = island_card_y + 4.0 * island_row_h + 10.0;
     let caption_bottom = caption_y + 18.0;
     let content_total_h = caption_bottom - scroll_top;
     WidgetsTabGeometry {
@@ -6736,6 +7114,9 @@ fn widgets_tab_geometry() -> WidgetsTabGeometry {
         modules_label_y,
         modules_card_y,
         modules_row_h,
+        island_label_y,
+        island_card_y,
+        island_row_h,
         caption_y,
         caption_bottom,
         content_total_h,
@@ -7515,7 +7896,9 @@ mod tests {
         assert!(w_geom.live_card_y > w_geom.live_label_y);
         assert!(w_geom.modules_label_y > w_geom.live_card_y + 6.0 * w_geom.live_row_h);
         assert!(w_geom.modules_card_y > w_geom.modules_label_y);
-        assert!(w_geom.caption_y > w_geom.modules_card_y + 3.0 * w_geom.modules_row_h);
+        assert!(w_geom.island_label_y > w_geom.modules_card_y + 6.0 * w_geom.modules_row_h);
+        assert!(w_geom.island_card_y > w_geom.island_label_y);
+        assert!(w_geom.caption_y > w_geom.island_card_y + 4.0 * w_geom.island_row_h);
         assert!(w_geom.max_scroll() > 0.0);
         let scroll_bottom = w_geom.scroll_top + w_geom.scroll_h;
         assert!(w_geom.caption_bottom - w_geom.max_scroll() <= 462.0);
@@ -8061,34 +8444,71 @@ mod tests {
             }
         }
 
-        let (stats_r, battery_r) =
-            dock_paired_toggle_rects(geom.modules_card_y, geom.modules_row_h);
-        if point_in_rect(lx, cy, stats_r) {
-            return Some(SettingsAction::ToggleDockStats);
-        }
-        if point_in_rect(lx, cy, battery_r) {
-            return Some(SettingsAction::ToggleDockBattery);
-        }
-
-        let (tools_r, dnd_r) = dock_paired_toggle_rects(
-            geom.modules_card_y + geom.modules_row_h,
-            geom.modules_row_h,
-        );
-        if point_in_rect(lx, cy, tools_r) {
-            return Some(SettingsAction::ToggleDockQuickTools);
-        }
-        if point_in_rect(lx, cy, dnd_r) {
-            return Some(SettingsAction::ToggleDockDnd);
+        let dock_pairs: [(SettingsAction, SettingsAction); 5] = [
+            (SettingsAction::ToggleDockStats, SettingsAction::ToggleDockClock),
+            (SettingsAction::ToggleDockStart, SettingsAction::ToggleDockSearch),
+            (SettingsAction::ToggleDockAudio, SettingsAction::ToggleDockTray),
+            (SettingsAction::ToggleDockRecycleBin, SettingsAction::ToggleDockBattery),
+            (SettingsAction::ToggleDockQuickTools, SettingsAction::ToggleDockDnd),
+        ];
+        for (row_idx, (left_act, right_act)) in dock_pairs.into_iter().enumerate() {
+            let (l_r, r_r) = dock_paired_toggle_rects(
+                geom.modules_card_y + row_idx as f32 * geom.modules_row_h,
+                geom.modules_row_h,
+            );
+            if point_in_rect(lx, cy, l_r) {
+                return Some(left_act);
+            }
+            if point_in_rect(lx, cy, r_r) {
+                return Some(right_act);
+            }
         }
 
         let lens_r = rect_f(
             CONTENT_X + 3.0,
-            geom.modules_card_y + 2.0 * geom.modules_row_h + 3.0,
+            geom.modules_card_y + 5.0 * geom.modules_row_h + 3.0,
             CONTENT_W - 6.0,
             geom.modules_row_h - 6.0,
         );
         if point_in_rect(lx, cy, lens_r) {
             return Some(SettingsAction::ToggleLiquidLens);
+        }
+
+        let island_pairs: [(SettingsAction, SettingsAction); 3] = [
+            (
+                SettingsAction::ToggleIslandModStats,
+                SettingsAction::ToggleIslandModScreenTime,
+            ),
+            (
+                SettingsAction::ToggleIslandModConverter,
+                SettingsAction::ToggleIslandModAlerts,
+            ),
+            (
+                SettingsAction::ToggleIslandModSearch,
+                SettingsAction::ToggleIslandModTicker,
+            ),
+        ];
+        for (row_idx, (left_act, right_act)) in island_pairs.into_iter().enumerate() {
+            let (l_r, r_r) = dock_paired_toggle_rects(
+                geom.island_card_y + row_idx as f32 * geom.island_row_h,
+                geom.island_row_h,
+            );
+            if point_in_rect(lx, cy, l_r) {
+                return Some(left_act);
+            }
+            if point_in_rect(lx, cy, r_r) {
+                return Some(right_act);
+            }
+        }
+
+        let island_bat_r = rect_f(
+            CONTENT_X + 3.0,
+            geom.island_card_y + 3.0 * geom.island_row_h + 3.0,
+            CONTENT_W - 6.0,
+            geom.island_row_h - 6.0,
+        );
+        if point_in_rect(lx, cy, island_bat_r) {
+            return Some(SettingsAction::ToggleIslandModBattery);
         }
         None
     }
@@ -8135,14 +8555,14 @@ mod tests {
             }
         }
 
-        // Bottom dock module rows clipped below scroll_vp must NOT hit at scroll = 0.0
+        // Bottom dock & island module rows clipped below scroll_vp must NOT hit at scroll = 0.0
         let (tools_r, dnd_r) = dock_paired_toggle_rects(
-            geom.modules_card_y + geom.modules_row_h,
+            geom.modules_card_y + 4.0 * geom.modules_row_h,
             geom.modules_row_h,
         );
         let lens_r = rect_f(
             CONTENT_X + 3.0,
-            geom.modules_card_y + 2.0 * geom.modules_row_h + 3.0,
+            geom.modules_card_y + 5.0 * geom.modules_row_h + 3.0,
             CONTENT_W - 6.0,
             geom.modules_row_h - 6.0,
         );
@@ -8163,53 +8583,110 @@ mod tests {
             None
         );
 
-        // At scroll = max_scroll, all DOCK MODULES rows hit cleanly at their scrolled positions
-        let (stats_r, battery_r) =
+        // Mid-scroll reaches DOCK ELEMENTS cleanly
+        let dock_scroll = (geom.modules_label_y - geom.scroll_top).clamp(0.0, max_scroll);
+        let (stats_r, clock_r) =
             dock_paired_toggle_rects(geom.modules_card_y, geom.modules_row_h);
-        assert!(stats_r.right < battery_r.left);
-        assert!(battery_r.right <= CONTENT_X + CONTENT_W);
+        assert!(stats_r.right < clock_r.left);
+        assert!(clock_r.right <= CONTENT_X + CONTENT_W);
         assert!(tools_r.right < dnd_r.left);
         assert!(dnd_r.right <= CONTENT_X + CONTENT_W);
 
         assert_eq!(
             widgets_tab_action_at(
                 (stats_r.left + stats_r.right) * 0.5,
-                (stats_r.top + stats_r.bottom) * 0.5 - max_scroll,
-                max_scroll,
+                (stats_r.top + stats_r.bottom) * 0.5 - dock_scroll,
+                dock_scroll,
             ),
             Some(SettingsAction::ToggleDockStats)
         );
         assert_eq!(
             widgets_tab_action_at(
-                (battery_r.left + battery_r.right) * 0.5,
-                (battery_r.top + battery_r.bottom) * 0.5 - max_scroll,
-                max_scroll,
+                (clock_r.left + clock_r.right) * 0.5,
+                (clock_r.top + clock_r.bottom) * 0.5 - dock_scroll,
+                dock_scroll,
             ),
-            Some(SettingsAction::ToggleDockBattery)
+            Some(SettingsAction::ToggleDockClock)
         );
         assert_eq!(
             widgets_tab_action_at(
                 (tools_r.left + tools_r.right) * 0.5,
-                (tools_r.top + tools_r.bottom) * 0.5 - max_scroll,
-                max_scroll,
+                (tools_r.top + tools_r.bottom) * 0.5 - dock_scroll,
+                dock_scroll,
             ),
             Some(SettingsAction::ToggleDockQuickTools)
         );
         assert_eq!(
             widgets_tab_action_at(
                 (dnd_r.left + dnd_r.right) * 0.5,
-                (dnd_r.top + dnd_r.bottom) * 0.5 - max_scroll,
-                max_scroll,
+                (dnd_r.top + dnd_r.bottom) * 0.5 - dock_scroll,
+                dock_scroll,
             ),
             Some(SettingsAction::ToggleDockDnd)
         );
         assert_eq!(
             widgets_tab_action_at(
                 (lens_r.left + lens_r.right) * 0.5,
-                (lens_r.top + lens_r.bottom) * 0.5 - max_scroll,
-                max_scroll,
+                (lens_r.top + lens_r.bottom) * 0.5 - dock_scroll,
+                dock_scroll,
             ),
             Some(SettingsAction::ToggleLiquidLens)
+        );
+
+        // At scroll = max_scroll, all ISLAND HUB MODULES rows hit cleanly at their scrolled positions
+        let (conv_r, alerts_r) = dock_paired_toggle_rects(
+            geom.island_card_y + geom.island_row_h,
+            geom.island_row_h,
+        );
+        let (search_r, ticker_r) = dock_paired_toggle_rects(
+            geom.island_card_y + 2.0 * geom.island_row_h,
+            geom.island_row_h,
+        );
+        let island_bat_r = rect_f(
+            CONTENT_X + 3.0,
+            geom.island_card_y + 3.0 * geom.island_row_h + 3.0,
+            CONTENT_W - 6.0,
+            geom.island_row_h - 6.0,
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (conv_r.left + conv_r.right) * 0.5,
+                (conv_r.top + conv_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleIslandModConverter)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (alerts_r.left + alerts_r.right) * 0.5,
+                (alerts_r.top + alerts_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleIslandModAlerts)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (search_r.left + search_r.right) * 0.5,
+                (search_r.top + search_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleIslandModSearch)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (ticker_r.left + ticker_r.right) * 0.5,
+                (ticker_r.top + ticker_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleIslandModTicker)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (island_bat_r.left + island_bat_r.right) * 0.5,
+                (island_bat_r.top + island_bat_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleIslandModBattery)
         );
 
         // Scrolled-out top live widget rows (Now Playing, Weather) must NOT hit when clipped above scroll_vp
@@ -8223,7 +8700,8 @@ mod tests {
             None
         );
 
-        // Still-visible live widget row (Keep Awake) hits cleanly at scrolled position
+        // At max_scroll, Keep Awake is also scrolled above scroll_vp and must NOT hit;
+        // at a partial scroll where Keep Awake remains visible, it hits cleanly.
         let awake_segs = widget_segment_rects(
             geom.live_card_y + 5.0 * geom.live_row_h,
             geom.live_row_h,
@@ -8234,7 +8712,35 @@ mod tests {
                 (awake_segs[2].top + awake_segs[2].bottom) * 0.5 - max_scroll,
                 max_scroll,
             ),
+            None
+        );
+        let partial_scroll = 80.0_f32.min(max_scroll);
+        assert_eq!(
+            widgets_tab_action_at(
+                (awake_segs[2].left + awake_segs[2].right) * 0.5,
+                (awake_segs[2].top + awake_segs[2].bottom) * 0.5 - partial_scroll,
+                partial_scroll,
+            ),
             Some(SettingsAction::SetWidgetAwake(WidgetPlacement::Both))
+        );
+
+        // WidgetsScrollTarget::IslandHubModules lands directly on ISLAND HUB MODULES
+        let island_scroll = widgets_scroll_for_target(WidgetsScrollTarget::IslandHubModules);
+        assert_eq!(
+            widgets_tab_action_at(
+                (conv_r.left + conv_r.right) * 0.5,
+                (conv_r.top + conv_r.bottom) * 0.5 - island_scroll,
+                island_scroll,
+            ),
+            Some(SettingsAction::ToggleIslandModConverter)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (island_bat_r.left + island_bat_r.right) * 0.5,
+                (island_bat_r.top + island_bat_r.bottom) * 0.5 - island_scroll,
+                island_scroll,
+            ),
+            Some(SettingsAction::ToggleIslandModBattery)
         );
     }
 
@@ -8416,6 +8922,169 @@ mod tests {
                 island_tab_action_at(&cfg, (seg.left + seg.right) * 0.5, (seg.top + seg.bottom) * 0.5),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn widgets_preview_fits_all_sample_values_and_stays_centered_across_states() {
+        let stage = rect_f(CONTENT_X, PREVIEW_Y, CONTENT_W, PREVIEW_H);
+        let stage_cx = (stage.left + stage.right) * 0.5;
+
+        let all_off = AppConfig {
+            widget_media: WidgetPlacement::Off,
+            widget_weather: WidgetPlacement::Off,
+            widget_ai: WidgetPlacement::Off,
+            widget_timer: WidgetPlacement::Off,
+            widget_shelf: WidgetPlacement::Off,
+            widget_awake: WidgetPlacement::Off,
+            dock_stats_enabled: false,
+            dock_battery_enabled: false,
+            dock_quick_tools_enabled: false,
+            dock_dnd_enabled: false,
+            ..Default::default()
+        };
+
+        let mut single_island = all_off.clone();
+        single_island.widget_awake = WidgetPlacement::Island;
+
+        let all_dock = AppConfig {
+            widget_media: WidgetPlacement::Dock,
+            widget_weather: WidgetPlacement::Dock,
+            widget_ai: WidgetPlacement::Dock,
+            widget_timer: WidgetPlacement::Dock,
+            widget_shelf: WidgetPlacement::Dock,
+            widget_awake: WidgetPlacement::Dock,
+            dock_stats_enabled: true,
+            dock_battery_enabled: true,
+            dock_quick_tools_enabled: true,
+            dock_dnd_enabled: true,
+            ..Default::default()
+        };
+
+        let mut all_both = all_dock.clone();
+        all_both.widget_media = WidgetPlacement::Both;
+        all_both.widget_weather = WidgetPlacement::Both;
+        all_both.widget_ai = WidgetPlacement::Both;
+        all_both.widget_timer = WidgetPlacement::Both;
+        all_both.widget_shelf = WidgetPlacement::Both;
+        all_both.widget_awake = WidgetPlacement::Both;
+
+        let states = [
+            ("default", AppConfig::default()),
+            ("all_off", all_off),
+            ("single_island", single_island),
+            ("all_dock", all_dock),
+            ("all_both", all_both),
+        ];
+
+        for (label, cfg) in states {
+            let p = widgets_preview_layout(stage, &cfg);
+
+            // Capsules fit strictly within preview stage, are centered, and stay vertically separated
+            assert!(p.island_r.left >= stage.left + 8.0, "{label}: island overflows left");
+            assert!(p.island_r.right <= stage.right - 8.0, "{label}: island overflows right");
+            assert!(p.dock_r.left >= stage.left + 8.0, "{label}: dock overflows left");
+            assert!(p.dock_r.right <= stage.right - 8.0, "{label}: dock overflows right");
+            assert!(
+                ((p.island_r.left + p.island_r.right) * 0.5 - stage_cx).abs() < 0.01,
+                "{label}: island pill not centered"
+            );
+            assert!(
+                ((p.dock_r.left + p.dock_r.right) * 0.5 - stage_cx).abs() < 0.01,
+                "{label}: dock capsule not centered"
+            );
+            assert!(
+                p.dock_r.top >= p.island_r.bottom + 14.0,
+                "{label}: island and dock preview overlap/crowd"
+            );
+
+            // Check ordered Island items stay inside island_r, centered, with zero overlap
+            let island_slots: Vec<D2D_RECT_F> = [
+                p.island_media,
+                p.island_ai.map(|(r, _)| r),
+                p.island_timer.map(|(r, _)| r),
+                p.island_shelf,
+                p.island_awake,
+                p.island_weather.map(|(r, _)| r),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            assert_eq!(island_slots.len(), p.island_count);
+            if let (Some(first), Some(last)) = (island_slots.first(), island_slots.last()) {
+                assert!(first.left >= p.island_r.left + 9.5, "{label}: island left pad tight");
+                assert!(last.right <= p.island_r.right - 9.5, "{label}: island right pad tight");
+                let left_pad = first.left - p.island_r.left;
+                let right_pad = p.island_r.right - last.right;
+                assert!(
+                    (left_pad - right_pad).abs() < 0.01,
+                    "{label}: island items off-center (left={left_pad}, right={right_pad})"
+                );
+            }
+            for pair in island_slots.windows(2) {
+                assert!(pair[0].right < pair[1].left, "{label}: island item overlap");
+            }
+
+            // Sample value text boxes have generous width so 10.5pt SemiBold renders without ellipsis
+            if let Some((pill, tr)) = p.island_ai {
+                assert!(tr.left >= pill.left && tr.right <= pill.right);
+                assert!(tr.right - tr.left >= 26.0, "{label}: island '84%' text box too narrow");
+            }
+            if let Some((pill, tr)) = p.island_timer {
+                assert!(tr.left >= pill.left + 9.0 && tr.right <= pill.right);
+                assert!(tr.right - tr.left >= 27.0, "{label}: island '25m' text box too narrow");
+            }
+            if let Some((slot, tr)) = p.island_weather {
+                assert!(tr.left >= slot.left + 7.5 && tr.right <= slot.right);
+                assert!(tr.right - tr.left >= 22.0, "{label}: island '21°' text box too narrow");
+            }
+
+            // Check ordered Dock items stay inside dock_r with symmetric outer padding & zero overlap
+            let mut dock_slots: Vec<D2D_RECT_F> = p.dock_tiles.into_iter().collect();
+            dock_slots.extend(
+                [
+                    p.dock_media,
+                    p.dock_weather.map(|(r, _)| r),
+                    p.dock_ai.map(|(r, _)| r),
+                    p.dock_timer.map(|(r, _)| r),
+                    p.dock_shelf,
+                    p.dock_awake,
+                    p.dock_stats,
+                    p.dock_battery.map(|(r, _)| r),
+                    p.dock_quick_tools,
+                    p.dock_dnd,
+                ]
+                .into_iter()
+                .flatten(),
+            );
+            let d_first = dock_slots.first().unwrap();
+            let d_last = dock_slots.last().unwrap();
+            let d_left_pad = d_first.left - p.dock_r.left;
+            let d_right_pad = p.dock_r.right - d_last.right;
+            assert!(
+                (d_left_pad - d_right_pad).abs() < 0.01 && d_left_pad >= 6.5,
+                "{label}: dock items off-center (left={d_left_pad}, right={d_right_pad})"
+            );
+            for pair in dock_slots.windows(2) {
+                assert!(pair[0].right < pair[1].left, "{label}: dock item overlap");
+            }
+
+            if let Some((pill, tr)) = p.dock_weather {
+                assert!(tr.left >= pill.left + 9.0 && tr.right <= pill.right);
+                assert!(tr.right - tr.left >= 22.0, "{label}: dock '21°' text box too narrow");
+            }
+            if let Some((pill, tr)) = p.dock_ai {
+                assert!(tr.left >= pill.left && tr.right <= pill.right);
+                assert!(tr.right - tr.left >= 26.0, "{label}: dock '84%' text box too narrow");
+            }
+            if let Some((pill, tr)) = p.dock_timer {
+                assert!(tr.left >= pill.left && tr.right <= pill.right);
+                assert!(tr.right - tr.left >= 27.0, "{label}: dock '25m' text box too narrow");
+            }
+            if let Some((pill, tr)) = p.dock_battery {
+                assert!(tr.left >= pill.left && tr.right <= pill.right);
+                assert!(tr.right - tr.left >= 26.0, "{label}: dock '92%' text box too narrow");
+            }
         }
     }
 }

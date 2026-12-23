@@ -1,3 +1,4 @@
+use crate::config::StartPinnedApp;
 use crate::shell::icons::{extract_icon, RawIcon};
 use crate::shell::windows::DockAppItem;
 use serde::{Deserialize, Serialize};
@@ -88,9 +89,123 @@ impl Drop for IconWorker {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct StartPinRules {
+    pinned: Vec<StartPinnedApp>,
+    unpinned: Vec<String>,
+}
+
+/// Normalizes a launch target path/URI for stable cross-reload Start pin identity.
+pub fn canonical_target_key(target: &str) -> String {
+    let trimmed = target.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Returns the best canonical target string for a Dock item (`launch_target` preferred over `exe_path`).
+pub fn canonical_item_target(item: &DockAppItem) -> String {
+    let raw = if !item.launch_target.trim().is_empty() {
+        item.launch_target.as_str()
+    } else {
+        item.exe_path.as_str()
+    };
+    raw.trim().trim_matches('"').trim().to_string()
+}
+
+/// Produces a stable Start pin/unpin key that distinguishes same-name shortcuts with different targets.
+pub fn stable_start_pin_key(id: &str, target: &str, name: &str) -> String {
+    let norm_target = canonical_target_key(target);
+    if !norm_target.is_empty() {
+        return format!("target:{norm_target}");
+    }
+    let norm_id = id.trim().to_ascii_lowercase();
+    if !norm_id.is_empty() {
+        return format!("id:{norm_id}");
+    }
+    format!("name:{}", name.trim().to_ascii_lowercase())
+}
+
+fn entry_dedupe_key(id: &str, target: &str, name_lower: &str) -> String {
+    stable_start_pin_key(id, target, name_lower)
+}
+
+fn same_app_identity(
+    a_id: &str,
+    a_target: &str,
+    a_name_lower: &str,
+    b_id: &str,
+    b_target: &str,
+    b_name_lower: &str,
+) -> bool {
+    let at = canonical_target_key(a_target);
+    let bt = canonical_target_key(b_target);
+    if !at.is_empty() && !bt.is_empty() {
+        return at == bt;
+    }
+    if !a_id.is_empty() && !b_id.is_empty() && a_id.eq_ignore_ascii_case(b_id) {
+        return true;
+    }
+    at.is_empty() && bt.is_empty() && a_name_lower == b_name_lower
+}
+
+fn is_legacy_unpin_unambiguous(
+    key_lower: &str,
+    name_counts: &HashMap<String, usize>,
+    id_counts: &HashMap<String, usize>,
+) -> bool {
+    let by_name = name_counts.get(key_lower).copied().unwrap_or(0);
+    let by_id = id_counts.get(key_lower).copied().unwrap_or(0);
+    (by_name == 1 && by_id <= 1) || (by_id == 1 && by_name <= 1)
+}
+
+fn matches_unpin_rule(
+    id: &str,
+    target: &str,
+    name_lower: &str,
+    unpinned: &[String],
+    name_counts: &HashMap<String, usize>,
+    id_counts: &HashMap<String, usize>,
+) -> bool {
+    let target_norm = canonical_target_key(target);
+    let id_lower = id.trim().to_ascii_lowercase();
+    for raw in unpinned {
+        let key = raw.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(t) = key.strip_prefix("target:") {
+            if !target_norm.is_empty() && target_norm == t {
+                return true;
+            }
+        } else if let Some(rule_id) = key.strip_prefix("id:") {
+            if !id_lower.is_empty() && id_lower == rule_id {
+                return true;
+            }
+        } else if let Some(rule_name) = key.strip_prefix("name:") {
+            if target_norm.is_empty()
+                && name_lower == rule_name
+                && name_counts.get(name_lower).copied().unwrap_or(0) <= 1
+            {
+                return true;
+            }
+        } else {
+            // Legacy bare string (name or id): only apply when unambiguous across distinct apps
+            if (name_lower == key || id_lower == key)
+                && is_legacy_unpin_unambiguous(&key, name_counts, id_counts)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub struct AppCatalog {
     entries: Arc<Mutex<Vec<AppEntry>>>,
     entries_version: Arc<AtomicU64>,
+    pin_rules: Arc<Mutex<StartPinRules>>,
     recent: Vec<String>,
     icon_cache: Arc<Mutex<IconCache>>,
     icons_version: Arc<AtomicU64>,
@@ -102,6 +217,7 @@ impl Default for AppCatalog {
         Self {
             entries: Arc::default(),
             entries_version: Arc::new(AtomicU64::new(next_catalog_version())),
+            pin_rules: Arc::default(),
             recent: Vec::new(),
             icon_cache: Arc::default(),
             icons_version: Arc::new(AtomicU64::new(next_catalog_version())),
@@ -111,39 +227,222 @@ impl Default for AppCatalog {
 }
 
 impl AppCatalog {
+    #[allow(dead_code)]
     pub fn start(pinned: &[DockAppItem]) -> Self {
+        Self::start_with_pins(pinned, &[], &[])
+    }
+
+    pub fn start_with_pins(
+        pinned: &[DockAppItem],
+        start_pinned: &[StartPinnedApp],
+        start_unpinned: &[String],
+    ) -> Self {
+        let catalog = Self::build_initial(pinned, start_pinned, start_unpinned);
+        catalog.spawn_scan(scan_installed_apps);
+        catalog
+    }
+
+    fn build_initial(
+        pinned: &[DockAppItem],
+        start_pinned: &[StartPinnedApp],
+        start_unpinned: &[String],
+    ) -> Self {
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        let mut id_counts: HashMap<String, usize> = HashMap::new();
+        let mut seen_for_count: HashSet<String> = HashSet::new();
+        for sp in start_pinned {
+            let nl = sp.name.to_ascii_lowercase();
+            let dk = entry_dedupe_key(&sp.id, &sp.target, &nl);
+            if seen_for_count.insert(dk) {
+                *name_counts.entry(nl).or_insert(0) += 1;
+                *id_counts.entry(sp.id.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+        for p in pinned {
+            let nl = p.name.to_ascii_lowercase();
+            let tgt = canonical_item_target(p);
+            let dk = entry_dedupe_key(&p.id, &tgt, &nl);
+            if seen_for_count.insert(dk) {
+                *name_counts.entry(nl).or_insert(0) += 1;
+                *id_counts.entry(p.id.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+
         let mut initial = Vec::new();
         let mut seen = HashSet::new();
 
+        for sp in start_pinned {
+            let name_lower = sp.name.to_ascii_lowercase();
+            if matches_unpin_rule(
+                &sp.id,
+                &sp.target,
+                &name_lower,
+                start_unpinned,
+                &name_counts,
+                &id_counts,
+            ) {
+                continue;
+            }
+            let dedupe = entry_dedupe_key(&sp.id, &sp.target, &name_lower);
+            if seen.insert(dedupe) {
+                initial.push(AppEntry {
+                    id: sp.id.clone(),
+                    name: sp.name.clone(),
+                    subtitle: "Pinned app".to_string(),
+                    target: sp.target.clone(),
+                    is_pinned: true,
+                    is_system: false,
+                    name_lower,
+                    subtitle_lower: "pinned app".to_string(),
+                });
+            }
+        }
+
         for p in pinned {
-            let key = p.name.to_ascii_lowercase();
-            if seen.insert(key.clone()) {
+            let name_lower = p.name.to_ascii_lowercase();
+            let target = canonical_item_target(p);
+            if matches_unpin_rule(
+                &p.id,
+                &target,
+                &name_lower,
+                start_unpinned,
+                &name_counts,
+                &id_counts,
+            ) {
+                continue;
+            }
+            let dedupe = entry_dedupe_key(&p.id, &target, &name_lower);
+            if seen.insert(dedupe) {
                 initial.push(AppEntry {
                     id: p.id.clone(),
                     name: p.name.clone(),
                     subtitle: "Pinned app".to_string(),
-                    target: p.launch_target.clone(),
+                    target,
                     is_pinned: true,
                     is_system: false,
-                    name_lower: key,
+                    name_lower,
                     subtitle_lower: "pinned app".to_string(),
                 });
             }
         }
 
         for b in builtin_entries() {
-            if seen.insert(b.name_lower.clone()) {
+            let dedupe = entry_dedupe_key(&b.id, &b.target, &b.name_lower);
+            if seen.insert(dedupe) {
                 initial.push(b);
             }
         }
 
-        let catalog = Self {
+        Self {
             entries: Arc::new(Mutex::new(initial)),
+            pin_rules: Arc::new(Mutex::new(StartPinRules {
+                pinned: start_pinned.to_vec(),
+                unpinned: start_unpinned.to_vec(),
+            })),
             recent: load_recent(),
             ..Self::default()
+        }
+    }
+
+    pub fn is_start_pinned(&self, item: &DockAppItem) -> bool {
+        let name_l = item.name.to_ascii_lowercase();
+        let target = canonical_item_target(item);
+        let Ok(list) = self.entries.lock() else {
+            return false;
         };
-        catalog.spawn_scan(scan_installed_apps);
-        catalog
+        list.iter().any(|e| {
+            e.is_pinned && same_app_identity(&e.id, &e.target, &e.name_lower, &item.id, &target, &name_l)
+        })
+    }
+
+    pub fn set_start_pinned(&self, item: &DockAppItem, pinned: bool) {
+        let name_l = item.name.to_ascii_lowercase();
+        let target = canonical_item_target(item);
+        let stable_key = stable_start_pin_key(&item.id, &target, &item.name);
+
+        if let Ok(mut rules) = self.pin_rules.lock() {
+            if pinned {
+                rules.unpinned.retain(|k| {
+                    let kl = k.trim().to_ascii_lowercase();
+                    kl != stable_key
+                });
+                if !rules.pinned.iter().any(|sp| {
+                    same_app_identity(
+                        &sp.id,
+                        &sp.target,
+                        &sp.name.to_ascii_lowercase(),
+                        &item.id,
+                        &target,
+                        &name_l,
+                    )
+                }) {
+                    rules.pinned.push(StartPinnedApp {
+                        id: item.id.clone(),
+                        name: item.name.clone(),
+                        target: target.clone(),
+                    });
+                }
+            } else {
+                rules.pinned.retain(|sp| {
+                    !same_app_identity(
+                        &sp.id,
+                        &sp.target,
+                        &sp.name.to_ascii_lowercase(),
+                        &item.id,
+                        &target,
+                        &name_l,
+                    )
+                });
+                if !rules
+                    .unpinned
+                    .iter()
+                    .any(|k| k.trim().eq_ignore_ascii_case(&stable_key))
+                {
+                    rules.unpinned.push(stable_key);
+                }
+            }
+        }
+
+        if let Ok(mut list) = self.entries.lock() {
+            let mut matched = false;
+            for entry in list.iter_mut() {
+                if same_app_identity(
+                    &entry.id,
+                    &entry.target,
+                    &entry.name_lower,
+                    &item.id,
+                    &target,
+                    &name_l,
+                ) {
+                    entry.is_pinned = pinned;
+                    if pinned && entry.subtitle.is_empty() {
+                        entry.subtitle = "Pinned app".to_string();
+                        entry.subtitle_lower = "pinned app".to_string();
+                    }
+                    matched = true;
+                }
+            }
+            if !matched && pinned {
+                list.push(AppEntry {
+                    id: item.id.clone(),
+                    name: item.name.clone(),
+                    subtitle: "Pinned app".to_string(),
+                    target,
+                    is_pinned: true,
+                    is_system: false,
+                    name_lower: name_l,
+                    subtitle_lower: "pinned app".to_string(),
+                });
+            }
+            list.sort_by(|a, b| {
+                b.is_pinned
+                    .cmp(&a.is_pinned)
+                    .then_with(|| a.name_lower.cmp(&b.name_lower))
+                    .then_with(|| canonical_target_key(&a.target).cmp(&canonical_target_key(&b.target)))
+            });
+        }
+        self.entries_version
+            .store(next_catalog_version(), Ordering::Release);
     }
 
     fn spawn_scan(
@@ -152,13 +451,49 @@ impl AppCatalog {
     ) -> thread::JoinHandle<()> {
         let bg_entries = Arc::clone(&self.entries);
         let version = Arc::clone(&self.entries_version);
+        let pin_rules = Arc::clone(&self.pin_rules);
         thread::spawn(move || {
             let scanned = scan();
+            let rules_snap = pin_rules
+                .lock()
+                .map(|r| r.clone())
+                .unwrap_or_default();
             if let Ok(mut list) = bg_entries.lock() {
-                let mut existing: HashSet<String> =
-                    list.iter().map(|e| e.name_lower.clone()).collect();
-                for item in scanned {
-                    if existing.insert(item.name_lower.clone()) {
+                let mut existing: HashSet<String> = list
+                    .iter()
+                    .map(|e| entry_dedupe_key(&e.id, &e.target, &e.name_lower))
+                    .collect();
+
+                let mut name_counts: HashMap<String, usize> = HashMap::new();
+                let mut id_counts: HashMap<String, usize> = HashMap::new();
+                for e in list.iter().chain(scanned.iter()) {
+                    *name_counts.entry(e.name_lower.clone()).or_insert(0) += 1;
+                    *id_counts.entry(e.id.to_ascii_lowercase()).or_insert(0) += 1;
+                }
+
+                for mut item in scanned {
+                    let dedupe = entry_dedupe_key(&item.id, &item.target, &item.name_lower);
+                    if existing.insert(dedupe) {
+                        let explicitly_unpinned = matches_unpin_rule(
+                            &item.id,
+                            &item.target,
+                            &item.name_lower,
+                            &rules_snap.unpinned,
+                            &name_counts,
+                            &id_counts,
+                        );
+                        let explicitly_pinned = !explicitly_unpinned
+                            && rules_snap.pinned.iter().any(|sp| {
+                                same_app_identity(
+                                    &sp.id,
+                                    &sp.target,
+                                    &sp.name.to_ascii_lowercase(),
+                                    &item.id,
+                                    &item.target,
+                                    &item.name_lower,
+                                )
+                            });
+                        item.is_pinned = explicitly_pinned;
                         list.push(item);
                     }
                 }
@@ -166,6 +501,9 @@ impl AppCatalog {
                     b.is_pinned
                         .cmp(&a.is_pinned)
                         .then_with(|| a.name_lower.cmp(&b.name_lower))
+                        .then_with(|| {
+                            canonical_target_key(&a.target).cmp(&canonical_target_key(&b.target))
+                        })
                 });
             }
             version.store(next_catalog_version(), Ordering::Release);
@@ -629,8 +967,9 @@ fn walk_links(dir: &Path, out: &mut Vec<AppEntry>, depth: usize) {
                 continue;
             }
             let target = path.to_string_lossy().to_string();
+            let norm_target = canonical_target_key(&target);
             out.push(AppEntry {
-                id: format!("lnk:{}", lower),
+                id: format!("lnk:{norm_target}"),
                 name,
                 subtitle: "Application".to_string(),
                 target,
@@ -1619,5 +1958,92 @@ mod tests {
                 results.iter().map(|e| (&e.name, &e.target)).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn distinct_same_name_shortcuts_persist_independent_start_pin_state_across_reload_reset_and_rescan() {
+        let make_dock_item = |id: &str, name: &str, target: &str| DockAppItem {
+            id: id.into(),
+            name: name.into(),
+            launch_target: target.into(),
+            exe_path: target.into(),
+            package_family: None,
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+
+        let term_a = make_dock_item("pin:term_a", "Terminal", r"C:\ToolsA\Terminal.exe");
+        let term_b = make_dock_item("pin:term_b", "Terminal", r"C:\ToolsB\Terminal.exe");
+        let dock_pinned = vec![term_a.clone(), term_b.clone()];
+
+        // Both distinct same-name apps start pinned independently without conflation
+        let cat = AppCatalog::build_initial(&dock_pinned, &[], &[]);
+        assert!(cat.is_start_pinned(&term_a));
+        assert!(cat.is_start_pinned(&term_b));
+
+        // Unpin only Terminal A; Terminal B must remain pinned
+        cat.set_start_pinned(&term_a, false);
+        assert!(!cat.is_start_pinned(&term_a));
+        assert!(cat.is_start_pinned(&term_b));
+
+        // Reload with persisted target-scoped unpin key keeps A unpinned and B pinned
+        let key_a = stable_start_pin_key(&term_a.id, &term_a.launch_target, &term_a.name);
+        let reloaded = AppCatalog::build_initial(&dock_pinned, &[], std::slice::from_ref(&key_a));
+        assert!(!reloaded.is_start_pinned(&term_a));
+        assert!(reloaded.is_start_pinned(&term_b));
+
+        // Background rescan returning both same-name shortcuts preserves both entries & pin states
+        let handle = reloaded.spawn_scan(move || {
+            vec![
+                AppEntry {
+                    id: r"lnk:c:\toolsa\terminal.exe".into(),
+                    name: "Terminal".into(),
+                    subtitle: "Application".into(),
+                    target: r"C:\ToolsA\Terminal.exe".into(),
+                    is_pinned: false,
+                    is_system: false,
+                    name_lower: "terminal".into(),
+                    subtitle_lower: "application".into(),
+                },
+                AppEntry {
+                    id: r"lnk:c:\toolsb\terminal.exe".into(),
+                    name: "Terminal".into(),
+                    subtitle: "Application".into(),
+                    target: r"C:\ToolsB\Terminal.exe".into(),
+                    is_pinned: false,
+                    is_system: false,
+                    name_lower: "terminal".into(),
+                    subtitle_lower: "application".into(),
+                },
+            ]
+        });
+        handle.join().unwrap();
+        assert!(!reloaded.is_start_pinned(&term_a));
+        assert!(reloaded.is_start_pinned(&term_b));
+        let terminals: Vec<_> = reloaded
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.name == "Terminal")
+            .collect();
+        assert_eq!(terminals.len(), 2, "both distinct same-name shortcuts must coexist");
+
+        // Ambiguous legacy bare name ("terminal") does not conflate two distinct same-name apps
+        let legacy_ambiguous = AppCatalog::build_initial(&dock_pinned, &[], &["terminal".into()]);
+        assert!(legacy_ambiguous.is_start_pinned(&term_a));
+        assert!(legacy_ambiguous.is_start_pinned(&term_b));
+
+        // Unambiguous legacy bare name still works for a single unique app
+        let single_dock = vec![term_a.clone()];
+        let legacy_unique = AppCatalog::build_initial(&single_dock, &[], &["terminal".into()]);
+        assert!(!legacy_unique.is_start_pinned(&term_a));
+
+        // Reset clears custom overrides and restores both default Dock-pinned Start entries
+        let reset = AppCatalog::build_initial(&dock_pinned, &[], &[]);
+        assert!(reset.is_start_pinned(&term_a));
+        assert!(reset.is_start_pinned(&term_b));
     }
 }

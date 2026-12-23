@@ -16,11 +16,11 @@
   <img src="site/public/screens/v170_dock_bar.png" alt="ChalzDock Liquid Glass Dock Bar on Windows 11" width="100%" />
 </p>
 <p align="center">
-  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.9.1 12-Module Dynamic Island Bento Home Hub" width="66%" />
+  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.9.2 12-Module Dynamic Island Bento Home Hub" width="66%" />
 </p>
 
 - Native **Direct3D 11 HLSL Liquid Glass Dock** with **Floating App Exposé** (click any multi-window Dock icon to fan out live zero-copy DWM previews over your wallpaper) + **12-module Dynamic Island** plus **QR Drop** local Wi-Fi file transfer.
-- Ships as a single **~4.11 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
+- Ships as a single **~4.19 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
 - Automatically reaps idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
 - Free, open-source (`GPL-3.0-only`), and local-first — zero telemetry, zero cloud accounts, zero ads.
 
@@ -78,7 +78,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ---
 
-## Visual Showcase (v1.9.1)
+## Visual Showcase (v1.9.2)
 
 <table>
   <tr>
@@ -142,7 +142,11 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ## Features & Keyboard Shortcuts
 
-**Flagship in `v1.9.1`:**
+**Flagship in `v1.9.2` ("Make It Yours"):**
+- **Hide/Show Dock Elements:** Toggle `System Monitor`, `Clock`, `Start Button`, `Search`, `Control Center`, `System Tray`, and `Recycle Bin` in `Settings → Widgets → DOCK ELEMENTS` (plus right-click shortcut on Dock widgets jumping straight to Widgets), cleanly collapsing width/height across all 4 Dock edges with zero orphan dividers or icon overlap.
+- **Richer App Right-Click Menu (Dock, Start Menu &amp; Spotlight):** Added `Run as Administrator` (preserving `.lnk` arguments &amp; working directory), `Open File Location` (Explorer `/select`), and `Pin to ChalzDock Start` / `Unpin from ChalzDock Start` across Dock icons, Start Menu tiles, and Spotlight app rows — with cursor-anchored high-DPI clamping, target-scoped pin identity, and atomic config save/rollback.
+- **Customizable Dynamic Island Hub &amp; Auto-Reflow:** Per-module visibility toggles in `Settings → Widgets → ISLAND HUB MODULES` (`Stats`, `Screen Time`, `File Converter`, `Alerts`, `Web Search`, `Status Ticker`, `Battery Health`) plus honoring `LIVE WIDGETS` (`Off`/`Dock`) in Hub; auto-reflows into 1–3 compact rows, skips hidden modules on scroll, keeps Dock-only widget clicks working cleanly, and adds an empty-Hub recovery card.
+- **Clearer Status Ticker &amp; Native UWP/Store App Icons:** Clarified Status Ticker (`"Custom pill banner"` + non-overlapping `LIVE PREVIEW` caption) and resolved hosted `ApplicationFrameWindow` child `CoreWindow` processes &amp; `shell:AppsFolder\<AUMID>` icons/launch targets so running Store/UWP apps (Settings, Media Player, Photos, etc.) display their real logos on the Dock with bounded `25ms` fallback and automatic icon retry redraw.
 - **System Tray Native Context Menus (Windows 11 &amp; 10, Zero DLL Injection):** Right-clicking any System Tray icon now opens the app's real native tray context menu directly via a lightweight local `Shell_TrayWnd` proxy (supporting legacy and `NOTIFYICON_VERSION_4` apps like Discord, Edge, Steam, and Yappity), with a clean Liquid Glass context menu (`Open App`, `Windows Tray Menu`, and 2-step `Quit App`) as automatic fallback — no accidental instant Stop prompts.
 - **Floating App Exposé (Multi-Window Dock Click):** Click any Dock icon with 2+ open windows to fan out live zero-copy DWM window previews directly over your wallpaper (`2-up`, `1+2 pyramid`, `2×2`, `2+3 pyramid`, `2×3`) with frosted title pills, hover/selection `×` close, and full keyboard navigation (`Arrows`/`Tab`/`Enter`/`Esc`).
 - **Battery 7-Day Curve &amp; BT Rings:** Tracks laptop battery health, voltage, wattage, cycle count, 7-day local charge history, and live Bluetooth device battery rings.
@@ -204,7 +208,7 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 <summary>Runtime &amp; worker architecture</summary>
 
 ```text
-ChalzDock.exe (~4.11 MiB · Single Native Rust EXE)
+ChalzDock.exe (~4.19 MiB · Single Native Rust EXE)
  ├── --watchdog mode     -> Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
  └── Main UI thread
       ├── Win32 Event Loop  (DwmFlush VSync -> 55ms Visualizers -> 150ms MsgWait idle sleep)
@@ -227,8 +231,7 @@ ChalzDock.exe (~4.11 MiB · Single Native Rust EXE)
 ## Privacy & License
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
-- **Release verification (`v1.9.1`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
-  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,314,112` bytes (`4.11 MiB`)
-  - **SHA-256:** `6BBF0CB60B1228E68751D5B722E179572A5E4E097AAC5FBBC95EACB841995C75` ([GitHub Releases `v1.9.1`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.1))
+- **Release verification (`v1.9.2`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** Verify exact size and `SHA256SUMS.txt` published alongside the binary on [GitHub Releases `v1.9.2`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.2).
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).

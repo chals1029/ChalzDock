@@ -132,15 +132,7 @@ impl SpotlightView {
     }
 
     fn inverse_open_point(&self, x: f32, y: f32) -> (f32, f32) {
-        if self.open_anim >= 0.999 {
-            return (x, y);
-        }
-        let t = self.open_anim.clamp(0.0, 1.0);
-        let scale = 0.96 + 0.04 * t;
-        let slide_y = (1.0 - t) * -10.0;
-        let cx = self.w * 0.5;
-        let cy = self.h * 0.35;
-        (cx + (x - cx) / scale, cy + (y - slide_y - cy) / scale)
+        inverse_spotlight_open_point(x, y, self.w, self.h, self.open_anim)
     }
 
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) -> bool {
@@ -180,6 +172,18 @@ impl SpotlightView {
             }
         }
         None
+    }
+
+    pub fn app_entry_at(&self, x: f32, y: f32) -> Option<(String, String)> {
+        spotlight_app_entry_at(
+            &self.rows,
+            &self.row_rects,
+            x,
+            y,
+            self.w,
+            self.h,
+            self.open_anim,
+        )
     }
 
     fn rebuild_rows(&mut self, catalog: &AppCatalog) {
@@ -552,6 +556,58 @@ fn build_spotlight_rows(
     rows
 }
 
+fn inverse_spotlight_open_point(x: f32, y: f32, w: f32, h: f32, open_anim: f32) -> (f32, f32) {
+    if open_anim >= 0.999 {
+        return (x, y);
+    }
+    let t = open_anim.clamp(0.0, 1.0);
+    let scale = 0.96 + 0.04 * t;
+    let slide_y = (1.0 - t) * -10.0;
+    let cx = w * 0.5;
+    let cy = h * 0.35;
+    (cx + (x - cx) / scale, cy + (y - slide_y - cy) / scale)
+}
+
+#[cfg(test)]
+fn compute_spotlight_row_rects(row_count: usize, w: f32) -> Vec<D2D_RECT_F> {
+    let mut rects = Vec::with_capacity(row_count);
+    let mut y = 66.0;
+    let row_h = 46.0;
+    for _ in 0..row_count {
+        rects.push(rect_f(12.0, y, w - 24.0, row_h - 4.0));
+        y += row_h;
+    }
+    rects
+}
+
+fn spotlight_app_entry_at(
+    rows: &[SpotRow],
+    row_rects: &[D2D_RECT_F],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    open_anim: f32,
+) -> Option<(String, String)> {
+    let (x, y) = inverse_spotlight_open_point(x, y, w, h, open_anim);
+    for (i, r) in row_rects.iter().enumerate() {
+        if point_in_rect(x, y, *r) {
+            if let Some(SpotRow {
+                action: SpotlightAction::Launch(target, name),
+                ..
+            }) = rows.get(i)
+            {
+                let trimmed = target.trim();
+                if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("action:") {
+                    return Some((target.clone(), name.clone()));
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
 fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
     if *open_anim >= 1.0 {
         return false;
@@ -566,7 +622,10 @@ fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_spotlight_rows, step_open_anim, SpotlightAction};
+    use super::{
+        build_spotlight_rows, compute_spotlight_row_rects, spotlight_app_entry_at, step_open_anim,
+        SpotRow, SpotlightAction, SPOTLIGHT_H, SPOTLIGHT_W,
+    };
     use crate::overlays::catalog::{AppCatalog, SpotlightCommandKind};
 
     #[test]
@@ -667,6 +726,85 @@ mod tests {
             empty_rows.len() <= 6,
             "expected at most 6 rows on empty query, got {}",
             empty_rows.len()
+        );
+    }
+
+    #[test]
+    fn spotlight_right_click_hits_only_real_launch_app_rows() {
+        let rows = vec![
+            SpotRow {
+                title: "= 4".into(),
+                subtitle: "2+2".into(),
+                badge: "CALC".into(),
+                icon_target: None,
+                action: SpotlightAction::CopyMath("4".into()),
+            },
+            SpotRow {
+                title: "Empty Recycle Bin".into(),
+                subtitle: "Command".into(),
+                badge: "CMD".into(),
+                icon_target: None,
+                action: SpotlightAction::RunCommand(SpotlightCommandKind::EmptyRecycleBin),
+            },
+            SpotRow {
+                title: "Notepad".into(),
+                subtitle: "App".into(),
+                badge: "APP".into(),
+                icon_target: Some(r"C:\Windows\notepad.exe".into()),
+                action: SpotlightAction::Launch(r"C:\Windows\notepad.exe".into(), "Notepad".into()),
+            },
+            SpotRow {
+                title: "Color Picker".into(),
+                subtitle: "Quick Tool".into(),
+                badge: "SYSTEM".into(),
+                icon_target: Some("action:color_picker".into()),
+                action: SpotlightAction::Launch("action:color_picker".into(), "Color Picker".into()),
+            },
+            SpotRow {
+                title: "Search Google".into(),
+                subtitle: "Web".into(),
+                badge: "WEB".into(),
+                icon_target: None,
+                action: SpotlightAction::WebSearch("notepad".into()),
+            },
+        ];
+        let w = SPOTLIGHT_W as f32;
+        let h = SPOTLIGHT_H as f32;
+        let rects = compute_spotlight_row_rects(rows.len(), w);
+
+        let center_of = |i: usize| {
+            (
+                (rects[i].left + rects[i].right) * 0.5,
+                (rects[i].top + rects[i].bottom) * 0.5,
+            )
+        };
+
+        // Math, Command, internal action:*, and Web rows return None
+        let (mx, my) = center_of(0);
+        assert_eq!(spotlight_app_entry_at(&rows, &rects, mx, my, w, h, 1.0), None);
+        let (cx, cy) = center_of(1);
+        assert_eq!(spotlight_app_entry_at(&rows, &rects, cx, cy, w, h, 1.0), None);
+        let (tx, ty) = center_of(3);
+        assert_eq!(spotlight_app_entry_at(&rows, &rects, tx, ty, w, h, 1.0), None);
+        let (wx, wy) = center_of(4);
+        assert_eq!(spotlight_app_entry_at(&rows, &rects, wx, wy, w, h, 1.0), None);
+
+        // Real Launch app row returns Some((target, name))
+        let (ax, ay) = center_of(2);
+        assert_eq!(
+            spotlight_app_entry_at(&rows, &rects, ax, ay, w, h, 1.0),
+            Some((r"C:\Windows\notepad.exe".into(), "Notepad".into()))
+        );
+
+        // Respects inverse_open_point mid-animation
+        let t = 0.5f32;
+        let scale = 0.96 + 0.04 * t;
+        let slide_y = (1.0 - t) * -10.0;
+        let screen_x = w * 0.5 + (ax - w * 0.5) * scale;
+        let screen_y = h * 0.35 + (ay - h * 0.35) * scale + slide_y;
+        assert_eq!(
+            spotlight_app_entry_at(&rows, &rects, screen_x, screen_y, w, h, t),
+            Some((r"C:\Windows\notepad.exe".into(), "Notepad".into()))
         );
     }
 }

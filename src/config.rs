@@ -518,6 +518,13 @@ const fn default_ticker_default_mins() -> u32 {
     15
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartPinnedApp {
+    pub id: String,
+    pub name: String,
+    pub target: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -594,12 +601,42 @@ pub struct AppConfig {
     pub widget_awake: WidgetPlacement,
     #[serde(default = "default_true")]
     pub dock_stats_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_start_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_search_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_audio_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_clock_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_tray_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_recycle_bin_enabled: bool,
     #[serde(default)]
     pub dock_battery_enabled: bool,
     #[serde(default)]
     pub dock_quick_tools_enabled: bool,
     #[serde(default)]
     pub dock_dnd_enabled: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_stats: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_screentime: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_converter: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_alerts: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_search: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_ticker: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_battery: bool,
+    #[serde(default)]
+    pub start_pinned_apps: Vec<StartPinnedApp>,
+    #[serde(default)]
+    pub start_unpinned_apps: Vec<String>,
     #[serde(default = "default_true")]
     pub global_shortcuts_enabled: bool,
     pub spotlight_hotkey: SpotlightHotkey,
@@ -679,9 +716,24 @@ impl Default for AppConfig {
             widget_shelf: WidgetPlacement::Island,
             widget_awake: WidgetPlacement::Island,
             dock_stats_enabled: true,
+            dock_start_enabled: true,
+            dock_search_enabled: true,
+            dock_audio_enabled: true,
+            dock_clock_enabled: true,
+            dock_tray_enabled: true,
+            dock_recycle_bin_enabled: true,
             dock_battery_enabled: false,
             dock_quick_tools_enabled: false,
             dock_dnd_enabled: false,
+            island_mod_stats: true,
+            island_mod_screentime: true,
+            island_mod_converter: true,
+            island_mod_alerts: true,
+            island_mod_search: true,
+            island_mod_ticker: true,
+            island_mod_battery: true,
+            start_pinned_apps: Vec::new(),
+            start_unpinned_apps: Vec::new(),
             global_shortcuts_enabled: true,
             spotlight_hotkey: SpotlightHotkey::AltSpace,
             theme: ThemePreset::SmokedObsidian,
@@ -844,16 +896,44 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
-        self.save_to(&Self::config_path());
+        let _ = self.try_save();
+    }
+
+    pub fn try_save(&self) -> std::io::Result<()> {
+        self.try_save_to(&Self::config_path())
+    }
+
+    pub fn try_save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        if path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                "config path is a directory",
+            ));
+        }
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "config path has no parent")
+        })?;
+        fs::create_dir_all(parent)?;
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let tmp = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+        fs::write(&tmp, json)?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn save_to(&self, path: &std::path::Path) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
-        }
+        let _ = self.try_save_to(path);
     }
 }
 
@@ -1706,6 +1786,107 @@ mod tests {
             let restored: AppConfig = serde_json::from_value(json).unwrap();
             assert_eq!(restored.dock_click_expose_enabled, enabled);
         }
+    }
+
+    #[test]
+    fn dock_elements_and_island_modules_default_true_on_legacy_json_and_round_trip() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":48}"#).unwrap();
+        assert!(legacy.dock_start_enabled);
+        assert!(legacy.dock_search_enabled);
+        assert!(legacy.dock_audio_enabled);
+        assert!(legacy.dock_clock_enabled);
+        assert!(legacy.dock_tray_enabled);
+        assert!(legacy.dock_recycle_bin_enabled);
+        assert!(legacy.island_mod_stats);
+        assert!(legacy.island_mod_screentime);
+        assert!(legacy.island_mod_converter);
+        assert!(legacy.island_mod_alerts);
+        assert!(legacy.island_mod_search);
+        assert!(legacy.island_mod_ticker);
+        assert!(legacy.island_mod_battery);
+        assert!(legacy.start_pinned_apps.is_empty());
+        assert!(legacy.start_unpinned_apps.is_empty());
+
+        let custom = AppConfig {
+            dock_start_enabled: false,
+            dock_search_enabled: false,
+            dock_audio_enabled: false,
+            dock_clock_enabled: false,
+            dock_tray_enabled: false,
+            dock_recycle_bin_enabled: false,
+            island_mod_stats: false,
+            island_mod_screentime: false,
+            island_mod_converter: false,
+            island_mod_alerts: false,
+            island_mod_search: false,
+            island_mod_ticker: false,
+            island_mod_battery: false,
+            start_pinned_apps: vec![StartPinnedApp {
+                id: "notepad".into(),
+                name: "Notepad".into(),
+                target: r"C:\Windows\notepad.exe".into(),
+            }],
+            start_unpinned_apps: vec!["edge".into()],
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_value(&custom).unwrap();
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(!restored.dock_start_enabled);
+        assert!(!restored.dock_search_enabled);
+        assert!(!restored.dock_audio_enabled);
+        assert!(!restored.dock_clock_enabled);
+        assert!(!restored.dock_tray_enabled);
+        assert!(!restored.dock_recycle_bin_enabled);
+        assert!(!restored.island_mod_stats);
+        assert!(!restored.island_mod_screentime);
+        assert!(!restored.island_mod_converter);
+        assert!(!restored.island_mod_alerts);
+        assert!(!restored.island_mod_search);
+        assert!(!restored.island_mod_ticker);
+        assert!(!restored.island_mod_battery);
+        assert_eq!(restored.start_pinned_apps, custom.start_pinned_apps);
+        assert_eq!(restored.start_unpinned_apps, custom.start_unpinned_apps);
+    }
+
+    #[test]
+    fn try_save_to_preserves_existing_config_on_unwritable_temp_path() {
+        let root = std::env::temp_dir().join(format!(
+            "chalzdock_cfg_save_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Valid save writes atomically and round-trips cleanly
+        let good_path = root.join("config.json");
+        let original = AppConfig {
+            dock_height: 54.0,
+            ..AppConfig::default()
+        };
+        original.try_save_to(&good_path).unwrap();
+        let before_raw = std::fs::read_to_string(&good_path).unwrap();
+        assert!(before_raw.contains("54.0"));
+
+        // Target path pointing at an existing directory fails cleanly with Err
+        let dir_as_file = root.join("blocked_dir");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+        let mutated = AppConfig {
+            dock_height: 60.0,
+            ..AppConfig::default()
+        };
+        assert!(mutated.try_save_to(&dir_as_file).is_err());
+
+        // File-as-parent path (cannot create parent directory) also fails with Err
+        let blocker_file = root.join("not_a_dir");
+        std::fs::write(&blocker_file, b"lock").unwrap();
+        let impossible_child = blocker_file.join("config.json");
+        assert!(mutated.try_save_to(&impossible_child).is_err());
+
+        // Previous good config file remains untouched and readable
+        let after_raw = std::fs::read_to_string(&good_path).unwrap();
+        assert_eq!(after_raw, before_raw);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {

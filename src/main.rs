@@ -15,7 +15,7 @@ use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
 use crate::config::{
     AppConfig, DockPosition, DockStackConfig, SavedWeatherLocation, SpotlightHotkey, StackColor,
-    StackIcon, MAX_DOCK_STACKS,
+    StackIcon, StartPinnedApp, MAX_DOCK_STACKS,
 };
 use crate::dock::{
     badge_keys_for_app_item, decode_custom_stack_icon, normalize_badge_app_key, DockAction,
@@ -32,11 +32,16 @@ use crate::island::{
 use crate::overlays::alt_tab_3d::{
     capture_window_bgra, AltTab3DView, AltTabWindowEntry, MAX_ALT_TAB_CARDS,
 };
-use crate::overlays::app_menu::{AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W};
+use crate::overlays::app_menu::{
+    AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W, START_PIN_LABEL, START_UNPIN_LABEL,
+};
 use crate::overlays::audio_popup::{
     AudioAction, AudioPopupOutcome, AudioPopupView, AUDIO_H, AUDIO_W,
 };
-use crate::overlays::catalog::{AppCatalog, SpotlightCommandKind};
+use crate::overlays::catalog::{
+    canonical_item_target, canonical_target_key, stable_start_pin_key, AppCatalog,
+    SpotlightCommandKind,
+};
 use crate::overlays::clipboard::{ClipboardAction, ClipboardView, CLIPBOARD_H, CLIPBOARD_W};
 use crate::overlays::clock_popup::{ClockPopupView, CLOCK_H, CLOCK_W};
 use crate::overlays::expose_popup::{ExposeAction, ExposePopup};
@@ -46,7 +51,8 @@ use crate::overlays::screen_tools::{
     capture_cursor_monitor, ScreenToolMode, ScreenToolOverlay, ScreenToolResult,
 };
 use crate::overlays::settings_popup::{
-    is_header_drag_point, ScanUiState, SettingsAction, SettingsWindowView, SETTINGS_H, SETTINGS_W,
+    is_header_drag_point, ScanUiState, SettingsAction, SettingsWindowView, WidgetsScrollTarget,
+    SETTINGS_H, SETTINGS_W,
 };
 use crate::overlays::spotlight::{SpotlightAction, SpotlightView, SPOTLIGHT_H, SPOTLIGHT_W};
 use crate::overlays::stack_popup::{StackAction, StackPopup, MAX_STACK_HEIGHT, STACK_WIDTH};
@@ -72,9 +78,11 @@ use crate::shell::win_key::{
     WM_CHALZDOCK_WIN_KEY,
 };
 use crate::shell::windows::{
-    activate_or_launch, close_app_windows, enumerate_running_windows, focus_window, launch_target,
-    load_pinned_apps, merge_dock_items, pin_app_to_dock, reorder_pinned_in_memory, save_pinned_apps,
-    try_save_pinned_apps, unpin_app_from_dock, DockAppItem,
+    activate_or_launch, apps_folder_id, close_app_windows, enumerate_running_windows,
+    extract_package_family, focus_window, is_application_frame_host, launch_target,
+    load_pinned_apps, merge_dock_items, open_file_location, pin_app_in_memory,
+    reorder_pinned_in_memory, resolve_lnk_target_path, run_as_administrator, save_pinned_apps,
+    try_save_pinned_apps, unpin_app_in_memory, CachedIcon, DockAppItem,
 };
 use crate::sys::audio::{AudioController, MicPrivacyMonitor};
 use crate::sys::awake::{AwakeController, AwakeMode};
@@ -271,6 +279,7 @@ enum UiEvent {
     StartMouseMove(f32, f32),
     StartMouseLeave,
     StartClick(f32, f32),
+    StartRightClick(f32, f32),
     StartWheel(i32),
     StartChar(char),
     StartKey(u16),
@@ -279,6 +288,7 @@ enum UiEvent {
     SpotMouseMove(f32, f32),
     SpotMouseLeave,
     SpotClick(f32, f32),
+    SpotlightRightClick(f32, f32),
     SpotChar(char),
     SpotKey(u16),
     SpotPaint,
@@ -365,6 +375,7 @@ enum UiEvent {
     StackPaint,
     StackDeactivate,
     OpenSettingsWindow,
+    OpenSettingsWidgets(WidgetsScrollTarget),
     SettingsMouseMove(f32, f32),
     SettingsMouseLeave { captured: bool },
     SettingsMouseDown(f32, f32),
@@ -437,6 +448,7 @@ struct HitState {
     preview_scale: f32,
     expose_scale: f32,
     stack_scale: f32,
+    app_menu_scale: f32,
 }
 
 impl Default for HitState {
@@ -465,6 +477,7 @@ impl Default for HitState {
             preview_scale: 1.0,
             expose_scale: 1.0,
             stack_scale: 1.0,
+            app_menu_scale: 1.0,
         }
     }
 }
@@ -1491,6 +1504,12 @@ unsafe extern "system" fn start_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             push_event(UiEvent::StartClick(x, y));
             return LRESULT(0);
         }
+        WM_RBUTTONUP => {
+            let scale = HIT_STATE.with(|h| h.borrow().start_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::StartRightClick(x, y));
+            return LRESULT(0);
+        }
         WM_MOUSEWHEEL => {
             push_event(UiEvent::StartWheel(unpack_wheel(wp)));
             return LRESULT(0);
@@ -1541,6 +1560,12 @@ unsafe extern "system" fn spot_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let scale = HIT_STATE.with(|h| h.borrow().spot_scale);
             let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::SpotClick(x, y));
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let scale = HIT_STATE.with(|h| h.borrow().spot_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
+            push_event(UiEvent::SpotlightRightClick(x, y));
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -2015,7 +2040,8 @@ unsafe extern "system" fn app_menu_wnd_proc(
     match msg {
         WM_MOUSEMOVE => {
             ensure_mouse_track(hwnd);
-            let (x, y) = unpack_xy(lp);
+            let scale = HIT_STATE.with(|h| h.borrow().app_menu_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::AppMenuMouseMove(x, y));
             return LRESULT(0);
         }
@@ -2025,7 +2051,8 @@ unsafe extern "system" fn app_menu_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let (x, y) = unpack_xy(lp);
+            let scale = HIT_STATE.with(|h| h.borrow().app_menu_scale);
+            let (x, y) = unpack_xy_with_scale(lp, scale);
             push_event(UiEvent::AppMenuClick(x, y));
             return LRESULT(0);
         }
@@ -3607,6 +3634,33 @@ fn should_close_pending_clip_deactivate(
     elapsed_since_open >= Duration::from_millis(260) && !clip_is_foreground
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMenuDeactivateAction {
+    DeferPending,
+    KeepOpen,
+    CloseNow,
+}
+
+fn classify_app_menu_deactivate(
+    elapsed_since_open: Duration,
+    app_menu_is_foreground: bool,
+) -> AppMenuDeactivateAction {
+    if elapsed_since_open < Duration::from_millis(260) {
+        AppMenuDeactivateAction::DeferPending
+    } else if app_menu_is_foreground {
+        AppMenuDeactivateAction::KeepOpen
+    } else {
+        AppMenuDeactivateAction::CloseNow
+    }
+}
+
+fn should_close_pending_app_menu_deactivate(
+    elapsed_since_open: Duration,
+    app_menu_is_foreground: bool,
+) -> bool {
+    elapsed_since_open >= Duration::from_millis(260) && !app_menu_is_foreground
+}
+
 fn hidden_overlay_parking_pos(
     virtual_left: i32,
     virtual_top: i32,
@@ -4459,10 +4513,18 @@ fn close_stack_popup(stack_pop: &mut LazyPopup<StackPopupHost>, stack_hwnd: HWND
     });
 }
 
-fn dock_items_signature(items: &[DockAppItem]) -> Vec<(String, bool, bool, usize)> {
+fn dock_items_signature(items: &[DockAppItem]) -> Vec<(String, bool, bool, usize, bool)> {
     items
         .iter()
-        .map(|it| (it.id.clone(), it.is_running, it.is_active, it.hwnds.len()))
+        .map(|it| {
+            (
+                it.id.clone(),
+                it.is_running,
+                it.is_active,
+                it.hwnds.len(),
+                it.icon.is_some(),
+            )
+        })
         .collect()
 }
 
@@ -4507,6 +4569,51 @@ fn apply_window_hit_rgn(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn compute_app_menu_popup_layout(
+    logical_w: f32,
+    logical_h: f32,
+    mon_work: RECT,
+    mon_bounds: RECT,
+    dock_pos: DockPosition,
+    dock_height: f32,
+    dock_bottom_gap: f32,
+    anchor_screen_px: (i32, i32),
+    dpi_scale: f32,
+) -> (f32, i32, i32, i32, i32) {
+    let (avail_w, avail_h) = popup_available_space_px(
+        mon_work,
+        mon_bounds,
+        dock_pos,
+        dock_height,
+        dock_bottom_gap,
+        12.0,
+        dpi_scale,
+    );
+    let scale = fitted_popup_scale(
+        logical_w.ceil().max(1.0) as u32,
+        logical_h.ceil().max(1.0) as u32,
+        dpi_scale,
+        avail_w,
+        avail_h,
+    );
+    let w_px = (logical_w * scale).floor().max(2.0) as i32;
+    let h_px = (logical_h * scale).floor().max(2.0) as i32;
+    let (mx, my) = anchor_popup_to_dock(
+        mon_work,
+        mon_bounds,
+        dock_pos,
+        dock_height,
+        dock_bottom_gap,
+        12.0,
+        anchor_screen_px,
+        w_px,
+        h_px,
+        dpi_scale,
+    );
+    (scale, mx, my, w_px, h_px)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_sized_app_menu_popup(
     app_menu_hwnd: HWND,
     amv: &mut AppMenuPopupView,
@@ -4518,9 +4625,7 @@ fn show_sized_app_menu_popup(
     fallback_local: (f32, f32),
     cfg: &AppConfig,
     dpi_scale: f32,
-    app_menu_w_px: i32,
 ) {
-    let card_h_px = (amv.sync_surface_height(dpi_scale) * dpi_scale).round() as i32;
     let anchor = dock_action_anchor_screen(
         dock_origin,
         dock_view,
@@ -4528,26 +4633,366 @@ fn show_sized_app_menu_popup(
         fallback_local,
         dpi_scale,
     );
-    let (mx, my) = anchor_popup_to_dock(
+    let (scale, mx, my, _, _) = compute_app_menu_popup_layout(
+        amv.w,
+        amv.card_height(),
         mon_work,
         mon_bounds,
         cfg.dock_position,
         cfg.dock_height,
         cfg.dock_bottom_gap,
-        12.0,
         anchor,
-        app_menu_w_px,
-        card_h_px,
         dpi_scale,
     );
-    show_overlay(
-        app_menu_hwnd,
-        mx,
-        my,
-        app_menu_w_px,
-        card_h_px,
-        cfg,
+    HIT_STATE.with(|h| h.borrow_mut().app_menu_scale = scale);
+    let (w_px, h_px) = amv.sync_surface_size(scale);
+    show_overlay(app_menu_hwnd, mx, my, w_px, h_px, cfg);
+}
+
+fn compute_app_menu_popup_layout_at_point(
+    logical_w: f32,
+    logical_h: f32,
+    mon_work: RECT,
+    cursor_px: (i32, i32),
+    dpi_scale: f32,
+) -> (f32, i32, i32, i32, i32) {
+    let pad = 8;
+    let avail_w = (mon_work.right - mon_work.left - pad * 2).max(1);
+    let avail_h = (mon_work.bottom - mon_work.top - pad * 2).max(1);
+    let scale = fitted_popup_scale(
+        logical_w.ceil().max(1.0) as u32,
+        logical_h.ceil().max(1.0) as u32,
+        dpi_scale,
+        avail_w,
+        avail_h,
     );
+    let w_px = (logical_w * scale).floor().max(2.0) as i32;
+    let h_px = (logical_h * scale).floor().max(2.0) as i32;
+    let prefer_x = if cursor_px.0 + w_px <= mon_work.right - pad {
+        cursor_px.0
+    } else {
+        cursor_px.0 - w_px
+    };
+    let prefer_y = if cursor_px.1 + h_px <= mon_work.bottom - pad {
+        cursor_px.1
+    } else {
+        cursor_px.1 - h_px
+    };
+    let mx = safe_clamp(prefer_x, mon_work.left + pad, mon_work.right - w_px - pad);
+    let my = safe_clamp(prefer_y, mon_work.top + pad, mon_work.bottom - h_px - pad);
+    (scale, mx, my, w_px, h_px)
+}
+
+fn show_sized_app_menu_at_point(
+    app_menu_hwnd: HWND,
+    amv: &mut AppMenuPopupView,
+    mon_work: RECT,
+    cursor_px: (i32, i32),
+    cfg: &AppConfig,
+    dpi_scale: f32,
+) {
+    let (scale, mx, my, _, _) = compute_app_menu_popup_layout_at_point(
+        amv.w,
+        amv.card_height(),
+        mon_work,
+        cursor_px,
+        dpi_scale,
+    );
+    HIT_STATE.with(|h| h.borrow_mut().app_menu_scale = scale);
+    let (w_px, h_px) = amv.sync_surface_size(scale);
+    show_overlay(app_menu_hwnd, mx, my, w_px, h_px, cfg);
+}
+
+fn resolve_app_menu_item(
+    dock_items: &[DockAppItem],
+    active_menu_item: Option<&DockAppItem>,
+    id: &str,
+) -> Option<DockAppItem> {
+    dock_items
+        .iter()
+        .find(|it| it.id == id)
+        .cloned()
+        .or_else(|| active_menu_item.filter(|it| it.id == id).cloned())
+}
+
+fn apply_dock_pin_toggle_with_saver<F>(
+    pinned_apps: &mut Vec<DockAppItem>,
+    item: &DockAppItem,
+    saver: F,
+) -> std::io::Result<Option<(bool, String, String)>>
+where
+    F: FnOnce(&[DockAppItem]) -> std::io::Result<()>,
+{
+    let mut candidate = pinned_apps.clone();
+    let next_pinned = !item.is_pinned;
+    let changed = if item.is_pinned {
+        unpin_app_in_memory(&mut candidate, &item.id)
+    } else {
+        pin_app_in_memory(&mut candidate, item)
+    };
+    if !changed {
+        return Ok(None);
+    }
+    saver(&candidate)?;
+    *pinned_apps = candidate;
+    let (title, body) = if next_pinned {
+        ("Pinned to Dock".to_string(), item.name.clone())
+    } else {
+        (
+            "Unpinned".to_string(),
+            format!("{} removed from Dock", item.name),
+        )
+    };
+    Ok(Some((next_pinned, title, body)))
+}
+
+fn is_shortcut_target(raw: &str) -> bool {
+    Path::new(raw.trim().trim_matches('"').trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+fn find_matching_dock_item(
+    dock_items: &[DockAppItem],
+    target: &str,
+) -> Option<DockAppItem> {
+    let target_norm = canonical_target_key(target);
+    let target_aumid = apps_folder_id(target);
+    let target_is_lnk = is_shortcut_target(target);
+
+    let mut best_score = 0u8;
+    let mut best_item: Option<&DockAppItem> = None;
+    let mut tie_at_best = false;
+
+    for item in dock_items {
+        let item_target_norm = canonical_target_key(&item.launch_target);
+        let item_exe_norm = canonical_target_key(&item.exe_path);
+        let item_aumid = apps_folder_id(&item.launch_target);
+        let item_is_lnk = is_shortcut_target(&item.launch_target);
+
+        let score = if let (Some(a), Some(b)) = (item_aumid, target_aumid) {
+            if a.eq_ignore_ascii_case(b) {
+                6
+            } else {
+                0
+            }
+        } else if !target_norm.is_empty() && item_target_norm == target_norm {
+            5
+        } else if !target_is_lnk
+            && !item_is_lnk
+            && target_aumid.is_none()
+            && item_aumid.is_none()
+            && !target_norm.is_empty()
+            && !is_application_frame_host(target)
+            && !item_exe_norm.is_empty()
+            && !is_application_frame_host(&item.exe_path)
+            && item_exe_norm == target_norm
+            && (item_target_norm.is_empty() || item_target_norm == target_norm)
+        {
+            4
+        } else {
+            0
+        };
+
+        if score == 0 {
+            continue;
+        }
+        match score.cmp(&best_score) {
+            std::cmp::Ordering::Greater => {
+                best_score = score;
+                best_item = Some(item);
+                tie_at_best = false;
+            }
+            std::cmp::Ordering::Equal => {
+                tie_at_best = true;
+            }
+            std::cmp::Ordering::Less => {}
+        }
+    }
+
+    if tie_at_best {
+        return None;
+    }
+    best_item.cloned()
+}
+
+fn build_context_menu_item(
+    dock_items: &[DockAppItem],
+    catalog: &AppCatalog,
+    target: &str,
+    name: &str,
+) -> DockAppItem {
+    let trimmed_target = target.trim().trim_matches('"').trim();
+    let target_path = Path::new(trimmed_target);
+    let is_lnk = is_shortcut_target(trimmed_target);
+    let resolved_lnk = if is_lnk && target_path.is_file() {
+        resolve_lnk_target_path(target_path)
+    } else {
+        None
+    };
+
+    if let Some(mut live) = find_matching_dock_item(dock_items, trimmed_target) {
+        if live.icon.is_none() {
+            live.icon = catalog
+                .get_icon_async(trimmed_target)
+                .or_else(|| extract_icon(trimmed_target, 64));
+        }
+        return live;
+    }
+
+    let lower = trimmed_target.to_ascii_lowercase();
+    let exe_path = if let Some(ref resolved) = resolved_lnk {
+        resolved.to_ascii_lowercase()
+    } else if !lower.starts_with("shell:")
+        && !lower.starts_with("ms-")
+        && !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        lower.clone()
+    } else {
+        String::new()
+    };
+
+    let package_family = extract_package_family(trimmed_target).or_else(|| {
+        (!exe_path.is_empty())
+            .then(|| extract_package_family(&exe_path))
+            .flatten()
+    });
+    let icon = catalog
+        .get_icon_async(trimmed_target)
+        .or_else(|| extract_icon(trimmed_target, 64))
+        .or_else(|| {
+            (!exe_path.is_empty())
+                .then(|| extract_icon(&exe_path, 64))
+                .flatten()
+        });
+    let id = format!("menu:{}", stable_start_pin_key("", trimmed_target, name));
+
+    DockAppItem {
+        id,
+        name: name.to_string(),
+        launch_target: trimmed_target.to_string(),
+        exe_path,
+        package_family,
+        is_pinned: false,
+        is_running: false,
+        is_active: false,
+        hwnds: Vec::new(),
+        window_titles: Vec::new(),
+        icon,
+    }
+}
+
+fn cursor_screen_point_or_fallback(hwnd: HWND, local_x: f32, local_y: f32, scale: f32) -> POINT {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        return pt;
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
+        POINT {
+            x: rc.left + (local_x * scale).round() as i32,
+            y: rc.top + (local_y * scale).round() as i32,
+        }
+    } else {
+        POINT {
+            x: (local_x * scale).round() as i32,
+            y: (local_y * scale).round() as i32,
+        }
+    }
+}
+
+fn monitor_and_dpi_for_point(pt: POINT, fallback_mon: MonitorMetrics) -> (MonitorMetrics, f32) {
+    let target_mon = enumerate_monitors()
+        .into_iter()
+        .find(|m| {
+            pt.x >= m.bounds.left
+                && pt.x < m.bounds.right
+                && pt.y >= m.bounds.top
+                && pt.y < m.bounds.bottom
+        })
+        .unwrap_or(fallback_mon);
+    let target_dpi = dpi_to_scale(monitor_dpi_for_rect(target_mon.bounds));
+    (target_mon, target_dpi)
+}
+
+fn apply_start_pin_toggle_with_saver<F>(
+    cfg: &mut AppConfig,
+    catalog: &AppCatalog,
+    item: &DockAppItem,
+    saver: F,
+) -> std::io::Result<(bool, String, String)>
+where
+    F: FnOnce(&AppConfig) -> std::io::Result<()>,
+{
+    let was_pinned = catalog.is_start_pinned(item);
+    let next_pinned = !was_pinned;
+    let target = canonical_item_target(item);
+    let norm_target = canonical_target_key(&target);
+    let stable_key = stable_start_pin_key(&item.id, &target, &item.name);
+
+    let mut candidate = cfg.clone();
+    if next_pinned {
+        candidate.start_unpinned_apps.retain(|k| {
+            let kl = k.trim().to_ascii_lowercase();
+            kl != stable_key
+        });
+        let already_pinned = candidate.start_pinned_apps.iter().any(|sp| {
+            let sp_t = canonical_target_key(&sp.target);
+            if !norm_target.is_empty() && !sp_t.is_empty() {
+                sp_t == norm_target
+            } else {
+                sp.id.eq_ignore_ascii_case(&item.id)
+                    && sp.name.eq_ignore_ascii_case(&item.name)
+            }
+        });
+        if !already_pinned {
+            candidate.start_pinned_apps.push(StartPinnedApp {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                target,
+            });
+        }
+    } else {
+        candidate.start_pinned_apps.retain(|sp| {
+            let sp_t = canonical_target_key(&sp.target);
+            if !norm_target.is_empty() && !sp_t.is_empty() {
+                sp_t != norm_target
+            } else {
+                !(sp.id.eq_ignore_ascii_case(&item.id)
+                    && sp.name.eq_ignore_ascii_case(&item.name))
+            }
+        });
+        if !candidate
+            .start_unpinned_apps
+            .iter()
+            .any(|k| k.trim().eq_ignore_ascii_case(&stable_key))
+        {
+            candidate.start_unpinned_apps.push(stable_key);
+        }
+    }
+
+    saver(&candidate)?;
+    *cfg = candidate;
+    catalog.set_start_pinned(item, next_pinned);
+
+    let (title, body) = if next_pinned {
+        (
+            START_PIN_LABEL.replace("Pin to", "Pinned to"),
+            item.name.clone(),
+        )
+    } else {
+        (
+            START_UNPIN_LABEL.replace("Unpin from", "Unpinned from"),
+            format!("{} removed from ChalzDock Start", item.name),
+        )
+    };
+    Ok((next_pinned, title, body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5289,7 +5734,7 @@ fn main() {
     let mut clock_h_px = (CLOCK_H as f32 * clock_scale).round() as i32;
     let mut stats_w_px = (STATS_W as f32 * stats_scale).round() as i32;
     let mut stats_h_px = (STATS_H as f32 * stats_scale).round() as i32;
-    let mut app_menu_w_px = (APP_MENU_W as f32 * dpi_scale).round() as i32;
+    let app_menu_w_px = (APP_MENU_W as f32 * dpi_scale).round() as i32;
     let app_menu_h_px = (APP_MENU_H as f32 * dpi_scale).round() as i32;
 
     register_class(w!("ChalzDock_Bar"), dock_wnd_proc);
@@ -5749,6 +6194,7 @@ fn main() {
     let mut last_clock_caret_vis = false;
     let mut stats_pop: LazyPopup<StatsPopupView> = LazyPopup::default();
     let mut app_menu_pop: LazyPopup<AppMenuPopupView> = LazyPopup::default();
+    let mut app_menu_pending_deactivate = false;
     let mut preview_pop: LazyPopup<PreviewPopupHost> = LazyPopup::default();
     let mut preview_state = PreviewHoverState::default();
     let mut expose_pop: LazyPopup<ExposePopupHost> = LazyPopup::default();
@@ -5803,12 +6249,16 @@ fn main() {
 
     // Core services
     let mut pinned_apps = load_pinned_apps();
-    let mut catalog = AppCatalog::start(&pinned_apps);
+    let mut catalog = AppCatalog::start_with_pins(
+        &pinned_apps,
+        &cfg.start_pinned_apps,
+        &cfg.start_unpinned_apps,
+    );
     let mut last_catalog_entries_ver = catalog.entries_version();
     let mut last_catalog_icons_ver = catalog.icons_version();
     let mut dock_items: Vec<DockAppItem> = pinned_apps.clone();
     let mut last_dock_sig = dock_items_signature(&dock_items);
-    let mut icon_cache: HashMap<String, Option<RawIcon>> = HashMap::new();
+    let mut icon_cache: HashMap<String, CachedIcon> = HashMap::new();
     let mut audio = AudioController::new();
     let (mut audio_state, _) = audio.poll();
     let mic_mon = MicPrivacyMonitor::start();
@@ -6210,7 +6660,6 @@ fn main() {
                 clock_h_px = (CLOCK_H as f32 * clock_scale).round() as i32;
                 stats_w_px = (STATS_W as f32 * stats_scale).round() as i32;
                 stats_h_px = (STATS_H as f32 * stats_scale).round() as i32;
-                app_menu_w_px = (APP_MENU_W as f32 * dpi_scale).round() as i32;
                 (dock_origin_x, dock_origin_y, dock_w_px, dock_h_px) = reposition_dock_for_edge(
                     dock_hwnd,
                     &mut dock_view,
@@ -6750,63 +7199,100 @@ fn main() {
                                 force_dock_render = true;
                             }
                             DockAction::OpenMediaWidget => {
-                                dock_view.trigger_droplet_pulse(&cfg);
-                                force_dock_render = true;
-                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
-                                    island_view.expand_to_media();
-                                    force_island_render = true;
-                                } else {
-                                    media_svc.send(MediaCommand::TogglePlayPause);
+                                if cfg.widget_media.on_dock() {
+                                    dock_view.trigger_droplet_pulse(&cfg);
+                                    force_dock_render = true;
+                                    if dynamic_island_effectively_visible(
+                                        &cfg,
+                                        suppressed_fullscreen,
+                                    ) {
+                                        island_view.sync_module_visibility(&cfg);
+                                        if island_view.expand_to_media() {
+                                            force_island_render = true;
+                                        }
+                                    } else {
+                                        media_svc.send(MediaCommand::TogglePlayPause);
+                                    }
                                 }
                             }
                             DockAction::OpenWeatherWidget => {
-                                dock_view.trigger_droplet_pulse(&cfg);
-                                force_dock_render = true;
-                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
-                                    island_view.expand_to_weather();
-                                    force_island_render = true;
-                                } else {
-                                    weather_svc.request_refresh();
+                                if cfg.widget_weather.on_dock() {
+                                    dock_view.trigger_droplet_pulse(&cfg);
+                                    force_dock_render = true;
+                                    if dynamic_island_effectively_visible(
+                                        &cfg,
+                                        suppressed_fullscreen,
+                                    ) {
+                                        island_view.sync_module_visibility(&cfg);
+                                        if island_view.expand_to_weather() {
+                                            force_island_render = true;
+                                        }
+                                    } else {
+                                        weather_svc.request_refresh();
+                                    }
                                 }
                             }
                             DockAction::OpenAiWidget => {
-                                dock_view.trigger_droplet_pulse(&cfg);
-                                force_dock_render = true;
-                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
-                                    island_view.expand_to_ai();
-                                    force_island_render = true;
-                                } else {
-                                    for provider in AiProvider::ALL {
-                                        ai_mgr.request_refresh(provider);
+                                if cfg.widget_ai.on_dock() {
+                                    dock_view.trigger_droplet_pulse(&cfg);
+                                    force_dock_render = true;
+                                    if dynamic_island_effectively_visible(
+                                        &cfg,
+                                        suppressed_fullscreen,
+                                    ) {
+                                        island_view.sync_module_visibility(&cfg);
+                                        if island_view.expand_to_ai() {
+                                            force_island_render = true;
+                                        }
+                                    } else {
+                                        for provider in AiProvider::ALL {
+                                            ai_mgr.request_refresh(provider);
+                                        }
                                     }
                                 }
                             }
                             DockAction::OpenTimerWidget => {
-                                dock_view.trigger_droplet_pulse(&cfg);
-                                force_dock_render = true;
-                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
-                                    island_view.expand_to_timer();
-                                    force_island_render = true;
-                                } else {
-                                    island_view.timer_toggle();
+                                if cfg.widget_timer.on_dock() {
+                                    dock_view.trigger_droplet_pulse(&cfg);
+                                    force_dock_render = true;
+                                    if dynamic_island_effectively_visible(
+                                        &cfg,
+                                        suppressed_fullscreen,
+                                    ) {
+                                        island_view.sync_module_visibility(&cfg);
+                                        if island_view.expand_to_timer() {
+                                            force_island_render = true;
+                                        }
+                                    } else {
+                                        island_view.timer_toggle();
+                                    }
                                 }
                             }
                             DockAction::ToggleTimerWidget => {
-                                dock_view.trigger_droplet_pulse(&cfg);
-                                island_view.timer_toggle();
-                                force_dock_render = true;
-                                force_island_render = true;
+                                if cfg.widget_timer.on_dock() {
+                                    dock_view.trigger_droplet_pulse(&cfg);
+                                    island_view.timer_toggle();
+                                    force_dock_render = true;
+                                    force_island_render = true;
+                                }
                             }
                             DockAction::OpenShelfWidget => {
-                                dock_view.trigger_droplet_pulse(&cfg);
-                                force_dock_render = true;
-                                if dynamic_island_effectively_visible(&cfg, suppressed_fullscreen) {
-                                    island_view.expand_to_shelf();
-                                    force_island_render = true;
-                                } else if let Some(top_id) =
-                                    shelf_store.items().first().map(|item| item.id)
-                                {
-                                    let _ = shelf_store.copy_item_to_clipboard(top_id);
+                                if cfg.widget_shelf.on_dock() {
+                                    dock_view.trigger_droplet_pulse(&cfg);
+                                    force_dock_render = true;
+                                    if dynamic_island_effectively_visible(
+                                        &cfg,
+                                        suppressed_fullscreen,
+                                    ) {
+                                        island_view.sync_module_visibility(&cfg);
+                                        if island_view.expand_to_shelf() {
+                                            force_island_render = true;
+                                        }
+                                    } else if let Some(top_id) =
+                                        shelf_store.items().first().map(|item| item.id)
+                                    {
+                                        let _ = shelf_store.copy_item_to_clipboard(top_id);
+                                    }
                                 }
                             }
                             DockAction::CycleAwakeWidget => {
@@ -7092,7 +7578,9 @@ fn main() {
                                 if was_none {
                                     sync_all_popup_backdrops(&cfg, &popup_hwnds);
                                 }
-                                amv.open_for(&gfx, item);
+                                let is_start_pinned = catalog.is_start_pinned(&item);
+                                amv.open_for(&gfx, item, is_start_pinned);
+                                app_menu_pending_deactivate = false;
                                 overlay_opened_at = Instant::now();
                                 show_sized_app_menu_popup(
                                     app_menu_hwnd,
@@ -7105,11 +7593,44 @@ fn main() {
                                     (x, y),
                                     &cfg,
                                     dpi_scale,
-                                    app_menu_w_px,
                                 );
                                 amv.render(&cfg);
                             }
                         }
+                    }
+                    Some(
+                        DockAction::ToggleStatsPopup
+                        | DockAction::ToggleClockPopup
+                        | DockAction::ToggleStartMenu
+                        | DockAction::ToggleSpotlight
+                        | DockAction::ToggleTrayPopup
+                        | DockAction::OpenRecycleBin
+                        | DockAction::ToggleDndWidget
+                        | DockAction::StartColorPicker
+                        | DockAction::StartRegionSnip
+                        | DockAction::StartTextExtract,
+                    ) => {
+                        island_view.expanded = false;
+                        force_island_render = true;
+                        push_event(UiEvent::OpenSettingsWidgets(
+                            WidgetsScrollTarget::DockElements,
+                        ));
+                    }
+                    Some(
+                        DockAction::MediaPrevious
+                        | DockAction::MediaTogglePlayPause
+                        | DockAction::MediaNext
+                        | DockAction::OpenMediaWidget
+                        | DockAction::OpenWeatherWidget
+                        | DockAction::OpenAiWidget
+                        | DockAction::OpenTimerWidget
+                        | DockAction::ToggleTimerWidget
+                        | DockAction::OpenShelfWidget
+                        | DockAction::CycleAwakeWidget,
+                    ) => {
+                        island_view.expanded = false;
+                        force_island_render = true;
+                        push_event(UiEvent::OpenSettingsWidgets(WidgetsScrollTarget::Top));
                     }
                     None => {
                         island_view.expanded = false;
@@ -7265,6 +7786,20 @@ fn main() {
                                     weather_svc.clear_search();
                                     last_weather_search_version = u64::MAX;
                                     push_event(UiEvent::OpenSettingsWindow);
+                                }
+                                IslandAction::OpenIslandHubSettings => {
+                                    ai_analytics.cancel_pending();
+                                    last_ai_analytics_poll = None;
+                                    set_island_keyboard_focus(
+                                        island_hwnd,
+                                        false,
+                                        &mut weather_prev_fg,
+                                    );
+                                    weather_svc.clear_search();
+                                    last_weather_search_version = u64::MAX;
+                                    push_event(UiEvent::OpenSettingsWidgets(
+                                        WidgetsScrollTarget::IslandHubModules,
+                                    ));
                                 }
                                 IslandAction::SelectPage(i) => {
                                     let was_ai = island_view.current_page() == IslandPage::Ai;
@@ -7692,33 +8227,51 @@ fn main() {
                                 }
                             }
                             IslandAction::OpenNotificationsFromToast => {
-                                island_view.expanded = true;
-                                island_view.dismiss_toast();
-                                pending_notifs.clear();
-                                resume_pending_notif = false;
-                                if let Some(notif) = active_notif.take() {
-                                    if dock_badges.on_dismiss_notification(notif.id, &notif.app_name)
-                                        && sync_dock_badges(
-                                            &mut dock_view,
-                                            dock_badges.counts(),
-                                            cfg.dock_badges_enabled,
-                                        )
-                                    {
-                                        force_dock_render = true;
+                                match apply_island_toast_effect(
+                                    &IslandAction::OpenNotificationsFromToast,
+                                    cfg.island_mod_alerts,
+                                    &mut pending_notifs,
+                                    &mut resume_pending_notif,
+                                    &mut active_notif,
+                                    &mut dock_badges,
+                                ) {
+                                    ToastActionEffect::OpenedAlerts { badges_changed } => {
+                                        island_view.expanded = true;
+                                        island_view.dismiss_toast();
+                                        if badges_changed
+                                            && sync_dock_badges(
+                                                &mut dock_view,
+                                                dock_badges.counts(),
+                                                cfg.dock_badges_enabled,
+                                            )
+                                        {
+                                            force_dock_render = true;
+                                        }
                                     }
+                                    ToastActionEffect::Ignored
+                                    | ToastActionEffect::Dismissed { .. } => {}
                                 }
                             }
                             IslandAction::DismissToast => {
+                                let effect = apply_island_toast_effect(
+                                    &IslandAction::DismissToast,
+                                    cfg.island_mod_alerts,
+                                    &mut pending_notifs,
+                                    &mut resume_pending_notif,
+                                    &mut active_notif,
+                                    &mut dock_badges,
+                                );
                                 island_view.expanded = false;
                                 island_view.dismiss_toast();
-                                if let Some(notif) = active_notif.take() {
-                                    if dock_badges.on_dismiss_notification(notif.id, &notif.app_name)
-                                        && sync_dock_badges(
-                                            &mut dock_view,
-                                            dock_badges.counts(),
-                                            cfg.dock_badges_enabled,
-                                        )
-                                    {
+                                if let ToastActionEffect::Dismissed {
+                                    badges_changed: true,
+                                } = effect
+                                {
+                                    if sync_dock_badges(
+                                        &mut dock_view,
+                                        dock_badges.counts(),
+                                        cfg.dock_badges_enabled,
+                                    ) {
                                         force_dock_render = true;
                                     }
                                 }
@@ -7984,7 +8537,13 @@ fn main() {
                         force_island_render = true;
                     }
                 }
-                UiEvent::OpenSettingsWindow => {
+                UiEvent::OpenSettingsWindow | UiEvent::OpenSettingsWidgets(_) => {
+                    let widgets_scroll_target = match ev {
+                        UiEvent::OpenSettingsWidgets(scroll_to_dock_elements) => {
+                            Some(scroll_to_dock_elements)
+                        }
+                        _ => None,
+                    };
                     island_view.expanded = false;
                     island_view.close_weather_search();
                     island_view.close_web_search();
@@ -8009,6 +8568,12 @@ fn main() {
                     alt_tab_pop = LazyPopup::default();
                     force_island_render = true;
                     if settings_visible {
+                        if let Some(scroll_to_dock) = widgets_scroll_target {
+                            if let Some(sv) = settings_pop.as_mut() {
+                                sv.select_widgets_tab(scroll_to_dock);
+                                settings_dirty = true;
+                            }
+                        }
                         unsafe {
                             let _ = SetForegroundWindow(settings_hwnd);
                         }
@@ -8033,6 +8598,11 @@ fn main() {
                             })
                             .is_some()
                         {
+                            if let Some(scroll_to_dock) = widgets_scroll_target {
+                                if let Some(sv) = settings_pop.as_mut() {
+                                    sv.select_widgets_tab(scroll_to_dock);
+                                }
+                            }
                             if was_none {
                                 sync_all_popup_backdrops(&cfg, &popup_hwnds);
                             }
@@ -8175,6 +8745,7 @@ fn main() {
                     let old_island_visible =
                         dynamic_island_effectively_visible(&cfg, suppressed_fullscreen);
 
+                    // Non-config actions that do not write AppConfig
                     match action {
                         SettingsAction::Close => {
                             release_settings_capture(settings_hwnd);
@@ -8188,59 +8759,6 @@ fn main() {
                         SettingsAction::ExitChalzDock => {
                             running = false;
                             break;
-                        }
-                        SettingsAction::SetDockPosition(pos) => cfg.dock_position = pos,
-                        SettingsAction::SetDockHeight(v) => cfg.dock_height = v,
-                        SettingsAction::SetDockRadius(v) => cfg.dock_corner_radius = v,
-                        SettingsAction::SetDockBottomGap(v) => cfg.dock_bottom_gap = v,
-                        SettingsAction::SetDockOpacity(v) => cfg.dock_opacity = v,
-                        SettingsAction::ToggleMagnification => {
-                            cfg.magnification_enabled = !cfg.magnification_enabled;
-                        }
-                        SettingsAction::SetMagnificationScale(v) => cfg.magnification_max_scale = v,
-                        SettingsAction::ToggleSmartAutoHide => {
-                            cfg.smart_auto_hide = !cfg.smart_auto_hide
-                        }
-                        SettingsAction::ToggleDockFollowCursor => {
-                            cfg.dock_follow_cursor = !cfg.dock_follow_cursor;
-                            if !cfg.dock_follow_cursor && mon.bounds != primary_mon.bounds {
-                                switch_dock_monitor!(primary_mon);
-                            }
-                        }
-                        SettingsAction::ToggleDockBadges => {
-                            cfg.dock_badges_enabled = !cfg.dock_badges_enabled;
-                            sync_dock_badges(
-                                &mut dock_view,
-                                dock_badges.counts(),
-                                cfg.dock_badges_enabled,
-                            );
-                        }
-                        SettingsAction::ToggleLiquidLens => {
-                            cfg.liquid_lens_enabled = !cfg.liquid_lens_enabled;
-                        }
-                        SettingsAction::SetLaunchAnimation(v) => {
-                            cfg.launch_animation_enabled = v;
-                        }
-                        SettingsAction::SetWindowPreview(v) => {
-                            cfg.window_preview_enabled = v;
-                            if !v {
-                                close_preview_popup(
-                                    &mut preview_pop,
-                                    preview_hwnd,
-                                    &mut preview_state,
-                                );
-                            }
-                        }
-                        SettingsAction::SetDockClickExpose(v) => {
-                            cfg.dock_click_expose_enabled = v;
-                            if !v {
-                                close_expose_popup(
-                                    &mut expose_pop,
-                                    expose_hwnd,
-                                    &mut expose_state,
-                                    false,
-                                );
-                            }
                         }
                         SettingsAction::AddDockStack => {
                             if cfg.dock_stacks.len() < MAX_DOCK_STACKS
@@ -8269,14 +8787,6 @@ fn main() {
                                 }
                             }
                             continue;
-                        }
-                        SettingsAction::RemoveDockStack(ref id) => {
-                            cfg.dock_stacks.retain(|s| s.id != *id);
-                            if stack_pop.is_visible(|h| {
-                                h.visible && h.view.stack_id() == Some(id.as_str())
-                            }) {
-                                close_stack_popup(&mut stack_pop, stack_hwnd);
-                            }
                         }
                         SettingsAction::OpenStackCustomizer(ref id) => {
                             if let Some((idx, stack)) = cfg
@@ -8345,112 +8855,14 @@ fn main() {
                             }
                             continue;
                         }
-                        SettingsAction::ToggleAcrylic => {
-                            cfg.acrylic_backdrop = !cfg.acrylic_backdrop;
-                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
-                        }
-                        SettingsAction::SetTheme(preset) => {
-                            cfg.select_theme(preset);
-                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
-                            live_capture_ok = sync_all_capture_affinities(
-                                &cfg,
-                                dock_hwnd,
-                                island_hwnd,
-                                expose_hwnd,
-                                &popup_hwnds,
-                                alt_tab_hwnd,
-                            );
-                            let want_live =
-                                live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
-                            gfx.set_live_capture_allowed(want_live);
-                            if want_live {
-                                let _ = gfx.poll_live_backdrop();
-                            }
-                        }
-                        SettingsAction::ToggleGlassLiveRefraction => {
-                            cfg.glass_live_refraction = !cfg.glass_live_refraction;
-                            live_capture_ok = sync_all_capture_affinities(
-                                &cfg,
-                                dock_hwnd,
-                                island_hwnd,
-                                expose_hwnd,
-                                &popup_hwnds,
-                                alt_tab_hwnd,
-                            );
-                            let want_live =
-                                live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
-                            gfx.set_live_capture_allowed(want_live);
-                            if want_live {
-                                let _ = gfx.poll_live_backdrop();
-                            }
-                        }
-                        SettingsAction::SetGlassRefraction(v) => {
-                            cfg.glass_refraction = v;
-                        }
-                        SettingsAction::SetGlassDispersion(v) => {
-                            cfg.glass_dispersion = v;
-                        }
-                        SettingsAction::SetGlassFrost(v) => {
-                            cfg.glass_frost = v;
-                        }
-                        SettingsAction::SetGlassTint(v) => {
-                            cfg.glass_tint = v;
-                        }
-                        SettingsAction::ResetThemeGlass => {
-                            cfg.reset_theme_glass();
-                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
-                            live_capture_ok = sync_all_capture_affinities(
-                                &cfg,
-                                dock_hwnd,
-                                island_hwnd,
-                                expose_hwnd,
-                                &popup_hwnds,
-                                alt_tab_hwnd,
-                            );
-                            let want_live =
-                                live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
-                            gfx.set_live_capture_allowed(want_live);
-                            if want_live {
-                                let _ = gfx.poll_live_backdrop();
-                            }
-                        }
-                        SettingsAction::ToggleIslandEnabled => {
-                            cfg.dynamic_island_enabled = !cfg.dynamic_island_enabled;
-                        }
-                        SettingsAction::ToggleIslandHideFullscreen => {
-                            cfg.dynamic_island_hide_in_fullscreen = !cfg.dynamic_island_hide_in_fullscreen;
-                        }
-                        SettingsAction::ToggleIslandNotifications => {
-                            cfg.island_notifications_enabled = !cfg.island_notifications_enabled;
-                        }
-                        SettingsAction::ToggleSuppressNativeToasts => {
-                            cfg.island_suppress_native_toasts = !cfg.island_suppress_native_toasts;
-                        }
-                        SettingsAction::SetIslandScale(v) => cfg.dynamic_island_scale = v,
-                        SettingsAction::SetIslandOpacity(v) => cfg.dynamic_island_opacity = v,
-                        SettingsAction::SetIslandVisibilityMode(mode) => {
-                            cfg.island_visibility_mode = mode;
-                            island_view.set_visibility_mode(cfg.island_visibility_mode);
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetIslandHoverHideDelayMs(ms) => {
-                            if apply_island_hover_hide_delay(&mut cfg, ms) {
-                                island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
-                                settings_dirty = true;
-                            }
-                        }
-                        SettingsAction::ToggleScreenTime => {
-                            cfg.screen_time_enabled = !cfg.screen_time_enabled;
-                            screen_time.set_enabled(cfg.screen_time_enabled);
-                            last_screentime_query = None;
-                            settings_dirty = true;
-                        }
                         SettingsAction::ResetScreenTime => {
                             // Confirm disk persistence asynchronously via `take_reset_result()`
                             // before posting any success/error toast.
                             screen_time.reset_all();
                             last_screentime_version = 0;
                             last_screentime_query = None;
+                            force_island_render = true;
+                            continue;
                         }
                         SettingsAction::ToggleStartWithWindows => {
                             if set_start_with_windows(!startup_enabled) {
@@ -8458,310 +8870,13 @@ fn main() {
                             } else {
                                 startup_enabled = is_start_with_windows_enabled();
                             }
+                            continue;
                         }
                         SettingsAction::ToggleAiBlur => {
                             ai_blur_enabled = AiAccountStore::toggle_blur();
                             island_view.refresh_ai_accounts_cache();
-                        }
-                        SettingsAction::ToggleInterceptWinKey => {
-                            let target = !cfg.intercept_win_key;
-                            prune_dead_win_key_hook(&mut win_key_hook);
-                            if target
-                                || cfg.intercept_win_r
-                                || cfg.intercept_win_a
-                                || cfg.block_win_key_in_fullscreen
-                                || cfg.alt_tab_3d_enabled
-                            {
-                                if win_key_hook.is_none() {
-                                    if let Some(hook) = WinKeyHook::start_with_all_options(
-                                        dock_hwnd,
-                                        target,
-                                        cfg.intercept_win_r,
-                                        cfg.intercept_win_a,
-                                        cfg.block_win_key_in_fullscreen,
-                                        suppressed_fullscreen,
-                                    ) {
-                                        hook.set_alt_tab_enabled(cfg.alt_tab_3d_enabled);
-                                        win_key_hook = Some(hook);
-                                        cfg.intercept_win_key = target;
-                                    } else {
-                                        cfg.intercept_win_key = false;
-                                        surface_settings_feedback(
-                                            island_notifications_visible(&cfg, suppressed_fullscreen),
-                                            &mut island_view,
-                                            &gfx,
-                                            &mut pending_notifs,
-                                            resume_pending_notif,
-                                            "Windows Key Hook Failed",
-                                            "Could not install the low-level Windows key hook.",
-                                        );
-                                    }
-                                } else {
-                                    cfg.intercept_win_key = target;
-                                }
-                            } else {
-                                cfg.intercept_win_key = false;
-                            }
-                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
-                        }
-                        SettingsAction::ToggleInterceptWinR => {
-                            let target = !cfg.intercept_win_r;
-                            prune_dead_win_key_hook(&mut win_key_hook);
-                            if target
-                                || cfg.intercept_win_key
-                                || cfg.intercept_win_a
-                                || cfg.block_win_key_in_fullscreen
-                                || cfg.alt_tab_3d_enabled
-                            {
-                                if win_key_hook.is_none() {
-                                    if let Some(hook) = WinKeyHook::start_with_all_options(
-                                        dock_hwnd,
-                                        cfg.intercept_win_key,
-                                        target,
-                                        cfg.intercept_win_a,
-                                        cfg.block_win_key_in_fullscreen,
-                                        suppressed_fullscreen,
-                                    ) {
-                                        hook.set_alt_tab_enabled(cfg.alt_tab_3d_enabled);
-                                        win_key_hook = Some(hook);
-                                        cfg.intercept_win_r = target;
-                                    } else {
-                                        cfg.intercept_win_r = false;
-                                        surface_settings_feedback(
-                                            island_notifications_visible(&cfg, suppressed_fullscreen),
-                                            &mut island_view,
-                                            &gfx,
-                                            &mut pending_notifs,
-                                            resume_pending_notif,
-                                            "Windows Key Hook Failed",
-                                            "Could not install the low-level Windows key hook.",
-                                        );
-                                    }
-                                } else {
-                                    cfg.intercept_win_r = target;
-                                }
-                            } else {
-                                cfg.intercept_win_r = false;
-                            }
-                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
-                        }
-                        SettingsAction::SetInterceptWinA(v) => {
-                            prune_dead_win_key_hook(&mut win_key_hook);
-                            if v
-                                || cfg.intercept_win_key
-                                || cfg.intercept_win_r
-                                || cfg.block_win_key_in_fullscreen
-                                || cfg.alt_tab_3d_enabled
-                            {
-                                if win_key_hook.is_none() {
-                                    if let Some(hook) = WinKeyHook::start_with_all_options(
-                                        dock_hwnd,
-                                        cfg.intercept_win_key,
-                                        cfg.intercept_win_r,
-                                        v,
-                                        cfg.block_win_key_in_fullscreen,
-                                        suppressed_fullscreen,
-                                    ) {
-                                        hook.set_alt_tab_enabled(cfg.alt_tab_3d_enabled);
-                                        win_key_hook = Some(hook);
-                                        cfg.intercept_win_a = v;
-                                    } else {
-                                        cfg.intercept_win_a = false;
-                                        surface_settings_feedback(
-                                            island_notifications_visible(&cfg, suppressed_fullscreen),
-                                            &mut island_view,
-                                            &gfx,
-                                            &mut pending_notifs,
-                                            resume_pending_notif,
-                                            "Windows Key Hook Failed",
-                                            "Could not install the low-level Windows key hook.",
-                                        );
-                                    }
-                                } else {
-                                    cfg.intercept_win_a = v;
-                                }
-                            } else {
-                                cfg.intercept_win_a = false;
-                            }
-                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
-                        }
-                        SettingsAction::ToggleAltTab3D => {
-                            let target = !cfg.alt_tab_3d_enabled;
-                            prune_dead_win_key_hook(&mut win_key_hook);
-                            if target
-                                || cfg.intercept_win_key
-                                || cfg.intercept_win_r
-                                || cfg.intercept_win_a
-                                || cfg.block_win_key_in_fullscreen
-                            {
-                                if win_key_hook.is_none() {
-                                    if let Some(hook) = WinKeyHook::start_with_all_options(
-                                        dock_hwnd,
-                                        cfg.intercept_win_key,
-                                        cfg.intercept_win_r,
-                                        cfg.intercept_win_a,
-                                        cfg.block_win_key_in_fullscreen,
-                                        suppressed_fullscreen,
-                                    ) {
-                                        hook.set_alt_tab_enabled(target);
-                                        win_key_hook = Some(hook);
-                                        cfg.alt_tab_3d_enabled = target;
-                                    } else {
-                                        cfg.alt_tab_3d_enabled = false;
-                                        surface_settings_feedback(
-                                            island_notifications_visible(&cfg, suppressed_fullscreen),
-                                            &mut island_view,
-                                            &gfx,
-                                            &mut pending_notifs,
-                                            resume_pending_notif,
-                                            "Windows Key Hook Failed",
-                                            "Could not install the low-level Windows key hook.",
-                                        );
-                                    }
-                                } else {
-                                    cfg.alt_tab_3d_enabled = target;
-                                }
-                            } else {
-                                cfg.alt_tab_3d_enabled = false;
-                            }
-                            if !cfg.alt_tab_3d_enabled && alt_tab_open {
-                                close_alt_tab_overlay(
-                                    &mut alt_tab_pop,
-                                    alt_tab_hwnd,
-                                    &mut alt_tab_open,
-                                    &mut force_alt_tab_render,
-                                    &mut alt_tab_gen,
-                                    &mut alt_tab_capture_cancel,
-                                    win_key_hook.as_ref(),
-                                );
-                            }
-                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
-                            settings_dirty = true;
-                        }
-                        SettingsAction::ToggleAltTab3DReflections => {
-                            cfg.alt_tab_3d_reflections = !cfg.alt_tab_3d_reflections;
-                            if alt_tab_open {
-                                force_alt_tab_render = true;
-                            }
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetAltTab3DCardScale(v) => {
-                            cfg.alt_tab_3d_card_scale = v;
-                            if alt_tab_open {
-                                force_alt_tab_render = true;
-                            }
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetAltTab3DTiltDeg(v) => {
-                            cfg.alt_tab_3d_tilt_deg = v;
-                            if alt_tab_open {
-                                force_alt_tab_render = true;
-                            }
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetAltTab3DBackdropDim(v) => {
-                            cfg.alt_tab_3d_backdrop_dim = v;
-                            if alt_tab_open {
-                                force_alt_tab_render = true;
-                            }
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetWidgetMedia(placement) => {
-                            cfg.widget_media = placement;
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetWidgetWeather(placement) => {
-                            cfg.widget_weather = placement;
-                            settings_dirty = true;
-                        }
-                        SettingsAction::ToggleDockStats => {
-                            cfg.dock_stats_enabled = !cfg.dock_stats_enabled;
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetWidgetAi(placement) => {
-                            cfg.widget_ai = placement;
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetWidgetTimer(placement) => {
-                            cfg.widget_timer = placement;
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetWidgetShelf(placement) => {
-                            cfg.widget_shelf = placement;
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetWidgetAwake(placement) => {
-                            cfg.widget_awake = placement;
-                            settings_dirty = true;
-                        }
-                        SettingsAction::ToggleDockBattery => {
-                            cfg.dock_battery_enabled = !cfg.dock_battery_enabled;
-                            if cfg.dock_battery_enabled {
-                                stats_worker.request_battery_basic();
-                            }
-                            settings_dirty = true;
-                        }
-                        SettingsAction::ToggleDockQuickTools => {
-                            cfg.dock_quick_tools_enabled = !cfg.dock_quick_tools_enabled;
-                            settings_dirty = true;
-                        }
-                        SettingsAction::ToggleDockDnd => {
-                            cfg.dock_dnd_enabled = !cfg.dock_dnd_enabled;
-                            settings_dirty = true;
-                        }
-                        SettingsAction::SetGlobalShortcuts(v) => {
-                            cfg.global_shortcuts_enabled = v;
-                            let conflicts = sync_global_shortcuts(
-                                dock_hwnd,
-                                v,
-                                &mut global_shortcuts_state,
-                            );
-                            if v && !conflicts.is_empty() {
-                                requeue_interrupted_notification(
-                                    island_view.has_notification_toast(),
-                                    &mut active_notif,
-                                    &mut pending_notifs,
-                                    &mut resume_pending_notif,
-                                );
-                                island_view.post_toast(
-                                    "Global Hotkeys".into(),
-                                    format_shortcut_conflict_notice(&conflicts),
-                                    3600,
-                                );
-                            }
-                        }
-                        SettingsAction::SetSpotlightHotkey(hk) => {
-                            if registered_spotlight_hotkey != Some(hk) {
-                                let ok = match registered_spotlight_hotkey {
-                                    Some(active) => switch_spotlight_hotkey(dock_hwnd, active, hk),
-                                    None => register_spotlight_hotkey(dock_hwnd, hk),
-                                };
-                                if ok {
-                                    cfg.spotlight_hotkey = hk;
-                                    registered_spotlight_hotkey = Some(hk);
-                                } else {
-                                    let body = match hk {
-                                        SpotlightHotkey::AltSpace => {
-                                            "Another app is already using Alt+Space"
-                                        }
-                                        SpotlightHotkey::CtrlSpace => {
-                                            "Another app is already using Ctrl+Space"
-                                        }
-                                    };
-                                    surface_settings_feedback(
-                                        island_notifications_visible(&cfg, suppressed_fullscreen),
-                                        &mut island_view,
-                                        &gfx,
-                                        &mut pending_notifs,
-                                        resume_pending_notif,
-                                        "Shortcut unavailable",
-                                        body,
-                                    );
-                                }
-                            }
-                        }
-                        SettingsAction::ToggleAutoCheckUpdates => {
-                            cfg.auto_check_updates = !cfg.auto_check_updates;
+                            force_island_render = true;
+                            continue;
                         }
                         SettingsAction::CheckForUpdates => {
                             if spawn_update_check(&update_tx, &mut update_status) {
@@ -8806,7 +8921,10 @@ fn main() {
                             }
                             continue;
                         }
-                        SettingsAction::TriggerAutoScan { categories, quick_pin } => {
+                        SettingsAction::TriggerAutoScan {
+                            categories,
+                            quick_pin,
+                        } => {
                             if !categories.is_empty() {
                                 scan_status_note = Some(if quick_pin {
                                     "Scanning & pinning…".into()
@@ -8859,131 +8977,281 @@ fn main() {
                             );
                             continue;
                         }
-                        SettingsAction::ResetDefaults => {
-                            let prev_hotkey = cfg.spotlight_hotkey;
-                            let had_custom_weather = cfg.weather_location.is_some();
-                            cfg = AppConfig::default();
-                            island_view.set_dnd_active(cfg.dnd_enabled);
-                            if mon.bounds != primary_mon.bounds {
-                                switch_dock_monitor!(primary_mon);
+                        _ => {}
+                    }
+
+                    // Transactional config edits & ResetDefaults: reserve fallible OS resources
+                    // before saving, release only newly reserved resources on save failure, and
+                    // defer durable/runtime effects until persistence succeeds.
+                    let tx_outcome = {
+                        struct LiveSettingsTx<'a> {
+                            dock_hwnd: HWND,
+                            win_key_hook: &'a mut Option<WinKeyHook>,
+                            suppressed_fullscreen: bool,
+                            island_view: &'a mut DynamicIslandView,
+                            gfx: &'a GfxContext,
+                            pending_notifs: &'a mut VecDeque<SystemNotification>,
+                            resume_pending_notif: bool,
+                            settings_dirty: &'a mut bool,
+                            force_island_render: &'a mut bool,
+                            force_dock_render: &'a mut bool,
+                        }
+                        impl SettingsTxBackend for LiveSettingsTx<'_> {
+                            fn is_win_key_hook_alive(&mut self) -> bool {
+                                prune_dead_win_key_hook(self.win_key_hook);
+                                self.win_key_hook.is_some()
                             }
-                            sync_dock_badges(
-                                &mut dock_view,
-                                dock_badges.counts(),
-                                cfg.dock_badges_enabled,
-                            );
-                            island_view.set_visibility_mode(cfg.island_visibility_mode);
-                            island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
-                            island_view.sync_converter_and_ticker_config(&cfg);
-                            screen_time.set_enabled(cfg.screen_time_enabled);
-                            last_screentime_query = None;
-                            let _ = awake_ctrl.set_mode(AwakeMode::Off, Instant::now());
-                            island_view.set_awake_active(false);
-                            if let Some(av) = audio_pop.as_mut() {
-                                av.set_awake_badge(None);
-                                if av.visible {
-                                    audio_dirty = true;
-                                }
-                            }
-                            pending_manual_update_toast = None;
-                            dock_view.clear_stack_custom_icons();
-                            stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
-                            close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
-                            close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
-                            close_stack_popup(&mut stack_pop, stack_hwnd);
-                            if had_custom_weather && weather_started {
-                                weather_svc.set_custom_location(None);
-                                weather_snap = weather_svc.snapshot();
-                                last_weather_version = weather_svc.version();
-                            }
-                            sync_all_popup_backdrops(&cfg, &popup_hwnds);
-                            live_capture_ok = sync_all_capture_affinities(
-                                &cfg,
-                                dock_hwnd,
-                                island_hwnd,
-                                expose_hwnd,
-                                &popup_hwnds,
-                                alt_tab_hwnd,
-                            );
-                            gfx.set_live_capture_allowed(
-                                live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction,
-                            );
-                            AiAccountStore::set_blur_enabled(true);
-                            ai_blur_enabled = AiAccountStore::is_blur_enabled();
-                            island_view.refresh_ai_accounts_cache();
-                            prune_dead_win_key_hook(&mut win_key_hook);
-                            if should_keep_win_key_hook(&cfg) && win_key_hook.is_none() {
+                            fn start_win_key_hook(&mut self, next_cfg: &AppConfig) -> bool {
+                                prune_dead_win_key_hook(self.win_key_hook);
                                 if let Some(hook) = WinKeyHook::start_with_all_options(
-                                    dock_hwnd,
-                                    cfg.intercept_win_key,
-                                    cfg.intercept_win_r,
-                                    cfg.intercept_win_a,
-                                    cfg.block_win_key_in_fullscreen,
-                                    suppressed_fullscreen,
+                                    self.dock_hwnd,
+                                    next_cfg.intercept_win_key,
+                                    next_cfg.intercept_win_r,
+                                    next_cfg.intercept_win_a,
+                                    next_cfg.block_win_key_in_fullscreen,
+                                    self.suppressed_fullscreen,
                                 ) {
-                                    win_key_hook = Some(hook);
+                                    hook.set_alt_tab_enabled(next_cfg.alt_tab_3d_enabled);
+                                    *self.win_key_hook = Some(hook);
+                                    true
                                 } else {
-                                    cfg.intercept_win_key = false;
-                                    cfg.intercept_win_r = false;
-                                    cfg.intercept_win_a = false;
-                                    cfg.block_win_key_in_fullscreen = false;
-                                    cfg.alt_tab_3d_enabled = false;
-                                    surface_settings_feedback(
-                                        island_notifications_visible(&cfg, suppressed_fullscreen),
-                                        &mut island_view,
-                                        &gfx,
-                                        &mut pending_notifs,
-                                        resume_pending_notif,
-                                        "Windows Key Hook Failed",
-                                        "Could not install the low-level Windows key hook.",
-                                    );
+                                    false
                                 }
                             }
-                            sync_win_key_hook_options(&cfg, &mut win_key_hook);
-                            let conflicts = sync_global_shortcuts(
-                                dock_hwnd,
-                                cfg.global_shortcuts_enabled,
-                                &mut global_shortcuts_state,
-                            );
-                            if cfg.global_shortcuts_enabled && !conflicts.is_empty() {
-                                requeue_interrupted_notification(
-                                    island_view.has_notification_toast(),
-                                    &mut active_notif,
-                                    &mut pending_notifs,
-                                    &mut resume_pending_notif,
-                                );
-                                island_view.post_toast(
-                                    "Global Hotkeys".into(),
-                                    format_shortcut_conflict_notice(&conflicts),
-                                    3600,
+                            fn sync_win_key_hook(&mut self, active_cfg: &AppConfig) {
+                                sync_win_key_hook_options(active_cfg, self.win_key_hook);
+                            }
+                            fn register_spotlight_hotkey(&mut self, hk: SpotlightHotkey) -> bool {
+                                register_spotlight_hotkey(self.dock_hwnd, hk)
+                            }
+                            fn unregister_spotlight_hotkey(&mut self, hk: SpotlightHotkey) {
+                                unregister_spotlight_hotkey(self.dock_hwnd, hk);
+                            }
+                            fn save_config(&mut self, next_cfg: &AppConfig) -> std::io::Result<()> {
+                                next_cfg.try_save()
+                            }
+                            fn apply_committed_effects(
+                                &mut self,
+                                _action: &SettingsAction,
+                                _prev_cfg: &AppConfig,
+                                _cfg: &AppConfig,
+                            ) {
+                            }
+                            fn emit_feedback(
+                                &mut self,
+                                feedback: SettingsFeedback,
+                                active_cfg: &AppConfig,
+                            ) {
+                                let (title, body) = settings_feedback_message(feedback);
+                                surface_settings_feedback(
+                                    island_notifications_visible(
+                                        active_cfg,
+                                        self.suppressed_fullscreen,
+                                    ),
+                                    self.island_view,
+                                    self.gfx,
+                                    self.pending_notifs,
+                                    self.resume_pending_notif,
+                                    title,
+                                    body,
                                 );
                             }
-                            if registered_spotlight_hotkey != Some(cfg.spotlight_hotkey) {
-                                let ok = match registered_spotlight_hotkey {
-                                    Some(active) => {
-                                        switch_spotlight_hotkey(dock_hwnd, active, cfg.spotlight_hotkey)
-                                    }
-                                    None => register_spotlight_hotkey(dock_hwnd, cfg.spotlight_hotkey),
-                                };
-                                if ok {
-                                    registered_spotlight_hotkey = Some(cfg.spotlight_hotkey);
-                                } else {
-                                    cfg.spotlight_hotkey = prev_hotkey;
-                                    surface_settings_feedback(
-                                        island_notifications_visible(&cfg, suppressed_fullscreen),
-                                        &mut island_view,
-                                        &gfx,
-                                        &mut pending_notifs,
-                                        resume_pending_notif,
-                                        "Shortcut unavailable",
-                                        "Another app is already using Alt+Space",
-                                    );
-                                }
+                            fn reconcile_ui_after_abort(&mut self, _active_cfg: &AppConfig) {
+                                *self.settings_dirty = true;
+                                *self.force_island_render = true;
+                                *self.force_dock_render = true;
                             }
                         }
+
+                        let mut live_tx = LiveSettingsTx {
+                            dock_hwnd,
+                            win_key_hook: &mut win_key_hook,
+                            suppressed_fullscreen,
+                            island_view: &mut island_view,
+                            gfx: &gfx,
+                            pending_notifs: &mut pending_notifs,
+                            resume_pending_notif,
+                            settings_dirty: &mut settings_dirty,
+                            force_island_render: &mut force_island_render,
+                            force_dock_render: &mut force_dock_render,
+                        };
+                        begin_and_save_settings_tx(
+                            &action,
+                            &mut cfg,
+                            &mut registered_spotlight_hotkey,
+                            &mut live_tx,
+                        )
+                    };
+                    let (prev_cfg, deferred_warnings) = match tx_outcome {
+                        SettingsTxOutcome::NoOp | SettingsTxOutcome::Aborted { .. } => continue,
+                        SettingsTxOutcome::Committed { prev_cfg, warnings } => {
+                            (*prev_cfg, warnings)
+                        }
+                    };
+
+                    // Apply deferred runtime & durable effects only after persistence succeeded
+                    island_view.set_visibility_mode(cfg.island_visibility_mode);
+                    island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
+                    island_view.sync_module_visibility(&cfg);
+                    if cfg.screen_time_enabled != prev_cfg.screen_time_enabled
+                        || matches!(action, SettingsAction::ResetDefaults)
+                    {
+                        screen_time.set_enabled(cfg.screen_time_enabled);
+                        last_screentime_query = None;
                     }
-                    cfg.clamp_in_place();
-                    cfg.save();
+                    if (!cfg.dock_follow_cursor
+                        && (prev_cfg.dock_follow_cursor
+                            || matches!(action, SettingsAction::ResetDefaults)))
+                        && mon.bounds != primary_mon.bounds
+                    {
+                        switch_dock_monitor!(primary_mon);
+                    }
+                    if cfg.dock_badges_enabled != prev_cfg.dock_badges_enabled
+                        || matches!(action, SettingsAction::ResetDefaults)
+                    {
+                        sync_dock_badges(
+                            &mut dock_view,
+                            dock_badges.counts(),
+                            cfg.dock_badges_enabled,
+                        );
+                    }
+                    if !cfg.window_preview_enabled && prev_cfg.window_preview_enabled {
+                        close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                    }
+                    if !cfg.dock_click_expose_enabled && prev_cfg.dock_click_expose_enabled {
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
+                    }
+                    if let SettingsAction::RemoveDockStack(ref id) = action {
+                        if stack_pop.is_visible(|h| {
+                            h.visible && h.view.stack_id() == Some(id.as_str())
+                        }) {
+                            close_stack_popup(&mut stack_pop, stack_hwnd);
+                        }
+                    }
+                    if !cfg.alt_tab_3d_enabled && alt_tab_open {
+                        close_alt_tab_overlay(
+                            &mut alt_tab_pop,
+                            alt_tab_hwnd,
+                            &mut alt_tab_open,
+                            &mut force_alt_tab_render,
+                            &mut alt_tab_gen,
+                            &mut alt_tab_capture_cancel,
+                            win_key_hook.as_ref(),
+                        );
+                    }
+                    if alt_tab_open
+                        && matches!(
+                            action,
+                            SettingsAction::ToggleAltTab3DReflections
+                                | SettingsAction::SetAltTab3DCardScale(_)
+                                | SettingsAction::SetAltTab3DTiltDeg(_)
+                                | SettingsAction::SetAltTab3DBackdropDim(_)
+                                | SettingsAction::ResetDefaults
+                        )
+                    {
+                        force_alt_tab_render = true;
+                    }
+                    if cfg.dock_battery_enabled && !prev_cfg.dock_battery_enabled {
+                        stats_worker.request_battery_basic();
+                    }
+                    if matches!(
+                        action,
+                        SettingsAction::SetTheme(_)
+                            | SettingsAction::ToggleGlassLiveRefraction
+                            | SettingsAction::ResetThemeGlass
+                            | SettingsAction::ResetDefaults
+                    ) {
+                        sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                        live_capture_ok = sync_all_capture_affinities(
+                            &cfg,
+                            dock_hwnd,
+                            island_hwnd,
+                            expose_hwnd,
+                            &popup_hwnds,
+                            alt_tab_hwnd,
+                        );
+                        let want_live =
+                            live_capture_ok && cfg.is_liquid_glass() && cfg.glass_live_refraction;
+                        gfx.set_live_capture_allowed(want_live);
+                        if want_live && !matches!(action, SettingsAction::ResetDefaults) {
+                            let _ = gfx.poll_live_backdrop();
+                        }
+                    }
+                    if matches!(
+                        action,
+                        SettingsAction::SetGlobalShortcuts(_) | SettingsAction::ResetDefaults
+                    ) {
+                        let conflicts = sync_global_shortcuts(
+                            dock_hwnd,
+                            cfg.global_shortcuts_enabled,
+                            &mut global_shortcuts_state,
+                        );
+                        if cfg.global_shortcuts_enabled && !conflicts.is_empty() {
+                            requeue_interrupted_notification(
+                                island_view.has_notification_toast(),
+                                &mut active_notif,
+                                &mut pending_notifs,
+                                &mut resume_pending_notif,
+                            );
+                            island_view.post_toast(
+                                "Global Hotkeys".into(),
+                                format_shortcut_conflict_notice(&conflicts),
+                                3600,
+                            );
+                        }
+                    }
+                    if matches!(action, SettingsAction::ResetDefaults) {
+                        let had_custom_weather = prev_cfg.weather_location.is_some();
+                        catalog = AppCatalog::start_with_pins(
+                            &pinned_apps,
+                            &cfg.start_pinned_apps,
+                            &cfg.start_unpinned_apps,
+                        );
+                        last_catalog_entries_ver = catalog.entries_version();
+                        last_catalog_icons_ver = catalog.icons_version();
+                        if let Some(sv) = spot_pop.as_mut() {
+                            sv.invalidate_catalog();
+                        }
+                        if let Some(stv) = start_pop.as_mut() {
+                            stv.invalidate_catalog();
+                        }
+                        island_view.set_dnd_active(cfg.dnd_enabled);
+                        island_view.sync_converter_and_ticker_config(&cfg);
+                        let _ = awake_ctrl.set_mode(AwakeMode::Off, Instant::now());
+                        island_view.set_awake_active(false);
+                        if let Some(av) = audio_pop.as_mut() {
+                            av.set_awake_badge(None);
+                            if av.visible {
+                                audio_dirty = true;
+                            }
+                        }
+                        pending_manual_update_toast = None;
+                        dock_view.clear_stack_custom_icons();
+                        stack_icons_rx = spawn_stack_custom_icons_loader(&cfg.dock_stacks);
+                        close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
+                        close_stack_popup(&mut stack_pop, stack_hwnd);
+                        if had_custom_weather && weather_started {
+                            weather_svc.set_custom_location(None);
+                            weather_snap = weather_svc.snapshot();
+                            last_weather_version = weather_svc.version();
+                        }
+                        AiAccountStore::set_blur_enabled(true);
+                        ai_blur_enabled = AiAccountStore::is_blur_enabled();
+                        island_view.refresh_ai_accounts_cache();
+                    }
+                    for warning in deferred_warnings {
+                        let (title, body) = settings_feedback_message(warning);
+                        surface_settings_feedback(
+                            island_notifications_visible(&cfg, suppressed_fullscreen),
+                            &mut island_view,
+                            &gfx,
+                            &mut pending_notifs,
+                            resume_pending_notif,
+                            title,
+                            body,
+                        );
+                    }
                     force_island_render = true;
                     if cfg.dock_position != old_dock_position {
                         close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
@@ -9293,6 +9561,53 @@ fn main() {
                         }
                     }
                 }
+                UiEvent::StartRightClick(x, y) => {
+                    let entry = start_pop.view.as_ref().and_then(|sv| sv.app_entry_at(x, y));
+                    if let Some(entry) = entry {
+                        let start_scale = HIT_STATE.with(|h| h.borrow().start_scale);
+                        let cursor_pt = cursor_screen_point_or_fallback(start_hwnd, x, y, start_scale);
+                        close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
+                        close_stack_popup(&mut stack_pop, stack_hwnd);
+                        start_pop.close(start_hwnd, |v| v.visible = false);
+                        spot_pop.close(spot_hwnd, |v| v.visible = false);
+                        close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
+                        close_audio_popup(&mut audio_pop, audio_hwnd);
+                        clock_pop.close(clock_hwnd, |v| v.visible = false);
+                        close_stats_popup(&mut stats_pop, stats_hwnd);
+
+                        let item =
+                            build_context_menu_item(&dock_items, &catalog, &entry.target, &entry.name);
+                        let (target_mon, target_dpi) = monitor_and_dpi_for_point(cursor_pt, mon);
+                        let was_none = app_menu_pop.view.is_none();
+                        if let Some(amv) = app_menu_pop.get_or_init(|| {
+                            AppMenuPopupView::new(
+                                &gfx,
+                                app_menu_hwnd,
+                                target_dpi,
+                                cfg.acrylic_backdrop,
+                            )
+                        }) {
+                            if was_none {
+                                sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                            }
+                            let is_start_pinned = catalog.is_start_pinned(&item);
+                            amv.open_for(&gfx, item, is_start_pinned);
+                            app_menu_pending_deactivate = false;
+                            overlay_opened_at = Instant::now();
+                            show_sized_app_menu_at_point(
+                                app_menu_hwnd,
+                                amv,
+                                target_mon.work,
+                                (cursor_pt.x, cursor_pt.y),
+                                &cfg,
+                                target_dpi,
+                            );
+                            amv.render(&cfg);
+                        }
+                    }
+                }
                 UiEvent::StartPaint => {
                     if let Some(sv) = start_pop.as_mut() {
                         if sv.visible {
@@ -9395,6 +9710,52 @@ fn main() {
                             dispatch_quick_tool_action(tool, true, &mut screen_tool_ctx!());
                         }
                         force_island_render = true;
+                    }
+                }
+                UiEvent::SpotlightRightClick(x, y) => {
+                    let entry = spot_pop.view.as_ref().and_then(|sv| sv.app_entry_at(x, y));
+                    if let Some((target, name)) = entry {
+                        let spot_scale = HIT_STATE.with(|h| h.borrow().spot_scale);
+                        let cursor_pt = cursor_screen_point_or_fallback(spot_hwnd, x, y, spot_scale);
+                        close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                        close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
+                        close_stack_popup(&mut stack_pop, stack_hwnd);
+                        start_pop.close(start_hwnd, |v| v.visible = false);
+                        spot_pop.close(spot_hwnd, |v| v.visible = false);
+                        close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                        close_tray_popup(&mut tray_pop, tray_hwnd);
+                        close_audio_popup(&mut audio_pop, audio_hwnd);
+                        clock_pop.close(clock_hwnd, |v| v.visible = false);
+                        close_stats_popup(&mut stats_pop, stats_hwnd);
+
+                        let item = build_context_menu_item(&dock_items, &catalog, &target, &name);
+                        let (target_mon, target_dpi) = monitor_and_dpi_for_point(cursor_pt, mon);
+                        let was_none = app_menu_pop.view.is_none();
+                        if let Some(amv) = app_menu_pop.get_or_init(|| {
+                            AppMenuPopupView::new(
+                                &gfx,
+                                app_menu_hwnd,
+                                target_dpi,
+                                cfg.acrylic_backdrop,
+                            )
+                        }) {
+                            if was_none {
+                                sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                            }
+                            let is_start_pinned = catalog.is_start_pinned(&item);
+                            amv.open_for(&gfx, item, is_start_pinned);
+                            app_menu_pending_deactivate = false;
+                            overlay_opened_at = Instant::now();
+                            show_sized_app_menu_at_point(
+                                app_menu_hwnd,
+                                amv,
+                                target_mon.work,
+                                (cursor_pt.x, cursor_pt.y),
+                                &cfg,
+                                target_dpi,
+                            );
+                            amv.render(&cfg);
+                        }
                     }
                 }
                 UiEvent::SpotPaint => {
@@ -10325,8 +10686,13 @@ fn main() {
                     }
                 }
                 UiEvent::AppMenuClick(x, y) => {
+                    let active_menu_item = app_menu_pop
+                        .view
+                        .as_ref()
+                        .and_then(|amv| amv.current_item().cloned());
                     let act = app_menu_pop.as_mut().and_then(|amv| amv.on_click(x, y));
                     if let Some(act) = act {
+                        app_menu_pending_deactivate = false;
                         app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                         match act {
                             AppMenuAction::FocusWindow(raw) => {
@@ -10349,8 +10715,82 @@ fn main() {
                             AppMenuAction::LaunchNew(target) => {
                                 launch_target(&target);
                             }
+                            AppMenuAction::RunAsAdmin(path) => {
+                                if !run_as_administrator(&path) {
+                                    requeue_interrupted_notification(
+                                        island_view.has_notification_toast(),
+                                        &mut active_notif,
+                                        &mut pending_notifs,
+                                        &mut resume_pending_notif,
+                                    );
+                                    island_view.post_toast(
+                                        "Elevation Canceled".into(),
+                                        "Could not launch as administrator".into(),
+                                        2200,
+                                    );
+                                    force_island_render = true;
+                                }
+                            }
+                            AppMenuAction::OpenFileLocation(path) => {
+                                if !open_file_location(&path) {
+                                    requeue_interrupted_notification(
+                                        island_view.has_notification_toast(),
+                                        &mut active_notif,
+                                        &mut pending_notifs,
+                                        &mut resume_pending_notif,
+                                    );
+                                    island_view.post_toast(
+                                        "File Not Found".into(),
+                                        "Could not open file location".into(),
+                                        2200,
+                                    );
+                                    force_island_render = true;
+                                }
+                            }
+                            AppMenuAction::ToggleStartPin(id) => {
+                                if let Some(item) = resolve_app_menu_item(
+                                    &dock_items,
+                                    active_menu_item.as_ref(),
+                                    &id,
+                                ) {
+                                    requeue_interrupted_notification(
+                                        island_view.has_notification_toast(),
+                                        &mut active_notif,
+                                        &mut pending_notifs,
+                                        &mut resume_pending_notif,
+                                    );
+                                    match apply_start_pin_toggle_with_saver(
+                                        &mut cfg,
+                                        &catalog,
+                                        &item,
+                                        |c| c.try_save(),
+                                    ) {
+                                        Ok((_pinned, title, body)) => {
+                                            if let Some(sv) = spot_pop.as_mut() {
+                                                sv.invalidate_catalog();
+                                            }
+                                            if let Some(stv) = start_pop.as_mut() {
+                                                stv.invalidate_catalog();
+                                            }
+                                            island_view.post_toast(title, body, 2000);
+                                        }
+                                        Err(_) => {
+                                            island_view.post_toast(
+                                                "Could Not Save".into(),
+                                                "Failed to save ChalzDock Start pin".into(),
+                                                2600,
+                                            );
+                                        }
+                                    }
+                                    force_island_render = true;
+                                }
+                            }
                             AppMenuAction::TogglePin(id) => {
-                                if let Some(item) = dock_items.iter().find(|it| it.id == id).cloned() {
+                                if let Some(item) = resolve_app_menu_item(
+                                    &dock_items,
+                                    active_menu_item.as_ref(),
+                                    &id,
+                                ) {
                                     requeue_interrupted_notification(
                                         island_view.has_notification_toast(),
                                         &mut active_notif,
@@ -10358,38 +10798,51 @@ fn main() {
                                         &mut resume_pending_notif,
                                     );
                                     let pin_count = pinned_apps.len();
-                                    if item.is_pinned {
-                                        unpin_app_from_dock(&mut pinned_apps, &item.id);
-                                        island_view.post_toast(
-                                            "Unpinned".into(),
-                                            format!("{} removed from Dock", item.name),
-                                            2000,
-                                        );
-                                    } else {
-                                        pin_app_to_dock(&mut pinned_apps, &item);
-                                        island_view.post_toast(
-                                            "Pinned to Dock".into(),
-                                            item.name.clone(),
-                                            2000,
-                                        );
-                                    }
-                                    let running_wins = enumerate_running_windows();
-                                    dock_items = merge_dock_items(&pinned_apps, &running_wins, &mut icon_cache);
-                                    last_dock_sig = dock_items_signature(&dock_items);
-                                    if invalidate_scan_undo_after_manual_edit(
-                                        pinned_apps.len() != pin_count,
-                                        &mut scan_undo_backup,
+                                    match apply_dock_pin_toggle_with_saver(
+                                        &mut pinned_apps,
+                                        &item,
+                                        try_save_pinned_apps,
                                     ) {
-                                        refresh_scan_pinned_flags(&mut scan_results, &pinned_apps);
-                                        settings_dirty = true;
+                                        Ok(Some((_pinned, title, body))) => {
+                                            island_view.post_toast(title, body, 2000);
+                                            let running_wins = enumerate_running_windows();
+                                            dock_items = merge_dock_items(
+                                                &pinned_apps,
+                                                &running_wins,
+                                                &mut icon_cache,
+                                            );
+                                            last_dock_sig = dock_items_signature(&dock_items);
+                                            if invalidate_scan_undo_after_manual_edit(
+                                                pinned_apps.len() != pin_count,
+                                                &mut scan_undo_backup,
+                                            ) {
+                                                refresh_scan_pinned_flags(
+                                                    &mut scan_results,
+                                                    &pinned_apps,
+                                                );
+                                                settings_dirty = true;
+                                            }
+                                            force_dock_render = true;
+                                        }
+                                        Ok(None) => {}
+                                        Err(_) => {
+                                            island_view.post_toast(
+                                                "Could Not Save".into(),
+                                                "Failed to save Dock pin".into(),
+                                                2600,
+                                            );
+                                        }
                                     }
-                                    force_dock_render = true;
                                     force_island_render = true;
                                 }
                             }
                             AppMenuAction::QuitApp(id) => {
-                                if let Some(item) = dock_items.iter().find(|it| it.id == id) {
-                                    close_app_windows(item);
+                                if let Some(item) = resolve_app_menu_item(
+                                    &dock_items,
+                                    active_menu_item.as_ref(),
+                                    &id,
+                                ) {
+                                    close_app_windows(&item);
                                 }
                             }
                             AppMenuAction::Dismiss => {}
@@ -10398,6 +10851,7 @@ fn main() {
                 }
                 UiEvent::AppMenuKey(vk) => {
                     if vk == VK_ESCAPE.0 {
+                        app_menu_pending_deactivate = false;
                         app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                     }
                 }
@@ -10409,8 +10863,26 @@ fn main() {
                     }
                 }
                 UiEvent::AppMenuDeactivate => {
-                    if overlay_opened_at.elapsed() >= Duration::from_millis(260) {
-                        app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                    if app_menu_pop.is_visible(|v| v.visible) {
+                        let app_menu_is_foreground =
+                            unsafe { GetForegroundWindow() == app_menu_hwnd };
+                        match classify_app_menu_deactivate(
+                            overlay_opened_at.elapsed(),
+                            app_menu_is_foreground,
+                        ) {
+                            AppMenuDeactivateAction::DeferPending => {
+                                app_menu_pending_deactivate = true;
+                            }
+                            AppMenuDeactivateAction::KeepOpen => {
+                                app_menu_pending_deactivate = false;
+                            }
+                            AppMenuDeactivateAction::CloseNow => {
+                                app_menu_pending_deactivate = false;
+                                app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                            }
+                        }
+                    } else {
+                        app_menu_pending_deactivate = false;
                     }
                 }
                 UiEvent::PreviewMouseMove(x, y) => {
@@ -12308,7 +12780,11 @@ fn main() {
             let running_wins = enumerate_running_windows();
             dock_items = merge_dock_items(&pinned_apps, &running_wins, &mut icon_cache);
             last_dock_sig = dock_items_signature(&dock_items);
-            catalog = AppCatalog::start(&pinned_apps);
+            catalog = AppCatalog::start_with_pins(
+                &pinned_apps,
+                &cfg.start_pinned_apps,
+                &cfg.start_unpinned_apps,
+            );
             last_catalog_entries_ver = catalog.entries_version();
             last_catalog_icons_ver = catalog.icons_version();
             if let Some(sv) = spot_pop.as_mut() {
@@ -12922,6 +13398,21 @@ fn main() {
                     if should_close_pending_clip_deactivate(elapsed, clip_is_foreground) {
                         clip_pop.close(clip_hwnd, |v| v.visible = false);
                         clipboard_prev_fg = None;
+                    }
+                }
+            }
+        }
+
+        if app_menu_pending_deactivate {
+            if !app_menu_pop.is_visible(|v| v.visible) {
+                app_menu_pending_deactivate = false;
+            } else {
+                let elapsed = overlay_opened_at.elapsed();
+                if elapsed >= Duration::from_millis(260) {
+                    app_menu_pending_deactivate = false;
+                    let app_menu_is_foreground = unsafe { GetForegroundWindow() == app_menu_hwnd };
+                    if should_close_pending_app_menu_deactivate(elapsed, app_menu_is_foreground) {
+                        app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
                     }
                 }
             }
@@ -14272,6 +14763,7 @@ fn main() {
         } else if live_glass_active
             || preview_timer_pending
             || clip_pending_deactivate
+            || app_menu_pending_deactivate
             || (island_effectively_visible && island_view.has_pending_hide_grace())
             || island_view.is_drag_active()
         {
@@ -14657,17 +15149,341 @@ fn register_spotlight_hotkey(hwnd: HWND, hotkey: SpotlightHotkey) -> bool {
     unsafe { RegisterHotKey(hwnd, id, mods, VK_SPACE.0 as u32).is_ok() }
 }
 
-fn switch_spotlight_hotkey(hwnd: HWND, current: SpotlightHotkey, target: SpotlightHotkey) -> bool {
-    if current == target {
-        return register_spotlight_hotkey(hwnd, target);
-    }
-    if !register_spotlight_hotkey(hwnd, target) {
-        return false;
-    }
+fn unregister_spotlight_hotkey(hwnd: HWND, hotkey: SpotlightHotkey) {
     unsafe {
-        let _ = UnregisterHotKey(hwnd, spotlight_hotkey_id(current));
+        let _ = UnregisterHotKey(hwnd, spotlight_hotkey_id(hotkey));
+    }
+}
+
+fn spotlight_hotkey_unavailable_body(hotkey: SpotlightHotkey) -> &'static str {
+    match hotkey {
+        SpotlightHotkey::AltSpace => "Another app is already using Alt+Space",
+        SpotlightHotkey::CtrlSpace => "Another app is already using Ctrl+Space",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastActionEffect {
+    Ignored,
+    Dismissed { badges_changed: bool },
+    OpenedAlerts { badges_changed: bool },
+}
+
+fn apply_island_toast_effect(
+    action: &IslandAction,
+    alerts_visible: bool,
+    pending_notifs: &mut VecDeque<SystemNotification>,
+    resume_pending_notif: &mut bool,
+    active_notif: &mut Option<SystemNotification>,
+    dock_badges: &mut DockBadgeTracker,
+) -> ToastActionEffect {
+    match action {
+        IslandAction::OpenNotificationsFromToast => {
+            if !alerts_visible {
+                return ToastActionEffect::Ignored;
+            }
+            pending_notifs.clear();
+            *resume_pending_notif = false;
+            let badges_changed = active_notif
+                .take()
+                .is_some_and(|n| dock_badges.on_dismiss_notification(n.id, &n.app_name));
+            ToastActionEffect::OpenedAlerts { badges_changed }
+        }
+        IslandAction::DismissToast => {
+            let badges_changed = active_notif
+                .take()
+                .is_some_and(|n| dock_badges.on_dismiss_notification(n.id, &n.app_name));
+            ToastActionEffect::Dismissed { badges_changed }
+        }
+        _ => ToastActionEffect::Ignored,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsFeedback {
+    ShortcutUnavailable(SpotlightHotkey),
+    WinKeyHookFailed,
+    SaveFailed,
+}
+
+fn settings_feedback_message(feedback: SettingsFeedback) -> (&'static str, &'static str) {
+    match feedback {
+        SettingsFeedback::ShortcutUnavailable(hk) => (
+            "Shortcut unavailable",
+            spotlight_hotkey_unavailable_body(hk),
+        ),
+        SettingsFeedback::WinKeyHookFailed => (
+            "Windows Key Hook Failed",
+            "Could not install the low-level Windows key hook.",
+        ),
+        SettingsFeedback::SaveFailed => (
+            "Could Not Save Settings",
+            "Settings could not be written to disk.",
+        ),
+    }
+}
+
+#[derive(Debug)]
+enum SettingsTxOutcome {
+    NoOp,
+    Aborted {
+        #[allow(dead_code)]
+        feedback: SettingsFeedback,
+    },
+    Committed {
+        prev_cfg: Box<AppConfig>,
+        warnings: Vec<SettingsFeedback>,
+    },
+}
+
+trait SettingsTxBackend {
+    fn is_win_key_hook_alive(&mut self) -> bool;
+    fn start_win_key_hook(&mut self, next_cfg: &AppConfig) -> bool;
+    fn sync_win_key_hook(&mut self, active_cfg: &AppConfig);
+    fn register_spotlight_hotkey(&mut self, hk: SpotlightHotkey) -> bool;
+    fn unregister_spotlight_hotkey(&mut self, hk: SpotlightHotkey);
+    fn save_config(&mut self, next_cfg: &AppConfig) -> std::io::Result<()>;
+    #[allow(dead_code)]
+    fn apply_committed_effects(
+        &mut self,
+        action: &SettingsAction,
+        prev_cfg: &AppConfig,
+        cfg: &AppConfig,
+    );
+    fn emit_feedback(&mut self, feedback: SettingsFeedback, active_cfg: &AppConfig);
+    fn reconcile_ui_after_abort(&mut self, active_cfg: &AppConfig);
+}
+
+fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> bool {
+    match action {
+        SettingsAction::SetDockPosition(pos) => cfg.dock_position = *pos,
+        SettingsAction::SetDockHeight(v) => cfg.dock_height = *v,
+        SettingsAction::SetDockRadius(v) => cfg.dock_corner_radius = *v,
+        SettingsAction::SetDockBottomGap(v) => cfg.dock_bottom_gap = *v,
+        SettingsAction::SetDockOpacity(v) => cfg.dock_opacity = *v,
+        SettingsAction::ToggleMagnification => {
+            cfg.magnification_enabled = !cfg.magnification_enabled;
+        }
+        SettingsAction::SetMagnificationScale(v) => cfg.magnification_max_scale = *v,
+        SettingsAction::ToggleSmartAutoHide => cfg.smart_auto_hide = !cfg.smart_auto_hide,
+        SettingsAction::ToggleDockFollowCursor => {
+            cfg.dock_follow_cursor = !cfg.dock_follow_cursor;
+        }
+        SettingsAction::ToggleDockBadges => cfg.dock_badges_enabled = !cfg.dock_badges_enabled,
+        SettingsAction::ToggleLiquidLens => cfg.liquid_lens_enabled = !cfg.liquid_lens_enabled,
+        SettingsAction::SetLaunchAnimation(v) => cfg.launch_animation_enabled = *v,
+        SettingsAction::SetWindowPreview(v) => cfg.window_preview_enabled = *v,
+        SettingsAction::SetDockClickExpose(v) => cfg.dock_click_expose_enabled = *v,
+        SettingsAction::RemoveDockStack(id) => cfg.dock_stacks.retain(|s| s.id != *id),
+        SettingsAction::ToggleAcrylic => cfg.acrylic_backdrop = !cfg.acrylic_backdrop,
+        SettingsAction::SetTheme(preset) => cfg.select_theme(*preset),
+        SettingsAction::ToggleGlassLiveRefraction => {
+            cfg.glass_live_refraction = !cfg.glass_live_refraction;
+        }
+        SettingsAction::SetGlassRefraction(v) => cfg.glass_refraction = *v,
+        SettingsAction::SetGlassDispersion(v) => cfg.glass_dispersion = *v,
+        SettingsAction::SetGlassFrost(v) => cfg.glass_frost = *v,
+        SettingsAction::SetGlassTint(v) => cfg.glass_tint = *v,
+        SettingsAction::ResetThemeGlass => cfg.reset_theme_glass(),
+        SettingsAction::ToggleIslandEnabled => {
+            cfg.dynamic_island_enabled = !cfg.dynamic_island_enabled;
+        }
+        SettingsAction::ToggleIslandHideFullscreen => {
+            cfg.dynamic_island_hide_in_fullscreen = !cfg.dynamic_island_hide_in_fullscreen;
+        }
+        SettingsAction::ToggleIslandNotifications => {
+            cfg.island_notifications_enabled = !cfg.island_notifications_enabled;
+        }
+        SettingsAction::ToggleSuppressNativeToasts => {
+            cfg.island_suppress_native_toasts = !cfg.island_suppress_native_toasts;
+        }
+        SettingsAction::SetIslandScale(v) => cfg.dynamic_island_scale = *v,
+        SettingsAction::SetIslandOpacity(v) => cfg.dynamic_island_opacity = *v,
+        SettingsAction::SetIslandVisibilityMode(mode) => cfg.island_visibility_mode = *mode,
+        SettingsAction::SetIslandHoverHideDelayMs(ms) => {
+            let _ = apply_island_hover_hide_delay(cfg, *ms);
+        }
+        SettingsAction::ToggleScreenTime => cfg.screen_time_enabled = !cfg.screen_time_enabled,
+        SettingsAction::ToggleInterceptWinKey => cfg.intercept_win_key = !cfg.intercept_win_key,
+        SettingsAction::ToggleInterceptWinR => cfg.intercept_win_r = !cfg.intercept_win_r,
+        SettingsAction::SetInterceptWinA(v) => cfg.intercept_win_a = *v,
+        SettingsAction::ToggleAltTab3D => cfg.alt_tab_3d_enabled = !cfg.alt_tab_3d_enabled,
+        SettingsAction::ToggleAltTab3DReflections => {
+            cfg.alt_tab_3d_reflections = !cfg.alt_tab_3d_reflections;
+        }
+        SettingsAction::SetAltTab3DCardScale(v) => cfg.alt_tab_3d_card_scale = *v,
+        SettingsAction::SetAltTab3DTiltDeg(v) => cfg.alt_tab_3d_tilt_deg = *v,
+        SettingsAction::SetAltTab3DBackdropDim(v) => cfg.alt_tab_3d_backdrop_dim = *v,
+        SettingsAction::SetWidgetMedia(placement) => cfg.widget_media = *placement,
+        SettingsAction::SetWidgetWeather(placement) => cfg.widget_weather = *placement,
+        SettingsAction::ToggleDockStats => cfg.dock_stats_enabled = !cfg.dock_stats_enabled,
+        SettingsAction::ToggleDockStart => cfg.dock_start_enabled = !cfg.dock_start_enabled,
+        SettingsAction::ToggleDockSearch => cfg.dock_search_enabled = !cfg.dock_search_enabled,
+        SettingsAction::ToggleDockAudio => cfg.dock_audio_enabled = !cfg.dock_audio_enabled,
+        SettingsAction::ToggleDockClock => cfg.dock_clock_enabled = !cfg.dock_clock_enabled,
+        SettingsAction::ToggleDockTray => cfg.dock_tray_enabled = !cfg.dock_tray_enabled,
+        SettingsAction::ToggleDockRecycleBin => {
+            cfg.dock_recycle_bin_enabled = !cfg.dock_recycle_bin_enabled;
+        }
+        SettingsAction::SetWidgetAi(placement) => cfg.widget_ai = *placement,
+        SettingsAction::SetWidgetTimer(placement) => cfg.widget_timer = *placement,
+        SettingsAction::SetWidgetShelf(placement) => cfg.widget_shelf = *placement,
+        SettingsAction::SetWidgetAwake(placement) => cfg.widget_awake = *placement,
+        SettingsAction::ToggleDockBattery => {
+            cfg.dock_battery_enabled = !cfg.dock_battery_enabled;
+        }
+        SettingsAction::ToggleDockQuickTools => {
+            cfg.dock_quick_tools_enabled = !cfg.dock_quick_tools_enabled;
+        }
+        SettingsAction::ToggleDockDnd => cfg.dock_dnd_enabled = !cfg.dock_dnd_enabled,
+        SettingsAction::ToggleIslandModStats => cfg.island_mod_stats = !cfg.island_mod_stats,
+        SettingsAction::ToggleIslandModScreenTime => {
+            cfg.island_mod_screentime = !cfg.island_mod_screentime;
+        }
+        SettingsAction::ToggleIslandModConverter => {
+            cfg.island_mod_converter = !cfg.island_mod_converter;
+        }
+        SettingsAction::ToggleIslandModAlerts => cfg.island_mod_alerts = !cfg.island_mod_alerts,
+        SettingsAction::ToggleIslandModSearch => cfg.island_mod_search = !cfg.island_mod_search,
+        SettingsAction::ToggleIslandModTicker => cfg.island_mod_ticker = !cfg.island_mod_ticker,
+        SettingsAction::ToggleIslandModBattery => {
+            cfg.island_mod_battery = !cfg.island_mod_battery;
+        }
+        SettingsAction::SetGlobalShortcuts(v) => cfg.global_shortcuts_enabled = *v,
+        SettingsAction::SetSpotlightHotkey(hk) => cfg.spotlight_hotkey = *hk,
+        SettingsAction::ToggleAutoCheckUpdates => {
+            cfg.auto_check_updates = !cfg.auto_check_updates;
+        }
+        SettingsAction::ResetDefaults => *cfg = AppConfig::default(),
+        _ => return false,
     }
     true
+}
+
+fn begin_and_save_settings_tx<B: SettingsTxBackend>(
+    action: &SettingsAction,
+    cfg: &mut AppConfig,
+    registered_spotlight_hotkey: &mut Option<SpotlightHotkey>,
+    backend: &mut B,
+) -> SettingsTxOutcome {
+    if let SettingsAction::SetSpotlightHotkey(hk) = action {
+        if *registered_spotlight_hotkey == Some(*hk) && cfg.spotlight_hotkey == *hk {
+            return SettingsTxOutcome::NoOp;
+        }
+    }
+
+    let mut next_cfg = cfg.clone();
+    if !apply_settings_config_edit(action, &mut next_cfg) {
+        return SettingsTxOutcome::NoOp;
+    }
+    next_cfg.clamp_in_place();
+
+    let hook_action = matches!(
+        action,
+        SettingsAction::ToggleInterceptWinKey
+            | SettingsAction::ToggleInterceptWinR
+            | SettingsAction::SetInterceptWinA(_)
+            | SettingsAction::ToggleAltTab3D
+            | SettingsAction::ResetDefaults
+    );
+    let mut started_win_key_hook = false;
+    let mut warnings: Vec<SettingsFeedback> = Vec::new();
+    if hook_action && should_keep_win_key_hook(&next_cfg) && !backend.is_win_key_hook_alive() {
+        if backend.start_win_key_hook(&next_cfg) {
+            started_win_key_hook = true;
+        } else if matches!(action, SettingsAction::ResetDefaults) {
+            next_cfg.intercept_win_key = false;
+            next_cfg.intercept_win_r = false;
+            next_cfg.intercept_win_a = false;
+            next_cfg.block_win_key_in_fullscreen = false;
+            next_cfg.alt_tab_3d_enabled = false;
+            warnings.push(SettingsFeedback::WinKeyHookFailed);
+        } else {
+            backend.emit_feedback(SettingsFeedback::WinKeyHookFailed, cfg);
+            backend.reconcile_ui_after_abort(cfg);
+            return SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::WinKeyHookFailed,
+            };
+        }
+    }
+
+    let mut reserved_new_hotkey: Option<SpotlightHotkey> = None;
+    let mut old_hotkey_to_release: Option<SpotlightHotkey> = None;
+    if matches!(
+        action,
+        SettingsAction::SetSpotlightHotkey(_) | SettingsAction::ResetDefaults
+    ) {
+        let target_hk = next_cfg.spotlight_hotkey;
+        if *registered_spotlight_hotkey != Some(target_hk) {
+            if backend.register_spotlight_hotkey(target_hk) {
+                reserved_new_hotkey = Some(target_hk);
+                old_hotkey_to_release = *registered_spotlight_hotkey;
+            } else if matches!(action, SettingsAction::SetSpotlightHotkey(_)) {
+                if started_win_key_hook {
+                    backend.sync_win_key_hook(cfg);
+                }
+                let fb = SettingsFeedback::ShortcutUnavailable(target_hk);
+                backend.emit_feedback(fb, cfg);
+                backend.reconcile_ui_after_abort(cfg);
+                return SettingsTxOutcome::Aborted { feedback: fb };
+            } else {
+                // ResetDefaults: preserve active registered hotkey (or prior config if unregistered)
+                next_cfg.spotlight_hotkey =
+                    (*registered_spotlight_hotkey).unwrap_or(cfg.spotlight_hotkey);
+                warnings.push(SettingsFeedback::ShortcutUnavailable(target_hk));
+            }
+        }
+    }
+
+    if backend.save_config(&next_cfg).is_err() {
+        if let Some(new_hk) = reserved_new_hotkey {
+            backend.unregister_spotlight_hotkey(new_hk);
+        }
+        if started_win_key_hook {
+            backend.sync_win_key_hook(cfg);
+        }
+        backend.emit_feedback(SettingsFeedback::SaveFailed, cfg);
+        backend.reconcile_ui_after_abort(cfg);
+        return SettingsTxOutcome::Aborted {
+            feedback: SettingsFeedback::SaveFailed,
+        };
+    }
+
+    let prev_cfg = std::mem::replace(cfg, next_cfg);
+    if let Some(old_hk) = old_hotkey_to_release {
+        backend.unregister_spotlight_hotkey(old_hk);
+    }
+    if let Some(new_hk) = reserved_new_hotkey {
+        *registered_spotlight_hotkey = Some(new_hk);
+    }
+    if hook_action {
+        backend.sync_win_key_hook(cfg);
+    }
+    SettingsTxOutcome::Committed {
+        prev_cfg: Box::new(prev_cfg),
+        warnings,
+    }
+}
+
+#[cfg(test)]
+fn execute_settings_transaction<B: SettingsTxBackend>(
+    action: &SettingsAction,
+    cfg: &mut AppConfig,
+    registered_spotlight_hotkey: &mut Option<SpotlightHotkey>,
+    backend: &mut B,
+) -> SettingsTxOutcome {
+    let outcome = begin_and_save_settings_tx(action, cfg, registered_spotlight_hotkey, backend);
+    if let SettingsTxOutcome::Committed {
+        ref prev_cfg,
+        ref warnings,
+    } = outcome
+    {
+        backend.apply_committed_effects(action, prev_cfg, cfg);
+        for &w in warnings {
+            backend.emit_feedback(w, cfg);
+        }
+    }
+    outcome
 }
 
 fn surface_settings_feedback(
@@ -18815,5 +19631,1092 @@ mod tests {
         assert_eq!(bh.rate_mw, None);
         assert_eq!(bh.voltage_mv, None);
         assert_eq!(bh.current_capacity_mwh, None);
+    }
+
+    #[test]
+    fn app_menu_popup_fits_200_dpi_720p_monitor_and_keeps_quit_reachable() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        let dpi_scale = 2.0_f32;
+        let logical_w = APP_MENU_W as f32;
+        let logical_h = crate::overlays::app_menu::compute_app_menu_card_height(4, true, true, true);
+        assert_eq!(logical_h, 386.0);
+
+        let (scale, mx, my, w_px, h_px) = compute_app_menu_popup_layout(
+            logical_w,
+            logical_h,
+            mon,
+            mon,
+            DockPosition::Bottom,
+            48.0,
+            8.0,
+            (640, 680),
+            dpi_scale,
+        );
+
+        assert!(scale < dpi_scale, "200% DPI on 720px height must scale down to fit");
+        assert!(mx >= mon.left && mx + w_px <= mon.right);
+        assert!(my >= mon.top && my + h_px <= mon.bottom);
+        let dock_clearance_px = ((48.0 + 8.0 + 12.0) * dpi_scale).round() as i32;
+        assert!(
+            my + h_px <= mon.bottom - dock_clearance_px,
+            "menu bottom ({}) must clear Dock ({})",
+            my + h_px,
+            mon.bottom - dock_clearance_px
+        );
+
+        // Verify bottom Quit row physical pixel unpacks cleanly to logical Quit row [346..376]
+        let quit_logical_center_y = logical_h - 20.0;
+        let quit_phys_x = ((logical_w * 0.5) * scale).round() as i16 as u16 as usize;
+        let quit_phys_y = (quit_logical_center_y * scale).round() as i16 as u16 as usize;
+        assert!((quit_phys_y as i32) < h_px);
+        let lp = LPARAM(((quit_phys_y << 16) | quit_phys_x) as isize);
+        let (ux, uy) = unpack_xy_with_scale(lp, scale);
+        assert!((ux - logical_w * 0.5).abs() <= 1.5);
+        assert!((uy - quit_logical_center_y).abs() <= 1.5);
+    }
+
+    #[test]
+    fn start_pin_toggle_failure_rolls_back_config_and_catalog_under_temp_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "chalzdock_start_pin_fail_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let unwritable_dir = root.join("blocked_config_dir");
+        std::fs::create_dir_all(&unwritable_dir).unwrap();
+
+        let item = DockAppItem {
+            id: "pin:tool_a".into(),
+            name: "Tool".into(),
+            launch_target: r"C:\ToolsA\Tool.exe".into(),
+            exe_path: r"C:\ToolsA\Tool.exe".into(),
+            package_family: None,
+            is_pinned: false,
+            is_running: true,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let mut cfg = AppConfig::default();
+        let catalog = AppCatalog::default();
+        assert!(!catalog.is_start_pinned(&item));
+
+        // Failing persistence must return Err and leave both cfg and catalog untouched
+        let err = apply_start_pin_toggle_with_saver(&mut cfg, &catalog, &item, |c| {
+            c.try_save_to(&unwritable_dir)
+        });
+        assert!(err.is_err());
+        assert!(cfg.start_pinned_apps.is_empty());
+        assert!(cfg.start_unpinned_apps.is_empty());
+        assert!(!catalog.is_start_pinned(&item));
+
+        // Writable temp path succeeds, updates cfg + catalog, and uses ChalzDock Start copy
+        let good_cfg_path = root.join("config.json");
+        let (pinned, title, _body) =
+            apply_start_pin_toggle_with_saver(&mut cfg, &catalog, &item, |c| {
+                c.try_save_to(&good_cfg_path)
+            })
+            .unwrap();
+        assert!(pinned);
+        assert_eq!(title, "Pinned to ChalzDock Start");
+        assert!(catalog.is_start_pinned(&item));
+        assert_eq!(cfg.start_pinned_apps.len(), 1);
+        assert!(good_cfg_path.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cursor_anchored_app_menu_clamps_corners_and_fits_200_dpi_720p() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        let logical_w = APP_MENU_W as f32;
+        let logical_h = crate::overlays::app_menu::compute_app_menu_card_height(4, true, true, true);
+
+        // 200% DPI on 720p must scale down to fit inside mon_work with 8px pad
+        let (scale, mx, my, w_px, h_px) = compute_app_menu_popup_layout_at_point(
+            logical_w,
+            logical_h,
+            mon,
+            (1270, 710),
+            2.0,
+        );
+        assert!(scale < 2.0, "200% DPI on 720p must scale down to fit");
+        assert!(mx >= mon.left + 8 && mx + w_px <= mon.right - 8);
+        assert!(my >= mon.top + 8 && my + h_px <= mon.bottom - 8);
+
+        // Normal 1080p 100% DPI: opens down-right near center, flips inward at bottom-right corner
+        let mon_fhd = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let (s_mid, x_mid, y_mid, w_mid, h_mid) = compute_app_menu_popup_layout_at_point(
+            logical_w,
+            logical_h,
+            mon_fhd,
+            (500, 300),
+            1.0,
+        );
+        assert_eq!(s_mid, 1.0);
+        assert_eq!((x_mid, y_mid), (500, 300));
+        assert!(x_mid + w_mid <= mon_fhd.right - 8);
+        assert!(y_mid + h_mid <= mon_fhd.bottom - 8);
+
+        let (_s_br, x_br, y_br, w_br, h_br) = compute_app_menu_popup_layout_at_point(
+            logical_w,
+            logical_h,
+            mon_fhd,
+            (1910, 1030),
+            1.0,
+        );
+        assert!(x_br >= mon_fhd.left + 8 && x_br + w_br <= mon_fhd.right - 8);
+        assert!(y_br >= mon_fhd.top + 8 && y_br + h_br <= mon_fhd.bottom - 8);
+        assert!(x_br < 1910 - w_br / 2, "must flip left when right-clicking near right edge");
+        assert!(y_br < 1030 - h_br / 2, "must flip up when right-clicking near bottom edge");
+    }
+
+    #[test]
+    fn menu_item_fallback_pins_unpinned_non_running_spotlight_or_start_app_to_start_and_dock() {
+        let root = std::env::temp_dir().join(format!(
+            "chalzdock_menu_fallback_pin_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let dock_items: Vec<DockAppItem> = Vec::new();
+        let catalog = AppCatalog::default();
+        let menu_item = build_context_menu_item(
+            &dock_items,
+            &catalog,
+            r"C:\Apps\Obsidian\Obsidian.exe",
+            "Obsidian",
+        );
+        assert!(!menu_item.is_pinned);
+        assert!(!menu_item.is_running);
+        assert!(menu_item.id.starts_with("menu:"));
+
+        // Not present in dock_items -> fallback resolves active_menu_item cleanly
+        assert!(dock_items.iter().all(|it| it.id != menu_item.id));
+        let resolved = resolve_app_menu_item(&dock_items, Some(&menu_item), &menu_item.id)
+            .expect("must resolve active menu item when absent from dock_items");
+        assert_eq!(resolved.name, "Obsidian");
+        assert_eq!(resolved.launch_target, r"C:\Apps\Obsidian\Obsidian.exe");
+        assert_eq!(resolved.exe_path, r"c:\apps\obsidian\obsidian.exe");
+
+        // Mismatched id returns None
+        assert!(resolve_app_menu_item(&dock_items, Some(&menu_item), "menu:other").is_none());
+
+        // Pin to ChalzDock Start via fallback item
+        let mut cfg = AppConfig::default();
+        let cfg_path = root.join("config.json");
+        let (start_pinned, start_title, _) =
+            apply_start_pin_toggle_with_saver(&mut cfg, &catalog, &resolved, |c| {
+                c.try_save_to(&cfg_path)
+            })
+            .expect("start pin should save");
+        assert!(start_pinned);
+        assert_eq!(start_title, "Pinned to ChalzDock Start");
+        assert!(catalog.is_start_pinned(&resolved));
+
+        // Pin to Dock via fallback item: failure rolls back pinned_apps
+        let mut pinned_apps: Vec<DockAppItem> = Vec::new();
+        let err = apply_dock_pin_toggle_with_saver(&mut pinned_apps, &resolved, |_| {
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(err.is_err());
+        assert!(pinned_apps.is_empty(), "failed dock pin save must roll back");
+
+        // Succeeding Dock pin save commits and marks pinned with target-scoped ID
+        let (dock_pinned, dock_title, _) =
+            apply_dock_pin_toggle_with_saver(&mut pinned_apps, &resolved, |_| Ok(()))
+                .expect("dock pin should succeed")
+                .expect("first pin must mutate pinned_apps");
+        assert!(dock_pinned);
+        assert_eq!(dock_title, "Pinned to Dock");
+        assert_eq!(pinned_apps.len(), 1);
+        assert_eq!(
+            pinned_apps[0].id,
+            r"pin:target:c:\apps\obsidian\obsidian.exe"
+        );
+        assert!(pinned_apps[0].is_pinned);
+
+        // Duplicate pin attempt returns Ok(None) and does NOT invoke saver
+        let mut saver_called = false;
+        let dup = apply_dock_pin_toggle_with_saver(&mut pinned_apps, &resolved, |_| {
+            saver_called = true;
+            Ok(())
+        })
+        .expect("duplicate check must not error");
+        assert!(dup.is_none(), "duplicate pin must not report false success");
+        assert!(!saver_called, "duplicate pin must not rewrite pinned.json");
+
+        // Once in dock_items, build_context_menu_item reuses the live pinned/running item
+        let live_match = build_context_menu_item(
+            &pinned_apps,
+            &catalog,
+            r"C:\Apps\Obsidian\Obsidian.exe",
+            "Obsidian",
+        );
+        assert_eq!(live_match.id, r"pin:target:c:\apps\obsidian\obsidian.exe");
+        assert!(live_match.is_pinned);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_executable_shortcuts_preserve_selected_target_and_pin_independently() {
+        use windows::core::Interface;
+        use windows::Win32::System::Com::IPersistFile;
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        let root = std::env::temp_dir().join(format!(
+            "chalzdock_shared_lnk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let shared_exe = root.join("Update.exe");
+        std::fs::write(&shared_exe, b"MZ").unwrap();
+
+        let make_lnk = |lnk_path: &Path, args: &str| {
+            let com_ok =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            unsafe {
+                let link: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                let target_w = wide_null(&shared_exe.to_string_lossy());
+                link.SetPath(PCWSTR(target_w.as_ptr())).unwrap();
+                let args_w = wide_null(args);
+                link.SetArguments(PCWSTR(args_w.as_ptr())).unwrap();
+                let pf: IPersistFile = link.cast().unwrap();
+                let lnk_w = wide_null(&lnk_path.to_string_lossy());
+                pf.Save(PCWSTR(lnk_w.as_ptr()), true).unwrap();
+            }
+            if com_ok {
+                unsafe { CoUninitialize() };
+            }
+        };
+
+        let lnk_a = root.join("ProfileA.lnk");
+        let lnk_b = root.join("ProfileB.lnk");
+        make_lnk(&lnk_a, "--processStart AppA.exe");
+        make_lnk(&lnk_b, "--processStart AppB.exe");
+        let lnk_a_str = lnk_a.to_string_lossy().to_string();
+        let lnk_b_str = lnk_b.to_string_lossy().to_string();
+
+        let catalog = AppCatalog::default();
+        let mut pinned_apps: Vec<DockAppItem> = Vec::new();
+
+        // Pin shortcut A (same name "Profile" and same Update.exe target as B)
+        let item_a = build_context_menu_item(&pinned_apps, &catalog, &lnk_a_str, "Profile");
+        assert_eq!(item_a.launch_target, lnk_a_str);
+        assert!(
+            apply_dock_pin_toggle_with_saver(&mut pinned_apps, &item_a, |_| Ok(()))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(pinned_apps.len(), 1);
+
+        // Right-clicking shortcut B must NOT inherit shortcut A's launch_target or pin state
+        let item_b = build_context_menu_item(&pinned_apps, &catalog, &lnk_b_str, "Profile");
+        assert!(!item_b.is_pinned);
+        assert_eq!(item_b.launch_target, lnk_b_str);
+        assert_ne!(item_b.id, pinned_apps[0].id);
+        let elev_b = crate::shell::windows::resolve_elevation_target(&item_b)
+            .expect("shortcut B elevation must resolve");
+        assert_eq!(elev_b.arguments.as_deref(), Some("--processStart AppB.exe"));
+
+        // Pinning shortcut B with identical name & shared exe succeeds independently
+        let pin_b = apply_dock_pin_toggle_with_saver(&mut pinned_apps, &item_b, |_| Ok(()))
+            .unwrap();
+        assert!(pin_b.is_some(), "second distinct shortcut must pin independently");
+        assert_eq!(pinned_apps.len(), 2);
+        assert_ne!(pinned_apps[0].id, pinned_apps[1].id);
+        assert!(pinned_apps[0].launch_target.eq_ignore_ascii_case(&lnk_a_str));
+        assert!(pinned_apps[1].launch_target.eq_ignore_ascii_case(&lnk_b_str));
+
+        // Duplicate pin of shortcut B returns None (no false success)
+        let dup_b = apply_dock_pin_toggle_with_saver(&mut pinned_apps, &item_b, |_| Ok(()))
+            .unwrap();
+        assert!(dup_b.is_none());
+        assert_eq!(pinned_apps.len(), 2);
+
+        // Right-clicking shortcut A still matches pinned shortcut A exactly
+        let match_a = build_context_menu_item(&pinned_apps, &catalog, &lnk_a_str, "Profile");
+        assert!(match_a.is_pinned);
+        assert!(match_a.launch_target.eq_ignore_ascii_case(&lnk_a_str));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn early_app_menu_deactivate_defers_then_closes_only_when_foreground_moved_away() {
+        // Early deactivate (< 260ms) is deferred rather than dropped forever
+        assert_eq!(
+            classify_app_menu_deactivate(Duration::from_millis(80), false),
+            AppMenuDeactivateAction::DeferPending
+        );
+        assert_eq!(
+            classify_app_menu_deactivate(Duration::from_millis(80), true),
+            AppMenuDeactivateAction::DeferPending
+        );
+        assert!(!should_close_pending_app_menu_deactivate(
+            Duration::from_millis(259),
+            false
+        ));
+
+        // Once grace window elapses, stays open if foreground returned to menu
+        assert_eq!(
+            classify_app_menu_deactivate(Duration::from_millis(260), true),
+            AppMenuDeactivateAction::KeepOpen
+        );
+        assert!(!should_close_pending_app_menu_deactivate(
+            Duration::from_millis(260),
+            true
+        ));
+
+        // Closes cleanly once grace window elapses and foreground is elsewhere
+        assert_eq!(
+            classify_app_menu_deactivate(Duration::from_millis(260), false),
+            AppMenuDeactivateAction::CloseNow
+        );
+        assert!(should_close_pending_app_menu_deactivate(
+            Duration::from_millis(260),
+            false
+        ));
+    }
+
+    #[test]
+    fn hidden_alerts_toast_effect_guards_stale_open_and_preserves_intentional_dismiss() {
+        let notif_a = SystemNotification {
+            id: 201,
+            event_id: 1,
+            app_name: "Discord".into(),
+            title: "Alice".into(),
+            body: "Hi".into(),
+            avatar_bgra: None,
+            received_unix: 100,
+        };
+        let notif_b = SystemNotification {
+            id: 202,
+            event_id: 2,
+            app_name: "Slack".into(),
+            title: "Bob".into(),
+            body: "Update".into(),
+            avatar_bgra: None,
+            received_unix: 101,
+        };
+
+        let mut badges = DockBadgeTracker::default();
+        assert!(badges.on_notification(notif_a.id, &notif_a.app_name));
+        assert!(badges.on_notification(notif_b.id, &notif_b.app_name));
+
+        let mut pending = VecDeque::new();
+        pending.push_back(notif_b.clone());
+        let mut resume_pending = true;
+        let mut active = Some(notif_a.clone());
+
+        // 1. Stale OpenNotificationsFromToast after Alerts hidden -> completely ignored
+        let stale = apply_island_toast_effect(
+            &IslandAction::OpenNotificationsFromToast,
+            false,
+            &mut pending,
+            &mut resume_pending,
+            &mut active,
+            &mut badges,
+        );
+        assert_eq!(stale, ToastActionEffect::Ignored);
+        assert_eq!(pending.len(), 1, "pending queue must not be cleared when Alerts hidden");
+        assert!(resume_pending);
+        assert!(active.is_some(), "stale ignored action must not consume active_notif");
+        assert_eq!(badges.counts().get("discord"), Some(&1));
+        assert_eq!(badges.counts().get("slack"), Some(&1));
+
+        // 2. Intentional DismissToast while Alerts hidden -> dismisses only active toast badge,
+        // preserving pending queue and unrelated Slack badge
+        let dismissed = apply_island_toast_effect(
+            &IslandAction::DismissToast,
+            false,
+            &mut pending,
+            &mut resume_pending,
+            &mut active,
+            &mut badges,
+        );
+        assert_eq!(
+            dismissed,
+            ToastActionEffect::Dismissed {
+                badges_changed: true
+            }
+        );
+        assert!(active.is_none());
+        assert_eq!(pending.len(), 1, "intentional dismiss must preserve pending queue");
+        assert!(resume_pending);
+        assert_eq!(badges.counts().get("discord"), None);
+        assert_eq!(badges.counts().get("slack"), Some(&1));
+
+        // 3. When Alerts IS visible, OpenNotificationsFromToast clears queue and active badge
+        active = Some(notif_b.clone());
+        let opened = apply_island_toast_effect(
+            &IslandAction::OpenNotificationsFromToast,
+            true,
+            &mut pending,
+            &mut resume_pending,
+            &mut active,
+            &mut badges,
+        );
+        assert_eq!(
+            opened,
+            ToastActionEffect::OpenedAlerts {
+                badges_changed: true
+            }
+        );
+        assert!(pending.is_empty());
+        assert!(!resume_pending);
+        assert!(active.is_none());
+        assert!(badges.counts().is_empty());
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum FakeTxEvent {
+        StartWinKeyHook,
+        SyncWinKeyHook { keep_alive: bool },
+        RegisterSpotlight(SpotlightHotkey),
+        UnregisterSpotlight(SpotlightHotkey),
+        SaveConfig {
+            ok: bool,
+            spotlight: SpotlightHotkey,
+            screen_time: bool,
+        },
+        ApplyCommitted {
+            screen_time: bool,
+            catalog_rebuilt: bool,
+            awake_reset: bool,
+            ai_blur_reset: bool,
+            global_shortcuts: bool,
+        },
+        Feedback(SettingsFeedback),
+        ReconcileUiAfterAbort,
+    }
+
+    struct FakeSettingsBackend {
+        os_hotkeys: Vec<SpotlightHotkey>,
+        unavailable_hotkeys: Vec<SpotlightHotkey>,
+        win_key_hook_alive: bool,
+        win_key_hook_start_ok: bool,
+        save_ok: bool,
+        screen_time_runtime: bool,
+        catalog_pins: Vec<config::StartPinnedApp>,
+        awake_active: bool,
+        ai_blur_enabled: bool,
+        global_shortcuts_runtime: bool,
+        events: Vec<FakeTxEvent>,
+    }
+
+    impl FakeSettingsBackend {
+        fn new(initial_hotkey: Option<SpotlightHotkey>) -> Self {
+            let mut os_hotkeys = Vec::new();
+            if let Some(hk) = initial_hotkey {
+                os_hotkeys.push(hk);
+            }
+            Self {
+                os_hotkeys,
+                unavailable_hotkeys: Vec::new(),
+                win_key_hook_alive: true,
+                win_key_hook_start_ok: true,
+                save_ok: true,
+                screen_time_runtime: true,
+                catalog_pins: Vec::new(),
+                awake_active: false,
+                ai_blur_enabled: true,
+                global_shortcuts_runtime: true,
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl SettingsTxBackend for FakeSettingsBackend {
+        fn is_win_key_hook_alive(&mut self) -> bool {
+            self.win_key_hook_alive
+        }
+        fn start_win_key_hook(&mut self, _next_cfg: &AppConfig) -> bool {
+            self.events.push(FakeTxEvent::StartWinKeyHook);
+            if self.win_key_hook_start_ok {
+                self.win_key_hook_alive = true;
+                true
+            } else {
+                false
+            }
+        }
+        fn sync_win_key_hook(&mut self, active_cfg: &AppConfig) {
+            let keep = should_keep_win_key_hook(active_cfg);
+            if !keep {
+                self.win_key_hook_alive = false;
+            }
+            self.events
+                .push(FakeTxEvent::SyncWinKeyHook { keep_alive: keep });
+        }
+        fn register_spotlight_hotkey(&mut self, hk: SpotlightHotkey) -> bool {
+            self.events.push(FakeTxEvent::RegisterSpotlight(hk));
+            if self.unavailable_hotkeys.contains(&hk) {
+                false
+            } else {
+                if !self.os_hotkeys.contains(&hk) {
+                    self.os_hotkeys.push(hk);
+                }
+                true
+            }
+        }
+        fn unregister_spotlight_hotkey(&mut self, hk: SpotlightHotkey) {
+            self.events.push(FakeTxEvent::UnregisterSpotlight(hk));
+            self.os_hotkeys.retain(|k| *k != hk);
+        }
+        fn save_config(&mut self, next_cfg: &AppConfig) -> std::io::Result<()> {
+            self.events.push(FakeTxEvent::SaveConfig {
+                ok: self.save_ok,
+                spotlight: next_cfg.spotlight_hotkey,
+                screen_time: next_cfg.screen_time_enabled,
+            });
+            if self.save_ok {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected save failure",
+                ))
+            }
+        }
+        fn apply_committed_effects(
+            &mut self,
+            action: &SettingsAction,
+            prev_cfg: &AppConfig,
+            cfg: &AppConfig,
+        ) {
+            if cfg.screen_time_enabled != prev_cfg.screen_time_enabled
+                || matches!(action, SettingsAction::ResetDefaults)
+            {
+                self.screen_time_runtime = cfg.screen_time_enabled;
+            }
+            let is_reset = matches!(action, SettingsAction::ResetDefaults);
+            if is_reset {
+                self.catalog_pins = cfg.start_pinned_apps.clone();
+                self.awake_active = false;
+                self.ai_blur_enabled = true;
+            }
+            if matches!(
+                action,
+                SettingsAction::SetGlobalShortcuts(_) | SettingsAction::ResetDefaults
+            ) {
+                self.global_shortcuts_runtime = cfg.global_shortcuts_enabled;
+            }
+            self.events.push(FakeTxEvent::ApplyCommitted {
+                screen_time: self.screen_time_runtime,
+                catalog_rebuilt: is_reset,
+                awake_reset: is_reset,
+                ai_blur_reset: is_reset,
+                global_shortcuts: self.global_shortcuts_runtime,
+            });
+        }
+        fn emit_feedback(&mut self, feedback: SettingsFeedback, _active_cfg: &AppConfig) {
+            self.events.push(FakeTxEvent::Feedback(feedback));
+        }
+        fn reconcile_ui_after_abort(&mut self, _active_cfg: &AppConfig) {
+            self.events.push(FakeTxEvent::ReconcileUiAfterAbort);
+        }
+    }
+
+    #[test]
+    fn settings_transaction_defers_screen_time_and_handles_spotlight_registered_and_unregistered_paths()
+    {
+        // 1. ToggleScreenTime: injected save failure must NOT mutate runtime screen_time
+        let mut cfg = AppConfig::default();
+        let mut reg = Some(SpotlightHotkey::AltSpace);
+        let mut backend = FakeSettingsBackend::new(reg);
+        backend.save_ok = false;
+
+        let out = execute_settings_transaction(
+            &SettingsAction::ToggleScreenTime,
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert!(cfg.screen_time_enabled);
+        assert!(backend.screen_time_runtime);
+        assert_eq!(
+            backend.events,
+            vec![
+                FakeTxEvent::SaveConfig {
+                    ok: false,
+                    spotlight: SpotlightHotkey::AltSpace,
+                    screen_time: false,
+                },
+                FakeTxEvent::Feedback(SettingsFeedback::SaveFailed),
+                FakeTxEvent::ReconcileUiAfterAbort,
+            ]
+        );
+        assert_eq!(
+            settings_feedback_message(SettingsFeedback::SaveFailed),
+            (
+                "Could Not Save Settings",
+                "Settings could not be written to disk."
+            )
+        );
+
+        // Save success runs screen_time change strictly AFTER save_config
+        backend.events.clear();
+        backend.save_ok = true;
+        let out_ok = execute_settings_transaction(
+            &SettingsAction::ToggleScreenTime,
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(out_ok, SettingsTxOutcome::Committed { .. }));
+        assert!(!cfg.screen_time_enabled);
+        assert!(!backend.screen_time_runtime);
+        assert!(matches!(
+            backend.events.as_slice(),
+            [
+                FakeTxEvent::SaveConfig { ok: true, screen_time: false, .. },
+                FakeTxEvent::ApplyCommitted { screen_time: false, .. },
+            ]
+        ));
+
+        // 2. Spotlight REGISTERED path: reserve new before releasing old; on save failure
+        // release ONLY new and keep old registered!
+        let mut cfg = AppConfig::default();
+        let mut reg = Some(SpotlightHotkey::AltSpace);
+        let mut backend = FakeSettingsBackend::new(reg);
+        backend.save_ok = false;
+        let out_fail = execute_settings_transaction(
+            &SettingsAction::SetSpotlightHotkey(SpotlightHotkey::CtrlSpace),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out_fail,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert_eq!(cfg.spotlight_hotkey, SpotlightHotkey::AltSpace);
+        assert_eq!(reg, Some(SpotlightHotkey::AltSpace));
+        assert!(backend.os_hotkeys.contains(&SpotlightHotkey::AltSpace));
+        assert!(!backend.os_hotkeys.contains(&SpotlightHotkey::CtrlSpace));
+        assert_eq!(
+            backend.events,
+            vec![
+                FakeTxEvent::RegisterSpotlight(SpotlightHotkey::CtrlSpace),
+                FakeTxEvent::SaveConfig {
+                    ok: false,
+                    spotlight: SpotlightHotkey::CtrlSpace,
+                    screen_time: true,
+                },
+                FakeTxEvent::UnregisterSpotlight(SpotlightHotkey::CtrlSpace),
+                FakeTxEvent::Feedback(SettingsFeedback::SaveFailed),
+                FakeTxEvent::ReconcileUiAfterAbort,
+            ]
+        );
+
+        // Registered path save success: Reserve(Ctrl) -> Save -> Unregister(Alt)
+        backend.events.clear();
+        backend.save_ok = true;
+        let out_switch = execute_settings_transaction(
+            &SettingsAction::SetSpotlightHotkey(SpotlightHotkey::CtrlSpace),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(out_switch, SettingsTxOutcome::Committed { .. }));
+        assert_eq!(cfg.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
+        assert_eq!(reg, Some(SpotlightHotkey::CtrlSpace));
+        assert!(!backend.os_hotkeys.contains(&SpotlightHotkey::AltSpace));
+        assert!(backend.os_hotkeys.contains(&SpotlightHotkey::CtrlSpace));
+        assert_eq!(
+            &backend.events[..3],
+            &[
+                FakeTxEvent::RegisterSpotlight(SpotlightHotkey::CtrlSpace),
+                FakeTxEvent::SaveConfig {
+                    ok: true,
+                    spotlight: SpotlightHotkey::CtrlSpace,
+                    screen_time: true,
+                },
+                FakeTxEvent::UnregisterSpotlight(SpotlightHotkey::AltSpace),
+            ]
+        );
+
+        // Same-key when already registered & matching config -> NoOp (zero OS or save calls)
+        backend.events.clear();
+        backend.save_ok = false;
+        assert!(matches!(
+            execute_settings_transaction(
+                &SettingsAction::SetSpotlightHotkey(SpotlightHotkey::CtrlSpace),
+                &mut cfg,
+                &mut reg,
+                &mut backend,
+            ),
+            SettingsTxOutcome::NoOp
+        ));
+        assert!(backend.events.is_empty());
+        assert!(backend.os_hotkeys.contains(&SpotlightHotkey::CtrlSpace));
+
+        // Same-key when registered == Some(CtrlSpace) but cfg drifted to AltSpace + save fails:
+        // must NOT unregister CtrlSpace!
+        cfg.spotlight_hotkey = SpotlightHotkey::AltSpace;
+        backend.events.clear();
+        let out_drift = execute_settings_transaction(
+            &SettingsAction::SetSpotlightHotkey(SpotlightHotkey::CtrlSpace),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out_drift,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert_eq!(cfg.spotlight_hotkey, SpotlightHotkey::AltSpace);
+        assert_eq!(reg, Some(SpotlightHotkey::CtrlSpace));
+        assert!(backend.os_hotkeys.contains(&SpotlightHotkey::CtrlSpace));
+        assert!(!backend
+            .events
+            .iter()
+            .any(|e| matches!(e, FakeTxEvent::RegisterSpotlight(_) | FakeTxEvent::UnregisterSpotlight(_))));
+
+        // Unavailable target on registered path: old stays registered, no save attempted
+        cfg.spotlight_hotkey = SpotlightHotkey::CtrlSpace;
+        backend.unavailable_hotkeys.push(SpotlightHotkey::AltSpace);
+        backend.save_ok = true;
+        backend.events.clear();
+        let out_unavail = execute_settings_transaction(
+            &SettingsAction::SetSpotlightHotkey(SpotlightHotkey::AltSpace),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out_unavail,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::ShortcutUnavailable(SpotlightHotkey::AltSpace)
+            }
+        ));
+        assert_eq!(cfg.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
+        assert_eq!(reg, Some(SpotlightHotkey::CtrlSpace));
+        assert!(backend.os_hotkeys.contains(&SpotlightHotkey::CtrlSpace));
+        assert_eq!(
+            settings_feedback_message(SettingsFeedback::ShortcutUnavailable(
+                SpotlightHotkey::AltSpace
+            )),
+            ("Shortcut unavailable", "Another app is already using Alt+Space")
+        );
+        assert!(!backend
+            .events
+            .iter()
+            .any(|e| matches!(e, FakeTxEvent::SaveConfig { .. } | FakeTxEvent::UnregisterSpotlight(_))));
+
+        // 3. Spotlight UNREGISTERED (None) path: save failure releases newly reserved key,
+        // keeps registered == None; save success acquires key without any unregister.
+        let mut cfg = AppConfig::default(); // AltSpace
+        let mut reg: Option<SpotlightHotkey> = None;
+        let mut backend = FakeSettingsBackend::new(None);
+        backend.save_ok = false;
+
+        let out_none_fail = execute_settings_transaction(
+            &SettingsAction::SetSpotlightHotkey(SpotlightHotkey::AltSpace),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out_none_fail,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert_eq!(reg, None);
+        assert!(backend.os_hotkeys.is_empty());
+        assert_eq!(
+            backend.events,
+            vec![
+                FakeTxEvent::RegisterSpotlight(SpotlightHotkey::AltSpace),
+                FakeTxEvent::SaveConfig {
+                    ok: false,
+                    spotlight: SpotlightHotkey::AltSpace,
+                    screen_time: true,
+                },
+                FakeTxEvent::UnregisterSpotlight(SpotlightHotkey::AltSpace),
+                FakeTxEvent::Feedback(SettingsFeedback::SaveFailed),
+                FakeTxEvent::ReconcileUiAfterAbort,
+            ]
+        );
+
+        backend.events.clear();
+        backend.save_ok = true;
+        let out_none_ok = execute_settings_transaction(
+            &SettingsAction::SetSpotlightHotkey(SpotlightHotkey::CtrlSpace),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(out_none_ok, SettingsTxOutcome::Committed { .. }));
+        assert_eq!(cfg.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
+        assert_eq!(reg, Some(SpotlightHotkey::CtrlSpace));
+        assert!(backend.os_hotkeys.contains(&SpotlightHotkey::CtrlSpace));
+        assert!(!backend
+            .events
+            .iter()
+            .any(|e| matches!(e, FakeTxEvent::UnregisterSpotlight(_))));
+    }
+
+    #[test]
+    fn reset_defaults_and_win_hook_save_failure_stay_consistent_with_runtime_and_catalog() {
+        // 1. ResetDefaults (registered CtrlSpace) + save failure:
+        // reserves AltSpace, fails save, unregisters ONLY AltSpace, keeps CtrlSpace,
+        // keeps cfg/screen_time/catalog/awake/ai_blur/global_shortcuts untouched!
+        let custom_pin = config::StartPinnedApp {
+            id: "pin:custom".into(),
+            name: "Custom".into(),
+            target: r"C:\Custom.exe".into(),
+        };
+        let mut cfg = AppConfig {
+            spotlight_hotkey: SpotlightHotkey::CtrlSpace,
+            screen_time_enabled: false,
+            global_shortcuts_enabled: false,
+            start_pinned_apps: vec![custom_pin.clone()],
+            ..AppConfig::default()
+        };
+        let mut reg = Some(SpotlightHotkey::CtrlSpace);
+        let mut backend = FakeSettingsBackend::new(reg);
+        backend.screen_time_runtime = false;
+        backend.catalog_pins = vec![custom_pin.clone()];
+        backend.awake_active = true;
+        backend.ai_blur_enabled = false;
+        backend.global_shortcuts_runtime = false;
+        backend.save_ok = false;
+
+        let out_reset_fail = execute_settings_transaction(
+            &SettingsAction::ResetDefaults,
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out_reset_fail,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert_eq!(cfg.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
+        assert!(!cfg.screen_time_enabled);
+        assert_eq!(cfg.start_pinned_apps, vec![custom_pin.clone()]);
+        assert_eq!(reg, Some(SpotlightHotkey::CtrlSpace));
+        assert!(backend.os_hotkeys.contains(&SpotlightHotkey::CtrlSpace));
+        assert!(!backend.os_hotkeys.contains(&SpotlightHotkey::AltSpace));
+        // Zero durable/runtime side effects ran!
+        assert!(!backend.screen_time_runtime);
+        assert_eq!(backend.catalog_pins, vec![custom_pin]);
+        assert!(backend.awake_active);
+        assert!(!backend.ai_blur_enabled);
+        assert!(!backend.global_shortcuts_runtime);
+        assert!(!backend
+            .events
+            .iter()
+            .any(|e| matches!(e, FakeTxEvent::ApplyCommitted { .. })));
+
+        // 2. ResetDefaults when AltSpace is unavailable + save FAILS:
+        // emits ONLY SaveFailed (never misleading ShortcutUnavailable)
+        backend.events.clear();
+        backend.unavailable_hotkeys.push(SpotlightHotkey::AltSpace);
+        let out_reset_unavail_fail = execute_settings_transaction(
+            &SettingsAction::ResetDefaults,
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out_reset_unavail_fail,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert_eq!(
+            backend
+                .events
+                .iter()
+                .filter(|e| matches!(e, FakeTxEvent::Feedback(_)))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![FakeTxEvent::Feedback(SettingsFeedback::SaveFailed)]
+        );
+
+        // 3. ResetDefaults when AltSpace is unavailable + save SUCCEEDS:
+        // keeps CtrlSpace registered & in cfg, applies all other resets + emits ShortcutUnavailable(AltSpace)
+        backend.events.clear();
+        backend.save_ok = true;
+        let out_reset_unavail_ok = execute_settings_transaction(
+            &SettingsAction::ResetDefaults,
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out_reset_unavail_ok,
+            SettingsTxOutcome::Committed { .. }
+        ));
+        assert_eq!(cfg.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
+        assert!(cfg.screen_time_enabled);
+        assert!(cfg.start_pinned_apps.is_empty());
+        assert_eq!(reg, Some(SpotlightHotkey::CtrlSpace));
+        assert!(backend.os_hotkeys.contains(&SpotlightHotkey::CtrlSpace));
+        assert!(backend.screen_time_runtime);
+        assert!(backend.catalog_pins.is_empty());
+        assert!(!backend.awake_active);
+        assert!(backend.ai_blur_enabled);
+        assert!(backend.global_shortcuts_runtime);
+        assert_eq!(
+            backend.events.last(),
+            Some(&FakeTxEvent::Feedback(
+                SettingsFeedback::ShortcutUnavailable(SpotlightHotkey::AltSpace)
+            ))
+        );
+
+        // 4. ResetDefaults on UNREGISTERED (None) path + save failure -> releases newly reserved AltSpace
+        let mut cfg_none = AppConfig {
+            spotlight_hotkey: SpotlightHotkey::CtrlSpace,
+            ..AppConfig::default()
+        };
+        let mut reg_none: Option<SpotlightHotkey> = None;
+        let mut backend_none = FakeSettingsBackend::new(None);
+        backend_none.save_ok = false;
+        let out_none = execute_settings_transaction(
+            &SettingsAction::ResetDefaults,
+            &mut cfg_none,
+            &mut reg_none,
+            &mut backend_none,
+        );
+        assert!(matches!(
+            out_none,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert_eq!(reg_none, None);
+        assert!(backend_none.os_hotkeys.is_empty());
+        assert_eq!(cfg_none.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
+
+        // 5. ResetDefaults when ALREADY on default AltSpace + save failure -> never unregisters AltSpace
+        let mut cfg_same = AppConfig {
+            dock_height: 60.0,
+            ..AppConfig::default()
+        };
+        let mut reg_same = Some(SpotlightHotkey::AltSpace);
+        let mut backend_same = FakeSettingsBackend::new(reg_same);
+        backend_same.save_ok = false;
+        let out_same = execute_settings_transaction(
+            &SettingsAction::ResetDefaults,
+            &mut cfg_same,
+            &mut reg_same,
+            &mut backend_same,
+        );
+        assert!(matches!(
+            out_same,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert_eq!(reg_same, Some(SpotlightHotkey::AltSpace));
+        assert!(backend_same.os_hotkeys.contains(&SpotlightHotkey::AltSpace));
+        assert!(!backend_same
+            .events
+            .iter()
+            .any(|e| matches!(e, FakeTxEvent::RegisterSpotlight(_) | FakeTxEvent::UnregisterSpotlight(_))));
+
+        // 6. ToggleInterceptWinKey when hook starts fresh and save FAILS -> rolls back & drops hook
+        let mut cfg_hook = AppConfig {
+            intercept_win_key: false,
+            intercept_win_r: false,
+            intercept_win_a: false,
+            block_win_key_in_fullscreen: false,
+            alt_tab_3d_enabled: false,
+            ..AppConfig::default()
+        };
+        let mut reg_hook = Some(SpotlightHotkey::AltSpace);
+        let mut backend_hook = FakeSettingsBackend::new(reg_hook);
+        backend_hook.win_key_hook_alive = false;
+        backend_hook.save_ok = false;
+        let out_hook = execute_settings_transaction(
+            &SettingsAction::ToggleInterceptWinKey,
+            &mut cfg_hook,
+            &mut reg_hook,
+            &mut backend_hook,
+        );
+        assert!(matches!(
+            out_hook,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert!(!cfg_hook.intercept_win_key);
+        assert!(!backend_hook.win_key_hook_alive);
+        assert_eq!(
+            backend_hook.events,
+            vec![
+                FakeTxEvent::StartWinKeyHook,
+                FakeTxEvent::SaveConfig {
+                    ok: false,
+                    spotlight: SpotlightHotkey::AltSpace,
+                    screen_time: true,
+                },
+                FakeTxEvent::SyncWinKeyHook { keep_alive: false },
+                FakeTxEvent::Feedback(SettingsFeedback::SaveFailed),
+                FakeTxEvent::ReconcileUiAfterAbort,
+            ]
+        );
+    }
+
+    #[test]
+    fn dock_items_signature_detects_delayed_icon_recovery() {
+        let mut item = DockAppItem {
+            id: "run:aumid:windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into(),
+            name: "Settings".into(),
+            launch_target: "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into(),
+            exe_path: r"c:\windows\immersivecontrolpanel\systemsettings.exe".into(),
+            package_family: Some("windows.immersivecontrolpanel_cw5n1h2txyewy".into()),
+            is_pinned: false,
+            is_running: true,
+            is_active: true,
+            hwnds: vec![HWND(0x1234 as *mut std::ffi::c_void)],
+            window_titles: vec![(HWND(0x1234 as *mut std::ffi::c_void), "Settings".into())],
+            icon: None,
+        };
+        let sig_before = dock_items_signature(&[item.clone()]);
+        item.icon = Some(RawIcon {
+            width: 1,
+            height: 1,
+            bgra: vec![255, 255, 255, 255],
+        });
+        let sig_after = dock_items_signature(&[item]);
+        assert_ne!(sig_before, sig_after);
     }
 }
