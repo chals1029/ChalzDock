@@ -1318,11 +1318,16 @@ mod tests {
         );
 
         let elev = resolve_elevation_target(&item).expect("valid .lnk should resolve elevation");
-        assert!(elev.file.to_string_lossy().eq_ignore_ascii_case(&update_exe.to_string_lossy()));
+        assert_eq!(
+            std::fs::canonicalize(&elev.file).unwrap(),
+            std::fs::canonicalize(&update_exe).unwrap()
+        );
         assert_eq!(elev.arguments.as_deref(), Some("--processStart Discord.exe"));
         assert_eq!(
-            elev.working_dir.as_ref().map(|d| d.to_string_lossy().to_ascii_lowercase()),
-            Some(work_dir.to_string_lossy().to_ascii_lowercase())
+            elev.working_dir
+                .as_ref()
+                .map(|d| std::fs::canonicalize(d).unwrap()),
+            Some(std::fs::canonicalize(&work_dir).unwrap())
         );
 
         let reveal = resolve_reveal_file_path(&item).expect("reveal should resolve on-disk exe");
