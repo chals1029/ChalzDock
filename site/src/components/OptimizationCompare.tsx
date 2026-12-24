@@ -25,7 +25,7 @@ const PILLAR_DELAYS = [0, 0.045, 0.085, 0.12, 0.15, 0.175] as const;
 function renderPillarMetric(id: string, fallback: string) {
   switch (id) {
     case 'single-exe':
-      return <NumberTicker value={4.34} decimals={2} suffix=" MiB" formatLocale={false} />;
+      return <NumberTicker value={4.35} decimals={2} suffix=" MiB" formatLocale={false} />;
     case 'adaptive-pacing':
       return <NumberTicker value={150} suffix="ms ↔ VSync" formatLocale={false} />;
     case 'lazy-reap':
