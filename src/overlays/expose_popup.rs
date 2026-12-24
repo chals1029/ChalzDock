@@ -3,6 +3,7 @@ use crate::gfx::dcomp::{
     point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
+use crate::i18n::{tr, tr_fmt};
 use crate::overlays::preview_popup::PreviewWindowInfo;
 use crate::shell::icons::RawIcon;
 use windows::core::Interface;
@@ -639,9 +640,9 @@ impl ExposePopup {
                 }
                 if let Some(ref fmts) = self.formats {
                     let msg = if card.info.is_minimized {
-                        "Minimized"
+                        tr("popup.expose.minimized")
                     } else {
-                        "Preview unavailable"
+                        tr("popup.expose.preview_unavail")
                     };
                     let lbl_r = rect_f(
                         slot_r.left + 12.0,
@@ -767,7 +768,8 @@ impl ExposePopup {
                 (1.0, 1.0, 1.0, 0.16 * open_alpha),
             );
             if let Some(ref fmts) = self.formats {
-                let label = format!("+{} more", self.overflow_count);
+                let cnt = self.overflow_count.to_string();
+            let label = tr_fmt("popup.expose.more_count", &[("count", &cnt)]);
                 surface.draw_text_themed(
                     cfg,
                     &label,

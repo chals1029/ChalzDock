@@ -115,12 +115,12 @@ fn run_claude_pkce(slot: AccountSlot, on_done: std::sync::mpsc::Sender<AuthToast
     }
 
     let sub = if AiAccountStore::is_blur_enabled() {
-        "Account signed in".to_string()
+        crate::i18n::tr("toast.ai.account_signed_in").to_string()
     } else {
-        email.unwrap_or_else(|| "Account signed in".to_string())
+        email.unwrap_or_else(|| crate::i18n::tr("toast.ai.account_signed_in").to_string())
     };
     let _ = on_done.send(AuthToastEvent {
-        title: "Claude Code Connected".into(),
+        title: crate::i18n::tr("toast.ai.claude_connected").into(),
         subtitle: sub,
         provider: AiProvider::Claude,
     });
@@ -136,8 +136,8 @@ fn run_codex_login(slot: AccountSlot, on_done: std::sync::mpsc::Sender<AuthToast
     if let Ok(mut child) = cmd.spawn() {
         let _ = child.wait();
         let _ = on_done.send(AuthToastEvent {
-            title: "Codex Updated".into(),
-            subtitle: "Account session refreshed".into(),
+            title: crate::i18n::tr("toast.ai.codex_updated").into(),
+            subtitle: crate::i18n::tr("toast.ai.session_refreshed").into(),
             provider: AiProvider::Codex,
         });
     }

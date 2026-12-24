@@ -4,6 +4,7 @@ use crate::gfx::dcomp::{
     GlassButtonStyle, LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
+use crate::i18n::{tr, tr_fmt};
 use crate::sys::audio::{
     AppAudioSession, AudioController, AudioDeviceInfo, AudioState, MicUsageState,
 };
@@ -1472,7 +1473,7 @@ impl AudioPopupView {
         if self.tab == AudioTab::Controls && self.page != ControlPage::Main {
             let (title, is_wifi) = match self.page {
                 ControlPage::WifiPicker => ("Wi-Fi", true),
-                ControlPage::BluetoothPicker => ("Bluetooth", false),
+                ControlPage::BluetoothPicker => (tr("island.toast.bluetooth"), false),
                 ControlPage::Main => unreachable!(),
             };
 
@@ -1636,7 +1637,7 @@ impl AudioPopupView {
         // Main Header: Crisp "Control Center" (15.5px SemiBold) on left + 3-slot GlassTabs on right
         self.surface.draw_text_themed(
             cfg,
-            "Control Center",
+            tr("popup.audio.title"),
             &self.fmt_hdr,
             rect_f(SHELL_PAD_X + 2.0, 14.0, 136.0, 26.0),
             tokens.text_primary,
@@ -1676,9 +1677,9 @@ impl AudioPopupView {
 
         // Draw tab labels cleanly before in-flight optical lens refraction
         for (r, label, kind) in [
-            (tab_controls, "Controls", AudioTab::Controls),
-            (tab_displays, "Displays", AudioTab::Displays),
-            (tab_dev, "Devices", AudioTab::Devices),
+            (tab_controls, tr("popup.audio.tab.controls"), AudioTab::Controls),
+            (tab_displays, tr("popup.audio.tab.displays"), AudioTab::Displays),
+            (tab_dev, tr("popup.audio.tab.devices"), AudioTab::Devices),
         ] {
             let active = self.tab == kind;
             let hov = self.is_hovered(r);
@@ -1792,7 +1793,11 @@ impl AudioPopupView {
             (r, g, b, if btn_hov { 0.76 } else { 0.52 }),
         );
         self.surface.draw_text(
-            if muted { "Unmute" } else { "Mute" },
+            if muted {
+                tr("popup.audio.unmute")
+            } else {
+                tr("popup.audio.mute")
+            },
             &self.fmt_cap,
             rect_f(btn_r.left, btn_r.top + 4.0, btn_w, 14.0),
             if muted {
@@ -1843,7 +1848,7 @@ impl AudioPopupView {
         let wifi_cap = if qc.wifi_on {
             qc.wifi_ssid
                 .as_deref()
-                .unwrap_or("Not connected")
+                .unwrap_or_else(|| tr("popup.audio.not_connected"))
                 .to_string()
         } else {
             "Wi-Fi".to_string()
@@ -1851,10 +1856,10 @@ impl AudioPopupView {
         let bt_cap = if qc.bt_on {
             qc.bt_connected_name
                 .as_deref()
-                .unwrap_or("Bluetooth")
+                .unwrap_or_else(|| tr("island.toast.bluetooth"))
                 .to_string()
         } else {
-            "Bluetooth".to_string()
+            tr("island.toast.bluetooth").to_string()
         };
 
         // Row 1: Wi-Fi | >, Bluetooth | >, Night light
@@ -1905,7 +1910,7 @@ impl AudioPopupView {
                 b: 26,
             },
             2,
-            "Night light",
+            tr("popup.audio.night_light"),
             HitAction::ToggleNightLight,
         );
         y += TILE_ROW_STRIDE;
@@ -1920,7 +1925,7 @@ impl AudioPopupView {
             qc.energy_saver,
             GlassButtonStyle::LightGlass,
             3,
-            "Energy saver",
+            tr("popup.audio.energy_saver"),
             HitAction::ToggleEnergySaver,
         );
         self.draw_single_tile(
@@ -1932,7 +1937,7 @@ impl AudioPopupView {
             self.live_captions_pulse_active(),
             GlassButtonStyle::LightGlass,
             4,
-            "Live captions",
+            tr("popup.audio.live_captions"),
             HitAction::TriggerLiveCaptions,
         );
         self.draw_split_tile(
@@ -1944,7 +1949,7 @@ impl AudioPopupView {
             false,
             GlassButtonStyle::LightGlass,
             5,
-            "Accessibility",
+            tr("popup.audio.accessibility"),
             HitAction::OpenAccessibilitySettings,
             HitAction::OpenAccessibilitySettings,
         );
@@ -1969,9 +1974,9 @@ impl AudioPopupView {
             .iter()
             .find(|d| d.is_default)
             .map(|d| d.name.clone())
-            .unwrap_or_else(|| "Default Output".to_string());
+            .unwrap_or_else(|| tr("popup.audio.default_output").to_string());
         let out_pct_txt = if state.muted {
-            "Mute".to_string()
+            tr("popup.audio.mute").to_string()
         } else {
             format!("{}%", (state.volume * 100.0).round() as i32)
         };
@@ -1981,11 +1986,11 @@ impl AudioPopupView {
             .iter()
             .find(|d| d.is_default)
             .map(|d| d.name.clone())
-            .unwrap_or_else(|| "No Microphone".to_string());
+            .unwrap_or_else(|| tr("popup.audio.no_mic").to_string());
         let mic_level = if state.has_mic { state.mic_volume } else { 0.0 };
         let mic_muted = state.mic_muted || !state.has_mic;
         let mic_pct_txt = if mic_muted {
-            "Mute".to_string()
+            tr("popup.audio.mute").to_string()
         } else {
             format!("{}%", (mic_level * 100.0).round() as i32)
         };
@@ -2003,8 +2008,8 @@ impl AudioPopupView {
             inner_x,
             sy,
             inner_w,
-            "DISPLAY",
-            "Brightness",
+            tr("popup.audio.sec.display"),
+            tr("popup.audio.brightness"),
             &bri_pct_txt,
             bri_level,
             !bri_supported,
@@ -2018,7 +2023,7 @@ impl AudioPopupView {
             inner_x,
             sy,
             inner_w,
-            "OUTPUT",
+            tr("popup.audio.sec.output"),
             &def_out,
             &out_pct_txt,
             state.volume,
@@ -2033,7 +2038,7 @@ impl AudioPopupView {
             inner_x,
             sy,
             inner_w,
-            "INPUT",
+            tr("popup.audio.sec.input"),
             &def_in,
             &mic_pct_txt,
             mic_level,
@@ -2047,7 +2052,7 @@ impl AudioPopupView {
         // 3. App Volume Mixer — ONE clean translucent container, hairline dividers, RangeSliders
         self.surface.draw_text_themed(
             cfg,
-            "APP VOLUME MIXER",
+            tr("popup.audio.sec.mixer"),
             &self.fmt_sec,
             rect_f(SHELL_PAD_X + 2.0, y, 180.0, 15.0),
             (0.76, 0.82, 0.90, 0.86),
@@ -2071,7 +2076,7 @@ impl AudioPopupView {
                 self.draw_glass_plate(empty_plate, 16.0);
                 self.surface.draw_text_themed(
                     cfg,
-                    "No active audio apps right now",
+                    tr("popup.audio.no_audio_apps"),
                     &self.fmt_sub,
                     rect_f(
                         empty_plate.left + 14.0,
@@ -2188,7 +2193,7 @@ impl AudioPopupView {
                 },
             );
             let pct_txt = if muted {
-                "Muted".to_string()
+                tr("popup.audio.muted").to_string()
             } else {
                 format!("{}%", (vol * 100.0).round() as i32)
             };
@@ -2504,13 +2509,17 @@ impl AudioPopupView {
 
     fn draw_focus_tools_bar(&mut self, cfg: &AppConfig, y: f32) {
         let rects = focus_tools_pill_bounds(self.w, y);
-        let awake_label = self.awake_badge.as_deref().unwrap_or("Awake").to_string();
+        let awake_label = self
+            .awake_badge
+            .as_deref()
+            .unwrap_or_else(|| tr("popup.audio.tool.awake"))
+            .to_string();
         let awake_active = self.awake_badge.is_some();
         let specs: [(usize, &str, bool, HitAction); 5] = [
-            (0, "Focus", cfg.dnd_enabled, HitAction::ToggleDnd),
+            (0, tr("popup.audio.tool.focus"), cfg.dnd_enabled, HitAction::ToggleDnd),
             (1, awake_label.as_str(), awake_active, HitAction::CycleAwake),
-            (2, "Color", false, HitAction::StartColorPicker),
-            (3, "Snip", false, HitAction::StartRegionSnip),
+            (2, tr("popup.audio.tool.color"), false, HitAction::StartColorPicker),
+            (3, tr("popup.audio.tool.snip"), false, HitAction::StartRegionSnip),
             (4, "OCR", false, HitAction::StartTextExtract),
         ];
         self.tool_focus_active.target = if cfg.dnd_enabled { 1.0 } else { 0.0 };
@@ -3056,7 +3065,7 @@ impl AudioPopupView {
                 .stroke_rounded_rect(banner, 12.0, 0.8, (0.45, 0.76, 1.0, 0.35));
             self.surface.draw_text_themed(
                 cfg,
-                &format!("Connecting to {ssid}…"),
+                &tr_fmt("popup.audio.connecting_to", &[("ssid", ssid)]),
                 &self.fmt_sub,
                 rect_f(banner.left + 12.0, banner.top + 4.0, content_w - 24.0, 18.0),
                 (0.90, 0.96, 1.0, 0.98),
@@ -3082,7 +3091,7 @@ impl AudioPopupView {
             self.draw_glass_plate(empty_plate, 16.0);
             self.surface.draw_text_themed(
                 cfg,
-                "Wi-Fi is turned off",
+                tr("popup.audio.wifi_off"),
                 &self.fmt_name,
                 rect_f(
                     empty_plate.left + 18.0,
@@ -3109,7 +3118,7 @@ impl AudioPopupView {
                 1.0,
             );
             self.surface
-                .draw_text("Turn On Wi-Fi", &self.fmt_tab, btn, (1.0, 1.0, 1.0, 0.98));
+                .draw_text(tr("popup.audio.turn_on_wifi"), &self.fmt_tab, btn, (1.0, 1.0, 1.0, 0.98));
             self.hits.push((btn, HitAction::ToggleWifi));
             return;
         }
@@ -3125,7 +3134,7 @@ impl AudioPopupView {
             self.draw_glass_plate(card, 16.0);
 
             self.surface.draw_text(
-                &format!("Join {ssid}"),
+                &tr_fmt("popup.audio.join_network", &[("ssid", &ssid)]),
                 &self.fmt_name,
                 rect_f(card.left + 14.0, card.top + 10.0, content_w - 28.0, 18.0),
                 (0.97, 0.98, 1.0, 1.0),
@@ -3165,7 +3174,7 @@ impl AudioPopupView {
             let caret_visible = (self.caret_epoch.elapsed().as_millis() / 530).is_multiple_of(2);
             if is_empty {
                 self.surface.draw_text(
-                    "Enter network password",
+                    tr("popup.audio.enter_password"),
                     &self.fmt_sub,
                     rect_f(
                         text_r.left,
@@ -3254,13 +3263,13 @@ impl AudioPopupView {
                     1.0,
                 );
                 self.surface
-                    .draw_text("Connect", &self.fmt_tab, connect_r, LIGHT_GLASS_INK);
+                    .draw_text(tr("popup.audio.connect"), &self.fmt_tab, connect_r, LIGHT_GLASS_INK);
                 self.hits.push((connect_r, HitAction::SubmitWifiPassword));
             } else {
                 self.surface
                     .fill_rounded_rect(connect_r, 14.0, (1.0, 1.0, 1.0, 0.06));
                 self.surface.draw_text(
-                    "Connect",
+                    tr("popup.audio.connect"),
                     &self.fmt_tab,
                     connect_r,
                     (0.64, 0.68, 0.76, 0.50),
@@ -3278,9 +3287,9 @@ impl AudioPopupView {
             self.draw_glass_plate(empty_plate, 16.0);
             self.surface.draw_text(
                 if qc.wifi_scanning {
-                    "Scanning for nearby Wi-Fi networks…"
+                    tr("popup.audio.scanning_wifi")
                 } else {
-                    "No Wi-Fi networks found"
+                    tr("popup.audio.no_wifi")
                 },
                 &self.fmt_sub,
                 rect_f(empty_plate.left + 14.0, empty_plate.top + 17.0, content_w - 28.0, 18.0),
@@ -3399,15 +3408,15 @@ impl AudioPopupView {
             );
 
             let (sub_txt, sub_col) = if net.connected {
-                ("Connected · Click to disconnect", (0.55, 0.84, 1.0, 0.98))
+                (tr("popup.audio.wifi_connected"), (0.55, 0.84, 1.0, 0.98))
             } else if net.has_profile {
-                ("Saved · Click to connect", (0.76, 0.80, 0.88, 0.90))
+                (tr("popup.audio.wifi_saved"), (0.76, 0.80, 0.88, 0.90))
             } else if net.security == WifiSecurity::Open {
-                ("Open · Click to connect", (0.76, 0.80, 0.88, 0.90))
+                (tr("popup.audio.wifi_open"), (0.76, 0.80, 0.88, 0.90))
             } else if net.security == WifiSecurity::Enterprise {
-                ("Enterprise · Click to connect", (0.68, 0.72, 0.80, 0.84))
+                (tr("popup.audio.wifi_enterprise"), (0.68, 0.72, 0.80, 0.84))
             } else {
-                ("Secured · Click to enter password", (0.68, 0.72, 0.80, 0.84))
+                (tr("popup.audio.wifi_secured"), (0.68, 0.72, 0.80, 0.84))
             };
             self.surface.draw_text(
                 sub_txt,
@@ -3461,7 +3470,7 @@ impl AudioPopupView {
             self.draw_glass_plate(empty_plate, 16.0);
             self.surface.draw_text_themed(
                 cfg,
-                "Bluetooth is turned off",
+                tr("popup.audio.bt_off"),
                 &self.fmt_name,
                 rect_f(
                     empty_plate.left + 18.0,
@@ -3488,7 +3497,7 @@ impl AudioPopupView {
                 1.0,
             );
             self.surface.draw_text(
-                "Turn On Bluetooth",
+                tr("popup.audio.turn_on_bt"),
                 &self.fmt_tab,
                 btn,
                 (1.0, 1.0, 1.0, 0.98),
@@ -3503,7 +3512,7 @@ impl AudioPopupView {
             let empty_plate = rect_f(SHELL_PAD_X, y, content_w, 52.0);
             self.draw_glass_plate(empty_plate, 16.0);
             self.surface.draw_text(
-                "No paired Bluetooth devices",
+                tr("popup.audio.no_bt"),
                 &self.fmt_sub,
                 rect_f(
                     empty_plate.left + 14.0,
@@ -3589,16 +3598,16 @@ impl AudioPopupView {
             let (sub_txt, sub_col) = if is_busy {
                 (
                     if dev.connected {
-                        "Disconnecting…"
+                        tr("popup.audio.disconnecting")
                     } else {
-                        "Connecting…"
+                        tr("popup.audio.connecting")
                     },
                     (0.55, 0.84, 1.0, 0.98),
                 )
             } else if dev.connected {
-                ("Connected · Click to disconnect", (0.55, 0.84, 1.0, 0.98))
+                (tr("popup.audio.wifi_connected"), (0.55, 0.84, 1.0, 0.98))
             } else {
-                ("Paired · Click to connect", (0.74, 0.78, 0.86, 0.88))
+                (tr("popup.audio.bt_paired"), (0.74, 0.78, 0.86, 0.88))
             };
             self.surface.draw_text(
                 sub_txt,
@@ -3628,7 +3637,7 @@ impl AudioPopupView {
         let top_y = CONTENT_TOP_Y;
         self.surface.draw_text_themed(
             cfg,
-            "DISPLAYS",
+            tr("popup.audio.sec.displays"),
             &self.fmt_sec,
             rect_f(SHELL_PAD_X + 2.0, top_y + 4.0, 74.0, 16.0),
             (0.76, 0.82, 0.90, 0.86),
@@ -3636,7 +3645,7 @@ impl AudioPopupView {
         if monitors.scanning && monitors.monitors.is_empty() {
             self.surface.draw_text_themed(
                 cfg,
-                "Scanning...",
+                tr("popup.audio.scanning"),
                 &self.fmt_sub,
                 rect_f(SHELL_PAD_X + 74.0, top_y + 4.0, 120.0, 16.0),
                 (0.72, 0.76, 0.84, 0.68),
@@ -3712,7 +3721,7 @@ impl AudioPopupView {
         let mode_alpha = if interactive { 1.0 } else { 0.38 };
         self.surface.draw_text_themed(
             cfg,
-            "DISPLAY MODE",
+            tr("popup.audio.sec.display_mode"),
             &self.fmt_sec,
             rect_f(SHELL_PAD_X + 2.0, mode_lbl_y, 160.0, 15.0),
             (0.76, 0.82, 0.90, 0.86 * mode_alpha),
@@ -3814,9 +3823,9 @@ impl AudioPopupView {
             if clip_rect_to_viewport(empty_r, viewport).is_some() {
                 self.draw_glass_plate(empty_r, 14.0);
                 let msg = if monitors.scanning {
-                    "Detecting displays..."
+                    tr("popup.audio.detecting_displays")
                 } else {
-                    "No displays detected"
+                    tr("popup.audio.no_displays")
                 };
                 self.surface.draw_text_themed(
                     cfg,
@@ -3900,7 +3909,7 @@ impl AudioPopupView {
                         sy,
                         inner_w,
                         0,
-                        "Brightness",
+                        tr("popup.audio.brightness"),
                         pct,
                         &m.id,
                         DragTarget::MonitorBrightness(idx),
@@ -3916,7 +3925,7 @@ impl AudioPopupView {
                         sy,
                         inner_w,
                         1,
-                        "Contrast",
+                        tr("popup.audio.contrast"),
                         pct,
                         &m.id,
                         DragTarget::MonitorContrast(idx),
@@ -3932,7 +3941,7 @@ impl AudioPopupView {
                         sy,
                         inner_w,
                         2,
-                        "Speaker",
+                        tr("popup.audio.speaker"),
                         pct,
                         &m.id,
                         DragTarget::MonitorSpeaker(idx),
@@ -3944,7 +3953,7 @@ impl AudioPopupView {
                 if !drew_slider && !m.is_internal && !m.ddc_supported {
                     self.surface.draw_text_themed(
                         cfg,
-                        "Enable DDC/CI in monitor menu",
+                        tr("popup.audio.enable_ddcci"),
                         &self.fmt_sub,
                         rect_f(inner_x + 2.0, sy, inner_w - 4.0, 18.0),
                         (0.68, 0.72, 0.78, 0.72),
@@ -4317,7 +4326,7 @@ impl AudioPopupView {
         let mut y = CONTENT_TOP_Y + 2.0 - self.list_scroll_y;
 
         if show_battery {
-            self.draw_devices_section_header(cfg, "BATTERY", ring_count, y, viewport, content_w);
+            self.draw_devices_section_header(cfg, tr("island.stats.battery"), ring_count, y, viewport, content_w);
             y += DEVICE_SECTION_HEADER_H;
             y = self.draw_battery_rings_plate(cfg, y, viewport, content_w);
             y += DEVICE_SECTION_GAP;
@@ -4326,7 +4335,7 @@ impl AudioPopupView {
         if show_peripherals {
             self.draw_devices_section_header(
                 cfg,
-                "PERIPHERALS",
+                tr("popup.audio.sec.peripherals"),
                 peripherals.len(),
                 y,
                 viewport,
@@ -4337,12 +4346,12 @@ impl AudioPopupView {
             y += DEVICE_SECTION_GAP;
         }
 
-        self.draw_devices_section_header(cfg, "AUDIO OUTPUT", outs.len(), y, viewport, content_w);
+        self.draw_devices_section_header(cfg, tr("popup.audio.sec.audio_output"), outs.len(), y, viewport, content_w);
         y += DEVICE_SECTION_HEADER_H;
         y = self.draw_device_group_plate(cfg, y, viewport, content_w, &outs, false);
         y += DEVICE_SECTION_GAP;
 
-        self.draw_devices_section_header(cfg, "AUDIO INPUT", ins.len(), y, viewport, content_w);
+        self.draw_devices_section_header(cfg, tr("popup.audio.sec.audio_input"), ins.len(), y, viewport, content_w);
         y += DEVICE_SECTION_HEADER_H;
         let _ = self.draw_device_group_plate(cfg, y, viewport, content_w, &ins, true);
 
@@ -4909,7 +4918,7 @@ impl AudioPopupView {
                 self.draw_glass_plate(empty_plate, 16.0);
                 self.surface.draw_text_themed(
                     cfg,
-                    "No devices available",
+                    tr("popup.audio.no_devices"),
                     &self.fmt_sub,
                     rect_f(
                         empty_plate.left + 14.0,
@@ -5242,7 +5251,7 @@ impl AudioPopupView {
             );
             self.surface.draw_text_themed(
                 cfg,
-                "More Wi-Fi Settings  ↗",
+                tr("popup.audio.more_wifi"),
                 &self.fmt_sub,
                 rect_f(
                     link_r.left + 12.0,
@@ -5278,7 +5287,7 @@ impl AudioPopupView {
             );
             self.surface.draw_text_themed(
                 cfg,
-                "Manage Bluetooth Devices  ↗",
+                tr("popup.audio.manage_bt"),
                 &self.fmt_sub,
                 rect_f(
                     link_r.left + 12.0,
@@ -5369,7 +5378,7 @@ impl AudioPopupView {
             );
             self.surface.draw_text_themed(
                 cfg,
-                "Sound Settings  ↗",
+                tr("popup.audio.sound_settings"),
                 &self.fmt_sub,
                 rect_f(
                     link_r.left + 10.0,
@@ -5793,10 +5802,10 @@ fn slider_x_to_frac(x: f32, track: D2D_RECT_F, inset: f32) -> f32 {
 fn mic_privacy_banner_label(state: &MicUsageState) -> String {
     let app = state.app_name.as_deref().map(str::trim).unwrap_or("");
     match (state.muted, app.is_empty()) {
-        (false, false) => format!("{app} · Using Mic"),
-        (false, true) => "Microphone Active".to_string(),
-        (true, false) => format!("{app} · Mic Muted"),
-        (true, true) => "Microphone Muted".to_string(),
+        (false, false) => tr_fmt("audio.mic_banner.using_app", &[("app", app)]),
+        (false, true) => tr("audio.mic_banner.active").to_string(),
+        (true, false) => tr_fmt("audio.mic_banner.muted_app", &[("app", app)]),
+        (true, true) => tr("audio.mic_banner.muted").to_string(),
     }
 }
 
@@ -6011,10 +6020,10 @@ fn display_mode_interactive(monitors: &MonitorsState) -> bool {
 
 fn display_mode_short_label(topo: DisplayTopology) -> &'static str {
     match topo {
-        DisplayTopology::Extend => "Extend",
-        DisplayTopology::Clone => "Copy",
-        DisplayTopology::InternalOnly => "PC",
-        DisplayTopology::ExternalOnly => "2nd",
+        DisplayTopology::Extend => tr("popup.audio.topo.extend"),
+        DisplayTopology::Clone => tr("popup.audio.topo.copy"),
+        DisplayTopology::InternalOnly => tr("popup.audio.topo.pc"),
+        DisplayTopology::ExternalOnly => tr("popup.audio.topo.second"),
     }
 }
 

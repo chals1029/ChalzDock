@@ -3,6 +3,7 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
     SurfaceRole, TextAlign, ThemeTokens,
 };
+use crate::i18n::tr;
 use crate::overlays::catalog::{AppCatalog, AppEntry};
 use std::collections::HashMap;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -355,7 +356,7 @@ impl StartMenuView {
             .draw_line(40.2, 40.2, 44.0, 44.0, 1.6, glass_col);
 
         let search_text = if self.query.is_empty() {
-            "Search apps, settings, or tools..."
+            tr("start.search_placeholder")
         } else {
             &self.query
         };
@@ -386,8 +387,8 @@ impl StartMenuView {
         let pinned_r = rect_f(seg.left + 2.0, seg.top + 2.0, 79.0, 22.0);
         let all_r = rect_f(seg.left + 85.0, seg.top + 2.0, 79.0, 22.0);
         for (r, label, tab_kind) in [
-            (pinned_r, "Pinned", StartTab::Pinned),
-            (all_r, "All Apps", StartTab::AllApps),
+            (pinned_r, tr("start.tab.pinned"), StartTab::Pinned),
+            (all_r, tr("start.tab.all_apps"), StartTab::AllApps),
         ] {
             let active = self.tab == tab_kind && self.query.is_empty();
             let hov = hover_pos
@@ -725,31 +726,31 @@ const FOOTER_BTN_GAP: f32 = 8.0;
 fn footer_buttons(windows_update_pending: bool) -> [(&'static str, u8, StartMenuAction); 7] {
     [
         (
-            "Files",
+            tr("start.footer.files"),
             0,
             StartMenuAction::Launch("explorer.exe".into(), "File Explorer".into()),
         ),
         (
-            "Settings",
+            tr("start.footer.settings"),
             1,
             StartMenuAction::Launch("ms-settings:".into(), "Windows Settings".into()),
         ),
         (
             if windows_update_pending {
-                "Update Ready"
+                tr("start.footer.update_ready")
             } else {
-                "Update"
+                tr("start.footer.update")
             },
             6,
             StartMenuAction::Launch("ms-settings:windowsupdate".into(), "Windows Update".into()),
         ),
-        ("Lock", 2, StartMenuAction::LockPc),
-        ("Sleep", 5, StartMenuAction::SleepPc),
+        (tr("start.footer.lock"), 2, StartMenuAction::LockPc),
+        (tr("start.footer.sleep"), 5, StartMenuAction::SleepPc),
         (
             if windows_update_pending {
-                "Update & Restart"
+                tr("start.footer.update_restart")
             } else {
-                "Restart"
+                tr("start.footer.restart")
             },
             3,
             if windows_update_pending {
@@ -760,9 +761,9 @@ fn footer_buttons(windows_update_pending: bool) -> [(&'static str, u8, StartMenu
         ),
         (
             if windows_update_pending {
-                "Update & Shut Down"
+                tr("start.footer.update_shutdown")
             } else {
-                "Shut Down"
+                tr("start.footer.shutdown")
             },
             4,
             if windows_update_pending {

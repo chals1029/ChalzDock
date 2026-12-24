@@ -5,9 +5,10 @@ use super::{
 };
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{point_in_rect, rect_f, GfxContext, GlassButtonStyle};
+use crate::i18n::{tr, tr_fmt};
 use crate::sys::weather::{
-    forecast_today_iso, format_temp, now_unix_secs, uv_category, visible_daily_forecasts,
-    WeatherKind, WeatherSnapshot,
+    forecast_today_iso, format_temp, localize_weather_label, now_unix_secs, uv_category,
+    visible_daily_forecasts, WeatherKind, WeatherSnapshot,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
@@ -194,11 +195,11 @@ pub(super) fn format_wind(wind_kmh: u16, use_fahrenheit: bool) -> String {
 
 pub(super) fn weather_freshness_text(weather: &WeatherSnapshot, now_unix: u64) -> String {
     if weather.loading && !weather.has_data {
-        return "Updating...".to_string();
+        return tr("island.hub.updating").to_string();
     }
     if !weather.has_data {
         return if weather.error.is_some() {
-            "Offline".to_string()
+            tr("island.hub.offline").to_string()
         } else {
             String::new()
         };
@@ -207,9 +208,9 @@ pub(super) fn weather_freshness_text(weather: &WeatherSnapshot, now_unix: u64) -
         .freshness_label(now_unix)
         .unwrap_or_else(|| {
             if weather.loading {
-                "Refreshing...".to_string()
+                tr("island.weather.refreshing").to_string()
             } else {
-                "Updated just now".to_string()
+                tr("island.weather.updated_now").to_string()
             }
         })
 }
@@ -287,7 +288,7 @@ pub(super) fn build_hourly_strip(weather: &WeatherSnapshot, now_unix: u64) -> Ve
         .iter()
         .take(5)
         .map(|h| HourlySlot::Hour {
-            label: h.label.clone(),
+            label: localize_weather_label(&h.label).to_string(),
             temp_c: h.temp_c,
             kind: h.kind,
         })
@@ -613,11 +614,11 @@ impl DynamicIslandView {
         if !weather.has_data {
             self.draw_weather_location_pill(cfg, &layout, weather, a);
             let msg = if weather.loading {
-                "Fetching local forecast..."
+                tr("island.weather.fetching")
             } else if weather.error.is_some() {
-                "Weather unavailable offline — tap refresh or pick a city"
+                tr("island.weather.offline_hint")
             } else {
-                "No weather data yet"
+                tr("island.weather.no_data")
             };
             self.draw_weather_icon(
                 (layout.hero_r.left + layout.hero_r.right) * 0.5,
@@ -664,9 +665,9 @@ impl DynamicIslandView {
         let cond_y = layout.loc_pill_r.bottom + 72.0;
         self.draw_weather_icon(lx + 14.0, cond_y + 11.0, 0.82, weather.kind, a);
         let cond_label = if weather.condition.is_empty() {
-            "Clear"
+            tr("island.weather.clear")
         } else {
-            weather.condition.as_str()
+            localize_weather_label(weather.condition.as_str())
         };
         self.surface.draw_text_themed(
             cfg,
@@ -692,9 +693,21 @@ impl DynamicIslandView {
 
         // 2x2 Translucent Sub-Cards: FEELS LIKE, HUMIDITY, WIND, UV
         let metrics: [(&str, String, Option<WeatherMetricBadge<'_>>); 4] = [
-            ("FEELS LIKE", format_temp(weather.feels_like_c, use_f), None),
-            ("HUMIDITY", format!("{}%", weather.humidity_pct), None),
-            ("WIND", format_wind(weather.wind_kmh, use_f), None),
+            (
+                tr("island.weather.feels_like"),
+                format_temp(weather.feels_like_c, use_f),
+                None,
+            ),
+            (
+                tr("island.weather.humidity"),
+                format!("{}%", weather.humidity_pct),
+                None,
+            ),
+            (
+                tr("island.weather.wind"),
+                format_wind(weather.wind_kmh, use_f),
+                None,
+            ),
             (
                 "UV",
                 format!("{}", weather.uv_index.round() as u32),
@@ -754,9 +767,9 @@ impl DynamicIslandView {
             pill_r.left + 11.0
         };
         let city_lbl = if weather.city.trim().is_empty() {
-            "Choose City"
+            tr("island.weather.choose_city")
         } else {
-            weather.city.as_str()
+            localize_weather_label(weather.city.as_str())
         };
         self.surface.draw_text_themed(
             cfg,
@@ -895,15 +908,16 @@ impl DynamicIslandView {
             .stroke_rounded_rect(card_r, 14.0, 0.85, (1.0, 1.0, 1.0, 0.09 * a));
 
         let inner_w = (card_r.right - card_r.left - 24.0).max(80.0);
-        let summary = format!(
-            "{} · Feels like {} · Wind {}",
-            if weather.condition.is_empty() {
-                "Clear"
-            } else {
-                weather.condition.as_str()
-            },
-            format_temp(weather.feels_like_c, use_f),
-            format_wind(weather.wind_kmh, use_f)
+        let cond_s = if weather.condition.is_empty() {
+            tr("island.weather.clear")
+        } else {
+            localize_weather_label(weather.condition.as_str())
+        };
+        let feels_s = format_temp(weather.feels_like_c, use_f);
+        let wind_s = format_wind(weather.wind_kmh, use_f);
+        let summary = tr_fmt(
+            "island.weather.hourly_summary",
+            &[("cond", cond_s), ("feels", &feels_s), ("wind", &wind_s)],
         );
         self.surface.draw_text_themed(
             cfg,
@@ -926,9 +940,9 @@ impl DynamicIslandView {
         let slots = build_hourly_strip(weather, now_unix);
         if slots.is_empty() {
             let empty_msg = if stale && !weather.hourly.is_empty() {
-                "Hourly forecast outdated · Click to refresh"
+                tr("island.weather.hourly_outdated")
             } else {
-                "Hourly forecast unavailable"
+                tr("island.weather.hourly_unavail")
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -988,7 +1002,7 @@ impl DynamicIslandView {
                     self.draw_sunrise_glyph(cx, card_r.top + 61.0, a);
                     self.surface.draw_text_themed(
                         cfg,
-                        "Sunrise",
+                        tr("island.weather.sunrise"),
                         &self.fmt_tiny_center,
                         rect_f(sx, card_r.top + 79.0, slot_w, 17.0),
                         (0.98, 0.84, 0.44, 0.92 * a),
@@ -1018,7 +1032,7 @@ impl DynamicIslandView {
         let inner_w = (card_r.right - card_r.left - 24.0).max(80.0);
         self.surface.draw_text_themed(
             cfg,
-            "7-DAY FORECAST",
+            tr("island.weather.seven_day"),
             &self.fmt_tiny,
             rect_f(inner_x, card_r.top + 8.0, inner_w, 14.0),
             (0.68, 0.74, 0.84, 0.84 * a),
@@ -1037,7 +1051,7 @@ impl DynamicIslandView {
         if rows.is_empty() {
             self.surface.draw_text_themed(
                 cfg,
-                "Daily forecast unavailable",
+                tr("island.weather.daily_unavail"),
                 &self.fmt_sub_center,
                 rect_f(inner_x, card_r.top + 88.0, inner_w, 20.0),
                 (0.68, 0.74, 0.84, 0.78 * a),
@@ -1224,7 +1238,7 @@ impl DynamicIslandView {
         if self.weather_search_query.is_empty() {
             self.surface.draw_text_themed(
                 cfg,
-                "Search city...",
+                tr("island.weather.search_city"),
                 &self.fmt_title,
                 text_r,
                 (0.68, 0.74, 0.84, 0.78 * alpha),
@@ -1337,7 +1351,7 @@ impl DynamicIslandView {
                 );
                 self.surface.draw_text_themed(
                     cfg,
-                    "Use Automatic Location",
+                    tr("island.weather.use_auto_location"),
                     &self.fmt_title,
                     rect_f(auto_row.left + 34.0, auto_row.top + 9.0, inner_w - 46.0, 18.0),
                     (0.95, 0.97, 1.0, alpha),
@@ -1349,7 +1363,7 @@ impl DynamicIslandView {
             }
             self.surface.draw_text_themed(
                 cfg,
-                "Type at least 2 characters to search any city",
+                tr("island.weather.type_two_chars"),
                 &self.fmt_center,
                 rect_f(
                     hero_r.left + pad,
@@ -1365,7 +1379,7 @@ impl DynamicIslandView {
         if trimmed.chars().count() < 2 {
             self.surface.draw_text_themed(
                 cfg,
-                "Keep typing to search...",
+                tr("island.weather.keep_typing"),
                 &self.fmt_center,
                 rect_f(hero_r.left + pad, list_y + 42.0, inner_w, 22.0),
                 (0.72, 0.78, 0.88, 0.82 * alpha),
@@ -1376,7 +1390,7 @@ impl DynamicIslandView {
         if self.weather_search_loading {
             self.surface.draw_text_themed(
                 cfg,
-                "Searching cities...",
+                tr("island.weather.searching_cities"),
                 &self.fmt_center,
                 rect_f(hero_r.left + pad, list_y + 42.0, inner_w, 22.0),
                 (0.80, 0.86, 0.94, 0.88 * alpha),
@@ -1398,7 +1412,7 @@ impl DynamicIslandView {
         if self.weather_search_results.is_empty() {
             self.surface.draw_text_themed(
                 cfg,
-                "No matching cities found",
+                tr("island.weather.no_cities"),
                 &self.fmt_center,
                 rect_f(hero_r.left + pad, list_y + 42.0, inner_w, 22.0),
                 (0.72, 0.78, 0.88, 0.84 * alpha),

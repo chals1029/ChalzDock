@@ -4,6 +4,7 @@ mod ai;
 mod config;
 mod dock;
 mod gfx;
+mod i18n;
 mod island;
 mod overlays;
 mod shell;
@@ -32,9 +33,7 @@ use crate::island::{
 use crate::overlays::alt_tab_3d::{
     capture_window_bgra, AltTab3DView, AltTabWindowEntry, MAX_ALT_TAB_CARDS,
 };
-use crate::overlays::app_menu::{
-    AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W, START_PIN_LABEL, START_UNPIN_LABEL,
-};
+use crate::overlays::app_menu::{AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W};
 use crate::overlays::audio_popup::{
     AudioAction, AudioPopupOutcome, AudioPopupView, AUDIO_H, AUDIO_W,
 };
@@ -2639,8 +2638,8 @@ fn update_and_restart_pc(fail_tx: &std::sync::mpsc::Sender<(&'static str, &'stat
     spawn_power_shutdown_command(
         "update-restart-pc",
         &["/r", "/t", "0", "/d", "p:2:17"],
-        "Restart failed",
-        "Open Windows Update to finish restarting",
+        crate::i18n::tr("toast.power.restart_failed"),
+        crate::i18n::tr("toast.power.open_windows_update"),
         fail_tx,
     );
 }
@@ -2649,8 +2648,8 @@ fn update_and_shutdown_pc(fail_tx: &std::sync::mpsc::Sender<(&'static str, &'sta
     spawn_power_shutdown_command(
         "update-shutdown-pc",
         &["/s", "/t", "0", "/d", "p:2:17"],
-        "Shut down failed",
-        "Open Windows Update to finish restarting",
+        crate::i18n::tr("toast.power.shutdown_failed"),
+        crate::i18n::tr("toast.power.open_windows_update"),
         fail_tx,
     );
 }
@@ -4736,11 +4735,11 @@ where
     saver(&candidate)?;
     *pinned_apps = candidate;
     let (title, body) = if next_pinned {
-        ("Pinned to Dock".to_string(), item.name.clone())
+        (crate::i18n::tr("toast.pin.dock_pinned").to_string(), item.name.clone())
     } else {
         (
-            "Unpinned".to_string(),
-            format!("{} removed from Dock", item.name),
+            crate::i18n::tr("toast.pin.dock_unpinned").to_string(),
+            crate::i18n::tr_fmt("toast.pin.dock_removed", &[("name", &item.name)]),
         )
     };
     Ok(Some((next_pinned, title, body)))
@@ -4983,13 +4982,13 @@ where
 
     let (title, body) = if next_pinned {
         (
-            START_PIN_LABEL.replace("Pin to", "Pinned to"),
+            crate::i18n::tr("toast.pin.start_pinned").to_string(),
             item.name.clone(),
         )
     } else {
         (
-            START_UNPIN_LABEL.replace("Unpin from", "Unpinned from"),
-            format!("{} removed from ChalzDock Start", item.name),
+            crate::i18n::tr("toast.pin.start_unpinned").to_string(),
+            crate::i18n::tr_fmt("toast.pin.start_removed", &[("name", &item.name)]),
         )
     };
     Ok((next_pinned, title, body))
@@ -5608,7 +5607,7 @@ fn apply_scan_selection(
     };
     if added_count == 0 {
         if !replace {
-            *status_note = Some("All selected apps already pinned".into());
+            *status_note = Some(crate::i18n::tr("settings.scan.status.all_pinned").into());
         }
         return false;
     }
@@ -5619,19 +5618,27 @@ fn apply_scan_selection(
             .map(|app| (&app.id, &app.launch_target))
             .eq(pinned.iter().map(|app| (&app.id, &app.launch_target)))
     {
-        *status_note = Some("Dock already matches selection".into());
+        *status_note = Some(crate::i18n::tr("settings.scan.status.already_matches").into());
         return false;
     }
     if save(&next_pinned).is_err() {
-        *status_note = Some("Could not save pinned apps".into());
+        *status_note = Some(crate::i18n::tr("settings.scan.status.save_failed").into());
         return false;
     }
 
     *undo_backup = Some(std::mem::replace(pinned, next_pinned));
     *status_note = Some(if replace {
-        format!("Replaced dock ({} apps)", pinned.len())
+        crate::i18n::tr_fmt(
+            "settings.scan.status.replaced",
+            &[("count", &pinned.len().to_string())],
+        )
+    } else if added_count == 1 {
+        crate::i18n::tr("settings.scan.status.added_one").into()
     } else {
-        format!("Added {} app{}", added_count, if added_count == 1 { "" } else { "s" })
+        crate::i18n::tr_fmt(
+            "settings.scan.status.added_many",
+            &[("count", &added_count.to_string())],
+        )
     });
     true
 }
@@ -5646,13 +5653,13 @@ fn undo_scan_selection(
         return false;
     };
     if save(previous).is_err() {
-        *status_note = Some("Could not save pinned apps".into());
+        *status_note = Some(crate::i18n::tr("settings.scan.status.save_failed").into());
         return false;
     }
 
     *pinned = std::mem::take(previous);
     *undo_backup = None;
-    *status_note = Some("Restored previous dock".into());
+    *status_note = Some(crate::i18n::tr("settings.scan.status.restored").into());
     true
 }
 
@@ -5691,6 +5698,7 @@ fn main() {
     std::thread::spawn(sys::updater::cleanup_stale_update_files);
     std::thread::spawn(ensure_settings_shortcut);
     let (mut cfg, is_first_run) = AppConfig::load_with_first_run();
+    crate::i18n::set_language(cfg.language);
     let open_settings_on_start = !just_updated && (open_settings_on_start || is_first_run);
     let mut taskbar_guard = NativeTaskbarGuard::acquire(cfg.smart_auto_hide);
     // Reverse drop order stops forwarding before the guard restores Explorer's appbar.
@@ -6147,7 +6155,7 @@ fn main() {
         && island_hud_allowed(&cfg)
     {
         island_view.post_toast(
-            "Global Hotkeys".into(),
+            crate::i18n::tr("toast.global_hotkeys.title").into(),
             format_shortcut_conflict_notice(&startup_shortcut_conflicts),
             3600,
         );
@@ -6309,8 +6317,11 @@ fn main() {
             id: -1001,
             event_id: 0,
             app_name: "ChalzDock".into(),
-            title: "ChalzDock updated".into(),
-            body: format!("Now running v{}", sys::updater::current_version()),
+            title: crate::i18n::tr("toast.update.updated_title").into(),
+            body: crate::i18n::tr_fmt(
+                "toast.update.now_running",
+                &[("version", sys::updater::current_version())],
+            ),
             avatar_bgra: None,
             received_unix: now_unix_secs(),
         };
@@ -6411,8 +6422,12 @@ fn main() {
     let mut resume_pending_notif = false;
     if registered_spotlight_hotkey.is_none() {
         let body = match cfg.spotlight_hotkey {
-            SpotlightHotkey::AltSpace => "Another app is already using Alt+Space",
-            SpotlightHotkey::CtrlSpace => "Another app is already using Ctrl+Space",
+            SpotlightHotkey::AltSpace => {
+                crate::i18n::tr("toast.settings.shortcut_unavailable.alt_space")
+            }
+            SpotlightHotkey::CtrlSpace => {
+                crate::i18n::tr("toast.settings.shortcut_unavailable.ctrl_space")
+            }
         };
         surface_settings_feedback(
             island_notifications_visible(&cfg, suppressed_fullscreen),
@@ -6420,7 +6435,7 @@ fn main() {
             &gfx,
             &mut pending_notifs,
             resume_pending_notif,
-            "Shortcut unavailable",
+            crate::i18n::tr("toast.settings.shortcut_unavailable.title"),
             body,
         );
     }
@@ -6521,7 +6536,11 @@ fn main() {
                             &mut pending_notifs,
                             &mut resume_pending_notif,
                         );
-                        island_view.post_toast("Text Extractor".into(), err_msg, 2400);
+                        island_view.post_toast(
+                            crate::i18n::tr("toast.text_extractor.title").into(),
+                            err_msg,
+                            2400,
+                        );
                         force_island_render = true;
                     }
                 }
@@ -6607,9 +6626,18 @@ fn main() {
                                     &mut pending_notifs,
                                     &mut resume_pending_notif,
                                 );
-                                let items = if added == 1 { "item" } else { "items" };
-                                island_view
-                                    .show_shelf_toast("Added to Shelf", &format!("{added} {items}"));
+                                let count_body = if added == 1 {
+                                    crate::i18n::tr("toast.shelf.added_one").to_string()
+                                } else {
+                                    crate::i18n::tr_fmt(
+                                        "toast.shelf.added_many",
+                                        &[("count", &added.to_string())],
+                                    )
+                                };
+                                island_view.show_shelf_toast(
+                                    crate::i18n::tr("toast.shelf.added_title"),
+                                    &count_body,
+                                );
                             }
                         }
                     }
@@ -7900,8 +7928,8 @@ fn main() {
                                         &mut resume_pending_notif,
                                     );
                                     island_view.post_toast(
-                                        "Audio Output".into(),
-                                        "Could not switch output device".into(),
+                                        crate::i18n::tr("toast.audio_output.title").into(),
+                                        crate::i18n::tr("toast.audio_output.switch_err").into(),
                                         2400,
                                     );
                                 }
@@ -7927,11 +7955,12 @@ fn main() {
                                         &mut pending_notifs,
                                         &mut resume_pending_notif,
                                     );
+                                    let max_s = MAX_SLOTS_PER_PROVIDER.to_string();
                                     island_view.post_toast(
-                                        "Account limit reached".into(),
-                                        format!(
-                                            "Up to {} accounts per provider",
-                                            MAX_SLOTS_PER_PROVIDER
+                                        crate::i18n::tr("toast.account_limit.title").into(),
+                                        crate::i18n::tr_fmt(
+                                            "toast.account_limit.body",
+                                            &[("max", &max_s)],
                                         ),
                                         2600,
                                     );
@@ -8139,8 +8168,8 @@ fn main() {
                                         &mut resume_pending_notif,
                                     );
                                     island_view.show_shelf_toast(
-                                        "Copied to Clipboard",
-                                        "From Shelf",
+                                        crate::i18n::tr("toast.shelf.copied_title"),
+                                        crate::i18n::tr("toast.shelf.copied_sub"),
                                     );
                                 }
                             }
@@ -8927,9 +8956,9 @@ fn main() {
                         } => {
                             if !categories.is_empty() {
                                 scan_status_note = Some(if quick_pin {
-                                    "Scanning & pinning…".into()
+                                    crate::i18n::tr("settings.scan.status.scanning_pinning").into()
                                 } else {
-                                    "Scanning…".into()
+                                    crate::i18n::tr("settings.scan.status.scanning").into()
                                 });
                                 scan_requested = true;
                                 app_scanner.request_scan(
@@ -8938,7 +8967,9 @@ fn main() {
                                     pinned_identity_keys(&pinned_apps),
                                 );
                                 if !app_scanner.is_scanning() {
-                                    scan_status_note = Some("App scanner unavailable".into());
+                                    scan_status_note = Some(
+                                        crate::i18n::tr("settings.scan.status.unavailable").into(),
+                                    );
                                 }
                             }
                             continue;
@@ -9090,6 +9121,27 @@ fn main() {
                     };
 
                     // Apply deferred runtime & durable effects only after persistence succeeded
+                    let language_changed = cfg.language != prev_cfg.language
+                        || matches!(action, SettingsAction::SetLanguage(_));
+                    if language_changed || matches!(action, SettingsAction::ResetDefaults) {
+                        crate::i18n::set_language(cfg.language);
+                        settings_dirty = true;
+                    }
+                    if language_changed && !matches!(action, SettingsAction::ResetDefaults) {
+                        catalog = AppCatalog::start_with_pins(
+                            &pinned_apps,
+                            &cfg.start_pinned_apps,
+                            &cfg.start_unpinned_apps,
+                        );
+                        last_catalog_entries_ver = catalog.entries_version();
+                        last_catalog_icons_ver = catalog.icons_version();
+                        if let Some(sv) = spot_pop.as_mut() {
+                            sv.invalidate_catalog();
+                        }
+                        if let Some(stv) = start_pop.as_mut() {
+                            stv.invalidate_catalog();
+                        }
+                    }
                     island_view.set_visibility_mode(cfg.island_visibility_mode);
                     island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
                     island_view.sync_module_visibility(&cfg);
@@ -9194,7 +9246,7 @@ fn main() {
                                 &mut resume_pending_notif,
                             );
                             island_view.post_toast(
-                                "Global Hotkeys".into(),
+                                crate::i18n::tr("toast.global_hotkeys.title").into(),
                                 format_shortcut_conflict_notice(&conflicts),
                                 3600,
                             );
@@ -9324,6 +9376,7 @@ fn main() {
                     if matches!(
                         action,
                         SettingsAction::SetTheme(_)
+                            | SettingsAction::SetLanguage(_)
                             | SettingsAction::ToggleGlassLiveRefraction
                             | SettingsAction::SetGlassRefraction(_)
                             | SettingsAction::SetGlassDispersion(_)
@@ -10042,7 +10095,11 @@ fn main() {
                                     &mut pending_notifs,
                                     &mut resume_pending_notif,
                                 );
-                                island_view.post_toast("System Tray".into(), sub, 2400);
+                                island_view.post_toast(
+                                    crate::i18n::tr("dock.tooltip.system_tray").into(),
+                                    sub,
+                                    2400,
+                                );
                                 force_island_render = true;
                             }
                             TrayAction::OpenNativeOverflow => {
@@ -10570,8 +10627,8 @@ fn main() {
                                     id: -1003,
                                     event_id: 0,
                                     app_name: "ChalzDock".into(),
-                                    title: "Could not open tool".into(),
-                                    body: "Task Manager could not be launched.".into(),
+                                    title: crate::i18n::tr("toast.tool.open_failed_title").into(),
+                                    body: crate::i18n::tr("toast.tool.taskmgr_failed").into(),
                                     avatar_bgra: None,
                                     received_unix: now_unix_secs(),
                                 };
@@ -10594,8 +10651,8 @@ fn main() {
                                     id: -1004,
                                     event_id: 0,
                                     app_name: "ChalzDock".into(),
-                                    title: "Could not open tool".into(),
-                                    body: "Resource Monitor could not be launched.".into(),
+                                    title: crate::i18n::tr("toast.tool.open_failed_title").into(),
+                                    body: crate::i18n::tr("toast.tool.resmon_failed").into(),
                                     avatar_bgra: None,
                                     received_unix: now_unix_secs(),
                                 };
@@ -10724,8 +10781,8 @@ fn main() {
                                         &mut resume_pending_notif,
                                     );
                                     island_view.post_toast(
-                                        "Elevation Canceled".into(),
-                                        "Could not launch as administrator".into(),
+                                        crate::i18n::tr("toast.elevation_canceled.title").into(),
+                                        crate::i18n::tr("toast.elevation_canceled.body").into(),
                                         2200,
                                     );
                                     force_island_render = true;
@@ -10740,8 +10797,8 @@ fn main() {
                                         &mut resume_pending_notif,
                                     );
                                     island_view.post_toast(
-                                        "File Not Found".into(),
-                                        "Could not open file location".into(),
+                                        crate::i18n::tr("toast.file_not_found.title").into(),
+                                        crate::i18n::tr("toast.file_not_found.body").into(),
                                         2200,
                                     );
                                     force_island_render = true;
@@ -10776,8 +10833,8 @@ fn main() {
                                         }
                                         Err(_) => {
                                             island_view.post_toast(
-                                                "Could Not Save".into(),
-                                                "Failed to save ChalzDock Start pin".into(),
+                                                crate::i18n::tr("toast.pin.save_failed_title").into(),
+                                                crate::i18n::tr("toast.pin.save_start_failed").into(),
                                                 2600,
                                             );
                                         }
@@ -10827,8 +10884,8 @@ fn main() {
                                         Ok(None) => {}
                                         Err(_) => {
                                             island_view.post_toast(
-                                                "Could Not Save".into(),
-                                                "Failed to save Dock pin".into(),
+                                                crate::i18n::tr("toast.pin.save_failed_title").into(),
+                                                crate::i18n::tr("toast.pin.save_dock_failed").into(),
                                                 2600,
                                             );
                                         }
@@ -10965,8 +11022,8 @@ fn main() {
                                                 &mut resume_pending_notif,
                                             );
                                             island_view.post_toast(
-                                                "Window not responding".into(),
-                                                "Wait for app to respond".into(),
+                                                crate::i18n::tr("toast.window_hung.title").into(),
+                                                crate::i18n::tr("toast.window_hung.body").into(),
                                                 2600,
                                             );
                                             force_island_render = true;
@@ -11001,8 +11058,8 @@ fn main() {
                                                 &mut resume_pending_notif,
                                             );
                                             island_view.post_toast(
-                                                "Elevated window".into(),
-                                                "Cannot control admin window".into(),
+                                                crate::i18n::tr("toast.window_elevated.title").into(),
+                                                crate::i18n::tr("toast.window_elevated.body").into(),
                                                 2600,
                                             );
                                             force_island_render = true;
@@ -11071,8 +11128,8 @@ fn main() {
                                                 &mut resume_pending_notif,
                                             );
                                             island_view.post_toast(
-                                                "Window not responding".into(),
-                                                "Wait for app to respond".into(),
+                                                crate::i18n::tr("toast.window_hung.title").into(),
+                                                crate::i18n::tr("toast.window_hung.body").into(),
                                                 2600,
                                             );
                                             force_island_render = true;
@@ -11088,8 +11145,8 @@ fn main() {
                                                 &mut resume_pending_notif,
                                             );
                                             island_view.post_toast(
-                                                "Elevated window".into(),
-                                                "Cannot control admin window".into(),
+                                                crate::i18n::tr("toast.window_elevated.title").into(),
+                                                crate::i18n::tr("toast.window_elevated.body").into(),
                                                 2600,
                                             );
                                             force_island_render = true;
@@ -11162,8 +11219,8 @@ fn main() {
                                                 &mut resume_pending_notif,
                                             );
                                             island_view.post_toast(
-                                                "Window not responding".into(),
-                                                "Wait for app to respond".into(),
+                                                crate::i18n::tr("toast.window_hung.title").into(),
+                                                crate::i18n::tr("toast.window_hung.body").into(),
                                                 2600,
                                             );
                                             force_island_render = true;
@@ -11182,8 +11239,8 @@ fn main() {
                                                 &mut resume_pending_notif,
                                             );
                                             island_view.post_toast(
-                                                "Elevated window".into(),
-                                                "Cannot control admin window".into(),
+                                                crate::i18n::tr("toast.window_elevated.title").into(),
+                                                crate::i18n::tr("toast.window_elevated.body").into(),
                                                 2600,
                                             );
                                             force_island_render = true;
@@ -11316,8 +11373,8 @@ fn main() {
                                                 &mut resume_pending_notif,
                                             );
                                             island_view.post_toast(
-                                                "Window not responding".into(),
-                                                "Wait for app to respond".into(),
+                                                crate::i18n::tr("toast.window_hung.title").into(),
+                                                crate::i18n::tr("toast.window_hung.body").into(),
                                                 2600,
                                             );
                                             force_island_render = true;
@@ -11336,8 +11393,8 @@ fn main() {
                                                 &mut resume_pending_notif,
                                             );
                                             island_view.post_toast(
-                                                "Elevated window".into(),
-                                                "Cannot control admin window".into(),
+                                                crate::i18n::tr("toast.window_elevated.title").into(),
+                                                crate::i18n::tr("toast.window_elevated.body").into(),
                                                 2600,
                                             );
                                             force_island_render = true;
@@ -11958,8 +12015,8 @@ fn main() {
                                 &mut resume_pending_notif,
                             );
                             island_view.post_toast(
-                                "Cannot snap elevated window".into(),
-                                "Run ChalzDock as admin to control".into(),
+                                crate::i18n::tr("toast.snap_elevated.title").into(),
+                                crate::i18n::tr("toast.snap_elevated.body").into(),
                                 2400,
                             );
                             force_island_render = true;
@@ -12749,7 +12806,8 @@ fn main() {
                 scan_results.truncate(MAX_SCAN_RESULTS);
                 scan_checked = scan_results.iter().map(|app| app.id.clone()).collect();
                 if scan_results.is_empty() {
-                    scan_status_note = Some("No matching apps found".into());
+                    scan_status_note =
+                        Some(crate::i18n::tr("settings.scan.status.no_matches").into());
                 } else if batch.quick_pin {
                     scan_pins_changed |= apply_scan_selection(
                         &scan_results,
@@ -12761,18 +12819,22 @@ fn main() {
                     );
                 } else {
                     let count = scan_results.len();
-                    scan_status_note = Some(format!(
-                        "Found {} app{}",
-                        count,
-                        if count == 1 { "" } else { "s" }
-                    ));
+                    scan_status_note = Some(if count == 1 {
+                        crate::i18n::tr("settings.scan.status.found_one").into()
+                    } else {
+                        crate::i18n::tr_fmt(
+                            "settings.scan.status.found_many",
+                            &[("count", &count.to_string())],
+                        )
+                    });
                 }
                 if !scan_pins_changed {
                     refresh_scan_pinned_flags(&mut scan_results, &pinned_apps);
                 }
                 settings_dirty = true;
             } else if was_scanning && !app_scanner.is_scanning() {
-                scan_status_note = Some("App scanner unavailable".into());
+                scan_status_note =
+                    Some(crate::i18n::tr("settings.scan.status.unavailable").into());
                 settings_dirty = true;
             }
         }
@@ -12832,8 +12894,11 @@ fn main() {
                         id: -1001,
                         event_id: 0,
                         app_name: "ChalzDock".into(),
-                        title: format!("Update {} available", info.tag),
-                        body: "Click to download & install".into(),
+                        title: crate::i18n::tr_fmt(
+                            "toast.update.available_title",
+                            &[("tag", &info.tag)],
+                        ),
+                        body: crate::i18n::tr("toast.update.available_body").into(),
                         avatar_bgra: None,
                         received_unix: now_unix_secs(),
                     };
@@ -12855,8 +12920,11 @@ fn main() {
                             id: -1001,
                             event_id: 0,
                             app_name: "ChalzDock".into(),
-                            title: "ChalzDock is up to date".into(),
-                            body: format!("Running v{}", env!("CARGO_PKG_VERSION")),
+                            title: crate::i18n::tr("toast.update.up_to_date_title").into(),
+                            body: crate::i18n::tr_fmt(
+                                "toast.update.running_version",
+                                &[("version", env!("CARGO_PKG_VERSION"))],
+                            ),
                             avatar_bgra: None,
                             received_unix: now_unix_secs(),
                         };
@@ -12875,7 +12943,7 @@ fn main() {
                             id: -1001,
                             event_id: 0,
                             app_name: "ChalzDock".into(),
-                            title: "Update check failed".into(),
+                            title: crate::i18n::tr("toast.update.check_failed_title").into(),
                             body: err,
                             avatar_bgra: None,
                             received_unix: now_unix_secs(),
@@ -12914,7 +12982,7 @@ fn main() {
                             id: -1001,
                             event_id: 0,
                             app_name: "ChalzDock".into(),
-                            title: "Update failed".into(),
+                            title: crate::i18n::tr("toast.update.failed_title").into(),
                             body: err,
                             avatar_bgra: None,
                             received_unix: now_unix_secs(),
@@ -12933,7 +13001,7 @@ fn main() {
                         id: -1001,
                         event_id: 0,
                         app_name: "ChalzDock".into(),
-                        title: "Update failed".into(),
+                        title: crate::i18n::tr("toast.update.failed_title").into(),
                         body: err,
                         avatar_bgra: None,
                         received_unix: now_unix_secs(),
@@ -13238,8 +13306,11 @@ fn main() {
                     &mut resume_pending_notif,
                 );
                 island_view.show_shelf_toast(
-                    "Storage Cleaned",
-                    &format!("Freed {}", format_bytes(freed_bytes)),
+                    crate::i18n::tr("toast.storage.cleaned_title"),
+                    &crate::i18n::tr_fmt(
+                        "toast.storage.freed_body",
+                        &[("size", &format_bytes(freed_bytes))],
+                    ),
                 );
                 force_island_render = true;
             }
@@ -13733,7 +13804,11 @@ fn main() {
                         &mut pending_notifs,
                         &mut resume_pending_notif,
                     );
-                    island_view.post_toast("Invalid Save Folder".into(), err, 3000);
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.invalid_folder.title").into(),
+                        err,
+                        3000,
+                    );
                 }
             }
             force_island_render = true;
@@ -13771,7 +13846,11 @@ fn main() {
                         &mut pending_notifs,
                         &mut resume_pending_notif,
                     );
-                    island_view.post_toast("Invalid Save Folder".into(), err, 3000);
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.invalid_folder.title").into(),
+                        err,
+                        3000,
+                    );
                 }
             }
             force_island_render = true;
@@ -13848,8 +13927,8 @@ fn main() {
                         &mut resume_pending_notif,
                     );
                     island_view.post_toast(
-                        "Stack Icon".into(),
-                        "Unsupported or oversized icon".into(),
+                        crate::i18n::tr("toast.stack_icon.title").into(),
+                        crate::i18n::tr("toast.stack_icon.unsupported").into(),
                         3200,
                     );
                     force_island_render = true;
@@ -14151,14 +14230,14 @@ fn main() {
                 match reset_res {
                     Ok(()) => {
                         island_view.post_toast(
-                            "Screen Time Cleared".into(),
-                            "Local history reset".into(),
+                            crate::i18n::tr("toast.screentime_cleared.title").into(),
+                            crate::i18n::tr("toast.screentime_cleared.body").into(),
                             2200,
                         );
                     }
                     Err(err_msg) => {
                         island_view.post_toast(
-                            "Screen Time Reset Failed".into(),
+                            crate::i18n::tr("toast.screentime_reset_failed.title").into(),
                             err_msg,
                             3200,
                         );
@@ -14912,8 +14991,17 @@ impl GlobalShortcutState {
 fn format_shortcut_conflict_notice(conflicts: &[&str]) -> String {
     match conflicts {
         [] => String::new(),
-        [single] => format!("Shortcut in use: {single}"),
-        [first, rest @ ..] => format!("Shortcut in use: {first} (+{} more)", rest.len()),
+        [single] => crate::i18n::tr_fmt(
+            "toast.global_hotkeys.conflict_one",
+            &[("shortcut", single)],
+        ),
+        [first, rest @ ..] => crate::i18n::tr_fmt(
+            "toast.global_hotkeys.conflict_many",
+            &[
+                ("shortcut", first),
+                ("more", &rest.len().to_string()),
+            ],
+        ),
     }
 }
 
@@ -15157,8 +15245,10 @@ fn unregister_spotlight_hotkey(hwnd: HWND, hotkey: SpotlightHotkey) {
 
 fn spotlight_hotkey_unavailable_body(hotkey: SpotlightHotkey) -> &'static str {
     match hotkey {
-        SpotlightHotkey::AltSpace => "Another app is already using Alt+Space",
-        SpotlightHotkey::CtrlSpace => "Another app is already using Ctrl+Space",
+        SpotlightHotkey::AltSpace => crate::i18n::tr("toast.settings.shortcut_unavailable.alt_space"),
+        SpotlightHotkey::CtrlSpace => {
+            crate::i18n::tr("toast.settings.shortcut_unavailable.ctrl_space")
+        }
     }
 }
 
@@ -15209,16 +15299,16 @@ enum SettingsFeedback {
 fn settings_feedback_message(feedback: SettingsFeedback) -> (&'static str, &'static str) {
     match feedback {
         SettingsFeedback::ShortcutUnavailable(hk) => (
-            "Shortcut unavailable",
+            crate::i18n::tr("toast.settings.shortcut_unavailable.title"),
             spotlight_hotkey_unavailable_body(hk),
         ),
         SettingsFeedback::WinKeyHookFailed => (
-            "Windows Key Hook Failed",
-            "Could not install the low-level Windows key hook.",
+            crate::i18n::tr("toast.settings.win_hook_failed.title"),
+            crate::i18n::tr("toast.settings.win_hook_failed.body"),
         ),
         SettingsFeedback::SaveFailed => (
-            "Could Not Save Settings",
-            "Settings could not be written to disk.",
+            crate::i18n::tr("toast.settings.save_failed.title"),
+            crate::i18n::tr("toast.settings.save_failed.body"),
         ),
     }
 }
@@ -15354,6 +15444,7 @@ fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> b
         SettingsAction::ToggleAutoCheckUpdates => {
             cfg.auto_check_updates = !cfg.auto_check_updates;
         }
+        SettingsAction::SetLanguage(lang) => cfg.language = *lang,
         SettingsAction::ResetDefaults => *cfg = AppConfig::default(),
         _ => return false,
     }
@@ -15744,7 +15835,11 @@ fn handle_clipboard_action(
             *clip_pending_deactivate = false;
             *clipboard_prev_fg = None;
             if copied && island_hud_allowed(cfg) {
-                island_view.post_toast("Copied".into(), "Ready to paste".into(), 1800);
+                island_view.post_toast(
+                    crate::i18n::tr("toast.copied.title").into(),
+                    crate::i18n::tr("toast.copied.body").into(),
+                    1800,
+                );
                 *force_island_render = true;
             }
         }
@@ -16468,8 +16563,8 @@ fn cycle_awake(
                     resume_pending_notif,
                 );
                 island_view.post_toast(
-                    "Keep Awake".into(),
-                    "Keep Awake unavailable".into(),
+                    crate::i18n::tr("island.toast.keep_awake").into(),
+                    crate::i18n::tr("toast.keep_awake.unavail").into(),
                     2400,
                 );
                 *force_island_render = true;
@@ -16575,8 +16670,8 @@ fn finish_screen_tool(result: ScreenToolResult, ctx: &mut ScreenToolCtx<'_>) {
                         ctx.resume_pending_notif,
                     );
                     ctx.island_view.post_toast(
-                        "Text Extractor".into(),
-                        "Could not start OCR worker".into(),
+                        crate::i18n::tr("toast.text_extractor.title").into(),
+                        crate::i18n::tr("toast.text_extractor.worker_err").into(),
                         2400,
                     );
                 }
@@ -16672,8 +16767,8 @@ fn start_screen_tool(mode: ScreenToolMode, just_hid_popup: bool, ctx: &mut Scree
                 ctx.resume_pending_notif,
             );
             ctx.island_view.post_toast(
-                "Screen Capture".into(),
-                "Screen capture unavailable".into(),
+                crate::i18n::tr("toast.screen_capture.title").into(),
+                crate::i18n::tr("toast.screen_capture.unavail").into(),
                 2600,
             );
             *ctx.force_island_render = true;
@@ -17141,11 +17236,19 @@ fn handle_spotlight_action(
         }
         SpotlightAction::CopyMath(ans) => {
             copy_text_to_clipboard(&ans);
-            island_view.post_toast("Copied Result".into(), ans, 2200);
+            island_view.post_toast(
+                crate::i18n::tr("toast.copied_result.title").into(),
+                ans,
+                2200,
+            );
         }
         SpotlightAction::CopyConversion(val) => {
             copy_text_to_clipboard(&val);
-            island_view.post_toast("Copied Conversion".into(), val, 2200);
+            island_view.post_toast(
+                crate::i18n::tr("toast.copied_conversion.title").into(),
+                val,
+                2200,
+            );
         }
         SpotlightAction::RunCommand(kind) => match kind {
             SpotlightCommandKind::Sleep => request_sleep_pc(sleep_fail_tx),
@@ -17154,7 +17257,11 @@ fn handle_spotlight_action(
             SpotlightCommandKind::Shutdown => shutdown_pc(),
             SpotlightCommandKind::EmptyRecycleBin => {
                 empty_recycle_bin_async();
-                island_view.post_toast("Recycle Bin".into(), "Emptying Recycle Bin".into(), 2000);
+                island_view.post_toast(
+                    crate::i18n::tr("dock.tooltip.recycle_bin").into(),
+                    crate::i18n::tr("toast.recycle_bin.emptying").into(),
+                    2000,
+                );
             }
             SpotlightCommandKind::OpenSettings => push_event(UiEvent::OpenSettingsWindow),
             SpotlightCommandKind::OpenControlCenter => push_event(UiEvent::HotkeyControlCenter),
@@ -17172,9 +17279,17 @@ fn handle_spotlight_action(
             exe_stem,
         } => {
             if kill_process_by_pid(pid, creation_time, &exe_stem, &name) {
-                island_view.post_toast("Closed App".into(), name, 1800);
+                island_view.post_toast(
+                    crate::i18n::tr("toast.closed_app.title").into(),
+                    name,
+                    1800,
+                );
             } else {
-                island_view.post_toast("Could Not Close".into(), name, 2000);
+                island_view.post_toast(
+                    crate::i18n::tr("toast.could_not_close.title").into(),
+                    name,
+                    2000,
+                );
             }
         }
         SpotlightAction::WebSearch(q) => {
@@ -20119,6 +20234,7 @@ mod tests {
         win_key_hook_start_ok: bool,
         save_ok: bool,
         screen_time_runtime: bool,
+        language_runtime: config::LanguagePref,
         catalog_pins: Vec<config::StartPinnedApp>,
         awake_active: bool,
         ai_blur_enabled: bool,
@@ -20139,6 +20255,7 @@ mod tests {
                 win_key_hook_start_ok: true,
                 save_ok: true,
                 screen_time_runtime: true,
+                language_runtime: config::LanguagePref::Auto,
                 catalog_pins: Vec::new(),
                 awake_active: false,
                 ai_blur_enabled: true,
@@ -20211,6 +20328,11 @@ mod tests {
                 self.screen_time_runtime = cfg.screen_time_enabled;
             }
             let is_reset = matches!(action, SettingsAction::ResetDefaults);
+            let language_changed = cfg.language != prev_cfg.language
+                || matches!(action, SettingsAction::SetLanguage(_));
+            if language_changed || is_reset {
+                self.language_runtime = cfg.language;
+            }
             if is_reset {
                 self.catalog_pins = cfg.start_pinned_apps.clone();
                 self.awake_active = false;
@@ -20224,7 +20346,7 @@ mod tests {
             }
             self.events.push(FakeTxEvent::ApplyCommitted {
                 screen_time: self.screen_time_runtime,
-                catalog_rebuilt: is_reset,
+                catalog_rebuilt: is_reset || language_changed,
                 awake_reset: is_reset,
                 ai_blur_reset: is_reset,
                 global_shortcuts: self.global_shortcuts_runtime,
@@ -20691,6 +20813,76 @@ mod tests {
                 FakeTxEvent::SyncWinKeyHook { keep_alive: false },
                 FakeTxEvent::Feedback(SettingsFeedback::SaveFailed),
                 FakeTxEvent::ReconcileUiAfterAbort,
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_transaction_rolls_back_language_on_save_failure() {
+        let mut cfg = AppConfig {
+            language: crate::config::LanguagePref::En,
+            ..AppConfig::default()
+        };
+        let mut reg = Some(SpotlightHotkey::AltSpace);
+        let mut backend = FakeSettingsBackend::new(reg);
+        backend.language_runtime = crate::config::LanguagePref::En;
+        backend.save_ok = false;
+
+        let before_locale = crate::i18n::current_locale();
+        let out = execute_settings_transaction(
+            &SettingsAction::SetLanguage(crate::config::LanguagePref::ZhCn),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert_eq!(cfg.language, crate::config::LanguagePref::En);
+        assert_eq!(backend.language_runtime, crate::config::LanguagePref::En);
+        assert_eq!(crate::i18n::current_locale(), before_locale);
+        assert_eq!(
+            backend.events,
+            vec![
+                FakeTxEvent::SaveConfig {
+                    ok: false,
+                    spotlight: SpotlightHotkey::AltSpace,
+                    screen_time: true,
+                },
+                FakeTxEvent::Feedback(SettingsFeedback::SaveFailed),
+                FakeTxEvent::ReconcileUiAfterAbort,
+            ]
+        );
+
+        backend.events.clear();
+        backend.save_ok = true;
+        let out_ok = execute_settings_transaction(
+            &SettingsAction::SetLanguage(crate::config::LanguagePref::ZhCn),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(out_ok, SettingsTxOutcome::Committed { .. }));
+        assert_eq!(cfg.language, crate::config::LanguagePref::ZhCn);
+        assert_eq!(backend.language_runtime, crate::config::LanguagePref::ZhCn);
+        assert_eq!(
+            backend.events,
+            vec![
+                FakeTxEvent::SaveConfig {
+                    ok: true,
+                    spotlight: SpotlightHotkey::AltSpace,
+                    screen_time: true,
+                },
+                FakeTxEvent::ApplyCommitted {
+                    screen_time: true,
+                    catalog_rebuilt: true,
+                    awake_reset: false,
+                    ai_blur_reset: false,
+                    global_shortcuts: true,
+                },
             ]
         );
     }

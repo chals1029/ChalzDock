@@ -13,6 +13,7 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
     SurfaceRole, TextAlign, ThemeTokens,
 };
+use crate::i18n::{tr, tr_fmt};
 use crate::sys::shelf::{ClipboardFilter, ShelfItem, ShelfKind, ShelfStore};
 
 pub const CLIPBOARD_W: u32 = 560;
@@ -581,7 +582,7 @@ impl ClipboardView {
         let input_r = rect_f(48.0, 10.0, self.w - 102.0, 34.0);
         let query_empty = self.state.query.is_empty();
         let display_q = if query_empty {
-            "Search clipboard history..."
+            tr("clipboard.search_placeholder")
         } else {
             &self.state.query
         };
@@ -705,9 +706,9 @@ impl ClipboardView {
         let clipped = self.surface.push_rounded_clip(list_vp, 4.0);
         if filtered.is_empty() {
             let msg = if shelf_store.items().is_empty() {
-                "Clipboard is empty"
+                tr("clipboard.empty")
             } else {
-                "No matching clips"
+                tr("clipboard.no_matches")
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -771,7 +772,7 @@ impl ClipboardView {
                 let text_w = (r.right - 74.0 - text_x).max(40.0);
                 let title = match &item.kind {
                     ShelfKind::Text { preview, .. } => preview.as_str(),
-                    ShelfKind::Image { .. } => "Image",
+                    ShelfKind::Image { .. } => tr("clipboard.image_title"),
                     ShelfKind::File { name, .. } => name.as_str(),
                 };
                 self.surface.draw_text_themed(
@@ -782,7 +783,7 @@ impl ClipboardView {
                     tokens.text_primary,
                 );
                 let sub = if item.pinned {
-                    format!("{}  ·  Pinned", item.meta_label)
+                    tr_fmt("clipboard.meta_pinned", &[("meta", &item.meta_label)])
                 } else {
                     item.meta_label.clone()
                 };
@@ -837,12 +838,18 @@ impl ClipboardView {
         self.surface.draw_line(16.0, FOOTER_Y, self.w - 16.0, FOOTER_Y, 1.0, tokens.divider);
         self.surface.draw_text_themed(
             cfg,
-            "Enter Paste  ·  Ctrl+Enter Copy  ·  Tab Filter  ·  Esc Close",
+            tr("clipboard.footer_hints"),
             &self.fmt_sub,
             rect_f(16.0, FOOTER_Y + 2.0, self.w - 110.0, FOOTER_H - 4.0),
             tokens.text_muted,
         );
-        let count_label = format!("{} of {}", filtered.len(), shelf_store.items().len());
+        let count_label = tr_fmt(
+            "clipboard.count_of",
+            &[
+                ("shown", &filtered.len().to_string()),
+                ("total", &shelf_store.items().len().to_string()),
+            ],
+        );
         self.surface.draw_text_themed(
             cfg,
             &count_label,

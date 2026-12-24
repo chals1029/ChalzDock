@@ -8,6 +8,7 @@ use crate::ai::quota::{AiQuotaManager, ProviderUsageState};
 use crate::ai::store::{AiProvider, MAX_SLOTS_PER_PROVIDER};
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{point_in_rect, rect_f, GlassButtonStyle};
+use crate::i18n::{tr, tr_fmt};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 pub(super) const AI_EXPANDED_H: f32 = 428.0;
@@ -81,7 +82,7 @@ pub(super) fn format_delta_badge(delta: Option<i32>) -> Option<(String, (f32, f3
 
 pub(super) fn format_active_summary(mins: u32, runs: u32) -> String {
     if mins == 0 && runs == 0 {
-        return "No runs yet today".to_string();
+        return tr("island.ai.no_runs_today").to_string();
     }
     let dur = if mins >= 60 {
         let h = mins / 60;
@@ -94,8 +95,13 @@ pub(super) fn format_active_summary(mins: u32, runs: u32) -> String {
     } else {
         format!("{mins}m")
     };
-    let run_lbl = if runs == 1 { "1 run".to_string() } else { format!("{runs} runs") };
-    format!("{dur} active \u{00B7} {run_lbl}")
+    let run_lbl = if runs == 1 {
+        tr("island.ai.one_run").to_string()
+    } else {
+        let rs = runs.to_string();
+        tr_fmt("island.ai.n_runs", &[("count", &rs)])
+    };
+    tr_fmt("island.ai.active_summary", &[("dur", &dur), ("runs", &run_lbl)])
 }
 
 pub(super) fn format_hub_ai_subtitle(
@@ -107,7 +113,7 @@ pub(super) fn format_hub_ai_subtitle(
     let name = provider_tab_label(provider);
     if let Some(proj) = &snap.working_project {
         let short_proj: String = proj.chars().take(10).collect();
-        return format!("Working \u{00B7} {short_proj}");
+        return tr_fmt("island.ai.working", &[("proj", &short_proj)]);
     }
     if let Some(used) = quota_used {
         return format!("{name} \u{00B7} {}%", (used * 100.0).round() as i32);
@@ -116,7 +122,7 @@ pub(super) fn format_hub_ai_subtitle(
         return format!("{name} \u{00B7} {}", format_compact_tokens(snap.total_tokens));
     }
     if needs_sign_in {
-        return format!("{name} \u{00B7} Sign in");
+        return tr_fmt("island.ai.sign_in_sub", &[("name", name)]);
     }
     name.to_string()
 }
@@ -133,7 +139,7 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 pub(super) fn primary_quota_header_label(state: &ProviderUsageState) -> String {
     let Some(win) = state.windows.first() else {
-        return "QUOTA".to_string();
+        return tr("island.ai.quota").to_string();
     };
     let trimmed = win.label.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -144,18 +150,18 @@ pub(super) fn primary_quota_header_label(state: &ProviderUsageState) -> String {
     let has_tok = |needle: &str| tokens.contains(&needle);
     let has_pair = |a: &str, b: &str| tokens.windows(2).any(|w| w[0] == a && w[1] == b);
     if has_tok("5h") || has_pair("5", "h") || has_pair("5", "hour") || has_tok("session") {
-        "SESSION \u{00B7} 5H".to_string()
+        tr("island.ai.session_5h").to_string()
     } else if has_tok("7d")
         || has_pair("7", "d")
         || has_pair("7", "day")
         || has_tok("weekly")
         || has_tok("week")
     {
-        "WEEKLY QUOTA".to_string()
+        tr("island.ai.weekly_quota").to_string()
     } else if !trimmed.is_empty() {
         trimmed.to_ascii_uppercase()
     } else {
-        "QUOTA".to_string()
+        tr("island.ai.quota").to_string()
     }
 }
 
@@ -445,7 +451,8 @@ impl DynamicIslandView {
                 3.0,
                 (249.0 / 255.0, 115.0 / 255.0, 22.0 / 255.0, 0.98 * a),
             );
-            let lbl = format!("Working \u{00B7} {}", truncate_chars(proj, 16));
+            let short_p = truncate_chars(proj, 16);
+            let lbl = tr_fmt("island.ai.working", &[("proj", &short_p)]);
             self.surface.draw_text_themed(
                 cfg,
                 &lbl,
@@ -825,34 +832,37 @@ impl DynamicIslandView {
     fn draw_ai_kpi_row(&self, cfg: &AppConfig, cards: &[D2D_RECT_F; 4], a: f32) {
         let s = &self.ai_analytics_snap;
         let sessions_sub = if s.sessions == 1 {
-            "1 session".to_string()
+            tr("island.ai.one_session").to_string()
         } else {
-            format!("{} sessions", format_count(s.sessions))
+            let sc = format_count(s.sessions);
+            tr_fmt("island.ai.n_sessions", &[("count", &sc)])
         };
+        let out_toks = format_compact_tokens(s.output_tokens);
+        let yest_tc = format_count(s.yesterday_tool_calls);
         let specs: [(&str, String, Option<i32>, String); 4] = [
             (
-                "TOKENS",
+                tr("island.ai.tokens"),
                 format_compact_tokens(s.total_tokens),
                 s.tokens_delta_pct,
-                format!("{} output", format_compact_tokens(s.output_tokens)),
+                tr_fmt("island.ai.output_tokens", &[("tokens", &out_toks)]),
             ),
             (
-                "PROMPTS",
+                tr("island.ai.prompts"),
                 format_count(s.prompts),
                 s.prompts_delta_pct,
                 sessions_sub,
             ),
             (
-                "TOOL CALLS",
+                tr("island.ai.tool_calls"),
                 format_count(s.tool_calls),
                 s.tool_calls_delta_pct,
-                format!("{} yesterday", format_count(s.yesterday_tool_calls)),
+                tr_fmt("island.ai.yesterday_count", &[("count", &yest_tc)]),
             ),
             (
-                "SPEND",
+                tr("island.ai.spend"),
                 format_spend_usd(s.api_spend_usd),
                 s.spend_delta_pct,
-                "API-equivalent".to_string(),
+                tr("island.ai.api_equiv").to_string(),
             ),
         ];
 
@@ -933,7 +943,7 @@ impl DynamicIslandView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Activity",
+            tr("island.ai.activity"),
             &self.fmt_title,
             rect_f(gx + 16.0, card.top + 10.0, 62.0, 18.0),
             (0.96, 0.97, 0.99, 0.96 * a),
@@ -950,7 +960,7 @@ impl DynamicIslandView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Messages",
+            tr("island.ai.messages"),
             &self.fmt_tiny,
             rect_f(leg_x + 7.0, card.top + 12.0, 58.0, 14.0),
             (0.72, 0.76, 0.84, 0.88 * a),
@@ -965,7 +975,7 @@ impl DynamicIslandView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Tool calls",
+            tr("island.ai.tool_calls_legend"),
             &self.fmt_tiny,
             rect_f(leg2_x + 7.0, card.top + 12.0, 60.0, 14.0),
             (0.72, 0.76, 0.84, 0.88 * a),
@@ -978,7 +988,12 @@ impl DynamicIslandView {
                 } else {
                     b.label.clone()
                 };
-                let tip = format!("{lbl} \u{00B7} {} msg \u{00B7} {} tools", b.messages, b.tool_calls);
+                let msgs_s = b.messages.to_string();
+                let tools_s = b.tool_calls.to_string();
+                let tip = tr_fmt(
+                    "island.ai.hover_tip",
+                    &[("label", &lbl), ("msgs", &msgs_s), ("tools", &tools_s)],
+                );
                 self.surface.draw_text_themed(
                     cfg,
                     &tip,
@@ -1048,7 +1063,7 @@ impl DynamicIslandView {
             };
             self.surface.draw_text_themed(
                 cfg,
-                &format!("No local {cli_name} logs found yet \u{2014} quota still tracks below"),
+                &tr_fmt("island.ai.no_local_logs", &[("cli", cli_name)]),
                 &self.fmt_sub_center,
                 rect_f(pr.left, pr.top + ph * 0.5 - 10.0, pw, 20.0),
                 (0.64, 0.68, 0.76, 0.86 * a),
@@ -1208,13 +1223,13 @@ impl DynamicIslandView {
         if state.needs_sign_in {
             self.surface.draw_text_themed(
                 cfg,
-                "Sign in to sync live session quota",
+                tr("island.ai.sign_in_prompt"),
                 &self.fmt_sub,
                 rect_f(inner_x, card.top + 30.0, inner_w, 18.0),
                 (0.74, 0.78, 0.84, 0.90 * a),
             );
             let safe_lbl = if blur_on && active.is_sensitive_label() {
-                "Account"
+                tr("island.ai.account")
             } else {
                 active.label.as_str()
             };
@@ -1232,7 +1247,7 @@ impl DynamicIslandView {
                 a,
             );
             self.surface.draw_text(
-                &format!("Sign in ({safe_lbl})"),
+                &tr_fmt("island.ai.sign_in_btn", &[("label", safe_lbl)]),
                 &self.fmt_tiny_center,
                 btn,
                 (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a),
@@ -1246,12 +1261,12 @@ impl DynamicIslandView {
 
         if state.windows.is_empty() {
             let msg = if state.loading {
-                format!("Syncing {} quota...", provider.display_name())
+                tr_fmt("island.ai.syncing_quota", &[("provider", provider.display_name())])
             } else {
                 state
                     .error_message
                     .clone()
-                    .unwrap_or_else(|| "Quota unavailable".to_string())
+                    .unwrap_or_else(|| tr("island.ai.quota_unavail").to_string())
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -1275,7 +1290,7 @@ impl DynamicIslandView {
             (0.97, 0.98, 1.0, 0.98 * a),
         );
         let reset_lbl = if win0.reset_text.is_empty() {
-            "new window"
+            tr("island.ai.new_window")
         } else {
             win0.reset_text.as_str()
         };
@@ -1333,9 +1348,9 @@ impl DynamicIslandView {
             }
         } else {
             let sub = if state.stale {
-                format!("Cached \u{00B7} {}", state.updated_label)
+                tr_fmt("island.ai.cached_at", &[("time", &state.updated_label)])
             } else {
-                format!("Updated {}", state.updated_label)
+                tr_fmt("island.ai.updated_at", &[("time", &state.updated_label)])
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -1364,7 +1379,7 @@ impl DynamicIslandView {
 
         self.surface.draw_text_themed(
             cfg,
-            "TODAY",
+            tr("island.ai.today"),
             &self.fmt_tiny,
             rect_f(inner_x, card.top + 10.0, 72.0, 14.0),
             (0.64, 0.68, 0.76, 0.92 * a),
@@ -1453,7 +1468,7 @@ impl DynamicIslandView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Now",
+            tr("island.ai.now"),
             &self.fmt_tiny_right,
             rect_f(track.right - 48.0, lbl_y, 48.0, 14.0),
             (0.86, 0.90, 0.96, 0.92 * a),

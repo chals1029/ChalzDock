@@ -3,6 +3,7 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
     SurfaceRole, TextAlign, ThemeTokens,
 };
+use crate::i18n::{tr, tr_fmt};
 use crate::overlays::catalog::{
     evaluate_math, evaluate_unit_conversion, match_spotlight_commands, AppCatalog,
     SpotlightCommandKind,
@@ -278,7 +279,7 @@ impl SpotlightView {
 
         let placeholder = self.query.is_empty();
         let display_q = if placeholder {
-            "Search apps, convert units, calculate, or commands..."
+            tr("spotlight.placeholder")
         } else {
             &self.query
         };
@@ -418,7 +419,7 @@ impl SpotlightView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "↑↓ Navigate    ↵ Open    ESC Dismiss",
+            tr("spotlight.footer_hint"),
             &self.fmt_sub,
             rect_f(18.0, foot_y, self.w - 36.0, 18.0),
             tokens.text_muted,
@@ -458,7 +459,7 @@ fn build_spotlight_rows(
     if let Some(ans) = evaluate_math(q) {
         rows.push(SpotRow {
             title: format!("= {}", ans),
-            subtitle: format!("{}  •  Press Enter to copy result", q),
+            subtitle: tr_fmt("spotlight.calc_subtitle", &[("query", q)]),
             badge: "CALC".to_string(),
             icon_target: None,
             action: SpotlightAction::CopyMath(ans),
@@ -481,9 +482,10 @@ fn build_spotlight_rows(
                 if name.to_ascii_lowercase().contains(filter)
                     || exe_stem.to_ascii_lowercase().contains(filter)
                 {
+                    let pid_str = pid.to_string();
                     rows.push(SpotRow {
-                        title: format!("Quit {}", name),
-                        subtitle: format!("End process · PID {}", pid),
+                        title: tr_fmt("spotlight.kill_title", &[("name", name)]),
+                        subtitle: tr_fmt("spotlight.kill_subtitle", &[("pid", &pid_str)]),
                         badge: "KILL".to_string(),
                         icon_target: None,
                         action: SpotlightAction::KillApp {
@@ -544,8 +546,8 @@ fn build_spotlight_rows(
 
     if !q.is_empty() && rows.len() < MAX_VISIBLE_ROWS {
         rows.push(SpotRow {
-            title: format!("Search Google for \"{}\"", q),
-            subtitle: "Open web search in default browser".to_string(),
+            title: tr_fmt("spotlight.web_title", &[("query", q)]),
+            subtitle: tr("spotlight.web_subtitle").to_string(),
             badge: "WEB".to_string(),
             icon_target: None,
             action: SpotlightAction::WebSearch(q.to_string()),

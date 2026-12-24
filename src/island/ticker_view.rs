@@ -4,8 +4,9 @@ use super::{
 };
 use crate::config::{AppConfig, TickerAccent, TickerFont, TickerIcon, TickerMotion};
 use crate::gfx::dcomp::{point_in_rect, rect_f, GlassButtonStyle};
+use crate::i18n::{current_locale, tr, tr_fmt, Locale};
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F,
@@ -14,8 +15,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 
 pub(super) const TICKER_EXPANDED_H: f32 = 382.0;
@@ -30,6 +31,16 @@ pub const TICKER_PRESETS: [(&str, TickerIcon); 4] = [
     ("Back in 5", TickerIcon::Coffee),
     ("Deep work", TickerIcon::Flame),
 ];
+
+fn ticker_preset_label(idx: usize) -> &'static str {
+    match idx {
+        0 => tr("island.ticker.preset.focus"),
+        1 => tr("island.ticker.preset.1"),
+        2 => tr("island.ticker.preset.2"),
+        3 => tr("island.ticker.preset.3"),
+        _ => tr("island.ticker.preset.focus"),
+    }
+}
 pub const TICKER_TIMER_PRESETS: [Option<u32>; 5] = [Some(5), Some(15), Some(30), Some(60), None];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -202,6 +213,15 @@ impl TickerFonts {
         let fmt = self.format_for(font, false);
         unsafe {
             if let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, 10_000.0, 40.0) {
+                if current_locale() == Locale::ZhCn {
+                    let _ = layout.SetLocaleName(
+                        w!("zh-cn"),
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: wide.len().min(u32::MAX as usize) as u32,
+                        },
+                    );
+                }
                 let mut metrics = std::mem::zeroed();
                 if layout.GetMetrics(&mut metrics).is_ok() {
                     let w = metrics.widthIncludingTrailingWhitespace.max(metrics.width);
@@ -247,7 +267,11 @@ fn create_ticker_format(
     ellipsis: bool,
 ) -> windows::core::Result<IDWriteTextFormat> {
     let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
-    let locale: Vec<u16> = "en-us".encode_utf16().chain(std::iter::once(0)).collect();
+    let locale = if current_locale() == Locale::ZhCn {
+        w!("zh-cn")
+    } else {
+        w!("en-us")
+    };
     unsafe {
         let fmt = dwrite.CreateTextFormat(
             PCWSTR(wide_family.as_ptr()),
@@ -256,7 +280,7 @@ fn create_ticker_format(
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
-            PCWSTR(locale.as_ptr()),
+            locale,
         )?;
         fmt.SetTextAlignment(if centered {
             DWRITE_TEXT_ALIGNMENT_CENTER
@@ -301,6 +325,28 @@ pub fn dot_matrix_text_width(text: &str, pitch: f32) -> f32 {
     (cols * pitch).max(0.0)
 }
 
+pub fn is_wide_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0x303F
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+    )
+}
+
+fn weighted_text_width(text: &str, ascii_w: f32, cjk_w: f32) -> f32 {
+    text.chars()
+        .map(|ch| if is_wide_cjk_char(ch) { cjk_w } else { ascii_w })
+        .sum()
+}
+
 pub fn estimate_ticker_text_width(text: &str, font: TickerFont) -> f32 {
     if text.is_empty() {
         return 0.0;
@@ -309,9 +355,9 @@ pub fn estimate_ticker_text_width(text: &str, font: TickerFont) -> f32 {
         TickerFont::DotMatrix if is_dot_matrix_supported(text) => {
             dot_matrix_text_width(text, 1.85)
         }
-        TickerFont::Mono | TickerFont::DotMatrix => text.chars().count() as f32 * 7.2,
-        TickerFont::Editorial => text.chars().count() as f32 * 6.9,
-        TickerFont::CleanSans => text.chars().count() as f32 * 6.6,
+        TickerFont::Mono | TickerFont::DotMatrix => weighted_text_width(text, 7.2, 13.5),
+        TickerFont::Editorial => weighted_text_width(text, 6.9, 13.0),
+        TickerFont::CleanSans => weighted_text_width(text, 6.6, 12.6),
     }
 }
 
@@ -320,7 +366,7 @@ pub fn ticker_idle_pill_target_size(
     has_countdown: bool,
     hovered: bool,
 ) -> (f32, f32, f32) {
-    let text_est = (text.chars().count() as f32 * 6.8).clamp(80.0, 210.0);
+    let text_est = weighted_text_width(text, 6.8, 13.0).clamp(80.0, 210.0);
     let chrome = if has_countdown { 130.0 } else { 78.0 };
     let mut w = (text_est + chrome).clamp(280.0, 340.0);
     let h = if hovered {
@@ -375,7 +421,7 @@ pub struct TickerUiState {
     pub input_focused: bool,
     pub caret_epoch: Instant,
     pub caret_on: bool,
-    measured_width_cache: Option<(String, TickerFont, f32)>,
+    measured_width_cache: Option<(String, TickerFont, Locale, f32)>,
 }
 
 impl TickerUiState {
@@ -406,13 +452,14 @@ impl TickerUiState {
     }
 
     pub fn cached_text_width(&mut self, fonts: &TickerFonts, text: &str, font: TickerFont) -> f32 {
-        if let Some((ref cached_text, cached_font, w)) = self.measured_width_cache {
-            if cached_font == font && cached_text == text {
+        let locale = current_locale();
+        if let Some((ref cached_text, cached_font, cached_locale, w)) = self.measured_width_cache {
+            if cached_font == font && cached_locale == locale && cached_text == text {
                 return w;
             }
         }
         let w = fonts.measure_text_width(text, font);
-        self.measured_width_cache = Some((text.to_string(), font, w));
+        self.measured_width_cache = Some((text.to_string(), font, locale, w));
         w
     }
 
@@ -435,7 +482,7 @@ impl TickerUiState {
         } else if let Some(active) = self.active_text.as_deref().filter(|s| !s.is_empty()) {
             (active, false)
         } else {
-            ("Focus mode", true)
+            (tr("island.ticker.preset.focus"), true)
         }
     }
 
@@ -1411,8 +1458,11 @@ impl DynamicIslandView {
         }
         let a = alpha.clamp(0.0, 1.0);
         let status_lbl = match self.ticker_ui.remaining_secs_at(Instant::now()) {
-            Some(secs) => format!("Active · {}", format_ticker_countdown(secs)),
-            None => "Active · ∞".to_string(),
+            Some(secs) => {
+                let t = format_ticker_countdown(secs);
+                tr_fmt("island.ticker.active_countdown", &[("time", &t)])
+            }
+            None => tr("island.ticker.active_forever").to_string(),
         };
         let pill_r = ticker_header_status_rect(x0, y0, w, &status_lbl);
         self.surface
@@ -1761,7 +1811,7 @@ impl DynamicIslandView {
         self.draw_glass_plate(layout.preview_well_r, 14.0, a, 0.24);
         self.surface.draw_text_themed(
             cfg,
-            "LIVE PREVIEW",
+            tr("island.ticker.live_preview"),
             &self.fmt_tiny,
             layout.preview_label_r,
             (0.62, 0.66, 0.74, 0.76 * a),
@@ -1769,7 +1819,7 @@ impl DynamicIslandView {
         if layout.preview_caption_r.right - layout.preview_caption_r.left > 24.0 {
             self.surface.draw_text_themed(
                 cfg,
-                "Pins a status banner & countdown on the top pill",
+                tr("island.ticker.preview_caption"),
                 &self.fmt_tiny_right,
                 layout.preview_caption_r,
                 (0.56, 0.60, 0.68, 0.76 * a),
@@ -1867,7 +1917,7 @@ impl DynamicIslandView {
         } else if focused && self.ticker_ui.caret_on {
             "|".to_string()
         } else {
-            "Pin a status or reminder on the top pill (up to 80 chars)...".to_string()
+            tr("island.ticker.placeholder").to_string()
         };
         self.surface.draw_text_themed(
             cfg,
@@ -1928,7 +1978,8 @@ impl DynamicIslandView {
         }
 
         // 4 One-Click Icon-Paired Preset Chips
-        for (i, &(preset, preset_icon)) in TICKER_PRESETS.iter().enumerate() {
+        for (i, &(_, preset_icon)) in TICKER_PRESETS.iter().enumerate() {
+            let preset = ticker_preset_label(i);
             let r = layout.preset_btns[i];
             let active = self.ticker_ui.draft_text.eq_ignore_ascii_case(preset)
                 && active_icon == preset_icon;
@@ -1972,7 +2023,7 @@ impl DynamicIslandView {
                 (0.86, 0.89, 0.95, if hov { 0.98 } else { 0.82 } * a)
             };
             if rw >= 74.0 {
-                let text_est = preset.len() as f32 * 5.6;
+                let text_est = weighted_text_width(preset, 5.6, 10.5);
                 let group_w = (16.0 + text_est).min(rw - 12.0);
                 let gx = r.left + (rw - group_w) * 0.5;
                 self.draw_ticker_icon(preset_icon, gx + 5.5, mid_y, 0.82, ic_col);
@@ -1995,7 +2046,7 @@ impl DynamicIslandView {
         // 3. Row 1 — Icon Picker (10 icon-only circular pills) & Mood Swatches (5 tinted circles)
         self.surface.draw_text_themed(
             cfg,
-            "Icon",
+            tr("island.ticker.icon"),
             &self.fmt_sub,
             layout.icon_lbl_r,
             (0.74, 0.78, 0.86, 0.90 * a),
@@ -2064,7 +2115,7 @@ impl DynamicIslandView {
 
         self.surface.draw_text_themed(
             cfg,
-            "Mood",
+            tr("island.ticker.mood"),
             &self.fmt_sub_right,
             layout.mood_lbl_r,
             (0.74, 0.78, 0.86, 0.90 * a),
@@ -2119,7 +2170,7 @@ impl DynamicIslandView {
         // 4. Row 2 — Font & Motion controls
         self.surface.draw_text_themed(
             cfg,
-            "Font",
+            tr("island.ticker.font"),
             &self.fmt_sub,
             layout.font_lbl_r,
             (0.74, 0.78, 0.86, 0.90 * a),
@@ -2140,7 +2191,7 @@ impl DynamicIslandView {
 
         self.surface.draw_text_themed(
             cfg,
-            "Motion",
+            tr("island.ticker.motion"),
             &self.fmt_sub_right,
             layout.motion_lbl_r,
             (0.74, 0.78, 0.86, 0.90 * a),
@@ -2162,7 +2213,7 @@ impl DynamicIslandView {
         // 4. Row 2 — Timer Presets + (- / +) Steppers + Show / Stop Actions
         self.surface.draw_text_themed(
             cfg,
-            "Timer",
+            tr("island.ticker.timer"),
             &self.fmt_sub,
             layout.timer_lbl_r,
             (0.74, 0.78, 0.86, 0.90 * a),
@@ -2318,7 +2369,7 @@ impl DynamicIslandView {
             if can_show { a } else { 0.44 * a },
         );
         self.surface.draw_text(
-            "Show",
+            tr("island.ticker.show"),
             &self.fmt_center,
             shr,
             if can_show {
@@ -2947,6 +2998,52 @@ mod tests {
         assert!(!is_dot_matrix_supported("会議中"));
         assert!(dot_matrix_text_width("ABC", 2.0) > 0.0);
         assert_eq!(dot_matrix_text_width("", 2.0), 0.0);
+    }
+
+    #[test]
+    fn cjk_ticker_width_estimation_weights_fullwidth_glyphs_without_clipping() {
+        let zh_preset = "5 分钟后回来";
+        let ascii_same_len = "1234567";
+        assert_eq!(zh_preset.chars().count(), ascii_same_len.chars().count());
+
+        for font in [
+            TickerFont::CleanSans,
+            TickerFont::Editorial,
+            TickerFont::Mono,
+            TickerFont::DotMatrix,
+        ] {
+            let zh_w = estimate_ticker_text_width(zh_preset, font);
+            let asc_w = estimate_ticker_text_width(ascii_same_len, font);
+            let min_ratio = if font == TickerFont::DotMatrix {
+                1.0
+            } else {
+                1.4
+            };
+            assert!(
+                zh_w > asc_w * min_ratio,
+                "CJK width ({zh_w}) should exceed equal-char ASCII width ({asc_w}) for {font:?}"
+            );
+        }
+
+        // Idle pill fits "5 分钟后回来" (with countdown chrome) without clipping
+        let (pill_w, _, _) = ticker_idle_pill_target_size(zh_preset, true, false);
+        let text_viewport_w = pill_w - 130.0;
+        let zh_est = estimate_ticker_text_width(zh_preset, TickerFont::CleanSans);
+        assert!(
+            text_viewport_w >= zh_est,
+            "idle pill text viewport ({text_viewport_w}) must fit '{zh_preset}' ({zh_est})"
+        );
+
+        // Longer Chinese status grows pill wider than equal-char ASCII status
+        let zh_long = "正在开会，请稍后再联系我";
+        let ascii_long = "abcdefghijkl";
+        assert_eq!(zh_long.chars().count(), ascii_long.chars().count());
+        let (zh_pill_w, _, _) = ticker_idle_pill_target_size(zh_long, true, false);
+        let (asc_pill_w, _, _) = ticker_idle_pill_target_size(ascii_long, true, false);
+        assert!(
+            zh_pill_w > asc_pill_w,
+            "CJK pill ({zh_pill_w}) should widen beyond equal-char ASCII pill ({asc_pill_w})"
+        );
     }
 
     #[test]

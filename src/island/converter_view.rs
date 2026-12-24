@@ -3,6 +3,7 @@ use super::{
 };
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{point_in_rect, rect_f, GlassButtonStyle};
+use crate::i18n::{tr, tr_fmt};
 use crate::sys::converter::{
     is_convertible_file, probe_local_source_file_size, ConvertBatchRequest, ConvertBatchSnapshot,
     ConvertFormat, ConvertItemResult, ConvertSizePreset, FileConverter, MAX_BATCH_FILES,
@@ -734,8 +735,12 @@ impl DynamicIslandView {
     ) {
         let a = alpha.clamp(0.0, 1.0);
         let saved_bytes = self.converter_ui.batch.total_saved_bytes();
-        let saved_lbl = (saved_bytes > 0)
-            .then(|| format!("Saved {}", format_file_size(saved_bytes as u64)));
+        let saved_lbl = (saved_bytes > 0).then(|| {
+            tr_fmt(
+                "island.converter.saved_pill",
+                &[("size", &format_file_size(saved_bytes as u64))],
+            )
+        });
         let (saved_r_opt, clear_r) =
             converter_header_right_rects(x0, y0, w, saved_lbl.as_deref());
 
@@ -816,8 +821,8 @@ impl DynamicIslandView {
             shelf_r,
             shelf_active,
             DropZone::Shelf,
-            "Quick Shelf",
-            "Pin for drag & copy",
+            tr("island.drop.shelf_title"),
+            tr("island.drop.shelf_sub"),
             a,
         );
 
@@ -828,7 +833,7 @@ impl DynamicIslandView {
                 conv_r,
                 conv_active,
                 DropZone::Convert,
-                "Convert",
+                tr("island.drop.convert_title"),
                 "JPG · PNG · PDF",
                 a,
             );
@@ -841,7 +846,7 @@ impl DynamicIslandView {
             qr_active,
             DropZone::QrDrop,
             "QR Drop",
-            "Send to phone over Wi-Fi",
+            tr("island.drop.qr_sub"),
             a,
         );
     }
@@ -1114,29 +1119,44 @@ impl DynamicIslandView {
                 .get(self.converter_ui.batch.current_index)
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Exporting...".to_string());
-            (format!("Converting {idx}/{total}..."), cur_name)
+                .unwrap_or_else(|| tr("island.converter.exporting").to_string());
+            (
+                tr_fmt(
+                    "island.converter.converting",
+                    &[("idx", &idx.to_string()), ("total", &total.to_string())],
+                ),
+                cur_name,
+            )
         } else if let Some(ref summary) = self.converter_ui.batch.summary {
             let sub = if self.converter_ui.batch.error.is_some() {
-                "Check errors in queue".to_string()
+                tr("island.converter.check_errors").to_string()
             } else {
-                format!("Exported to {}", self.converter_ui.output_folder_label())
+                tr_fmt(
+                    "island.converter.exported_to",
+                    &[("folder", &self.converter_ui.output_folder_label())],
+                )
             };
             (summary.clone(), sub)
         } else if let Some(ref err) = self.converter_ui.batch.error {
-            ("Export failed".to_string(), err.clone())
+            (tr("island.converter.export_failed").to_string(), err.clone())
         } else if self.converter_ui.queue.is_empty() {
-            ("Drop files here".to_string(), "Click to browse".to_string())
+            (
+                tr("island.converter.drop_here").to_string(),
+                tr("island.converter.click_browse").to_string(),
+            )
         } else {
             let n = self.converter_ui.queue.len();
             let q_lbl = if n == 1 {
-                "1 queued".to_string()
+                tr("island.converter.queued_one").to_string()
             } else {
-                format!("{n} queued")
+                tr_fmt("island.converter.queued_many", &[("count", &n.to_string())])
             };
             (
                 q_lbl,
-                format!("Ready → {}", self.converter_ui.format.label()),
+                tr_fmt(
+                    "island.converter.ready_fmt",
+                    &[("fmt", self.converter_ui.format.label())],
+                ),
             )
         };
 
@@ -1167,7 +1187,7 @@ impl DynamicIslandView {
         if self.converter_ui.format == ConvertFormat::Heic && !self.converter_ui.heic_available {
             self.surface.draw_text_themed(
                 cfg,
-                "Install HEIF Extension",
+                tr("island.converter.install_heif"),
                 &self.fmt_tiny_center,
                 layout.chamber_warn_r,
                 (0.84, 0.86, 0.91, 0.92 * a),
@@ -1177,7 +1197,7 @@ impl DynamicIslandView {
         {
             self.surface.draw_text_themed(
                 cfg,
-                "Pick image format for PDF",
+                tr("island.converter.pick_img_for_pdf"),
                 &self.fmt_tiny_center,
                 layout.chamber_warn_r,
                 (0.84, 0.86, 0.91, 0.92 * a),
@@ -1187,7 +1207,7 @@ impl DynamicIslandView {
         {
             self.surface.draw_text_themed(
                 cfg,
-                "PDFs require image output",
+                tr("island.converter.pdfs_need_img"),
                 &self.fmt_tiny_center,
                 layout.chamber_warn_r,
                 (0.84, 0.86, 0.91, 0.88 * a),
@@ -1219,7 +1239,7 @@ impl DynamicIslandView {
 
         self.surface.draw_text_themed(
             cfg,
-            "Quality",
+            tr("island.converter.quality"),
             &self.fmt_sub,
             layout.quality_lbl_r,
             (0.76, 0.80, 0.86, 0.92 * eff_a),
@@ -1322,7 +1342,7 @@ impl DynamicIslandView {
         let enabled = !self.converter_ui.batch.working;
         self.surface.draw_text_themed(
             cfg,
-            "Size",
+            tr("island.converter.size"),
             &self.fmt_sub,
             layout.size_lbl_r,
             (0.76, 0.80, 0.86, if enabled { 0.92 } else { 0.45 } * a),
@@ -1396,7 +1416,7 @@ impl DynamicIslandView {
         }
         self.surface.draw_text_themed(
             cfg,
-            "Strip EXIF",
+            tr("island.converter.strip_exif"),
             &self.fmt_tiny,
             rect_f(
                 ex_r.left + 21.0,
@@ -1456,7 +1476,7 @@ impl DynamicIslandView {
             };
             self.surface.draw_text_themed(
                 cfg,
-                "Add or drop up to 12 images / PDFs",
+                tr("island.converter.empty_prompt"),
                 &self.fmt_sub_center,
                 rect_f(
                     qr.left + 14.0,
@@ -1474,7 +1494,7 @@ impl DynamicIslandView {
                 let max_r = qr.right - 12.0;
                 self.surface.draw_text_themed(
                     cfg,
-                    "Shelf:",
+                    tr("island.qr.shelf_prefix"),
                     &self.fmt_tiny,
                     rect_f(cx, chip_y + 4.0, 36.0, 16.0),
                     (0.60, 0.64, 0.72, 0.84 * a),
@@ -1712,14 +1732,21 @@ impl DynamicIslandView {
                     )
                 }
             } else if is_active_job {
-                ("Converting...".to_string(), (0.90, 0.94, 1.0, 0.92 * a))
-            } else if let Some(&sz) = self.converter_ui.file_sizes.get(path) {
                 (
-                    format!("{} · Ready", format_file_size(sz)),
+                    tr("island.converter.converting").to_string(),
+                    (0.90, 0.94, 1.0, 0.92 * a),
+                )
+            } else if let Some(&sz) = self.converter_ui.file_sizes.get(path) {
+                let sz_s = format_file_size(sz);
+                (
+                    tr_fmt("island.converter.size_ready", &[("size", &sz_s)]),
                     (0.62, 0.66, 0.74, 0.84 * a),
                 )
             } else {
-                ("Ready".to_string(), (0.62, 0.66, 0.74, 0.80 * a))
+                (
+                    tr("island.converter.ready").to_string(),
+                    (0.62, 0.66, 0.74, 0.80 * a),
+                )
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -1856,9 +1883,9 @@ impl DynamicIslandView {
             if can_convert { a } else { 0.45 * a },
         );
         let btn_lbl = if working {
-            "Converting..."
+            tr("island.converter.converting")
         } else {
-            "Convert"
+            tr("island.converter.convert")
         };
         let btn_ink = if can_convert {
             (0.08, 0.09, 0.12, 0.98 * a)

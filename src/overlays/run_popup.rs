@@ -3,6 +3,7 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, wide_null, CompositionSurface, FontWeight,
     GfxContext, SurfaceRole, TextAlign, ThemeTokens,
 };
+use crate::i18n::tr;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -534,7 +535,7 @@ impl RunPopupView {
         if self.state.input.is_empty() {
             self.surface.draw_text_themed(
                 cfg,
-                "Type a program, folder, document, or URL...",
+                tr("popup.run.placeholder"),
                 &self.fmt_input,
                 text_rect,
                 tokens.text_muted,
@@ -615,7 +616,7 @@ impl RunPopupView {
 
         self.surface.draw_text_themed(
             cfg,
-            "RECENT COMMANDS",
+            tr("popup.run.recent"),
             &self.fmt_section,
             rect_f(18.0, SECTION_Y, 160.0, 16.0),
             tokens.text_muted,
@@ -630,7 +631,7 @@ impl RunPopupView {
             );
         } else if self.state.as_admin {
             self.surface.draw_text(
-                "RUN AS ADMINISTRATOR",
+                tr("popup.run.admin_badge"),
                 &self.fmt_section,
                 rect_f(self.w - 180.0, SECTION_Y, 162.0, 16.0),
                 (0.96, 0.72, 0.28, 0.95),
@@ -639,9 +640,9 @@ impl RunPopupView {
 
         if self.state.filtered_indices.is_empty() {
             let empty_msg = if self.state.mru.is_empty() {
-                "Type an app, path, URL, or ms-settings: command"
+                tr("popup.run.empty_hint")
             } else {
-                "No matching recent commands — press Enter to run"
+                tr("popup.run.no_match")
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -725,7 +726,7 @@ impl RunPopupView {
             .stroke_rounded_rect(admin_r, 8.0, 1.0, admin_bd);
         self.draw_shield_icon(admin_r.left + 11.0, admin_r.top + 8.0, admin_ink);
         self.surface.draw_text(
-            "Admin",
+            tr("popup.run.admin"),
             &self.fmt_btn,
             rect_f(admin_r.left + 24.0, admin_r.top, admin_r.right - admin_r.left - 30.0, BTN_H),
             admin_ink,
@@ -733,7 +734,7 @@ impl RunPopupView {
 
         // Center-left shortcut hint
         self.surface.draw_text(
-            "Tab Complete · Ctrl+Shift+↵ Admin",
+            tr("popup.run.footer_hint"),
             &self.fmt_hint,
             rect_f(104.0, BTN_Y, 240.0, BTN_H),
             (0.52, 0.56, 0.64, 0.82),
@@ -755,7 +756,7 @@ impl RunPopupView {
         );
         self.draw_folder_icon(browse_r.left + 11.0, browse_r.top + 9.0, (0.86, 0.89, 0.94, 0.95));
         self.surface.draw_text(
-            "Browse…",
+            tr("popup.run.browse"),
             &self.fmt_btn,
             rect_f(
                 browse_r.left + 22.0,
@@ -775,7 +776,7 @@ impl RunPopupView {
             self.surface
                 .fill_rounded_rect(run_r, 8.0, (0.90, 0.91, 0.94, plat_a));
             self.surface.draw_text(
-                "Run",
+                tr("popup.run.run"),
                 &self.fmt_btn,
                 run_r,
                 (0.08, 0.09, 0.11, 1.0),
@@ -786,7 +787,7 @@ impl RunPopupView {
             self.surface
                 .stroke_rounded_rect(run_r, 8.0, 1.0, (1.0, 1.0, 1.0, 0.08));
             self.surface.draw_text(
-                "Run",
+                tr("popup.run.run"),
                 &self.fmt_btn,
                 run_r,
                 (0.50, 0.54, 0.60, 0.70),

@@ -46,8 +46,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -237,6 +237,11 @@ impl GfxContext {
                 FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
             };
+            let locale = if crate::i18n::current_locale() == crate::i18n::Locale::ZhCn {
+                w!("zh-cn")
+            } else {
+                w!("en-us")
+            };
             let fmt = self.dwrite.CreateTextFormat(
                 w!("Segoe UI Variable Display"),
                 None,
@@ -244,7 +249,7 @@ impl GfxContext {
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
-                w!("en-us"),
+                locale,
             )?;
             let ta = match align {
                 TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -468,6 +473,7 @@ pub struct CompositionSurface {
     clip_depth: Cell<u32>,
     blur_dc: ID2D1DeviceContext,
     d2d_factory: ID2D1Factory1,
+    dwrite: IDWriteFactory,
     solid_brush: ID2D1SolidColorBrush,
     blur_brush: ID2D1SolidColorBrush,
     lg_panel_fill: ID2D1LinearGradientBrush,
@@ -592,6 +598,7 @@ impl CompositionSurface {
                 clip_depth: Cell::new(0),
                 blur_dc,
                 d2d_factory: gfx.d2d_factory.clone(),
+                dwrite: gfx.dwrite.clone(),
                 solid_brush,
                 blur_brush,
                 lg_panel_fill,
@@ -2563,6 +2570,48 @@ impl CompositionSurface {
         }
     }
 
+    fn draw_text_wide(
+        &self,
+        wide: &[u16],
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        unsafe {
+            if crate::i18n::current_locale() == crate::i18n::Locale::ZhCn {
+                let max_w = (rect.right - rect.left).max(0.0);
+                let max_h = (rect.bottom - rect.top).max(0.0);
+                if let Ok(layout) = self.dwrite.CreateTextLayout(wide, fmt, max_w, max_h) {
+                    let _ = layout.SetLocaleName(
+                        w!("zh-cn"),
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: wide.len().min(u32::MAX as usize) as u32,
+                        },
+                    );
+                    self.dc.DrawTextLayout(
+                        D2D_POINT_2F {
+                            x: rect.left,
+                            y: rect.top,
+                        },
+                        &layout,
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    return;
+                }
+            }
+            self.dc.DrawText(
+                wide,
+                fmt,
+                &rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
     pub fn draw_text(
         &self,
         text: &str,
@@ -2575,16 +2624,7 @@ impl CompositionSurface {
         }
         if let Some(b) = self.brush(rgba.0, rgba.1, rgba.2, rgba.3) {
             let wide: Vec<u16> = text.encode_utf16().collect();
-            unsafe {
-                self.dc.DrawText(
-                    &wide,
-                    fmt,
-                    &rect,
-                    &b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+            self.draw_text_wide(&wide, fmt, rect, &b);
         }
     }
 
@@ -2608,29 +2648,11 @@ impl CompositionSurface {
                     right: rect.right,
                     bottom: rect.bottom + 0.85,
                 };
-                unsafe {
-                    self.dc.DrawText(
-                        &wide,
-                        fmt,
-                        &shadow_rect,
-                        &shadow_b,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
+                self.draw_text_wide(&wide, fmt, shadow_rect, &shadow_b);
             }
         }
         if let Some(b) = self.brush(rgba.0, rgba.1, rgba.2, rgba.3) {
-            unsafe {
-                self.dc.DrawText(
-                    &wide,
-                    fmt,
-                    &rect,
-                    &b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+            self.draw_text_wide(&wide, fmt, rect, &b);
         }
     }
 
@@ -2646,15 +2668,8 @@ impl CompositionSurface {
         }
         if let Some(b) = self.brush(rgba.0, rgba.1, rgba.2, rgba.3) {
             let mut wide: Vec<u16> = text.encode_utf16().collect();
+            self.draw_text_wide(&wide, fmt, rect, &b);
             unsafe {
-                self.dc.DrawText(
-                    &wide,
-                    fmt,
-                    &rect,
-                    &b,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
                 for w in &mut wide {
                     std::ptr::write_volatile(w, 0);
                 }

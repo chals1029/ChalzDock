@@ -88,11 +88,11 @@ impl ClipboardFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Text => "Text",
-            Self::Images => "Images",
-            Self::Files => "Files",
-            Self::Pinned => "Pinned",
+            Self::All => crate::i18n::tr("clipboard.filter.all"),
+            Self::Text => crate::i18n::tr("clipboard.filter.text"),
+            Self::Images => crate::i18n::tr("clipboard.filter.images"),
+            Self::Files => crate::i18n::tr("clipboard.filter.files"),
+            Self::Pinned => crate::i18n::tr("clipboard.filter.pinned"),
         }
     }
 }

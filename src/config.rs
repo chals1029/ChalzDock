@@ -1,6 +1,28 @@
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguagePref {
+    #[default]
+    Auto,
+    En,
+    ZhCn,
+}
+
+impl LanguagePref {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::En, Self::ZhCn];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => tr("config.language.auto"),
+            Self::En => tr("config.language.en"),
+            Self::ZhCn => tr("config.language.zh_cn"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -38,10 +60,10 @@ impl TickerFont {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::CleanSans => "Clean Sans",
-            Self::Mono => "Mono",
-            Self::Editorial => "Editorial",
-            Self::DotMatrix => "Dot Matrix",
+            Self::CleanSans => tr("config.ticker_font.clean_sans"),
+            Self::Mono => tr("config.ticker_font.mono"),
+            Self::Editorial => tr("config.ticker_font.editorial"),
+            Self::DotMatrix => tr("config.ticker_font.dot_matrix"),
         }
     }
 }
@@ -59,8 +81,8 @@ impl TickerMotion {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Marquee => "Marquee",
-            Self::Static => "Static",
+            Self::Marquee => tr("config.ticker_motion.marquee"),
+            Self::Static => tr("config.ticker_motion.static"),
         }
     }
 }
@@ -98,16 +120,16 @@ impl TickerIcon {
     #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "None",
-            Self::Target => "Target",
-            Self::Headphones => "Headphones",
-            Self::Coffee => "Coffee",
-            Self::Flame => "Flame",
-            Self::Code => "Code",
-            Self::Phone => "Phone",
-            Self::Moon => "Moon",
-            Self::Bolt => "Bolt",
-            Self::BellOff => "Bell Off",
+            Self::None => tr("config.ticker_icon.none"),
+            Self::Target => tr("config.ticker_icon.target"),
+            Self::Headphones => tr("config.ticker_icon.headphones"),
+            Self::Coffee => tr("config.ticker_icon.coffee"),
+            Self::Flame => tr("config.ticker_icon.flame"),
+            Self::Code => tr("config.ticker_icon.code"),
+            Self::Phone => tr("config.ticker_icon.phone"),
+            Self::Moon => tr("config.ticker_icon.moon"),
+            Self::Bolt => tr("config.ticker_icon.bolt"),
+            Self::BellOff => tr("config.ticker_icon.bell_off"),
         }
     }
 }
@@ -135,11 +157,11 @@ impl TickerAccent {
     #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Platinum => "Platinum",
-            Self::Amber => "Amber",
-            Self::Emerald => "Emerald",
-            Self::Rose => "Rose",
-            Self::Sky => "Sky",
+            Self::Platinum => tr("config.ticker_accent.platinum"),
+            Self::Amber => tr("config.ticker_accent.amber"),
+            Self::Emerald => tr("config.ticker_accent.emerald"),
+            Self::Rose => tr("config.ticker_accent.rose"),
+            Self::Sky => tr("config.ticker_accent.sky"),
         }
     }
 }
@@ -164,10 +186,10 @@ impl IslandVisibilityMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::FollowDock => "Follow Dock",
-            Self::AlwaysVisible => "Always",
-            Self::AutoHide => "Auto-Hide",
-            Self::ActivityOnly => "Activity",
+            Self::FollowDock => tr("config.island_visibility.follow_dock"),
+            Self::AlwaysVisible => tr("config.island_visibility.always"),
+            Self::AutoHide => tr("config.island_visibility.auto_hide"),
+            Self::ActivityOnly => tr("config.island_visibility.activity"),
         }
     }
 }
@@ -195,10 +217,10 @@ impl WidgetPlacement {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Island => "Island",
-            Self::Dock => "Dock",
-            Self::Both => "Both",
-            Self::Off => "Off",
+            Self::Island => tr("config.widget_placement.island"),
+            Self::Dock => tr("config.widget_placement.dock"),
+            Self::Both => tr("config.widget_placement.both"),
+            Self::Off => tr("config.widget_placement.off"),
         }
     }
 }
@@ -226,10 +248,10 @@ impl DockPosition {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Bottom => "Bottom",
-            Self::Left => "Left",
-            Self::Right => "Right",
-            Self::Top => "Top",
+            Self::Bottom => tr("config.dock_position.bottom"),
+            Self::Left => tr("config.dock_position.left"),
+            Self::Right => tr("config.dock_position.right"),
+            Self::Top => tr("config.dock_position.top"),
         }
     }
 }
@@ -279,17 +301,17 @@ impl StackIcon {
     #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto",
-            Self::Folder => "Folder",
-            Self::Downloads => "Downloads",
-            Self::Documents => "Documents",
-            Self::Code => "Code",
-            Self::Pictures => "Pictures",
-            Self::Music => "Music",
-            Self::Videos => "Videos",
-            Self::Desktop => "Desktop",
-            Self::Games => "Games",
-            Self::Star => "Star",
+            Self::Auto => tr("config.stack_icon.auto"),
+            Self::Folder => tr("config.stack_icon.folder"),
+            Self::Downloads => tr("config.stack_icon.downloads"),
+            Self::Documents => tr("config.stack_icon.documents"),
+            Self::Code => tr("config.stack_icon.code"),
+            Self::Pictures => tr("config.stack_icon.pictures"),
+            Self::Music => tr("config.stack_icon.music"),
+            Self::Videos => tr("config.stack_icon.videos"),
+            Self::Desktop => tr("config.stack_icon.desktop"),
+            Self::Games => tr("config.stack_icon.games"),
+            Self::Star => tr("config.stack_icon.star"),
         }
     }
 
@@ -664,6 +686,8 @@ pub struct AppConfig {
     pub weather_use_fahrenheit: bool,
     #[serde(default = "default_true")]
     pub screen_time_enabled: bool,
+    #[serde(default)]
+    pub language: LanguagePref,
     #[serde(default = "default_dock_stacks")]
     pub dock_stacks: Vec<DockStackConfig>,
 }
@@ -748,6 +772,7 @@ impl Default for AppConfig {
             weather_location: None,
             weather_use_fahrenheit: false,
             screen_time_enabled: true,
+            language: LanguagePref::Auto,
             dock_stacks: default_dock_stacks(),
         }
     }
@@ -1887,6 +1912,29 @@ mod tests {
         assert_eq!(after_raw, before_raw);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn language_pref_defaults_auto_on_legacy_json_and_round_trips() {
+        assert_eq!(AppConfig::default().language, LanguagePref::Auto);
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":50}"#).unwrap();
+        assert_eq!(legacy.language, LanguagePref::Auto);
+
+        let wire_cases = [
+            (LanguagePref::Auto, "auto"),
+            (LanguagePref::En, "en"),
+            (LanguagePref::ZhCn, "zh_cn"),
+        ];
+        for (pref, wire) in wire_cases {
+            let cfg = AppConfig {
+                language: pref,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["language"], wire);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.language, pref);
+        }
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {

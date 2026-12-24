@@ -4,6 +4,7 @@ use super::{
 };
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{point_in_rect, rect_f, GfxContext, GlassButtonStyle};
+use crate::i18n::{tr, tr_fmt};
 use crate::shell::icons::{extract_icon, RawIcon};
 use crate::sys::screentime::{AppCategory, AppUsageRow, ScreenTimeBarBucket, ScreenTimeRange};
 use std::collections::{HashMap, HashSet};
@@ -238,11 +239,12 @@ pub(super) fn format_duration_short(secs: u64) -> String {
 
 pub(super) fn format_hub_screentime_subtitle(enabled: bool, today_secs: u64) -> String {
     if !enabled {
-        "Paused".to_string()
+        tr("island.pill.paused").to_string()
     } else if today_secs == 0 {
-        "0m today".to_string()
+        tr("island.screentime.zero_today").to_string()
     } else {
-        format!("{} today", format_duration_short(today_secs))
+        let dur = format_duration_short(today_secs);
+        tr_fmt("island.screentime.dur_today", &[("dur", &dur)])
     }
 }
 
@@ -264,7 +266,7 @@ pub(super) fn format_bucket_header(
     match range {
         ScreenTimeRange::Day => format_hour_window(idx),
         ScreenTimeRange::Week => bucket.label.clone(),
-        ScreenTimeRange::Month => format!("Day {}", bucket.label),
+        ScreenTimeRange::Month => tr_fmt("island.screentime.day_n", &[("day", &bucket.label)]),
     }
 }
 
@@ -689,7 +691,7 @@ impl DynamicIslandView {
             (format_bucket_header(range, idx, b), b.total_secs)
         } else {
             let period_lbl = if data.date_label.is_empty() {
-                "Today".to_string()
+                tr("island.screentime.today").to_string()
             } else {
                 data.date_label.clone()
             };
@@ -713,11 +715,11 @@ impl DynamicIslandView {
 
         // Right-aligned status / hovered tag
         let right_note = if !enabled {
-            "Paused".to_string()
+            tr("island.pill.paused").to_string()
         } else if hovered.is_some() {
-            "Selected bucket".to_string()
+            tr("island.screentime.selected_bucket").to_string()
         } else {
-            format!("{} total", range.label())
+            tr_fmt("island.screentime.range_total", &[("range", range.label())])
         };
         self.surface.draw_text_themed(
             cfg,
@@ -760,7 +762,7 @@ impl DynamicIslandView {
             // Paused empty state with quick Resume button
             self.surface.draw_text_themed(
                 cfg,
-                "Screen Time paused",
+                tr("island.screentime.paused_title"),
                 &self.fmt_title,
                 rect_f(pr.left, pr.top + ph * 0.5 - 24.0, pw, 20.0),
                 (0.86, 0.89, 0.95, 0.92 * a),
@@ -779,7 +781,7 @@ impl DynamicIslandView {
                 a,
             );
             self.surface.draw_text(
-                "Resume Tracking",
+                tr("island.screentime.resume"),
                 &self.fmt_center,
                 btn,
                 (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a),
@@ -790,9 +792,9 @@ impl DynamicIslandView {
             });
         } else if data.total_secs == 0 {
             let empty_msg = if self.screentime_offset < 0 {
-                "No activity recorded for this period"
+                tr("island.screentime.no_activity")
             } else {
-                "Tracking active apps..."
+                tr("island.screentime.tracking_active")
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -954,7 +956,7 @@ impl DynamicIslandView {
             self.draw_unlock_icon(r.left + 15.0, r.top + 15.0, ic);
             self.surface.draw_text_themed(
                 cfg,
-                "Unlocks",
+                tr("island.screentime.unlocks"),
                 &self.fmt_tiny,
                 rect_f(r.left + 25.0, r.top + 9.0, r.right - r.left - 32.0, 14.0),
                 (0.66, 0.70, 0.78, 0.90 * a),
@@ -967,7 +969,7 @@ impl DynamicIslandView {
                 (0.97, 0.98, 1.0, 0.98 * a),
             );
             let sub = if data.first_unlock_label.is_empty() {
-                "No unlocks yet"
+                tr("island.screentime.no_unlocks")
             } else {
                 data.first_unlock_label.as_str()
             };
@@ -988,7 +990,7 @@ impl DynamicIslandView {
             self.draw_switches_icon(r.left + 15.0, r.top + 15.0, ic);
             self.surface.draw_text_themed(
                 cfg,
-                "App switches",
+                tr("island.screentime.app_switches"),
                 &self.fmt_tiny,
                 rect_f(r.left + 25.0, r.top + 9.0, r.right - r.left - 32.0, 14.0),
                 (0.66, 0.70, 0.78, 0.90 * a),
@@ -1001,7 +1003,8 @@ impl DynamicIslandView {
                 (0.97, 0.98, 1.0, 0.98 * a),
             );
             let sub = if data.app_switches > 0 && data.switches_per_hour > 0.05 {
-                format!("\u{2248} {:.0} per hour", data.switches_per_hour)
+                let rate_s = format!("{:.0}", data.switches_per_hour);
+                tr_fmt("island.screentime.per_hour", &[("rate", &rate_s)])
             } else {
                 "\u{2014}".to_string()
             };
@@ -1022,7 +1025,7 @@ impl DynamicIslandView {
             self.draw_focus_ring_icon(r.left + 15.0, r.top + 15.0, ic);
             self.surface.draw_text_themed(
                 cfg,
-                "Longest focus",
+                tr("island.screentime.longest_focus"),
                 &self.fmt_tiny,
                 rect_f(r.left + 25.0, r.top + 9.0, r.right - r.left - 32.0, 14.0),
                 (0.66, 0.70, 0.78, 0.90 * a),
@@ -1061,7 +1064,7 @@ impl DynamicIslandView {
 
         self.surface.draw_text_themed(
             cfg,
-            "MOST USED",
+            tr("island.screentime.most_used"),
             &self.fmt_tiny,
             rect_f(card.left + 12.0, card.top + 12.0, 96.0, 14.0),
             (0.66, 0.70, 0.78, 0.92 * a),
@@ -1070,8 +1073,8 @@ impl DynamicIslandView {
         // Apps | Types monochrome segmented pill
         self.draw_glass_plate(layout.mode_trough_r, 11.0, a, 0.28);
         for (idx, (mode, label)) in [
-            (MostUsedMode::Apps, "Apps"),
-            (MostUsedMode::Types, "Types"),
+            (MostUsedMode::Apps, tr("island.screentime.apps")),
+            (MostUsedMode::Types, tr("island.screentime.types")),
         ]
         .into_iter()
         .enumerate()
@@ -1118,7 +1121,7 @@ impl DynamicIslandView {
         if !enabled && self.screentime_data.total_secs == 0 {
             self.surface.draw_text_themed(
                 cfg,
-                "Tracking paused",
+                tr("island.screentime.tracking_paused"),
                 &self.fmt_sub_center,
                 rect_f(list_r.left, list_r.top + list_h * 0.45, list_w, 20.0),
                 (0.62, 0.66, 0.74, 0.80 * a),
@@ -1132,7 +1135,7 @@ impl DynamicIslandView {
                 if apps.is_empty() {
                     self.surface.draw_text_themed(
                         cfg,
-                        "No apps recorded yet",
+                        tr("island.screentime.no_apps"),
                         &self.fmt_sub_center,
                         rect_f(list_r.left, list_r.top + list_h * 0.45, list_w, 20.0),
                         (0.62, 0.66, 0.74, 0.80 * a),

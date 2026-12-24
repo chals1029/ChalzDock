@@ -207,16 +207,28 @@ impl WeatherSnapshot {
             return None;
         }
         let age_str = if age == u64::MAX {
-            "Cached".to_string()
+            crate::i18n::tr("island.weather.cached").to_string()
         } else if age >= 86400 {
-            format!("Updated {}d ago", age / 86400)
+            crate::i18n::tr_fmt(
+                "island.weather.updated_d",
+                &[("n", &(age / 86400).to_string())],
+            )
         } else if age >= 3600 {
-            format!("Updated {}h ago", age / 3600)
+            crate::i18n::tr_fmt(
+                "island.weather.updated_h",
+                &[("n", &(age / 3600).to_string())],
+            )
         } else {
-            format!("Updated {}m ago", (age / 60).max(1))
+            crate::i18n::tr_fmt(
+                "island.weather.updated_m",
+                &[("n", &(age / 60).max(1).to_string())],
+            )
         };
         if offline {
-            Some(format!("{age_str} · Offline"))
+            Some(crate::i18n::tr_fmt(
+                "island.weather.age_offline",
+                &[("age", &age_str)],
+            ))
         } else {
             Some(age_str)
         }
@@ -786,7 +798,7 @@ fn parse_ipwhois(body: &str) -> Result<GeoLocation, String> {
     let city_raw = v.get("city").and_then(|s| s.as_str()).unwrap_or("");
     let city = if city_raw.is_empty() {
         if region.is_empty() {
-            "Local".to_string()
+            crate::i18n::tr("island.weather.local").to_string()
         } else {
             region.clone()
         }
@@ -813,7 +825,7 @@ fn parse_geojs(body: &str) -> Result<GeoLocation, String> {
     let city_raw = v.get("city").and_then(|s| s.as_str()).unwrap_or("");
     let city = if city_raw.is_empty() {
         if region.is_empty() {
-            "Local".to_string()
+            crate::i18n::tr("island.weather.local").to_string()
         } else {
             region.clone()
         }
@@ -842,7 +854,7 @@ pub fn map_wmo_code(code: u16, is_day: bool) -> (WeatherKind, &'static str) {
             } else {
                 WeatherKind::ClearNight
             },
-            "Clear",
+            crate::i18n::tr("weather.cond.clear"),
         ),
         1 | 2 => (
             if is_day {
@@ -850,16 +862,19 @@ pub fn map_wmo_code(code: u16, is_day: bool) -> (WeatherKind, &'static str) {
             } else {
                 WeatherKind::PartlyCloudyNight
             },
-            "Partly Cloudy",
+            crate::i18n::tr("weather.cond.partly_cloudy"),
         ),
-        3 => (WeatherKind::Cloudy, "Overcast"),
-        45 | 48 => (WeatherKind::Fog, "Foggy"),
-        51..=57 => (WeatherKind::Drizzle, "Drizzle"),
-        61..=67 => (WeatherKind::Rain, "Rain"),
-        71..=77 | 85 | 86 => (WeatherKind::Snow, "Snow"),
-        80..=82 => (WeatherKind::Showers, "Showers"),
-        95..=99 => (WeatherKind::Thunderstorm, "Thunderstorm"),
-        _ => (WeatherKind::Cloudy, "Cloudy"),
+        3 => (WeatherKind::Cloudy, crate::i18n::tr("weather.cond.overcast")),
+        45 | 48 => (WeatherKind::Fog, crate::i18n::tr("weather.cond.foggy")),
+        51..=57 => (WeatherKind::Drizzle, crate::i18n::tr("weather.cond.drizzle")),
+        61..=67 => (WeatherKind::Rain, crate::i18n::tr("weather.cond.rain")),
+        71..=77 | 85 | 86 => (WeatherKind::Snow, crate::i18n::tr("weather.cond.snow")),
+        80..=82 => (WeatherKind::Showers, crate::i18n::tr("weather.cond.showers")),
+        95..=99 => (
+            WeatherKind::Thunderstorm,
+            crate::i18n::tr("weather.cond.thunderstorm"),
+        ),
+        _ => (WeatherKind::Cloudy, crate::i18n::tr("weather.cond.cloudy")),
     }
 }
 
@@ -873,11 +888,11 @@ pub fn format_temp(temp_c: i32, use_fahrenheit: bool) -> String {
 
 pub fn uv_category(uv: f32) -> &'static str {
     match uv {
-        ..3.0 => "Low",
-        ..6.0 => "Moderate",
-        ..8.0 => "High",
-        ..11.0 => "Very High",
-        _ => "Extreme",
+        ..3.0 => crate::i18n::tr("weather.uv.low"),
+        ..6.0 => crate::i18n::tr("weather.uv.moderate"),
+        ..8.0 => crate::i18n::tr("weather.uv.high"),
+        ..11.0 => crate::i18n::tr("weather.uv.very_high"),
+        _ => crate::i18n::tr("weather.uv.extreme"),
     }
 }
 
@@ -923,14 +938,42 @@ pub fn short_weekday_from_iso(iso_date: &str) -> &'static str {
     let y = if m < 3 { y - 1 } else { y };
     let dow = (y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] + d).rem_euclid(7);
     match dow {
-        0 => "Sun",
-        1 => "Mon",
-        2 => "Tue",
-        3 => "Wed",
-        4 => "Thu",
-        5 => "Fri",
-        6 => "Sat",
+        0 => crate::i18n::tr("island.weather.day.sun"),
+        1 => crate::i18n::tr("island.weather.day.mon"),
+        2 => crate::i18n::tr("island.weather.day.tue"),
+        3 => crate::i18n::tr("island.weather.day.wed"),
+        4 => crate::i18n::tr("island.weather.day.thu"),
+        5 => crate::i18n::tr("island.weather.day.fri"),
+        6 => crate::i18n::tr("island.weather.day.sat"),
         _ => "---",
+    }
+}
+
+/// Translates cached weather tokens (`Now`, `Today`, `Local`, short weekdays, and WMO conditions)
+/// into the active locale at render time so live language switches update immediately without a refetch.
+pub fn localize_weather_label(raw: &str) -> &str {
+    match raw {
+        "Now" | "现在" => crate::i18n::tr("island.weather.now"),
+        "Today" | "今天" => crate::i18n::tr("island.weather.today"),
+        "Local" | "本地" => crate::i18n::tr("island.weather.local"),
+        "Sun" | "周日" => crate::i18n::tr("island.weather.day.sun"),
+        "Mon" | "周一" => crate::i18n::tr("island.weather.day.mon"),
+        "Tue" | "周二" => crate::i18n::tr("island.weather.day.tue"),
+        "Wed" | "周三" => crate::i18n::tr("island.weather.day.wed"),
+        "Thu" | "周四" => crate::i18n::tr("island.weather.day.thu"),
+        "Fri" | "周五" => crate::i18n::tr("island.weather.day.fri"),
+        "Sat" | "周六" => crate::i18n::tr("island.weather.day.sat"),
+        "Clear" | "晴" => crate::i18n::tr("weather.cond.clear"),
+        "Partly Cloudy" | "多云" => crate::i18n::tr("weather.cond.partly_cloudy"),
+        "Overcast" | "阴" => crate::i18n::tr("weather.cond.overcast"),
+        "Foggy" | "雾" => crate::i18n::tr("weather.cond.foggy"),
+        "Drizzle" | "毛毛雨" => crate::i18n::tr("weather.cond.drizzle"),
+        "Rain" | "雨" => crate::i18n::tr("weather.cond.rain"),
+        "Snow" | "雪" => crate::i18n::tr("weather.cond.snow"),
+        "Showers" | "阵雨" => crate::i18n::tr("weather.cond.showers"),
+        "Thunderstorm" | "雷阵雨" => crate::i18n::tr("weather.cond.thunderstorm"),
+        "Cloudy" => crate::i18n::tr("weather.cond.cloudy"),
+        _ => raw,
     }
 }
 
@@ -953,12 +996,12 @@ pub fn forecast_today_iso(now_unix: u64, utc_offset_secs: i32) -> String {
 pub fn display_daily_label(day: &DailyForecast, today_iso: &str) -> String {
     if !day.iso_date.is_empty() {
         if day.iso_date == today_iso {
-            "Today".to_string()
+            crate::i18n::tr("island.weather.today").to_string()
         } else {
             short_weekday_from_iso(&day.iso_date).to_string()
         }
     } else {
-        day.label.clone()
+        localize_weather_label(&day.label).to_string()
     }
 }
 
@@ -1089,7 +1132,7 @@ pub fn parse_open_meteo_payload(
 
                 let (h_kind, _) = map_wmo_code(h_code, h_is_day);
                 let label = if offset == 0 {
-                    "Now".to_string()
+                    crate::i18n::tr("island.weather.now").to_string()
                 } else {
                     format_short_hour(time_str)
                 };
@@ -1129,7 +1172,7 @@ pub fn parse_open_meteo_payload(
                 let (d_kind, _) = map_wmo_code(d_code, true);
                 let iso_date = date_str.split('T').next().unwrap_or(date_str).to_string();
                 let label = if idx == 0 {
-                    "Today".to_string()
+                    crate::i18n::tr("island.weather.today").to_string()
                 } else {
                     short_weekday_from_iso(date_str).to_string()
                 };

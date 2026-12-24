@@ -1,4 +1,5 @@
 use crate::config::StartPinnedApp;
+use crate::i18n::{tr, tr_fmt};
 use crate::shell::icons::{extract_icon, RawIcon};
 use crate::shell::windows::DockAppItem;
 use serde::{Deserialize, Serialize};
@@ -285,15 +286,16 @@ impl AppCatalog {
             }
             let dedupe = entry_dedupe_key(&sp.id, &sp.target, &name_lower);
             if seen.insert(dedupe) {
+                let pinned_sub = tr("catalog.pinned_app");
                 initial.push(AppEntry {
                     id: sp.id.clone(),
                     name: sp.name.clone(),
-                    subtitle: "Pinned app".to_string(),
+                    subtitle: pinned_sub.to_string(),
                     target: sp.target.clone(),
                     is_pinned: true,
                     is_system: false,
                     name_lower,
-                    subtitle_lower: "pinned app".to_string(),
+                    subtitle_lower: pinned_subtitle_lower(pinned_sub),
                 });
             }
         }
@@ -313,15 +315,16 @@ impl AppCatalog {
             }
             let dedupe = entry_dedupe_key(&p.id, &target, &name_lower);
             if seen.insert(dedupe) {
+                let pinned_sub = tr("catalog.pinned_app");
                 initial.push(AppEntry {
                     id: p.id.clone(),
                     name: p.name.clone(),
-                    subtitle: "Pinned app".to_string(),
+                    subtitle: pinned_sub.to_string(),
                     target,
                     is_pinned: true,
                     is_system: false,
                     name_lower,
-                    subtitle_lower: "pinned app".to_string(),
+                    subtitle_lower: pinned_subtitle_lower(pinned_sub),
                 });
             }
         }
@@ -416,22 +419,24 @@ impl AppCatalog {
                 ) {
                     entry.is_pinned = pinned;
                     if pinned && entry.subtitle.is_empty() {
-                        entry.subtitle = "Pinned app".to_string();
-                        entry.subtitle_lower = "pinned app".to_string();
+                        let pinned_sub = tr("catalog.pinned_app");
+                        entry.subtitle = pinned_sub.to_string();
+                        entry.subtitle_lower = pinned_subtitle_lower(pinned_sub);
                     }
                     matched = true;
                 }
             }
             if !matched && pinned {
+                let pinned_sub = tr("catalog.pinned_app");
                 list.push(AppEntry {
                     id: item.id.clone(),
                     name: item.name.clone(),
-                    subtitle: "Pinned app".to_string(),
+                    subtitle: pinned_sub.to_string(),
                     target,
                     is_pinned: true,
                     is_system: false,
                     name_lower: name_l,
-                    subtitle_lower: "pinned app".to_string(),
+                    subtitle_lower: pinned_subtitle_lower(pinned_sub),
                 });
             }
             list.sort_by(|a, b| {
@@ -531,15 +536,17 @@ impl AppCatalog {
 
     pub fn recent_entries(&self, limit: usize) -> Vec<AppEntry> {
         let all = self.snapshot();
-        let mut out = Vec::new();
-        for name in &self.recent {
-            if let Some(found) = all
-                .iter()
-                .find(|e| e.name.eq_ignore_ascii_case(name) || e.target.eq_ignore_ascii_case(name))
-            {
-                out.push(found.clone());
-                if out.len() >= limit {
-                    break;
+        let mut out: Vec<AppEntry> = Vec::new();
+        for key in &self.recent {
+            if let Some(found) = all.iter().find(|e| recent_key_matches_entry(key, e)) {
+                if !out.iter().any(|existing| {
+                    existing.id.eq_ignore_ascii_case(&found.id)
+                        && existing.target.eq_ignore_ascii_case(&found.target)
+                }) {
+                    out.push(found.clone());
+                    if out.len() >= limit {
+                        break;
+                    }
                 }
             }
         }
@@ -550,8 +557,20 @@ impl AppCatalog {
     }
 
     pub fn record_launch(&mut self, name: &str) {
-        self.recent.retain(|x| !x.eq_ignore_ascii_case(name));
-        self.recent.insert(0, name.to_string());
+        let matched = self
+            .snapshot()
+            .into_iter()
+            .find(|e| recent_key_matches_entry(name, e));
+        let stored_key = match matched.as_ref() {
+            Some(entry) if entry.is_system && entry.id.starts_with("sys:") => entry.id.clone(),
+            _ => name.to_string(),
+        };
+        if let Some(entry) = matched.as_ref() {
+            self.recent.retain(|x| !recent_key_matches_entry(x, entry));
+        } else {
+            self.recent.retain(|x| !x.eq_ignore_ascii_case(&stored_key));
+        }
+        self.recent.insert(0, stored_key);
         self.recent.truncate(12);
         save_recent(&self.recent);
     }
@@ -709,81 +728,214 @@ fn finish_icon(
     version.store(next_catalog_version(), Ordering::Release);
 }
 
-fn builtin_entries() -> Vec<AppEntry> {
-    let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string());
-    let specs = [
-        ("Windows Settings", "System settings", "ms-settings:"),
-        (
-            "Windows Update",
-            "Check for Windows updates",
-            "ms-settings:windowsupdate",
-        ),
-        ("File Explorer", "Browse files and folders", "explorer.exe"),
-        (
-            "Task Manager",
-            "Monitor processes and performance",
-            "taskmgr.exe",
-        ),
-        ("Calculator", "Standard & scientific calculator", "calc.exe"),
-        ("Notepad", "Quick plain text editor", "notepad.exe"),
-        ("Paint", "Drawing and image editor", "mspaint.exe"),
-        ("Snipping Tool", "Screen capture utility", "ms-screenclip:"),
-        ("Downloads", "Open Downloads folder", ""),
-        ("Documents", "Open Documents folder", ""),
-        ("Lock PC", "Lock Windows session", "action:lock"),
-        ("Restart PC", "Reboot computer", "action:restart"),
-        ("Shut Down", "Power off computer", "action:shutdown"),
-        (
-            "Color Picker",
-            "Pick any screen color to Clipboard & Shelf (Ctrl+Alt+P)",
-            "action:color_picker",
-        ),
-        (
-            "Snip to Shelf",
-            "Capture screen region to Clipboard & Shelf (Ctrl+Alt+S)",
-            "action:region_snip",
-        ),
-        (
-            "Do Not Disturb",
-            "Silence Dynamic Island notification alerts",
-            "action:toggle_dnd",
-        ),
-        (
-            "Text Extractor (OCR)",
-            "Extract offline text from screen to Clipboard & Shelf (Ctrl+Alt+O)",
-            "action:text_extract",
-        ),
-        (
-            "Keep Awake (Caffeine)",
-            "Prevent display and system sleep (30m / 1h / \u{221e})",
-            "action:cycle_awake",
-        ),
-        (
-            "Check for ChalzDock Updates",
-            "Check and install the latest ChalzDock update",
-            "action:check_updates",
-        ),
-    ];
+fn pinned_subtitle_lower(localized: &str) -> String {
+    let lower = localized.to_lowercase();
+    if lower == "pinned app" {
+        lower
+    } else {
+        format!("{lower} pinned app")
+    }
+}
 
-    specs
+const BUILTIN_SPECS: [(&str, &str, &str, &str, &str); 19] = [
+    (
+        "Windows Settings",
+        "System settings",
+        "catalog.builtin.windows_settings.name",
+        "catalog.builtin.windows_settings.sub",
+        "ms-settings:",
+    ),
+    (
+        "Windows Update",
+        "Check for Windows updates",
+        "catalog.builtin.windows_update.name",
+        "catalog.builtin.windows_update.sub",
+        "ms-settings:windowsupdate",
+    ),
+    (
+        "File Explorer",
+        "Browse files and folders",
+        "catalog.builtin.file_explorer.name",
+        "catalog.builtin.file_explorer.sub",
+        "explorer.exe",
+    ),
+    (
+        "Task Manager",
+        "Monitor processes and performance",
+        "catalog.builtin.task_manager.name",
+        "catalog.builtin.task_manager.sub",
+        "taskmgr.exe",
+    ),
+    (
+        "Calculator",
+        "Standard & scientific calculator",
+        "catalog.builtin.calculator.name",
+        "catalog.builtin.calculator.sub",
+        "calc.exe",
+    ),
+    (
+        "Notepad",
+        "Quick plain text editor",
+        "catalog.builtin.notepad.name",
+        "catalog.builtin.notepad.sub",
+        "notepad.exe",
+    ),
+    (
+        "Paint",
+        "Drawing and image editor",
+        "catalog.builtin.paint.name",
+        "catalog.builtin.paint.sub",
+        "mspaint.exe",
+    ),
+    (
+        "Snipping Tool",
+        "Screen capture utility",
+        "catalog.builtin.snipping_tool.name",
+        "catalog.builtin.snipping_tool.sub",
+        "ms-screenclip:",
+    ),
+    (
+        "Downloads",
+        "Open Downloads folder",
+        "catalog.builtin.downloads.name",
+        "catalog.builtin.downloads.sub",
+        "",
+    ),
+    (
+        "Documents",
+        "Open Documents folder",
+        "catalog.builtin.documents.name",
+        "catalog.builtin.documents.sub",
+        "",
+    ),
+    (
+        "Lock PC",
+        "Lock Windows session",
+        "catalog.builtin.lock_pc.name",
+        "catalog.builtin.lock_pc.sub",
+        "action:lock",
+    ),
+    (
+        "Restart PC",
+        "Reboot computer",
+        "catalog.builtin.restart_pc.name",
+        "catalog.builtin.restart_pc.sub",
+        "action:restart",
+    ),
+    (
+        "Shut Down",
+        "Power off computer",
+        "catalog.builtin.shutdown.name",
+        "catalog.builtin.shutdown.sub",
+        "action:shutdown",
+    ),
+    (
+        "Color Picker",
+        "Pick any screen color to Clipboard & Shelf (Ctrl+Alt+P)",
+        "catalog.builtin.color_picker.name",
+        "catalog.builtin.color_picker.sub",
+        "action:color_picker",
+    ),
+    (
+        "Snip to Shelf",
+        "Capture screen region to Clipboard & Shelf (Ctrl+Alt+S)",
+        "catalog.builtin.snip_to_shelf.name",
+        "catalog.builtin.snip_to_shelf.sub",
+        "action:region_snip",
+    ),
+    (
+        "Do Not Disturb",
+        "Silence Dynamic Island notification alerts",
+        "catalog.builtin.dnd.name",
+        "catalog.builtin.dnd.sub",
+        "action:toggle_dnd",
+    ),
+    (
+        "Text Extractor (OCR)",
+        "Extract offline text from screen to Clipboard & Shelf (Ctrl+Alt+O)",
+        "catalog.builtin.ocr.name",
+        "catalog.builtin.ocr.sub",
+        "action:text_extract",
+    ),
+    (
+        "Keep Awake (Caffeine)",
+        "Prevent display and system sleep (30m / 1h / \u{221e})",
+        "catalog.builtin.keep_awake.name",
+        "catalog.builtin.keep_awake.sub",
+        "action:cycle_awake",
+    ),
+    (
+        "Check for ChalzDock Updates",
+        "Check and install the latest ChalzDock update",
+        "catalog.builtin.check_updates.name",
+        "catalog.builtin.check_updates.sub",
+        "action:check_updates",
+    ),
+];
+
+fn recent_key_matches_entry(saved: &str, entry: &AppEntry) -> bool {
+    if entry.name.eq_ignore_ascii_case(saved)
+        || (!entry.target.is_empty() && entry.target.eq_ignore_ascii_case(saved))
+        || entry.id.eq_ignore_ascii_case(saved)
+    {
+        return true;
+    }
+    if let Some(en_id) = entry.id.strip_prefix("sys:") {
+        if en_id.eq_ignore_ascii_case(saved) {
+            return true;
+        }
+        if let Some(&(_, _, name_key, _, _)) = BUILTIN_SPECS
+            .iter()
+            .find(|(en_name, _, _, _, _)| en_name.eq_ignore_ascii_case(en_id))
+        {
+            return crate::i18n::tr_for(crate::i18n::Locale::En, name_key).eq_ignore_ascii_case(saved)
+                || crate::i18n::tr_for(crate::i18n::Locale::ZhCn, name_key)
+                    .eq_ignore_ascii_case(saved);
+        }
+    }
+    false
+}
+
+fn builtin_entries() -> Vec<AppEntry> {
+    builtin_entries_for_locale(crate::i18n::current_locale())
+}
+
+fn builtin_entries_for_locale(locale: crate::i18n::Locale) -> Vec<AppEntry> {
+    let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string());
+
+    BUILTIN_SPECS
         .into_iter()
-        .map(|(name, sub, tgt)| {
-            let target = if name == "Downloads" {
+        .map(|(en_name, en_sub, name_key, sub_key, tgt)| {
+            let target = if en_name == "Downloads" {
                 format!("{}\\Downloads", user_profile)
-            } else if name == "Documents" {
+            } else if en_name == "Documents" {
                 format!("{}\\Documents", user_profile)
             } else {
                 tgt.to_string()
             };
+            let name = crate::i18n::tr_for(locale, name_key);
+            let sub = crate::i18n::tr_for(locale, sub_key);
+            let name_lower = name.to_lowercase();
+            let sub_lower = sub.to_lowercase();
+            // Keep English aliases searchable when localized to non-English so both English and localized queries match.
+            let subtitle_lower = if name == en_name && sub == en_sub {
+                sub_lower
+            } else {
+                format!(
+                    "{sub_lower} {} {}",
+                    en_name.to_ascii_lowercase(),
+                    en_sub.to_ascii_lowercase()
+                )
+            };
             AppEntry {
-                id: format!("sys:{}", name.to_ascii_lowercase()),
+                id: format!("sys:{}", en_name.to_ascii_lowercase()),
                 name: name.to_string(),
                 subtitle: sub.to_string(),
                 target,
                 is_pinned: false,
                 is_system: true,
-                name_lower: name.to_ascii_lowercase(),
-                subtitle_lower: sub.to_ascii_lowercase(),
+                name_lower,
+                subtitle_lower,
             }
         })
         .collect()
@@ -971,7 +1123,7 @@ fn walk_links(dir: &Path, out: &mut Vec<AppEntry>, depth: usize) {
             out.push(AppEntry {
                 id: format!("lnk:{norm_target}"),
                 name,
-                subtitle: "Application".to_string(),
+                subtitle: tr("catalog.application").to_string(),
                 target,
                 is_pinned: false,
                 is_system: false,
@@ -1163,7 +1315,7 @@ pub fn evaluate_unit_conversion(query: &str) -> Option<UnitConversion> {
     Some(UnitConversion {
         display: format!("{result} {}", to.symbol),
         copy_value: result,
-        subtitle: format!("{query}  •  Press Enter to copy result"),
+        subtitle: tr_fmt("spotlight.calc_subtitle", &[("query", query)]),
     })
 }
 
@@ -1203,73 +1355,83 @@ pub fn match_spotlight_commands(query: &str) -> Vec<SpotlightCommandMatch> {
         .join(" ")
         .to_ascii_lowercase();
     let commands: &[(SpotlightCommandKind, &str, &str, &[&str])] = &[
-        (Sleep, "Sleep", "Put this PC to sleep", &["sleep"]),
-        (Lock, "Lock", "Lock this PC", &["lock", "lock pc"]),
+        (
+            Sleep,
+            tr("catalog.cmd.sleep.title"),
+            tr("catalog.cmd.sleep.sub"),
+            &["sleep", "睡眠"],
+        ),
+        (
+            Lock,
+            tr("catalog.cmd.lock.title"),
+            tr("catalog.cmd.lock.sub"),
+            &["lock", "lock pc", "锁定", "锁屏"],
+        ),
         (
             Restart,
-            "Restart",
-            "Restart this PC",
-            &["restart", "reboot"],
+            tr("catalog.cmd.restart.title"),
+            tr("catalog.cmd.restart.sub"),
+            &["restart", "reboot", "重启"],
         ),
         (
             Shutdown,
-            "Shut Down",
-            "Turn off this PC",
-            &["shutdown", "shut down", "power off"],
+            tr("catalog.cmd.shutdown.title"),
+            tr("catalog.cmd.shutdown.sub"),
+            &["shutdown", "shut down", "power off", "关机"],
         ),
         (
             EmptyRecycleBin,
-            "Empty Recycle Bin",
-            "Permanently delete recycled items",
-            &["empty bin", "empty recycle bin", "empty trash"],
+            tr("catalog.cmd.empty_bin.title"),
+            tr("catalog.cmd.empty_bin.sub"),
+            &["empty bin", "empty recycle bin", "empty trash", "清空回收站"],
         ),
         (
             OpenSettings,
-            "Settings",
-            "Open ChalzDock settings",
-            &["settings"],
+            tr("catalog.cmd.settings.title"),
+            tr("catalog.cmd.settings.sub"),
+            &["settings", "设置"],
         ),
         (
             OpenControlCenter,
-            "Control Center",
-            "Open Control Center",
-            &["control center"],
+            tr("catalog.cmd.control_center.title"),
+            tr("catalog.cmd.control_center.sub"),
+            &["control center", "控制中心"],
         ),
         (
             OpenSystemMonitor,
-            "System Monitor",
-            "View system performance",
-            &["system monitor"],
+            tr("catalog.cmd.system_monitor.title"),
+            tr("catalog.cmd.system_monitor.sub"),
+            &["system monitor", "系统监控"],
         ),
         (
             ToggleKeepAwake,
-            "Keep Awake",
-            "Toggle Keep Awake",
-            &["keep awake", "caffeine"],
+            tr("catalog.cmd.keep_awake.title"),
+            tr("catalog.cmd.keep_awake.sub"),
+            &["keep awake", "caffeine", "保持唤醒"],
         ),
         (
             ToggleDnd,
-            "Do Not Disturb",
-            "Toggle Do Not Disturb",
-            &["dnd", "do not disturb", "focus"],
+            tr("catalog.cmd.dnd.title"),
+            tr("catalog.cmd.dnd.sub"),
+            &["dnd", "do not disturb", "focus", "勿扰", "专注"],
         ),
         (
             StartColorPicker,
-            "Color Picker",
-            "Pick a color from the screen",
-            &["color picker"],
+            tr("catalog.cmd.color_picker.title"),
+            tr("catalog.cmd.color_picker.sub"),
+            &["color picker", "取色器", "取色"],
         ),
         (
             StartRegionSnip,
-            "Region Snip",
-            "Capture part of the screen",
-            &["snip", "screenshot"],
+            tr("catalog.cmd.region_snip.title"),
+            tr("catalog.cmd.region_snip.sub"),
+            &["snip", "screenshot", "截图"],
         ),
         (
             StartTextExtract,
-            "Extract Text",
-            "Copy text from the screen",
-            &["ocr", "extract text"],
+            tr("catalog.cmd.text_extract.title"),
+            tr("catalog.cmd.text_extract.sub"),
+            &["ocr", "extract text", "文字识别"],
         ),
     ];
     commands
@@ -2045,5 +2207,45 @@ mod tests {
         let reset = AppCatalog::build_initial(&dock_pinned, &[], &[]);
         assert!(reset.is_start_pinned(&term_a));
         assert!(reset.is_start_pinned(&term_b));
+    }
+
+    #[test]
+    fn recent_entries_preserve_builtins_across_en_and_zh_cn_switches() {
+        let zh_calc = crate::i18n::tr_for(
+            crate::i18n::Locale::ZhCn,
+            "catalog.builtin.calculator.name",
+        )
+        .to_string();
+        let zh_settings = crate::i18n::tr_for(
+            crate::i18n::Locale::ZhCn,
+            "catalog.builtin.windows_settings.name",
+        )
+        .to_string();
+
+        // Simulate switching from English to zh-CN with legacy English name, stable sys: id, and target
+        let mut zh_catalog = AppCatalog::default();
+        *zh_catalog.entries.lock().unwrap() =
+            builtin_entries_for_locale(crate::i18n::Locale::ZhCn);
+        zh_catalog.recent = vec![
+            "Windows Settings".into(),
+            "sys:calculator".into(),
+            "notepad.exe".into(),
+        ];
+        let zh_recents = zh_catalog.recent_entries(6);
+        let zh_ids: Vec<&str> = zh_recents.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(zh_ids, vec!["sys:windows settings", "sys:calculator", "sys:notepad"]);
+        assert_eq!(zh_recents[0].name, zh_settings);
+        assert_eq!(zh_recents[1].name, zh_calc);
+
+        // Simulate switching from zh-CN back to English with Chinese names + deduplication
+        let mut en_catalog = AppCatalog::default();
+        *en_catalog.entries.lock().unwrap() =
+            builtin_entries_for_locale(crate::i18n::Locale::En);
+        en_catalog.recent = vec![zh_calc, "Calculator".into(), zh_settings];
+        let en_recents = en_catalog.recent_entries(6);
+        let en_ids: Vec<&str> = en_recents.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(en_ids, vec!["sys:calculator", "sys:windows settings"]);
+        assert_eq!(en_recents[0].name, "Calculator");
+        assert_eq!(en_recents[1].name, "Windows Settings");
     }
 }

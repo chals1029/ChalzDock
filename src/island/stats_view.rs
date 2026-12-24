@@ -3,6 +3,7 @@ use super::{
 };
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{point_in_rect, rect_f, GlassButtonStyle};
+use crate::i18n::{tr, tr_fmt};
 use crate::sys::power::BatteryHealth;
 use crate::sys::stats::SystemSnapshot;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -30,10 +31,10 @@ impl StatsMetric {
 
     pub fn history_title(self) -> &'static str {
         match self {
-            Self::Cpu => "CPU HISTORY",
-            Self::Memory => "MEMORY HISTORY",
-            Self::Network => "NETWORK HISTORY",
-            Self::Disk => "DISK HISTORY",
+            Self::Cpu => tr("island.stats.cpu_history"),
+            Self::Memory => tr("island.stats.memory_history"),
+            Self::Network => tr("island.stats.network_history"),
+            Self::Disk => tr("island.stats.disk_history"),
         }
     }
 
@@ -168,35 +169,48 @@ pub(super) fn format_metric_sample(
             }
         }
         StatsMetric::Network => format_rate_bps(u64::from(sample).saturating_mul(1000)),
-        StatsMetric::Disk => format!("{sample}% used"),
+        StatsMetric::Disk => {
+            let p = sample.to_string();
+            tr_fmt("island.stats.disk_used_pct", &[("pct", &p)])
+        }
     }
 }
 
 pub(super) fn system_load_badge(cpu_pct: u32) -> (&'static str, (f32, f32, f32)) {
     if cpu_pct < 45 {
-        ("Cool", (0.133, 0.773, 0.369))
+        (tr("island.stats.temp_cool"), (0.133, 0.773, 0.369))
     } else if cpu_pct < 80 {
-        ("Warm", (0.961, 0.620, 0.043))
+        (tr("island.stats.temp_warm"), (0.961, 0.620, 0.043))
     } else {
-        ("High", (0.957, 0.247, 0.369))
+        (tr("island.stats.temp_high"), (0.957, 0.247, 0.369))
     }
 }
 
 pub(super) fn battery_subtitle(battery: &BatteryHealth) -> String {
     if !battery.has_battery {
-        return "Desktop · AC Power".to_string();
+        return tr("island.stats.desktop_ac").to_string();
     }
     match (battery.health_pct, battery.cycle_count) {
-        (Some(h), Some(c)) => format!("Health {h}% · {c} cycles"),
-        (Some(h), None) => format!("Health {h}%"),
-        (None, Some(c)) => format!("{c} cycles"),
+        (Some(h), Some(c)) => {
+            let hs = h.to_string();
+            let cs = c.to_string();
+            tr_fmt("island.stats.health_cycles", &[("health", &hs), ("cycles", &cs)])
+        }
+        (Some(h), None) => {
+            let hs = h.to_string();
+            tr_fmt("island.stats.health_only", &[("health", &hs)])
+        }
+        (None, Some(c)) => {
+            let cs = c.to_string();
+            tr_fmt("island.stats.cycles_only", &[("cycles", &cs)])
+        }
         (None, None) => {
             if battery.charging {
-                "Charging on AC".to_string()
+                tr("island.stats.charging_ac").to_string()
             } else if battery.ac_online {
-                "Plugged in · Full".to_string()
+                tr("island.stats.plugged_full").to_string()
             } else {
-                "Running on battery".to_string()
+                tr("island.toast.running_on_battery").to_string()
             }
         }
     }
@@ -378,10 +392,10 @@ impl DynamicIslandView {
                         rect_f(card_r.left + 11.0, card_r.top + 27.0, 84.0, 28.0),
                         (0.97, 0.98, 1.0, 0.98 * a),
                     );
-                    let cores = stats.cpu_cores.max(1);
+                    let cores = stats.cpu_cores.max(1).to_string();
                     self.surface.draw_text_themed(
                         cfg,
-                        &format!("{cores} cores"),
+                        &tr_fmt("island.stats.cores", &[("cores", &cores)]),
                         &self.fmt_tiny,
                         rect_f(card_r.left + 11.0, card_r.bottom - 20.0, 88.0, 14.0),
                         (0.62, 0.66, 0.74, 0.86 * a),
@@ -406,7 +420,7 @@ impl DynamicIslandView {
                 StatsMetric::Memory => {
                     self.surface.draw_text_themed(
                         cfg,
-                        "MEMORY",
+                        tr("island.stats.memory"),
                         &self.fmt_tiny,
                         rect_f(card_r.left + 11.0, card_r.top + 9.0, 80.0, 14.0),
                         (0.64, 0.68, 0.76, 0.90 * a),
@@ -418,9 +432,10 @@ impl DynamicIslandView {
                         rect_f(card_r.left + 11.0, card_r.top + 30.0, 92.0, 24.0),
                         (0.97, 0.98, 1.0, 0.98 * a),
                     );
+                    let tot_gb = format!("{:.0}", stats.ram_total_gb);
                     self.surface.draw_text_themed(
                         cfg,
-                        &format!("of {:.0} GB", stats.ram_total_gb),
+                        &tr_fmt("island.stats.of_gb", &[("gb", &tot_gb)]),
                         &self.fmt_tiny,
                         rect_f(card_r.left + 11.0, card_r.bottom - 20.0, 90.0, 14.0),
                         (0.62, 0.66, 0.74, 0.86 * a),
@@ -445,7 +460,7 @@ impl DynamicIslandView {
                 StatsMetric::Network => {
                     self.surface.draw_text_themed(
                         cfg,
-                        "NETWORK",
+                        tr("island.stats.network"),
                         &self.fmt_tiny,
                         rect_f(card_r.left + 11.0, card_r.top + 9.0, cw - 22.0, 14.0),
                         (0.64, 0.68, 0.76, 0.90 * a),
@@ -488,7 +503,7 @@ impl DynamicIslandView {
                 StatsMetric::Disk => {
                     self.surface.draw_text_themed(
                         cfg,
-                        "DISK",
+                        tr("island.stats.disk"),
                         &self.fmt_tiny,
                         rect_f(card_r.left + 11.0, card_r.top + 9.0, 60.0, 14.0),
                         (0.64, 0.68, 0.76, 0.90 * a),
@@ -514,7 +529,7 @@ impl DynamicIslandView {
                     );
                     self.surface.draw_text_themed(
                         cfg,
-                        "free",
+                        tr("island.stats.free"),
                         &self.fmt_tiny,
                         rect_f(card_r.left + 11.0, card_r.top + 49.0, 56.0, 14.0),
                         (0.62, 0.66, 0.74, 0.86 * a),
@@ -600,7 +615,7 @@ impl DynamicIslandView {
         if series.len() < 2 {
             self.surface.draw_text_themed(
                 cfg,
-                "Collecting live telemetry...",
+                tr("island.stats.collecting_telemetry"),
                 &self.fmt_sub_center,
                 rect_f(pr.left, pr.top + ph * 0.5 - 10.0, pw, 20.0),
                 (0.64, 0.68, 0.76, 0.80 * a),
@@ -739,9 +754,9 @@ impl DynamicIslandView {
         self.draw_glass_plate(card_r, 14.0, a, 0.36);
         let cw = card_r.right - card_r.left;
         let label = if battery.has_battery {
-            "BATTERY"
+            tr("island.stats.battery")
         } else {
-            "POWER"
+            tr("island.stats.power")
         };
         self.surface.draw_text_themed(
             cfg,
@@ -816,13 +831,14 @@ impl DynamicIslandView {
         self.draw_glass_plate(card_r, 14.0, a, 0.36);
         self.surface.draw_text_themed(
             cfg,
-            "SYSTEM",
+            tr("island.stats.system"),
             &self.fmt_tiny,
             rect_f(card_r.left + 12.0, card_r.top + 9.0, 80.0, 14.0),
             (0.64, 0.68, 0.76, 0.90 * a),
         );
 
-        let up_str = format!("{} up", format_uptime_short(&stats.uptime_text));
+        let up_short = format_uptime_short(&stats.uptime_text);
+        let up_str = tr_fmt("island.stats.uptime", &[("time", &up_short)]);
         self.surface.draw_text_themed(
             cfg,
             &up_str,
@@ -871,13 +887,13 @@ impl DynamicIslandView {
 
         self.surface.draw_text_themed(
             cfg,
-            "PEAK HOURS",
+            tr("island.stats.peak_hours"),
             &self.fmt_tiny,
             rect_f(card_r.left + 12.0, card_r.top + 9.0, 96.0, 14.0),
             (0.64, 0.68, 0.76, 0.90 * a),
         );
         let peak_lbl = if peak.peak_window_label.trim().is_empty() {
-            "Collecting..."
+            tr("island.stats.collecting")
         } else {
             peak.peak_window_label.as_str()
         };
@@ -933,8 +949,9 @@ impl DynamicIslandView {
             );
         }
 
-        let footer_left = "Highest load";
-        let footer_right = format!("Avg {:.0}% this week", peak.avg_load_pct.clamp(0.0, 100.0));
+        let footer_left = tr("island.stats.highest_load");
+        let avg_pct = format!("{:.0}", peak.avg_load_pct.clamp(0.0, 100.0));
+        let footer_right = tr_fmt("island.stats.avg_week", &[("pct", &avg_pct)]);
         self.surface.draw_text_themed(
             cfg,
             footer_left,
@@ -976,7 +993,7 @@ impl DynamicIslandView {
         self.draw_bolt_icon(card_r.left + 17.0, card_r.top + 16.0, 0.88, amber);
         self.surface.draw_text_themed(
             cfg,
-            "ENERGY & LOAD",
+            tr("island.stats.energy_load"),
             &self.fmt_tiny,
             rect_f(card_r.left + 26.0, card_r.top + 9.0, 112.0, 14.0),
             (0.64, 0.68, 0.76, 0.90 * a),
@@ -985,11 +1002,11 @@ impl DynamicIslandView {
         if let Some(rate_mw) = battery.rate_mw {
             let watts = rate_mw.unsigned_abs() as f32 / 1000.0;
             let state_lbl = if rate_mw < 0 {
-                "On battery"
+                tr("island.battery.on_battery")
             } else if rate_mw > 0 {
-                "Charging"
+                tr("island.battery.charging")
             } else {
-                "Idle"
+                tr("island.hub.idle")
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -1005,7 +1022,7 @@ impl DynamicIslandView {
         } else {
             self.surface.draw_text_themed(
                 cfg,
-                "CPU Impact",
+                tr("island.stats.cpu_impact"),
                 &self.fmt_tiny_right,
                 rect_f(card_r.right - 96.0, card_r.top + 9.0, 84.0, 14.0),
                 (0.72, 0.76, 0.84, 0.86 * a),
@@ -1015,7 +1032,7 @@ impl DynamicIslandView {
         if stats.top_cpu_apps.is_empty() {
             self.surface.draw_text_themed(
                 cfg,
-                "Sampling active apps...",
+                tr("island.stats.sampling_apps"),
                 &self.fmt_sub_center,
                 rect_f(card_r.left + 12.0, card_r.top + 60.0, cw - 24.0, 20.0),
                 (0.64, 0.68, 0.76, 0.80 * a),

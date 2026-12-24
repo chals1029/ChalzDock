@@ -7,6 +7,7 @@ use crate::gfx::dcomp::{
     SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::{fisheye_scale, Spring};
+use crate::i18n::{tr, tr_fmt};
 use crate::shell::icons::{extract_icon, RawIcon, RECYCLE_BIN_SHELL};
 use crate::shell::windows::DockAppItem;
 use crate::sys::audio::AudioState;
@@ -2660,7 +2661,7 @@ impl DockView {
                         self.draw_hover_pill(cfg, start_rect, 9.0);
                     }
                     self.hovered_tooltip =
-                        Some(("Start".into(), start_rect.left + 18.0, mid_y, 0.0));
+                        Some((tr("dock.tooltip.start").into(), start_rect.left + 18.0, mid_y, 0.0));
                 }
                 self.draw_start_glyph(start_rect.left + 18.0, mid_y);
                 self.hits.push(HitZone {
@@ -2668,7 +2669,7 @@ impl DockView {
                     visual_rect: start_rect,
                     action: DockAction::ToggleStartMenu,
                     accent: (0.18, 0.62, 1.0),
-                    tooltip: Some("Start".into()),
+                    tooltip: Some(tr("dock.tooltip.start").into()),
                 });
                 cx += 38.0;
             }
@@ -2683,7 +2684,7 @@ impl DockView {
                         self.draw_hover_pill(cfg, search_rect, 9.0);
                     }
                     self.hovered_tooltip = Some((
-                        "Search (Alt+Space)".into(),
+                        tr("dock.tooltip.search_shortcut").into(),
                         search_rect.left + 17.0,
                         mid_y,
                         0.0,
@@ -2695,7 +2696,7 @@ impl DockView {
                     visual_rect: search_rect,
                     action: DockAction::ToggleSpotlight,
                     accent: DEFAULT_PLATINUM_ACCENT,
-                    tooltip: Some("Search".into()),
+                    tooltip: Some(tr("dock.tooltip.search").into()),
                 });
                 cx += 38.0;
             }
@@ -2870,9 +2871,10 @@ impl DockView {
                         self.draw_hover_pill(cfg, audio_rect, 9.0);
                     }
                     let tip = if audio.muted {
-                        "Control Center · Muted".to_string()
+                        tr("dock.tooltip.control_center_muted").to_string()
                     } else {
-                        format!("Control Center · {vol_pct}%")
+                        let v = vol_pct.to_string();
+                        tr_fmt("dock.tooltip.control_center_vol", &[("vol", &v)])
                     };
                     self.hovered_tooltip = Some((tip, audio_rect.left + 17.0, mid_y, 0.0));
                 }
@@ -2887,7 +2889,7 @@ impl DockView {
                     visual_rect: audio_rect,
                     action: DockAction::ToggleAudioPopup,
                     accent: DEFAULT_PLATINUM_ACCENT,
-                    tooltip: Some("Control Center".into()),
+                    tooltip: Some(tr("dock.tooltip.control_center").into()),
                 });
                 cx += audio_w;
             }
@@ -2901,7 +2903,7 @@ impl DockView {
                         self.draw_hover_pill(cfg, stats_rect, 9.0);
                     }
                     self.hovered_tooltip = Some((
-                        "System Monitor".into(),
+                        tr("dock.tooltip.system_monitor").into(),
                         (stats_rect.left + stats_rect.right) * 0.5,
                         mid_y,
                         0.0,
@@ -2940,7 +2942,7 @@ impl DockView {
                     visual_rect: stats_rect,
                     action: DockAction::ToggleStatsPopup,
                     accent: (0.84, 0.90, 1.0),
-                    tooltip: Some("System Monitor".into()),
+                    tooltip: Some(tr("dock.tooltip.system_monitor").into()),
                 });
                 cx += 2.0;
             }
@@ -2963,12 +2965,12 @@ impl DockView {
                 let title = if media.has_session && !media.title.trim().is_empty() {
                     media.title.as_str()
                 } else {
-                    "Not Playing"
+                    tr("dock.tooltip.not_playing")
                 };
                 let artist = if media.has_session && !media.artist.trim().is_empty() {
                     media.artist.as_str()
                 } else {
-                    "Media"
+                    tr("dock.tooltip.media")
                 };
                 let media_tip = if media.has_session && !media.title.trim().is_empty() {
                     if media.artist.trim().is_empty() {
@@ -2977,7 +2979,7 @@ impl DockView {
                         format!("{} — {}", media.title, media.artist)
                     }
                 } else {
-                    "Open Media".to_string()
+                    tr("dock.tooltip.open_media").to_string()
                 };
                 if self.is_hovered(info_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3052,19 +3054,23 @@ impl DockView {
                         0usize,
                         MediaTransportGlyph::Previous,
                         DockAction::MediaPrevious,
-                        "Previous Track",
+                        tr("dock.tooltip.prev_track"),
                     ),
                     (
                         1usize,
                         MediaTransportGlyph::PlayPause,
                         DockAction::MediaTogglePlayPause,
-                        if media.is_playing { "Pause" } else { "Play" },
+                        if media.is_playing {
+                            tr("dock.tooltip.pause")
+                        } else {
+                            tr("dock.tooltip.play")
+                        },
                     ),
                     (
                         2usize,
                         MediaTransportGlyph::Next,
                         DockAction::MediaNext,
-                        "Next Track",
+                        tr("dock.tooltip.next_track"),
                     ),
                 ];
                 let btn_col = if is_liquid {
@@ -3139,7 +3145,7 @@ impl DockView {
                 let w_tip = if loaded {
                     format_dock_weather_tooltip(weather, cfg.weather_use_fahrenheit)
                 } else {
-                    "Weather".to_string()
+                    tr("dock.tooltip.weather").to_string()
                 };
                 if self.is_hovered(w_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3220,7 +3226,7 @@ impl DockView {
                 let ai_tint = pct_opt.map(|_| (ring_col.0, ring_col.1, ring_col.2));
                 self.draw_inline_sub_pill_tinted(cfg, rect, 10.0, ai_tint, 0.08);
                 let tip = if widgets.ai_tooltip.trim().is_empty() {
-                    "AI Quota".to_string()
+                    tr("dock.tooltip.ai_quota").to_string()
                 } else {
                     widgets.ai_tooltip.to_string()
                 };
@@ -3329,9 +3335,9 @@ impl DockView {
                 let info_rect = rect_f(rect.left, rect.top, info_w, pill_h);
                 let info_hit = rect_f(rect.left, hit_y_top, info_w, hit_y_h);
                 let timer_tip = if widgets.timer_running {
-                    format!("Focus Timer · {} (Running)", widgets.timer_text)
+                    tr_fmt("dock.tooltip.timer_running", &[("time", widgets.timer_text)])
                 } else {
-                    format!("Focus Timer · {}", widgets.timer_text)
+                    tr_fmt("dock.tooltip.timer", &[("time", widgets.timer_text)])
                 };
                 if self.is_hovered(info_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3384,9 +3390,9 @@ impl DockView {
                 let bhit = rect_f(bx, hit_y_top, 20.0, hit_y_h);
                 let bcx = bx + 9.0;
                 let toggle_tip = if widgets.timer_running {
-                    "Pause Timer"
+                    tr("dock.tooltip.pause_timer")
                 } else {
-                    "Start Timer"
+                    tr("dock.tooltip.start_timer")
                 };
                 let btn_hovered = self.is_hovered(bhit);
                 self.surface.fill_ellipse(
@@ -3434,10 +3440,14 @@ impl DockView {
                     },
                     if widgets.shelf_count > 0 { 0.08 } else { 0.0 },
                 );
+                let cnt_str = widgets.shelf_count.to_string();
                 let tip = if widgets.shelf_preview.trim().is_empty() {
-                    format!("Quick Shelf ({} items)", widgets.shelf_count)
+                    tr_fmt("dock.tooltip.shelf_count", &[("count", &cnt_str)])
                 } else {
-                    format!("Shelf ({}) · {}", widgets.shelf_count, widgets.shelf_preview)
+                    tr_fmt(
+                        "dock.tooltip.shelf_preview",
+                        &[("count", &cnt_str), ("preview", widgets.shelf_preview)],
+                    )
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3469,7 +3479,7 @@ impl DockView {
                 } else {
                     self.surface.draw_text_themed(
                         cfg,
-                        "Shelf",
+                        tr("dock.label.shelf"),
                         &self.fmt_widget_val,
                         rect_f(rect.left + 25.0, rect.top, HORIZ_SHELF_WIDGET_W - 29.0, pill_h),
                         (0.88, 0.93, 1.0, 0.90),
@@ -3503,11 +3513,11 @@ impl DockView {
                     self.surface
                         .stroke_rounded_rect(rect, 10.0, 1.0, (0.98, 0.74, 0.30, 0.44));
                 }
-                let label = widgets.awake_badge.unwrap_or("Off");
+                let label = widgets.awake_badge.unwrap_or_else(|| tr("dock.label.off"));
                 let tip = if let Some(b) = widgets.awake_badge {
-                    format!("Keep Awake · {b} (Click to cycle)")
+                    tr_fmt("dock.tooltip.awake_cycle", &[("badge", b)])
                 } else {
-                    "Keep Awake · Off (Click to enable)".to_string()
+                    tr("dock.tooltip.awake_off_click").to_string()
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3567,14 +3577,15 @@ impl DockView {
                     Some((bat_col.0, bat_col.1, bat_col.2)),
                     0.07,
                 );
+                let bpct = widgets.battery_pct.to_string();
                 let tip = if !widgets.battery_has_battery {
-                    "AC Power".to_string()
+                    tr("dock.tooltip.ac_power").to_string()
                 } else if widgets.battery_charging {
-                    format!("Battery {}% (Charging)", widgets.battery_pct)
+                    tr_fmt("dock.tooltip.battery_charging", &[("pct", &bpct)])
                 } else if widgets.battery_ac_online {
-                    format!("Battery {}% (Plugged in)", widgets.battery_pct)
+                    tr_fmt("dock.tooltip.battery_plugged", &[("pct", &bpct)])
                 } else {
-                    format!("Battery {}%", widgets.battery_pct)
+                    tr_fmt("dock.tooltip.battery_pct", &[("pct", &bpct)])
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3634,19 +3645,19 @@ impl DockView {
                         0usize,
                         QuickToolGlyph::ColorPicker,
                         DockAction::StartColorPicker,
-                        "Color Picker (Ctrl+Alt+P)",
+                        tr("dock.tooltip.color_picker"),
                     ),
                     (
                         1usize,
                         QuickToolGlyph::RegionSnip,
                         DockAction::StartRegionSnip,
-                        "Screen Snip (Ctrl+Alt+S)",
+                        tr("dock.tooltip.screen_snip"),
                     ),
                     (
                         2usize,
                         QuickToolGlyph::TextExtract,
                         DockAction::StartTextExtract,
-                        "Text OCR (Ctrl+Alt+O)",
+                        tr("dock.tooltip.text_ocr"),
                     ),
                 ];
                 let start_bx = rect.left + 5.0;
@@ -3697,9 +3708,9 @@ impl DockView {
                         .stroke_rounded_rect(rect, 10.0, 1.0, (0.68, 0.66, 1.0, 0.48));
                 }
                 let tip = if widgets.dnd_enabled {
-                    "Focus / Do Not Disturb (On)"
+                    tr("dock.tooltip.dnd_on")
                 } else {
-                    "Focus / Do Not Disturb (Off)"
+                    tr("dock.tooltip.dnd_off")
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3733,7 +3744,7 @@ impl DockView {
                         self.draw_hover_pill(cfg, clock_rect, 9.0);
                     }
                     self.hovered_tooltip = Some((
-                        "Clock & Calendar".into(),
+                        tr("dock.tooltip.clock_calendar").into(),
                         clock_rect.left + (clock_w - 4.0) * 0.5,
                         mid_y,
                         0.0,
@@ -3767,7 +3778,7 @@ impl DockView {
                     visual_rect: clock_rect,
                     action: DockAction::ToggleClockPopup,
                     accent: DEFAULT_PLATINUM_ACCENT,
-                    tooltip: Some("Clock & Calendar".into()),
+                    tooltip: Some(tr("dock.tooltip.clock_calendar").into()),
                 });
                 cx += clock_w;
             }
@@ -3789,7 +3800,7 @@ impl DockView {
                         self.draw_hover_pill(cfg, tray_rect, 8.0);
                     }
                     self.hovered_tooltip =
-                        Some(("System Tray".into(), tray_rect.left + 15.0, mid_y, 0.0));
+                        Some((tr("dock.tooltip.system_tray").into(), tray_rect.left + 15.0, mid_y, 0.0));
                 }
                 self.draw_tray_chevron(tray_rect.left + 15.0, mid_y, pos, glyph_col);
                 self.hits.push(HitZone {
@@ -3797,7 +3808,7 @@ impl DockView {
                     visual_rect: tray_rect,
                     action: DockAction::ToggleTrayPopup,
                     accent: DEFAULT_PLATINUM_ACCENT,
-                    tooltip: Some("System Tray".into()),
+                    tooltip: Some(tr("dock.tooltip.system_tray").into()),
                 });
                 cx += 32.0;
             }
@@ -3808,7 +3819,7 @@ impl DockView {
                     let upd_rect = rect_f(cx + 2.0, mid_y - 13.0, 26.0, 26.0);
                     let upd_hit = rect_f(cx, hit_y_top, 31.0, hit_y_h);
                     let hovered = self.is_hovered(upd_hit);
-                    let tip = format!("Update {tag} ready");
+                    let tip = tr_fmt("dock.tooltip.update_ready", &[("tag", &tag)]);
                     if hovered {
                         self.hovered_tooltip = Some((tip.clone(), cx + 15.0, mid_y, 0.0));
                     }
@@ -3876,7 +3887,8 @@ impl DockView {
                     if !cfg.liquid_lens_enabled {
                         self.draw_hover_pill(cfg, bin_rect, 8.0);
                     }
-                    self.hovered_tooltip = Some(("Recycle Bin".into(), bin_cx, mid_y, 0.0));
+                    self.hovered_tooltip =
+                        Some((tr("dock.tooltip.recycle_bin").into(), bin_cx, mid_y, 0.0));
                 }
                 if let Some(bmp) = &self.recycle_bmp {
                     self.surface.draw_bitmap(
@@ -3890,7 +3902,7 @@ impl DockView {
                     visual_rect: bin_rect,
                     action: DockAction::OpenRecycleBin,
                     accent: self.recycle_accent,
-                    tooltip: Some("Recycle Bin".into()),
+                    tooltip: Some(tr("dock.tooltip.recycle_bin").into()),
                 });
             }
 
@@ -4026,7 +4038,7 @@ impl DockView {
                         self.draw_hover_pill(cfg, start_rect, 9.0);
                     }
                     self.hovered_tooltip =
-                        Some(("Start".into(), mid_x, start_rect.top + 16.0, 0.0));
+                        Some((tr("dock.tooltip.start").into(), mid_x, start_rect.top + 16.0, 0.0));
                 }
                 self.draw_start_glyph(mid_x, start_rect.top + 16.0);
                 self.hits.push(HitZone {
@@ -4034,7 +4046,7 @@ impl DockView {
                     visual_rect: start_rect,
                     action: DockAction::ToggleStartMenu,
                     accent: (0.18, 0.62, 1.0),
-                    tooltip: Some("Start".into()),
+                    tooltip: Some(tr("dock.tooltip.start").into()),
                 });
                 cy += 34.0;
             }
@@ -4049,7 +4061,7 @@ impl DockView {
                         self.draw_hover_pill(cfg, search_rect, 9.0);
                     }
                     self.hovered_tooltip = Some((
-                        "Search (Alt+Space)".into(),
+                        tr("dock.tooltip.search_shortcut").into(),
                         mid_x,
                         search_rect.top + 16.0,
                         0.0,
@@ -4061,7 +4073,7 @@ impl DockView {
                     visual_rect: search_rect,
                     action: DockAction::ToggleSpotlight,
                     accent: DEFAULT_PLATINUM_ACCENT,
-                    tooltip: Some("Search".into()),
+                    tooltip: Some(tr("dock.tooltip.search").into()),
                 });
                 cy += 34.0;
             }
@@ -4237,9 +4249,10 @@ impl DockView {
                         self.draw_hover_pill(cfg, audio_rect, 9.0);
                     }
                     let tip = if audio.muted {
-                        "Control Center · Muted".to_string()
+                        tr("dock.tooltip.control_center_muted").to_string()
                     } else {
-                        format!("Control Center · {vol_pct}%")
+                        let v = vol_pct.to_string();
+                        tr_fmt("dock.tooltip.control_center_vol", &[("vol", &v)])
                     };
                     self.hovered_tooltip = Some((tip, mid_x, audio_rect.top + 17.0, 0.0));
                 }
@@ -4254,7 +4267,7 @@ impl DockView {
                     visual_rect: audio_rect,
                     action: DockAction::ToggleAudioPopup,
                     accent: DEFAULT_PLATINUM_ACCENT,
-                    tooltip: Some("Control Center".into()),
+                    tooltip: Some(tr("dock.tooltip.control_center").into()),
                 });
                 cy += audio_h;
             }
@@ -4295,7 +4308,7 @@ impl DockView {
                     visual_rect: stats_rect,
                     action: DockAction::ToggleStatsPopup,
                     accent: (0.84, 0.90, 1.0),
-                    tooltip: Some("System Monitor".into()),
+                    tooltip: Some(tr("dock.tooltip.system_monitor").into()),
                 });
                 cy += stats_h;
             }
@@ -4305,14 +4318,18 @@ impl DockView {
                 let tile_rect = rect_f(mid_x - 16.0, cy + 2.0, 32.0, 32.0);
                 let tile_hit = rect_f(hit_x_left, cy, hit_x_w, VERT_MEDIA_SLOT);
                 let media_tip = if media.has_session && !media.title.trim().is_empty() {
-                    let state_lbl = if media.is_playing { "Pause" } else { "Play" };
+                    let state_lbl = if media.is_playing {
+                        tr("dock.tooltip.pause")
+                    } else {
+                        tr("dock.tooltip.play")
+                    };
                     if media.artist.trim().is_empty() {
                         format!("{state_lbl} · {}", media.title)
                     } else {
                         format!("{state_lbl} · {} — {}", media.title, media.artist)
                     }
                 } else {
-                    "Media · Play/Pause".to_string()
+                    tr("dock.tooltip.media_play_pause").to_string()
                 };
                 let hovered = self.is_hovered(tile_hit);
                 if hovered {
@@ -4373,7 +4390,7 @@ impl DockView {
                 let w_tip = if loaded {
                     format_dock_weather_tooltip(weather, cfg.weather_use_fahrenheit)
                 } else {
-                    "Weather".to_string()
+                    tr("dock.tooltip.weather").to_string()
                 };
                 if self.is_hovered(w_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -4432,7 +4449,7 @@ impl DockView {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_AI_SLOT);
                 let tip = if widgets.ai_tooltip.trim().is_empty() {
-                    "AI Quota".to_string()
+                    tr("dock.tooltip.ai_quota").to_string()
                 } else {
                     widgets.ai_tooltip.to_string()
                 };
@@ -4492,7 +4509,7 @@ impl DockView {
             if budget.show_timer {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_TIMER_SLOT);
-                let tip = format!("Focus Timer · {}", widgets.timer_text);
+                let tip = tr_fmt("dock.tooltip.timer", &[("time", widgets.timer_text)]);
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
                         self.draw_hover_pill(cfg, rect, 8.0);
@@ -4551,10 +4568,14 @@ impl DockView {
             if budget.show_shelf {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_SHELF_SLOT);
+                let cnt_str = widgets.shelf_count.to_string();
                 let tip = if widgets.shelf_preview.trim().is_empty() {
-                    format!("Quick Shelf ({} items)", widgets.shelf_count)
+                    tr_fmt("dock.tooltip.shelf_count", &[("count", &cnt_str)])
                 } else {
-                    format!("Shelf ({}) · {}", widgets.shelf_count, widgets.shelf_preview)
+                    tr_fmt(
+                        "dock.tooltip.shelf_preview",
+                        &[("count", &cnt_str), ("preview", widgets.shelf_preview)],
+                    )
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -4603,11 +4624,11 @@ impl DockView {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_AWAKE_SLOT);
                 let active = widgets.awake_badge.is_some();
-                let label = widgets.awake_badge.unwrap_or("Off");
+                let label = widgets.awake_badge.unwrap_or_else(|| tr("dock.label.off"));
                 let tip = if let Some(b) = widgets.awake_badge {
-                    format!("Keep Awake · {b}")
+                    tr_fmt("dock.tooltip.awake_active", &[("badge", b)])
                 } else {
-                    "Keep Awake · Off".to_string()
+                    tr("dock.tooltip.awake_off").to_string()
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -4659,10 +4680,11 @@ impl DockView {
             if budget.show_battery {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_BATTERY_SLOT);
+                let bpct = widgets.battery_pct.to_string();
                 let tip = if widgets.battery_has_battery {
-                    format!("Battery {}%", widgets.battery_pct)
+                    tr_fmt("dock.tooltip.battery_pct", &[("pct", &bpct)])
                 } else {
-                    "AC Power".to_string()
+                    tr("dock.tooltip.ac_power").to_string()
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -4721,17 +4743,17 @@ impl DockView {
                     (
                         QuickToolGlyph::ColorPicker,
                         DockAction::StartColorPicker,
-                        "Color Picker (Ctrl+Alt+P)",
+                        tr("dock.tooltip.color_picker"),
                     ),
                     (
                         QuickToolGlyph::RegionSnip,
                         DockAction::StartRegionSnip,
-                        "Screen Snip (Ctrl+Alt+S)",
+                        tr("dock.tooltip.screen_snip"),
                     ),
                     (
                         QuickToolGlyph::TextExtract,
                         DockAction::StartTextExtract,
-                        "Text OCR (Ctrl+Alt+O)",
+                        tr("dock.tooltip.text_ocr"),
                     ),
                 ];
                 let btn_h = 18.0f32;
@@ -4769,9 +4791,9 @@ impl DockView {
                 let rect = rect_f(mid_x - 15.0, cy + 2.0, 30.0, 26.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_DND_SLOT);
                 let tip = if widgets.dnd_enabled {
-                    "Focus / Do Not Disturb (On)"
+                    tr("dock.tooltip.dnd_on")
                 } else {
-                    "Focus / Do Not Disturb (Off)"
+                    tr("dock.tooltip.dnd_off")
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -4816,7 +4838,7 @@ impl DockView {
                         self.draw_hover_pill(cfg, clock_rect, 9.0);
                     }
                     self.hovered_tooltip = Some((
-                        format!("Clock · {}", stats.clock_text),
+                        tr_fmt("dock.tooltip.clock_time", &[("time", &stats.clock_text)]),
                         mid_x,
                         cy + clock_h * 0.5,
                         0.0,
@@ -4861,7 +4883,7 @@ impl DockView {
                     visual_rect: clock_rect,
                     action: DockAction::ToggleClockPopup,
                     accent: DEFAULT_PLATINUM_ACCENT,
-                    tooltip: Some("Clock & Calendar".into()),
+                    tooltip: Some(tr("dock.tooltip.clock_calendar").into()),
                 });
                 cy += clock_h;
             }
@@ -4882,7 +4904,8 @@ impl DockView {
                     if !cfg.liquid_lens_enabled {
                         self.draw_hover_pill(cfg, tray_rect, 8.0);
                     }
-                    self.hovered_tooltip = Some(("System Tray".into(), mid_x, cy + 14.0, 0.0));
+                    self.hovered_tooltip =
+                        Some((tr("dock.tooltip.system_tray").into(), mid_x, cy + 14.0, 0.0));
                 }
                 self.draw_tray_chevron(mid_x, cy + 14.0, pos, glyph_col);
                 self.hits.push(HitZone {
@@ -4890,7 +4913,7 @@ impl DockView {
                     visual_rect: tray_rect,
                     action: DockAction::ToggleTrayPopup,
                     accent: DEFAULT_PLATINUM_ACCENT,
-                    tooltip: Some("System Tray".into()),
+                    tooltip: Some(tr("dock.tooltip.system_tray").into()),
                 });
                 cy += 28.0;
             }
@@ -4901,7 +4924,7 @@ impl DockView {
                     let upd_rect = rect_f(mid_x - 13.0, cy + 1.0, 26.0, 26.0);
                     let upd_hit = rect_f(hit_x_left, cy, hit_x_w, VERT_UPDATE_SLOT);
                     let hovered = self.is_hovered(upd_hit);
-                    let tip = format!("Update {tag} ready");
+                    let tip = tr_fmt("dock.tooltip.update_ready", &[("tag", &tag)]);
                     if hovered {
                         self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 14.0, 0.0));
                     }
@@ -4969,7 +4992,8 @@ impl DockView {
                     if !cfg.liquid_lens_enabled {
                         self.draw_hover_pill(cfg, bin_rect, 8.0);
                     }
-                    self.hovered_tooltip = Some(("Recycle Bin".into(), mid_x, bin_cy, 0.0));
+                    self.hovered_tooltip =
+                        Some((tr("dock.tooltip.recycle_bin").into(), mid_x, bin_cy, 0.0));
                 }
                 if let Some(bmp) = &self.recycle_bmp {
                     self.surface.draw_bitmap(
@@ -4983,7 +5007,7 @@ impl DockView {
                     visual_rect: bin_rect,
                     action: DockAction::OpenRecycleBin,
                     accent: self.recycle_accent,
-                    tooltip: Some("Recycle Bin".into()),
+                    tooltip: Some(tr("dock.tooltip.recycle_bin").into()),
                 });
             }
 

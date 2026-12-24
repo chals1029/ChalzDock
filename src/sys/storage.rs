@@ -39,21 +39,21 @@ impl CacheCategory {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::WindowsTemp => "Windows Temp",
-            Self::Thumbnails => "Thumbnails",
-            Self::BrowserCache => "Browser Cache",
-            Self::DevCache => "Dev Cache",
-            Self::RecycleBin => "Recycle Bin",
+            Self::WindowsTemp => crate::i18n::tr("storage.cat.windows_temp"),
+            Self::Thumbnails => crate::i18n::tr("storage.cat.thumbnails"),
+            Self::BrowserCache => crate::i18n::tr("storage.cat.browser_cache"),
+            Self::DevCache => crate::i18n::tr("storage.cat.dev_cache"),
+            Self::RecycleBin => crate::i18n::tr("storage.cat.recycle_bin"),
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::WindowsTemp => "Temporary files for this user",
-            Self::Thumbnails => "File Explorer thumbnail caches",
-            Self::BrowserCache => "Browser disk, code, and graphics caches",
-            Self::DevCache => "npm, pip, and Cargo caches",
-            Self::RecycleBin => "Deleted items in the Recycle Bin",
+            Self::WindowsTemp => crate::i18n::tr("storage.cat.windows_temp_sub"),
+            Self::Thumbnails => crate::i18n::tr("storage.cat.thumbnails_sub"),
+            Self::BrowserCache => crate::i18n::tr("storage.cat.browser_cache_sub"),
+            Self::DevCache => crate::i18n::tr("storage.cat.dev_cache_sub"),
+            Self::RecycleBin => crate::i18n::tr("storage.cat.recycle_bin_sub"),
         }
     }
 }
@@ -392,7 +392,7 @@ pub fn scan_drives() -> Vec<DriveUsage> {
                     )
                 })
                 .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| "Local Disk".to_owned());
+                .unwrap_or_else(|| crate::i18n::tr("popup.stats.local_disk").to_owned());
             drives.push(DriveUsage {
                 letter: format!("{}:", char::from(letter)),
                 label: name,

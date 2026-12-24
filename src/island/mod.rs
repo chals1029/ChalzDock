@@ -22,6 +22,7 @@ use crate::gfx::dcomp::{
     SurfaceRole, TextAlign,
 };
 use crate::gfx::spring::Spring;
+use crate::i18n::{tr, tr_fmt};
 use crate::shell::windows::launch_target;
 use crate::sys::audio::{AudioDeviceInfo, AudioState, MicUsageState};
 use crate::sys::converter::{
@@ -158,18 +159,18 @@ impl IslandPage {
     pub fn title(self) -> &'static str {
         match self {
             Self::Hub => "ChalzDock",
-            Self::Media => "Media",
-            Self::Notifications => "Alerts",
-            Self::Search => "Search",
-            Self::Shelf => "Shelf",
-            Self::Weather => "Weather",
-            Self::Ai => "AI",
-            Self::Timer => "Timer",
-            Self::Stats => "Stats",
-            Self::Converter => "Convert",
-            Self::ScreenTime => "Screen Time",
-            Self::Ticker => "Ticker",
-            Self::Battery => "Battery",
+            Self::Media => tr("island.page.media"),
+            Self::Notifications => tr("island.page.alerts"),
+            Self::Search => tr("island.page.search"),
+            Self::Shelf => tr("island.page.shelf"),
+            Self::Weather => tr("island.page.weather"),
+            Self::Ai => tr("island.page.ai"),
+            Self::Timer => tr("island.page.timer"),
+            Self::Stats => tr("island.page.stats"),
+            Self::Converter => tr("island.page.convert"),
+            Self::ScreenTime => tr("island.page.screentime"),
+            Self::Ticker => tr("island.page.ticker"),
+            Self::Battery => tr("island.page.battery"),
             Self::QrTransfer => "QR Drop",
         }
     }
@@ -242,11 +243,16 @@ impl IslandToast {
 fn build_volume_toast(audio: AudioState, now: Instant) -> IslandToast {
     let pct = audio.volume.clamp(0.0, 1.0);
     IslandToast {
-        title: if audio.muted { "Sound Muted" } else { "Volume" }.into(),
-        subtitle: if audio.muted {
-            "Output silenced"
+        title: if audio.muted {
+            tr("island.toast.sound_muted")
         } else {
-            "System audio"
+            tr("island.toast.volume")
+        }
+        .into(),
+        subtitle: if audio.muted {
+            tr("island.toast.output_silenced")
+        } else {
+            tr("island.toast.system_audio")
         }
         .into(),
         progress: Some(if audio.muted { 0.0 } else { pct }),
@@ -266,7 +272,7 @@ fn build_volume_toast(audio: AudioState, now: Instant) -> IslandToast {
 fn build_brightness_toast(percent: u8, now: Instant) -> IslandToast {
     let pct = percent.min(100);
     IslandToast {
-        title: "Brightness".into(),
+        title: tr("island.toast.brightness").into(),
         subtitle: format!("{pct}%"),
         progress: Some((pct as f32 / 100.0).clamp(0.0, 1.0)),
         muted_speaker: false,
@@ -280,12 +286,17 @@ fn build_brightness_toast(percent: u8, now: Instant) -> IslandToast {
 
 fn build_lock_key_toast(kind: LockKeyKind, on: bool, now: Instant) -> IslandToast {
     let title = match kind {
-        LockKeyKind::CapsLock => "Caps Lock",
-        LockKeyKind::NumLock => "Num Lock",
+        LockKeyKind::CapsLock => tr("island.toast.caps_lock"),
+        LockKeyKind::NumLock => tr("island.toast.num_lock"),
     };
     IslandToast {
         title: title.into(),
-        subtitle: if on { "Enabled" } else { "Disabled" }.into(),
+        subtitle: if on {
+            tr("island.toast.enabled")
+        } else {
+            tr("island.toast.disabled")
+        }
+        .into(),
         progress: None,
         muted_speaker: false,
         hud_kind: HudKind::LockKey { kind, on },
@@ -303,16 +314,16 @@ fn build_lock_key_toast(kind: LockKeyKind, on: bool, now: Instant) -> IslandToas
 fn build_bluetooth_toast(device_name: &str, connected: bool, now: Instant) -> IslandToast {
     let trimmed = device_name.trim();
     let title = if trimmed.is_empty() {
-        "Bluetooth".to_string()
+        tr("island.toast.bluetooth").to_string()
     } else {
         trimmed.to_string()
     };
     IslandToast {
         title,
         subtitle: if connected {
-            "Connected"
+            tr("island.toast.connected")
         } else {
-            "Disconnected"
+            tr("island.toast.disconnected")
         }
         .into(),
         progress: None,
@@ -332,29 +343,29 @@ fn build_bluetooth_toast(device_name: &str, connected: bool, now: Instant) -> Is
 fn build_power_toast(ev: PowerEvent, now: Instant) -> IslandToast {
     let (title, sub, pct, charging, accent) = match ev {
         PowerEvent::PluggedIn(p) if p >= 100 => (
-            "Fully Charged".to_string(),
-            "Connected to power".to_string(),
+            tr("island.toast.fully_charged").to_string(),
+            tr("island.toast.connected_to_power").to_string(),
             p,
             false,
             (0.24, 0.84, 0.52),
         ),
         PowerEvent::PluggedIn(p) => (
-            "Plugged In".to_string(),
-            "Power adapter connected".to_string(),
+            tr("island.toast.plugged_in").to_string(),
+            tr("island.toast.power_adapter_connected").to_string(),
             p,
             false,
             (0.24, 0.84, 0.52),
         ),
         PowerEvent::Unplugged(p) => (
-            "On Battery".to_string(),
-            "Running on battery".to_string(),
+            tr("island.toast.on_battery").to_string(),
+            tr("island.toast.running_on_battery").to_string(),
             p,
             false,
             (0.92, 0.94, 0.98),
         ),
         PowerEvent::LowBattery(p) => (
-            "Low Battery".to_string(),
-            "Connect power soon".to_string(),
+            tr("island.toast.low_battery").to_string(),
+            tr("island.toast.connect_power_soon").to_string(),
             p,
             false,
             (0.95, 0.34, 0.34),
@@ -417,10 +428,13 @@ fn build_color_toast(
     now: Instant,
 ) -> IslandToast {
     let (title, subtitle) = match (copied, saved_to_shelf) {
-        (true, true) => (hex.to_string(), "Copied & saved to Shelf".into()),
-        (true, false) => (hex.to_string(), "Copied · Shelf full (unpin to save)".into()),
-        (false, true) => (hex.to_string(), "Saved to Shelf (Clipboard busy)".into()),
-        (false, false) => ("Copy Failed".into(), "Clipboard busy · Shelf full".into()),
+        (true, true) => (hex.to_string(), tr("island.toast.copied_saved_shelf").into()),
+        (true, false) => (hex.to_string(), tr("island.toast.copied_shelf_full").into()),
+        (false, true) => (hex.to_string(), tr("island.toast.saved_shelf_clip_busy").into()),
+        (false, false) => (
+            tr("island.toast.copy_failed").into(),
+            tr("island.toast.clip_busy_shelf_full").into(),
+        ),
     };
     IslandToast {
         title,
@@ -442,20 +456,25 @@ fn build_snip_toast(
     saved_to_shelf: bool,
     now: Instant,
 ) -> IslandToast {
+    let w_s = width.to_string();
+    let h_s = height.to_string();
     let (title, subtitle) = match (copied, saved_to_shelf) {
         (true, true) => (
-            "Snip Copied".into(),
-            format!("{width} × {height} · Saved to Shelf"),
+            tr("island.toast.snip_copied").into(),
+            tr_fmt("island.toast.snip_dims_saved", &[("w", &w_s), ("h", &h_s)]),
         ),
         (true, false) => (
-            "Snip Copied".into(),
-            "Copied · Shelf full (unpin to save)".into(),
+            tr("island.toast.snip_copied").into(),
+            tr("island.toast.copied_shelf_full").into(),
         ),
         (false, true) => (
-            "Snip Saved".into(),
-            "Saved to Shelf (Clipboard busy)".into(),
+            tr("island.toast.snip_saved").into(),
+            tr("island.toast.saved_shelf_clip_busy").into(),
         ),
-        (false, false) => ("Snip Not Saved".into(), "Clipboard busy · Shelf full".into()),
+        (false, false) => (
+            tr("island.toast.snip_not_saved").into(),
+            tr("island.toast.clip_busy_shelf_full").into(),
+        ),
     };
     IslandToast {
         title,
@@ -472,11 +491,11 @@ fn build_snip_toast(
 
 fn build_dnd_toast(on: bool, now: Instant) -> IslandToast {
     IslandToast {
-        title: "Do Not Disturb".into(),
+        title: tr("island.toast.dnd").into(),
         subtitle: if on {
-            "Silencing alerts"
+            tr("island.toast.dnd_on")
         } else {
-            "Notifications restored"
+            tr("island.toast.dnd_off")
         }
         .into(),
         progress: None,
@@ -502,8 +521,8 @@ fn build_ocr_toast(
 ) -> IslandToast {
     if word_count == 0 {
         return IslandToast {
-            title: "No Text Detected".into(),
-            subtitle: "Try a clearer selection".into(),
+            title: tr("island.toast.ocr_none_title").into(),
+            subtitle: tr("island.toast.ocr_none_sub").into(),
             progress: None,
             muted_speaker: false,
             hud_kind: HudKind::Ocr,
@@ -514,26 +533,27 @@ fn build_ocr_toast(
         };
     }
     let trimmed_preview = preview.trim();
+    let wc_str = word_count.to_string();
     let (title, subtitle) = match (copied, saved_to_shelf) {
         (true, true) => (
-            format!("Extracted {word_count} words"),
+            tr_fmt("island.toast.ocr_extracted", &[("count", &wc_str)]),
             if trimmed_preview.is_empty() {
-                "Copied & saved to Shelf".into()
+                tr("island.toast.copied_saved_shelf").into()
             } else {
                 trimmed_preview.to_string()
             },
         ),
         (true, false) => (
-            format!("Extracted {word_count} words"),
-            "Copied · Shelf full (unpin to save)".into(),
+            tr_fmt("island.toast.ocr_extracted", &[("count", &wc_str)]),
+            tr("island.toast.copied_shelf_full").into(),
         ),
         (false, true) => (
-            "Text Saved to Shelf".into(),
-            "Saved to Shelf (Clipboard busy)".into(),
+            tr("island.toast.ocr_saved_shelf").into(),
+            tr("island.toast.saved_shelf_clip_busy").into(),
         ),
         (false, false) => (
-            "Text Copy Failed".into(),
-            "Clipboard busy · Shelf full".into(),
+            tr("island.toast.ocr_copy_failed").into(),
+            tr("island.toast.clip_busy_shelf_full").into(),
         ),
     };
     IslandToast {
@@ -552,15 +572,15 @@ fn build_ocr_toast(
 fn build_awake_toast(label: &str, active: bool, now: Instant) -> IslandToast {
     let trimmed = label.trim();
     IslandToast {
-        title: "Keep Awake".into(),
+        title: tr("island.toast.keep_awake").into(),
         subtitle: if active {
             if trimmed.is_empty() {
-                "Active".into()
+                tr("island.toast.active").into()
             } else {
-                format!("Active · {trimmed}")
+                tr_fmt("island.toast.active_with", &[("label", trimmed)])
             }
         } else {
-            "Normal sleep restored".into()
+            tr("island.toast.normal_sleep").into()
         },
         progress: None,
         muted_speaker: false,
@@ -579,12 +599,17 @@ fn build_awake_toast(label: &str, active: bool, now: Instant) -> IslandToast {
 fn build_mic_toast(app_name: Option<&str>, muted: bool, now: Instant) -> IslandToast {
     let trimmed = app_name.map(str::trim).unwrap_or("");
     IslandToast {
-        title: if muted { "Mic Muted" } else { "Mic Active" }.into(),
+        title: if muted {
+            tr("island.toast.mic_muted")
+        } else {
+            tr("island.toast.mic_active")
+        }
+        .into(),
         subtitle: match (muted, trimmed.is_empty()) {
-            (false, false) => format!("{trimmed} is using your mic"),
-            (false, true) => "Microphone in use".into(),
-            (true, false) => format!("{trimmed} · Input silenced"),
-            (true, true) => "Microphone silenced".into(),
+            (false, false) => tr_fmt("island.toast.mic_app_using", &[("app", trimmed)]),
+            (false, true) => tr("island.toast.mic_in_use").into(),
+            (true, false) => tr_fmt("island.toast.mic_app_silenced", &[("app", trimmed)]),
+            (true, true) => tr("island.toast.mic_silenced").into(),
         },
         progress: None,
         muted_speaker: false,
@@ -872,7 +897,9 @@ struct NotifHistoryEntry {
 fn is_update_notification(notif: &SystemNotification) -> bool {
     notif.id == -1001
         && notif.app_name.eq_ignore_ascii_case("ChalzDock")
-        && notif.title.starts_with("Update ")
+        && (notif.title.starts_with("Update ")
+            || notif.title.starts_with("发现更新 ")
+            || notif.title.starts_with("更新 "))
 }
 
 struct NotifFeedState<'a> {
@@ -1875,8 +1902,8 @@ impl DynamicIslandView {
     pub fn timer_toggle(&mut self) {
         if self.timer.toggle_at(Instant::now()) {
             self.post_toast(
-                "Timer Complete".into(),
-                "Focus session finished".into(),
+                tr("island.toast.timer_done_title").into(),
+                tr("island.toast.timer_done_sub").into(),
                 4000,
             );
         }
@@ -3531,8 +3558,8 @@ impl DynamicIslandView {
         let (completed, timer_redraw) = self.timer.advance(Instant::now());
         if completed {
             self.post_toast(
-                "Timer Complete".into(),
-                "Focus session finished".into(),
+                tr("island.toast.timer_done_title").into(),
+                tr("island.toast.timer_done_sub").into(),
                 4000,
             );
             animating = true;
@@ -5525,12 +5552,12 @@ impl DynamicIslandView {
                 let title = if media.has_session {
                     media.title.as_str()
                 } else {
-                    "No Media Playing"
+                    tr("island.pill.no_media")
                 };
                 let artist = if media.has_session {
                     media.artist.as_str()
                 } else {
-                    "Click to browse pages"
+                    tr("island.pill.click_browse")
                 };
 
                 self.surface.draw_text(
@@ -5563,15 +5590,16 @@ impl DynamicIslandView {
                         .fill_ellipse(bx + 6.5, mid_y - 6.0, 2.8, 2.8, (1.0, 0.36, 0.36, a));
                 }
                 self.surface.draw_text(
-                    "Notifications",
+                    tr("island.pill.notifications"),
                     &self.fmt_title,
                     rect_f(x0 + 44.0, y0, 140.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
                 );
                 let right_lbl = if unread > 0 {
-                    format!("{unread} new")
+                    let u = unread.to_string();
+                    tr_fmt("island.pill.unread_new", &[("count", &u)])
                 } else if self.notif_history.is_empty() {
-                    "Clear".to_string()
+                    tr("island.pill.clear").to_string()
                 } else {
                     format!("{}", self.notif_history.len())
                 };
@@ -5589,13 +5617,13 @@ impl DynamicIslandView {
             IslandPage::Search => {
                 self.draw_search_icon(x0 + 24.0, mid_y, 1.0, (0.94, 0.96, 1.0, 0.95 * a));
                 self.surface.draw_text(
-                    "Web Search",
+                    tr("island.pill.web_search"),
                     &self.fmt_title,
                     rect_f(x0 + 44.0, y0, 140.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
                 );
                 self.surface.draw_text(
-                    "Click to search",
+                    tr("island.pill.click_search"),
                     &self.fmt_right,
                     rect_f(x0 + w - 116.0, y0, 100.0, h),
                     (0.68, 0.72, 0.78, 0.84 * a),
@@ -5616,7 +5644,7 @@ impl DynamicIslandView {
                     (0.894, 0.894, 0.906, 0.95 * a),
                 );
                 self.surface.draw_text(
-                    "Shelf",
+                    tr("island.page.shelf"),
                     &self.fmt_title,
                     rect_f(x0 + 43.0, y0, 140.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
@@ -5638,7 +5666,7 @@ impl DynamicIslandView {
                 let title = if weather.has_data && !weather.city.is_empty() {
                     weather.city.as_str()
                 } else {
-                    "Weather"
+                    tr("island.page.weather")
                 };
                 let now_unix = crate::sys::weather::now_unix_secs();
                 let stale = weather.is_hourly_stale(now_unix);
@@ -5647,12 +5675,12 @@ impl DynamicIslandView {
                     let temp_lbl = format_temp(weather.temp_c, cfg.weather_use_fahrenheit);
                     if offline {
                         (
-                            format!("{temp_lbl} · Offline"),
+                            tr_fmt("island.pill.temp_offline", &[("temp", &temp_lbl)]),
                             (0.95, 0.74, 0.34, 0.88 * a),
                         )
                     } else if stale {
                         (
-                            format!("{temp_lbl} · Cached"),
+                            tr_fmt("island.pill.temp_cached", &[("temp", &temp_lbl)]),
                             (0.70, 0.74, 0.82, 0.86 * a),
                         )
                     } else {
@@ -5714,7 +5742,11 @@ impl DynamicIslandView {
                         (0.96, 0.97, 0.99, 0.95 * a),
                     );
                 } else {
-                    let tag = if st.needs_sign_in { "Sign in" } else { "—" };
+                    let tag = if st.needs_sign_in {
+                        tr("island.pill.sign_in")
+                    } else {
+                        "—"
+                    };
                     self.surface.draw_text(
                         tag,
                         &self.fmt_right,
@@ -5740,7 +5772,7 @@ impl DynamicIslandView {
                 self.surface
                     .draw_arc(cx, mid_y, 7.5, -90.0, 360.0 * frac, 1.9, col);
                 self.surface.draw_text(
-                    "Focus Timer",
+                    tr("island.pill.focus_timer"),
                     &self.fmt_title,
                     rect_f(x0 + 42.0, y0, 140.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
@@ -5755,7 +5787,7 @@ impl DynamicIslandView {
             IslandPage::Stats => {
                 self.draw_stats_pulse_icon(x0 + 24.0, mid_y, 0.95, (0.28, 0.66, 1.0, 0.95 * a));
                 self.surface.draw_text(
-                    "System Stats",
+                    tr("island.pill.system_stats"),
                     &self.fmt_title,
                     rect_f(x0 + 44.0, y0, 120.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
@@ -5770,7 +5802,7 @@ impl DynamicIslandView {
             IslandPage::Converter => {
                 self.draw_convert_icon(x0 + 24.0, mid_y, 0.95, (0.88, 0.92, 0.98, 0.95 * a));
                 self.surface.draw_text(
-                    "Convert",
+                    tr("island.page.convert"),
                     &self.fmt_title,
                     rect_f(x0 + 44.0, y0, 120.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
@@ -5790,13 +5822,13 @@ impl DynamicIslandView {
                     (6.0 / 255.0, 182.0 / 255.0, 212.0 / 255.0, 0.95 * a),
                 );
                 self.surface.draw_text(
-                    "Screen Time",
+                    tr("island.page.screentime"),
                     &self.fmt_title,
                     rect_f(x0 + 44.0, y0, 120.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
                 );
                 let right_lbl = if !cfg.screen_time_enabled {
-                    "Paused".to_string()
+                    tr("island.pill.paused").to_string()
                 } else {
                     format_duration_short(self.screentime_today_total_secs)
                 };
@@ -5810,7 +5842,7 @@ impl DynamicIslandView {
             IslandPage::Ticker => {
                 self.draw_ticker_module_icon(x0 + 24.0, mid_y, 0.95, (0.94, 0.96, 1.0, 0.95 * a));
                 self.surface.draw_text(
-                    "Ticker",
+                    tr("island.page.ticker"),
                     &self.fmt_title,
                     rect_f(x0 + 44.0, y0, 110.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
@@ -5819,9 +5851,9 @@ impl DynamicIslandView {
                     self.ticker_ui
                         .remaining_secs_at(Instant::now())
                         .map(format_ticker_countdown)
-                        .unwrap_or_else(|| "Active".to_string())
+                        .unwrap_or_else(|| tr("island.toast.active").to_string())
                 } else {
-                    "Idle banner".to_string()
+                    tr("island.pill.idle_banner").to_string()
                 };
                 self.surface.draw_text(
                     &right_lbl,
@@ -5839,7 +5871,7 @@ impl DynamicIslandView {
                     battery,
                 );
                 self.surface.draw_text(
-                    "Battery",
+                    tr("island.page.battery"),
                     &self.fmt_title,
                     rect_f(x0 + 44.0, y0, 100.0, h),
                     (0.97, 0.98, 1.0, 0.98 * a),
@@ -5863,7 +5895,7 @@ impl DynamicIslandView {
                 let right_lbl = if self.qr_ui.is_active() {
                     format_qr_countdown(self.qr_ui.snapshot.remaining_secs)
                 } else {
-                    "Send · Receive".to_string()
+                    tr("island.pill.send_receive").to_string()
                 };
                 self.surface.draw_text(
                     &right_lbl,
@@ -6088,7 +6120,7 @@ impl DynamicIslandView {
         let media_sub = if media.has_session && !media.title.is_empty() {
             media.title.clone()
         } else {
-            "Idle".to_string()
+            tr("island.hub.idle").to_string()
         };
         let weather_sub = if weather.has_data {
             format!(
@@ -6097,9 +6129,9 @@ impl DynamicIslandView {
                 weather.condition
             )
         } else if weather.loading {
-            "Updating...".to_string()
+            tr("island.hub.updating").to_string()
         } else {
-            "Offline".to_string()
+            tr("island.hub.offline").to_string()
         };
         let stats_sub = format!("{}% CPU \u{00B7} {}%", stats.cpu_pct, stats.ram_pct);
         let screentime_sub =
@@ -6120,31 +6152,35 @@ impl DynamicIslandView {
                 self.converter_ui.batch.total.max(1)
             )
         } else if self.converter_ui.batch.total_saved_bytes() > 0 {
-            "Saved".to_string()
+            tr("island.hub.saved").to_string()
         } else if !self.converter_ui.queue.is_empty() {
-            format!("{} queued", self.converter_ui.queue.len())
+            let q = self.converter_ui.queue.len().to_string();
+            tr_fmt("island.hub.queued", &[("count", &q)])
         } else {
             "IMG \u{00B7} PDF".to_string()
         };
         let shelf_count = shelf.items().len();
         let shelf_sub = if shelf_count == 0 {
-            "Drop or copy".to_string()
+            tr("island.hub.drop_or_copy").to_string()
         } else if shelf_count == 1 {
-            "1 item".to_string()
+            tr("island.hub.one_item").to_string()
         } else {
-            format!("{shelf_count} items")
+            let sc = shelf_count.to_string();
+            tr_fmt("island.hub.items_count", &[("count", &sc)])
         };
         let timer_sub = if self.timer.running {
             format_mmss(self.timer.remaining as f64)
         } else {
-            "Focus".to_string()
+            tr("island.hub.focus").to_string()
         };
         let alerts_sub = if unread > 0 {
-            format!("{unread} unread")
+            let u = unread.to_string();
+            tr_fmt("island.hub.unread_count", &[("count", &u)])
         } else if self.notif_history.is_empty() {
-            "Clear".to_string()
+            tr("island.pill.clear").to_string()
         } else {
-            format!("{} recent", self.notif_history.len())
+            let rc = self.notif_history.len().to_string();
+            tr_fmt("island.hub.recent_count", &[("count", &rc)])
         };
         let ticker_sub = if let Some(active) = self.ticker_ui.active_text.as_deref() {
             if let Some(secs) = self.ticker_ui.remaining_secs_at(Instant::now()) {
@@ -6153,24 +6189,24 @@ impl DynamicIslandView {
                 active.to_string()
             }
         } else {
-            "Custom pill banner".to_string()
+            tr("island.hub.ticker.subtitle").to_string()
         };
 
         let battery_sub = format_hub_battery_subtitle(battery);
 
         let all_entries: [(IslandPage, &str, String); 12] = [
-            (IslandPage::Media, "Media", media_sub),
-            (IslandPage::Weather, "Weather", weather_sub),
-            (IslandPage::Stats, "Stats", stats_sub),
-            (IslandPage::ScreenTime, "Screen Time", screentime_sub),
-            (IslandPage::Ai, "AI", ai_sub),
-            (IslandPage::Converter, "Convert", convert_sub),
-            (IslandPage::Shelf, "Shelf", shelf_sub),
-            (IslandPage::Timer, "Timer", timer_sub),
-            (IslandPage::Notifications, "Alerts", alerts_sub),
-            (IslandPage::Search, "Search", "Web & URLs".to_string()),
-            (IslandPage::Ticker, "Ticker", ticker_sub),
-            (IslandPage::Battery, "Battery", battery_sub),
+            (IslandPage::Media, tr("island.page.media"), media_sub),
+            (IslandPage::Weather, tr("island.page.weather"), weather_sub),
+            (IslandPage::Stats, tr("island.page.stats"), stats_sub),
+            (IslandPage::ScreenTime, tr("island.page.screentime"), screentime_sub),
+            (IslandPage::Ai, tr("island.page.ai"), ai_sub),
+            (IslandPage::Converter, tr("island.page.convert"), convert_sub),
+            (IslandPage::Shelf, tr("island.page.shelf"), shelf_sub),
+            (IslandPage::Timer, tr("island.page.timer"), timer_sub),
+            (IslandPage::Notifications, tr("island.page.alerts"), alerts_sub),
+            (IslandPage::Search, tr("island.page.search"), tr("island.hub.search.subtitle").to_string()),
+            (IslandPage::Ticker, tr("island.page.ticker"), ticker_sub),
+            (IslandPage::Battery, tr("island.page.battery"), battery_sub),
         ];
 
         let entries: Vec<(IslandPage, &str, String)> = all_entries
@@ -6210,14 +6246,14 @@ impl DynamicIslandView {
             );
             self.surface.draw_text_themed(
                 cfg,
-                "All Hub modules hidden",
+                tr("island.hub.empty_title"),
                 &self.fmt_title,
                 rect_f(empty_r.left + 16.0, empty_r.top + 18.0, empty_r.right - empty_r.left - 32.0, 18.0),
                 (0.94, 0.96, 0.99, 0.92 * a),
             );
             self.surface.draw_text_themed(
                 cfg,
-                "Click to open Settings \u{2192} Widgets and enable modules.",
+                tr("island.hub.empty_sub"),
                 &self.fmt_tiny,
                 rect_f(empty_r.left + 16.0, empty_r.top + 38.0, empty_r.right - empty_r.left - 32.0, 16.0),
                 (0.64, 0.68, 0.76, 0.88 * a),
@@ -6639,12 +6675,12 @@ impl DynamicIslandView {
         let title = if media.has_session {
             media.title.as_str()
         } else {
-            "Not Playing"
+            tr("island.media.not_playing")
         };
         let artist = if media.has_session {
             media.artist.as_str()
         } else {
-            "Play music in Spotify or browser"
+            tr("island.media.play_hint")
         };
         let text_x = art.right + 12.0;
         let text_w = (x0 + w - pad - 36.0 - text_x).max(80.0);
@@ -6958,7 +6994,7 @@ impl DynamicIslandView {
             let plate_r = media_audio_drawer_rect(x0, content_y, w, self.audio_outputs.len());
             self.draw_glass_plate(plate_r, 16.0, a, 0.30);
             self.surface.draw_text(
-                "AUDIO OUTPUT",
+                tr("island.media.audio_output"),
                 &self.fmt_tiny,
                 rect_f(plate_r.left + 12.0, plate_r.top + 8.0, inner_w - 24.0, 14.0),
                 (0.66, 0.70, 0.78, 0.78 * a),
@@ -6978,7 +7014,7 @@ impl DynamicIslandView {
             if self.audio_outputs.is_empty() {
                 let empty_r = media_audio_row_rect(plate_r, 0);
                 self.surface.draw_text(
-                    "No output devices found",
+                    tr("island.media.no_outputs"),
                     &self.fmt_center,
                     empty_r,
                     (0.66, 0.70, 0.78, 0.82 * a),
@@ -7124,7 +7160,7 @@ impl DynamicIslandView {
 
         // Header: "Notifications" + tabular count pill on left, icon-only Clear All on right
         self.surface.draw_text(
-            "Notifications",
+            tr("island.pill.notifications"),
             &self.fmt_title_lg,
             rect_f(x0 + pad, content_y + 2.0, 114.0, 24.0),
             (0.96, 0.97, 0.99, a),
@@ -7167,18 +7203,18 @@ impl DynamicIslandView {
 
         let update_banner_copy: Option<(String, &str, bool)> = match update_status {
             UpdateStatus::Available(info) => Some((
-                format!("ChalzDock {} ready", info.tag),
-                "Click to install update",
+                tr_fmt("island.notif.update_ready", &[("tag", &info.tag)]),
+                tr("island.notif.click_install"),
                 true,
             )),
             UpdateStatus::Downloading(tag) => Some((
-                format!("Downloading {tag}…"),
-                "Installing automatically…",
+                tr_fmt("island.notif.downloading", &[("tag", tag)]),
+                tr("island.notif.installing_auto"),
                 false,
             )),
             UpdateStatus::Installing(tag) => Some((
-                format!("Restarting to {tag}…"),
-                "Installing automatically…",
+                tr_fmt("island.notif.restarting", &[("tag", tag)]),
+                tr("island.notif.installing_auto"),
                 false,
             )),
             _ => None,
@@ -7291,7 +7327,7 @@ impl DynamicIslandView {
             self.surface
                 .draw_line(cx + 7.9, cy + 8.1, cx + 10.9, cy + 4.9, 1.3, (0.58, 0.90, 0.72, a));
             self.surface.draw_text(
-                "All caught up",
+                tr("island.notif.all_caught_up"),
                 &self.fmt_center,
                 rect_f(vp_r.left + 16.0, cy + 26.0, inner_w - 32.0, 20.0),
                 (0.76, 0.80, 0.86, 0.88 * a),
@@ -7388,7 +7424,7 @@ impl DynamicIslandView {
             let header_label = if !entry.app_name.is_empty() {
                 entry.app_name.as_str()
             } else {
-                "Notification"
+                tr("island.notif.fallback_app")
             };
             self.surface.draw_text(
                 header_label,
@@ -7547,7 +7583,7 @@ impl DynamicIslandView {
 
         if self.web_search_query.is_empty() {
             self.surface.draw_text(
-                "Search the web or enter URL...",
+                tr("island.search.placeholder"),
                 &self.fmt_title,
                 text_r,
                 (0.66, 0.70, 0.78, 0.74 * a),
@@ -7649,7 +7685,7 @@ impl DynamicIslandView {
         if !self.recent_web_searches.is_empty() {
             let label_y = input_r.bottom + 14.0;
             self.surface.draw_text(
-                "RECENT",
+                tr("island.search.recent"),
                 &self.fmt_tiny,
                 rect_f(x0 + pad + 2.0, label_y, 80.0, 14.0),
                 (0.62, 0.66, 0.74, 0.82 * a),
@@ -7719,7 +7755,7 @@ impl DynamicIslandView {
             let hint_r = rect_f(x0 + pad, input_r.bottom + 24.0, inner_w, 42.0);
             self.draw_glass_plate(hint_r, 14.0, a, 0.16);
             self.surface.draw_text(
-                "Press Enter to search in your default browser",
+                tr("island.search.hint"),
                 &self.fmt_center,
                 hint_r,
                 (0.70, 0.74, 0.82, 0.80 * a),
@@ -7746,7 +7782,7 @@ impl DynamicIslandView {
         self.shelf_scroll = clamped_scroll;
 
         self.surface.draw_text(
-            "Shelf",
+            tr("island.page.shelf"),
             &self.fmt_title_lg,
             rect_f(x0 + pad, content_y + 2.0, 56.0, 24.0),
             (0.96, 0.97, 0.99, a),
@@ -7849,7 +7885,7 @@ impl DynamicIslandView {
             self.surface
                 .draw_line(dcx + 6.2, dcy + 6.0, dcx + 6.2, dcy + 3.2, 1.35, ic);
             self.surface.draw_text(
-                "Drop files or copy text / images",
+                tr("island.shelf.empty"),
                 &self.fmt_center,
                 rect_f(
                     drop_r.left + 16.0,
@@ -7964,7 +8000,10 @@ impl DynamicIslandView {
                 ShelfKind::Text { preview, .. } => std::borrow::Cow::Borrowed(preview.as_str()),
                 ShelfKind::File { name, .. } => std::borrow::Cow::Borrowed(name.as_str()),
                 ShelfKind::Image { width, height, .. } => {
-                    std::borrow::Cow::Owned(format!("Image · {width}×{height}"))
+                    std::borrow::Cow::Owned(tr_fmt(
+                        "island.shelf.image_dims",
+                        &[("w", &width.to_string()), ("h", &height.to_string())],
+                    ))
                 }
             };
             let text_x = thumb_r.right + 10.0;
@@ -8568,17 +8607,20 @@ fn app_initial_badge(app_name: &str, title: &str) -> Option<char> {
 
 fn format_relative_time(received_unix: u64, now_unix: u64) -> String {
     if received_unix == 0 || now_unix <= received_unix {
-        return "Just now".into();
+        return tr("island.time.just_now").into();
     }
     let delta = now_unix.saturating_sub(received_unix);
     if delta < 60 {
-        "Just now".into()
+        tr("island.time.just_now").into()
     } else if delta < 3600 {
-        format!("{}m ago", delta / 60)
+        let n = (delta / 60).to_string();
+        tr_fmt("island.time.mins_ago", &[("n", &n)])
     } else if delta < 86_400 {
-        format!("{}h ago", delta / 3600)
+        let n = (delta / 3600).to_string();
+        tr_fmt("island.time.hours_ago", &[("n", &n)])
     } else {
-        format!("{}d ago", delta / 86_400)
+        let n = (delta / 86_400).to_string();
+        tr_fmt("island.time.days_ago", &[("n", &n)])
     }
 }
 

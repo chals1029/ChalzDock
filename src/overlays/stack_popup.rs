@@ -5,6 +5,7 @@ use crate::gfx::dcomp::{
     SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
+use crate::i18n::tr;
 use crate::shell::icons::{extract_icon, RawIcon};
 use std::collections::HashMap;
 use std::fmt;
@@ -625,7 +626,7 @@ impl StackPopup {
         // Header title
         if let Some(ref fmts) = self.formats {
             let title_text = if self.title.trim().is_empty() {
-                "Stack"
+                tr("popup.stack.default_title")
             } else {
                 self.title.as_str()
             };
@@ -808,7 +809,7 @@ impl StackPopup {
                 if let Some(ref fmts) = self.formats {
                     surface.draw_text_themed(
                         cfg,
-                        "Loading folder...",
+                        tr("popup.stack.loading"),
                         &fmts.muted,
                         rect_f(viewport_r.left + 12.0, cy + 16.0, viewport_r.right - viewport_r.left - 24.0, 18.0),
                         scale_alpha(tokens.text_muted, open_t),
@@ -822,7 +823,7 @@ impl StackPopup {
                 if let Some(ref fmts) = self.formats {
                     surface.draw_text_themed(
                         cfg,
-                        "Folder not found",
+                        tr("popup.stack.not_found"),
                         &fmts.muted,
                         rect_f(viewport_r.left + 12.0, cy + 18.0, viewport_r.right - viewport_r.left - 24.0, 18.0),
                         (0.96, 0.72, 0.74, 0.92 * open_t),
@@ -836,7 +837,7 @@ impl StackPopup {
                 if let Some(ref fmts) = self.formats {
                     surface.draw_text_themed(
                         cfg,
-                        "Unable to read folder",
+                        tr("popup.stack.unreadable"),
                         &fmts.muted,
                         rect_f(viewport_r.left + 12.0, cy + 18.0, viewport_r.right - viewport_r.left - 24.0, 18.0),
                         scale_alpha(tokens.text_muted, open_t),
@@ -850,7 +851,7 @@ impl StackPopup {
                 if let Some(ref fmts) = self.formats {
                     surface.draw_text_themed(
                         cfg,
-                        "Folder is empty",
+                        tr("popup.stack.empty"),
                         &fmts.muted,
                         rect_f(viewport_r.left + 12.0, cy + 18.0, viewport_r.right - viewport_r.left - 24.0, 18.0),
                         scale_alpha(tokens.text_muted, open_t),
@@ -997,7 +998,7 @@ impl StackPopup {
         if let Some(ref fmts) = self.formats {
             surface.draw_text_themed(
                 cfg,
-                "ICON",
+                tr("popup.stack.icon"),
                 &fmts.section_label,
                 layout.icon_label_rect,
                 scale_alpha(tokens.text_muted, open_t),
@@ -1121,7 +1122,7 @@ impl StackPopup {
         if let Some(ref fmts) = self.formats {
             surface.draw_text_themed(
                 cfg,
-                "COLOR",
+                tr("popup.stack.color"),
                 &fmts.section_label,
                 layout.color_label_rect,
                 scale_alpha(tokens.text_muted, open_t),

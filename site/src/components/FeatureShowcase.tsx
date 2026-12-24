@@ -236,7 +236,7 @@ export function FeatureShowcase() {
         <div className="mt-8">
           <div
             role="tablist"
-            aria-label="Dynamic Island v1.9.2 modules"
+            aria-label="Dynamic Island v1.9.3 modules"
             onKeyDown={handleTabKeyDown}
             className="flex flex-nowrap items-center gap-1 overflow-x-auto rounded-full border border-[var(--rim-hairline)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--stage-rail-shadow)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden lg:justify-between"
           >
@@ -423,7 +423,7 @@ export function FeatureShowcase() {
             <motion.div style={reduceMotion ? undefined : { y: dockParallaxY }}>
               <img
                 src="/screens/v170_dock_bar.png"
-                alt="ChalzDock v1.9.2 full-width Liquid Glass Dock Bar running live on Windows 11"
+                alt="ChalzDock v1.9.3 full-width Liquid Glass Dock Bar running live on Windows 11"
                 width={1366}
                 height={96}
                 className="block h-auto w-full rounded-[12px] border border-[var(--rim-subtle)]"

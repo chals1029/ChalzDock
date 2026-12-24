@@ -3,6 +3,7 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
     SurfaceRole, TextAlign, ThemeTokens,
 };
+use crate::i18n::tr;
 use crate::shell::windows::{
     resolve_elevation_target, resolve_reveal_file_path, DockAppItem, ElevationTarget,
 };
@@ -15,7 +16,9 @@ use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 pub const APP_MENU_W: u32 = 268;
 pub const APP_MENU_H: u32 = 468;
 
+#[allow(dead_code)]
 pub const START_PIN_LABEL: &str = "Pin to ChalzDock Start";
+#[allow(dead_code)]
 pub const START_UNPIN_LABEL: &str = "Unpin from ChalzDock Start";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,7 +276,11 @@ impl AppMenuPopupView {
         }
 
         // Open / New Window
-        let launch_lbl = if item.is_running { "New Window" } else { "Open" };
+        let launch_lbl = if item.is_running {
+            tr("app_menu.new_window")
+        } else {
+            tr("app_menu.open")
+        };
         self.draw_action_row(
             cfg,
             y,
@@ -289,7 +296,7 @@ impl AppMenuPopupView {
             self.draw_action_row(
                 cfg,
                 y,
-                "Run as Administrator",
+                tr("app_menu.run_as_admin"),
                 RowIcon::AdminShield,
                 false,
                 AppMenuAction::RunAsAdmin(target),
@@ -302,7 +309,7 @@ impl AppMenuPopupView {
             self.draw_action_row(
                 cfg,
                 y,
-                "Open File Location",
+                tr("app_menu.open_file_location"),
                 RowIcon::FolderLocation,
                 false,
                 AppMenuAction::OpenFileLocation(path),
@@ -312,9 +319,9 @@ impl AppMenuPopupView {
 
         // Pin / Unpin from ChalzDock Start
         let (start_lbl, start_icon) = if self.is_start_pinned {
-            (START_UNPIN_LABEL, RowIcon::StartUnpin)
+            (tr("app_menu.unpin_start"), RowIcon::StartUnpin)
         } else {
-            (START_PIN_LABEL, RowIcon::StartPin)
+            (tr("app_menu.pin_start"), RowIcon::StartPin)
         };
         self.draw_action_row(
             cfg,
@@ -328,9 +335,9 @@ impl AppMenuPopupView {
 
         // Pin / Unpin from Dock
         let (pin_lbl, pin_icon) = if item.is_pinned {
-            ("Unpin from Dock", RowIcon::Unpin)
+            (tr("app_menu.unpin_dock"), RowIcon::Unpin)
         } else {
-            ("Pin to Dock", RowIcon::Pin)
+            (tr("app_menu.pin_dock"), RowIcon::Pin)
         };
         self.draw_action_row(
             cfg,
@@ -355,7 +362,7 @@ impl AppMenuPopupView {
             self.draw_action_row(
                 cfg,
                 y + 5.0,
-                "Quit",
+                tr("app_menu.quit"),
                 RowIcon::Quit,
                 true,
                 AppMenuAction::QuitApp(item.id),
@@ -583,5 +590,32 @@ mod tests {
             text_w >= longest_chars * 7.5,
             "AppMenu text width ({text_w}) must comfortably fit '{START_UNPIN_LABEL}'"
         );
+    }
+
+    #[test]
+    fn zh_cn_app_menu_labels_fit_menu_width() {
+        let text_w = APP_MENU_W as f32 - 56.0;
+        let keys = [
+            "app_menu.open",
+            "app_menu.new_window",
+            "app_menu.run_as_admin",
+            "app_menu.open_file_location",
+            "app_menu.pin_start",
+            "app_menu.unpin_start",
+            "app_menu.pin_dock",
+            "app_menu.unpin_dock",
+            "app_menu.quit",
+        ];
+        for key in keys {
+            let zh = crate::i18n::tr_for(crate::i18n::Locale::ZhCn, key);
+            let est_w: f32 = zh
+                .chars()
+                .map(|c| if c.is_ascii() { 7.2 } else { 13.0 })
+                .sum();
+            assert!(
+                text_w >= est_w,
+                "AppMenu text width ({text_w}) must fit zh-CN label '{zh}' for '{key}' (est {est_w:.1} DIP)"
+            );
+        }
     }
 }

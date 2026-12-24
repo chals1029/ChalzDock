@@ -4,6 +4,7 @@ use crate::gfx::dcomp::{
     GlassButtonStyle, LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
+use crate::i18n::{tr, tr_fmt};
 use crate::sys::power::BatteryHealth;
 use crate::sys::stats::{ProcessMemoryRow, SystemSnapshot};
 use crate::sys::storage::{format_bytes, CacheCategory, StorageSnapshot};
@@ -660,8 +661,8 @@ impl StatsPopupView {
     fn render_header(&mut self, cfg: &AppConfig, header: &HeaderLayout) {
         let tokens = ThemeTokens::from_config(cfg);
         let title_str = match self.tab {
-            StatsTab::Monitor => "System Monitor",
-            StatsTab::Storage => "Storage",
+            StatsTab::Monitor => tr("popup.stats.title.monitor"),
+            StatsTab::Storage => tr("popup.stats.title.storage"),
         };
         self.surface.draw_text_themed(
             cfg,
@@ -708,8 +709,8 @@ impl StatsPopupView {
         }
 
         for (tab, pill, label) in [
-            (StatsTab::Monitor, header.tab_monitor, "Monitor"),
-            (StatsTab::Storage, header.tab_storage, "Storage"),
+            (StatsTab::Monitor, header.tab_monitor, tr("popup.stats.tab.monitor")),
+            (StatsTab::Storage, header.tab_storage, tr("popup.stats.tab.storage")),
         ] {
             let active = self.tab == tab;
             let hov = self.is_hovered(pill);
@@ -763,7 +764,7 @@ impl StatsPopupView {
         let ram_detail = if snap.ram_total_gb > 0.1 {
             format!("{:.1} / {:.1} GB", snap.ram_used_gb, snap.ram_total_gb)
         } else {
-            "Memory".to_string()
+            tr("popup.stats.memory").to_string()
         };
 
         self.draw_sparkline_card(
@@ -777,7 +778,7 @@ impl StatsPopupView {
         self.draw_memory_card(
             cfg,
             layout.mem_card,
-            "MEMORY",
+            tr("island.stats.memory"),
             snap.ram_pct,
             &ram_detail,
             self.metric_hover[1].value,
@@ -797,7 +798,7 @@ impl StatsPopupView {
         // Row 3: Top Memory Plate (no duplicate uptime)
         self.draw_glass_plate(layout.proc_card, PLATE_RADIUS, 0.0);
         self.surface
-            .draw_text("Top Memory", &self.fmt_lbl, layout.proc_title, INK_PRIMARY);
+            .draw_text(tr("popup.stats.top_memory"), &self.fmt_lbl, layout.proc_title, INK_PRIMARY);
         self.surface.draw_line(
             layout.proc_card.left + 12.0,
             layout.proc_divider_y,
@@ -971,7 +972,7 @@ impl StatsPopupView {
         let tm_content_x = scaled_grp.left + ((left_half_w - 98.0) * 0.5).max(12.0);
         self.draw_grid_activity_icon(tm_content_x + 5.0, gcy, ic);
         self.surface.draw_text(
-            "Task Manager",
+            tr("popup.stats.task_manager"),
             &self.fmt_btn_left,
             rect_f(
                 tm_content_x + 17.0,
@@ -988,7 +989,7 @@ impl StatsPopupView {
         let rm_content_x = split_x + ((right_half_w - 122.0) * 0.5).max(12.0);
         self.draw_gauge_icon(rm_content_x + 6.0, gcy, ic);
         self.surface.draw_text(
-            "Resource Monitor",
+            tr("popup.stats.resource_monitor"),
             &self.fmt_btn_left,
             rect_f(
                 rm_content_x + 18.0,
@@ -1259,11 +1260,11 @@ impl StatsPopupView {
             self.draw_ac_plug_icon(card.left + 20.0, mid_y, ACCENT_PLATINUM);
             let (ac_rect, uptime_rect) = ac_power_label_rects(card);
             self.surface
-                .draw_text("AC Power", &self.fmt_lbl, ac_rect, INK_PRIMARY);
+                .draw_text(tr("island.battery.ac_power"), &self.fmt_lbl, ac_rect, INK_PRIMARY);
             let right_label = if uptime_text.is_empty() {
-                "System Uptime".to_string()
+                tr("popup.stats.system_uptime").to_string()
             } else {
-                format!("Up {uptime_text}")
+                tr_fmt("popup.stats.up_time", &[("time", uptime_text)])
             };
             self.surface
                 .draw_text(&right_label, &self.fmt_sub, uptime_rect, INK_SECONDARY);
@@ -1313,20 +1314,23 @@ impl StatsPopupView {
         );
 
         let status = if battery.charging {
-            "Charging".to_string()
+            tr("island.battery.charging").to_string()
         } else if battery.ac_online {
-            "Plugged In".to_string()
+            tr("island.toast.plugged_in").to_string()
         } else if let Some(secs) = battery.life_secs {
             let mins = secs / 60;
             let h = mins / 60;
             let m = mins % 60;
             if h > 0 {
-                format!("{h}h {m}m left")
+                let hs = h.to_string();
+                let ms = m.to_string();
+                tr_fmt("island.battery.hm_left", &[("h", &hs), ("m", &ms)])
             } else {
-                format!("{m}m left")
+                let ms = m.to_string();
+                tr_fmt("island.battery.m_left", &[("m", &ms)])
             }
         } else {
-            "On Battery".to_string()
+            tr("island.toast.on_battery").to_string()
         };
         self.surface.draw_text(
             &status,
@@ -1338,10 +1342,11 @@ impl StatsPopupView {
         // Top-right: sleek tinted glass health pill (soft translucent coral/amber/emerald glass)
         if let Some(hp) = battery.health_pct {
             let h_col = battery_health_color(hp);
+            let hp_s = hp.to_string();
             let (pill_w, text) = if battery.packs_partial {
-                (106.0, format!("Pack 1 {hp}%"))
+                (106.0, tr_fmt("popup.stats.pack_health", &[("pct", &hp_s)]))
             } else {
-                (84.0, format!("Health {hp}%"))
+                (84.0, tr_fmt("popup.stats.health_pct", &[("pct", &hp_s)]))
             };
             let pill = rect_f(card.right - 12.0 - pill_w, card.top + 9.5, pill_w, 19.0);
             self.surface
@@ -1394,7 +1399,7 @@ impl StatsPopupView {
 
         // 1. Drives Section Header + Icon-Only Refresh GlassButton (`26x26` circular DarkGlass)
         self.surface
-            .draw_text("DRIVES", &self.fmt_sec, layout.drives_title, INK_SECONDARY);
+            .draw_text(tr("popup.stats.drives"), &self.fmt_sec, layout.drives_title, INK_SECONDARY);
 
         let refresh_hov = self.is_hovered(layout.refresh_btn);
         let refresh_press = self.is_action_pressed(StatsAction::RefreshDrivesIcon);
@@ -1428,9 +1433,9 @@ impl StatsPopupView {
         self.draw_glass_plate(layout.drives_card, PLATE_RADIUS, 0.0);
         if storage.drives.is_empty() {
             let empty_msg = if storage.scanning {
-                "Scanning drives..."
+                tr("popup.stats.scanning_drives")
             } else {
-                "Click Rescan to inspect drives"
+                tr("popup.stats.click_rescan_drives")
             };
             self.surface
                 .draw_text(empty_msg, &self.fmt_center, layout.drives_empty, INK_SECONDARY);
@@ -1453,7 +1458,7 @@ impl StatsPopupView {
                     .draw_text(badge_text, &self.fmt_tiny_center, row.badge, INK_PRIMARY);
 
                 let vol_name = if drive.label.is_empty() {
-                    "Local Disk"
+                    tr("popup.stats.local_disk")
                 } else {
                     &drive.label
                 };
@@ -1465,10 +1470,11 @@ impl StatsPopupView {
                 );
 
                 let pct = drive.used_pct().min(100);
-                let capacity = format!(
-                    "{} free / {}",
-                    format_bytes(drive.free_bytes),
-                    format_bytes(drive.total_bytes)
+                let free_s = format_bytes(drive.free_bytes);
+                let total_s = format_bytes(drive.total_bytes);
+                let capacity = tr_fmt(
+                    "popup.stats.free_of",
+                    &[("free", &free_s), ("total", &total_s)],
                 );
                 self.surface
                     .draw_text(&capacity, &self.fmt_sub, row.capacity, INK_SECONDARY);
@@ -1515,7 +1521,7 @@ impl StatsPopupView {
 
         // 2. Cleanable Caches Section Header + Live Total Reclaimable Pill
         self.surface.draw_text(
-            "RECLAIMABLE CACHE",
+            tr("popup.stats.reclaimable_cache"),
             &self.fmt_sec,
             layout.caches_title,
             INK_SECONDARY,
@@ -1555,9 +1561,9 @@ impl StatsPopupView {
         self.draw_glass_plate(layout.caches_card, PLATE_RADIUS, 0.0);
         if storage.categories.is_empty() {
             let empty_msg = if storage.scanning {
-                "Scanning reclaimable caches..."
+                tr("popup.stats.scanning_caches")
             } else {
-                "Tap Rescan to inspect safe caches"
+                tr("popup.stats.tap_rescan_caches")
             };
             self.surface
                 .draw_text(empty_msg, &self.fmt_center, layout.caches_empty, INK_SECONDARY);
@@ -1599,7 +1605,11 @@ impl StatsPopupView {
                 );
                 let subtitle =
                     if info.category == CacheCategory::RecycleBin && info.item_count > 0 {
-                        format!("{} · {} items", info.category.subtitle(), info.item_count)
+                        let cnt = info.item_count.to_string();
+                        tr_fmt(
+                            "popup.stats.cache_items",
+                            &[("sub", info.category.subtitle()), ("count", &cnt)],
+                        )
                     } else {
                         info.category.subtitle().to_string()
                     };
@@ -2234,13 +2244,14 @@ fn can_clean_storage(storage: &StorageSnapshot, selected_bytes: u64) -> bool {
 
 fn format_reclaim_badge(storage: &StorageSnapshot) -> String {
     if storage.cleaning {
-        "Cleaning...".to_string()
+        tr("popup.stats.cleaning").to_string()
     } else if storage.scanning {
-        "Scanning...".to_string()
+        tr("popup.audio.scanning").to_string()
     } else if let Some(freed) = storage.last_freed_bytes {
-        format!("Freed {}", format_bytes(freed))
+        let sz = format_bytes(freed);
+        tr_fmt("popup.stats.freed", &[("size", &sz)])
     } else if storage.categories.is_empty() {
-        "Not scanned".to_string()
+        tr("popup.stats.not_scanned").to_string()
     } else {
         format_bytes(storage.total_reclaimable)
     }
@@ -2248,36 +2259,36 @@ fn format_reclaim_badge(storage: &StorageSnapshot) -> String {
 
 fn format_clean_cta_label(storage: &StorageSnapshot, selected_bytes: u64) -> String {
     if storage.cleaning {
-        "Cleaning...".to_string()
+        tr("popup.stats.cleaning").to_string()
     } else if storage.scanning && storage.categories.is_empty() {
-        "Scanning...".to_string()
+        tr("popup.audio.scanning").to_string()
     } else if selected_bytes > 0 {
-        format!("Clean · {}", format_bytes(selected_bytes))
+        let sz = format_bytes(selected_bytes);
+        tr_fmt("popup.stats.clean_size", &[("size", &sz)])
     } else {
-        "Clean".to_string()
+        tr("popup.stats.clean").to_string()
     }
 }
 
 #[cfg(test)]
 fn format_storage_summary(storage: &StorageSnapshot, selected_bytes: u64) -> String {
     if storage.cleaning {
-        "Cleaning...".to_string()
+        tr("popup.stats.cleaning").to_string()
     } else if storage.scanning && storage.categories.is_empty() {
-        "Scanning...".to_string()
+        tr("popup.audio.scanning").to_string()
     } else if storage.categories.is_empty() {
-        "Ready to scan".to_string()
+        tr("popup.stats.ready_to_scan").to_string()
     } else if let Some(freed) = storage.last_freed_bytes {
+        let f = format_bytes(freed);
         if selected_bytes == 0 {
-            format!("Freed {}", format_bytes(freed))
+            tr_fmt("popup.stats.freed", &[("size", &f)])
         } else {
-            format!(
-                "Freed {} · {} selected",
-                format_bytes(freed),
-                format_bytes(selected_bytes)
-            )
+            let s = format_bytes(selected_bytes);
+            tr_fmt("popup.stats.freed_selected", &[("freed", &f), ("selected", &s)])
         }
     } else {
-        format!("{} selected", format_bytes(selected_bytes))
+        let s = format_bytes(selected_bytes);
+        tr_fmt("popup.stats.selected", &[("size", &s)])
     }
 }
 

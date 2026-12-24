@@ -1,6 +1,7 @@
 use super::{DynamicIslandView, DETAIL_HEADER_H, DETAIL_HEADER_TOP};
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{point_in_rect, rect_f};
+use crate::i18n::{tr, tr_fmt};
 use crate::sys::power::{
     BatteryDetails, BatteryDeviceKind, BatteryHealth, BatteryHistory7d, BatteryHistoryPoint,
     ConnectedBatteryDevice,
@@ -337,13 +338,16 @@ pub(super) fn format_volts(mv: Option<u32>) -> String {
 
 pub(super) fn format_power_rate(rate_mw: Option<i32>) -> (&'static str, String) {
     match rate_mw {
-        Some(r) if r > 0 => ("Charge rate", format!("{:.1} W", f64::from(r) / 1000.0)),
+        Some(r) if r > 0 => (
+            tr("island.battery.charge_rate"),
+            format!("{:.1} W", f64::from(r) / 1000.0),
+        ),
         Some(r) if r < 0 => (
-            "Discharge rate",
+            tr("island.battery.discharge_rate"),
             format!("{:.1} W", f64::from(r.unsigned_abs()) / 1000.0),
         ),
-        Some(_) => ("Power rate", "0.0 W".to_string()),
-        None => ("Power rate", "—".to_string()),
+        Some(_) => (tr("island.battery.power_rate"), "0.0 W".to_string()),
+        None => (tr("island.battery.power_rate"), "—".to_string()),
     }
 }
 
@@ -351,40 +355,43 @@ pub(super) fn format_life_remaining(life_secs: u32) -> String {
     let h = life_secs / 3600;
     let m = (life_secs % 3600) / 60;
     if h > 0 {
-        format!("{h}h {m}m left")
+        let hs = h.to_string();
+        let ms = m.to_string();
+        tr_fmt("island.battery.hm_left", &[("h", &hs), ("m", &ms)])
     } else {
-        format!("{}m left", m.max(1))
+        let ms = m.max(1).to_string();
+        tr_fmt("island.battery.m_left", &[("m", &ms)])
     }
 }
 
 pub(super) fn battery_charging_status_value(health: &BatteryHealth) -> &'static str {
     if !health.has_battery {
-        "AC Power"
+        tr("island.battery.ac_power")
     } else if health.charging {
-        "Charging"
+        tr("island.battery.charging")
     } else if health.ac_online && health.percent >= 99 {
-        "Fully charged"
+        tr("island.battery.fully_charged")
     } else if health.ac_online {
-        "Plugged in (idle)"
+        tr("island.battery.plugged_idle")
     } else {
-        "Discharging"
+        tr("island.battery.discharging")
     }
 }
 
 pub(super) fn battery_hero_status_pill(health: &BatteryHealth) -> String {
     if !health.has_battery {
-        return "AC Power".to_string();
+        return tr("island.battery.ac_power").to_string();
     }
     if health.charging {
-        "Charging".to_string()
+        tr("island.battery.charging").to_string()
     } else if health.ac_online && health.percent >= 99 {
-        "Full".to_string()
+        tr("island.battery.full").to_string()
     } else if health.ac_online {
-        "Plugged in".to_string()
+        tr("island.battery.plugged_in").to_string()
     } else if let Some(secs) = health.life_secs.filter(|&s| s > 0) {
         format_life_remaining(secs)
     } else {
-        "Discharging".to_string()
+        tr("island.battery.discharging").to_string()
     }
 }
 
@@ -399,7 +406,7 @@ pub(super) fn battery_capacity_summary(health: &BatteryHealth) -> String {
             f64::from(health.design_capacity_mwh) / 1000.0
         )
     } else if health.capacity_is_relative {
-        "Relative".to_string()
+        tr("island.battery.relative").to_string()
     } else {
         "—".to_string()
     }
@@ -407,18 +414,19 @@ pub(super) fn battery_capacity_summary(health: &BatteryHealth) -> String {
 
 pub(super) fn format_hub_battery_subtitle(health: &BatteryHealth) -> String {
     if !health.has_battery {
-        return "AC Power".to_string();
+        return tr("island.battery.ac_power").to_string();
     }
     let pct = health.percent.min(100);
+    let pct_s = pct.to_string();
     if let Some(rate_mw) = health.rate_mw.filter(|&r| r != 0) {
         let watts = f64::from(rate_mw.unsigned_abs()) / 1000.0;
         format!("{pct}% \u{00B7} {watts:.1}W")
     } else if health.charging {
-        format!("{pct}% \u{00B7} Charging")
+        tr_fmt("island.battery.sub_charging", &[("pct", &pct_s)])
     } else if health.ac_online {
-        format!("{pct}% \u{00B7} Plugged")
+        tr_fmt("island.battery.sub_plugged", &[("pct", &pct_s)])
     } else {
-        format!("{pct}% \u{00B7} Battery")
+        tr_fmt("island.battery.sub_battery", &[("pct", &pct_s)])
     }
 }
 
@@ -502,11 +510,11 @@ pub(super) fn nearest_history_point_index(
 pub(super) fn format_history_hover_readout(pt: &BatteryHistoryPoint) -> String {
     let pct = pt.percent.min(100);
     let state = if pt.charging {
-        "Charging"
+        tr("island.battery.charging")
     } else if pt.ac_online {
-        "Plugged in"
+        tr("island.battery.plugged_in")
     } else {
-        "On battery"
+        tr("island.battery.on_battery")
     };
     let lbl = pt.label.trim();
     if lbl.is_empty() {
@@ -522,7 +530,7 @@ pub(super) fn battery_header_device_label(
     connected_count: usize,
 ) -> Option<String> {
     if !health.has_battery {
-        return (connected_count > 0).then(|| "AC Power".to_string());
+        return (connected_count > 0).then(|| tr("island.battery.ac_power").to_string());
     }
     details
         .and_then(|d| d.device_name.as_deref())
@@ -659,12 +667,12 @@ impl DynamicIslandView {
             .and_then(|d| d.manufacturer.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Chemistry");
+            .unwrap_or_else(|| tr("island.battery.chemistry"));
 
         let specs: [SpecCell<'_>; 8] = [
             SpecCell {
                 icon: SpecIconKind::Status,
-                label: "Charging status",
+                label: tr("island.battery.charging_status"),
                 value: battery_charging_status_value(health).to_string(),
                 accent: if health.charging || (health.ac_online && health.percent >= 99) {
                     EMERALD_RGB
@@ -674,19 +682,19 @@ impl DynamicIslandView {
             },
             SpecCell {
                 icon: SpecIconKind::CurrentCap,
-                label: "Current capacity",
+                label: tr("island.battery.current_capacity"),
                 value: format_wh_opt(health.current_capacity_mwh),
                 accent: SKY_STROKE_RGB,
             },
             SpecCell {
                 icon: SpecIconKind::FullCharge,
-                label: "Full charge",
+                label: tr("island.battery.full_charge"),
                 value: format_wh_if_absolute(health.full_charge_mwh, health.capacity_is_relative),
                 accent: EMERALD_RGB,
             },
             SpecCell {
                 icon: SpecIconKind::DesignCap,
-                label: "Design capacity",
+                label: tr("island.battery.design_capacity"),
                 value: format_wh_if_absolute(
                     health.design_capacity_mwh,
                     health.capacity_is_relative,
@@ -695,7 +703,7 @@ impl DynamicIslandView {
             },
             SpecCell {
                 icon: SpecIconKind::Voltage,
-                label: "Voltage",
+                label: tr("island.battery.voltage"),
                 value: format_volts(health.voltage_mv),
                 accent: AMBER_RGB,
             },
@@ -713,7 +721,7 @@ impl DynamicIslandView {
             },
             SpecCell {
                 icon: SpecIconKind::Cycles,
-                label: "Cycle count",
+                label: tr("island.battery.cycle_count"),
                 value: health
                     .cycle_count
                     .map(|c| c.to_string())
@@ -768,14 +776,14 @@ impl DynamicIslandView {
         let cw = (card_r.right - card_r.left - 28.0).max(40.0);
         self.surface.draw_text_themed(
             cfg,
-            "AC Power",
+            tr("island.battery.ac_power"),
             &self.fmt_center,
             rect_f(card_r.left + 14.0, card_r.top + 92.0, cw, 22.0),
             (0.96, 0.97, 0.99, 0.98 * a),
         );
         self.surface.draw_text_themed(
             cfg,
-            "No battery detected on this Windows device.",
+            tr("island.battery.no_battery_desc"),
             &self.fmt_sub_center,
             rect_f(card_r.left + 14.0, card_r.top + 116.0, cw, 34.0),
             (0.64, 0.68, 0.76, 0.88 * a),
@@ -799,7 +807,7 @@ impl DynamicIslandView {
         let count = layout.ring_slot_count.min(connected.len());
         self.surface.draw_text_themed(
             cfg,
-            "CONNECTED DEVICES",
+            tr("island.battery.connected_devices"),
             &self.fmt_tiny,
             rect_f(card_r.left + 16.0, card_r.top + 13.0, (cw - 32.0).max(20.0), 15.0),
             (0.64, 0.68, 0.76, 0.90 * a),
@@ -808,9 +816,10 @@ impl DynamicIslandView {
         let sub_w = (cw - 170.0).clamp(0.0, 200.0);
         if sub_w >= 64.0 {
             let sub_lbl = if count == 1 {
-                "1 wireless device".to_string()
+                tr("island.battery.one_wireless").to_string()
             } else {
-                format!("{count} wireless devices")
+                let c = count.to_string();
+                tr_fmt("island.battery.n_wireless", &[("count", &c)])
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -932,7 +941,7 @@ impl DynamicIslandView {
                     health.ac_online,
                     true,
                     RingDeviceIcon::Laptop,
-                    "Laptop".to_string(),
+                    tr("island.battery.laptop").to_string(),
                 )
             } else if let Some(dev) = connected.get(idx - 1) {
                 (
@@ -1293,7 +1302,7 @@ impl DynamicIslandView {
         if label_w >= 20.0 {
             self.surface.draw_text_themed(
                 cfg,
-                "BATTERY LEVEL",
+                tr("island.battery.level_header"),
                 &self.fmt_tiny,
                 rect_f(kpi_r.left, label_y, label_w, 14.0),
                 (0.64, 0.68, 0.76, 0.90 * a),
@@ -1376,7 +1385,7 @@ impl DynamicIslandView {
         if label_w >= 20.0 {
             self.surface.draw_text_themed(
                 cfg,
-                "BATTERY HEALTH",
+                tr("island.battery.health_header"),
                 &self.fmt_tiny,
                 rect_f(kpi_r.left, label_y, label_w, 14.0),
                 (0.64, 0.68, 0.76, 0.90 * a),
@@ -1525,7 +1534,7 @@ impl DynamicIslandView {
         // Top-left chart title
         self.surface.draw_text_themed(
             cfg,
-            "Battery levels (last 7 days)",
+            tr("island.battery.history_7d"),
             &self.fmt_tiny,
             rect_f(card_r.left + 13.0, title_y, (cw - 26.0).clamp(0.0, 210.0), 15.0),
             (0.68, 0.72, 0.80, 0.92 * a),
@@ -1538,13 +1547,14 @@ impl DynamicIslandView {
             format_history_hover_readout(last)
         } else {
             let state = if health.charging {
-                "Charging"
+                tr("island.battery.charging")
             } else if health.ac_online {
-                "Plugged in"
+                tr("island.battery.plugged_in")
             } else {
-                "On battery"
+                tr("island.battery.on_battery")
             };
-            format!("{}% \u{00B7} Today \u{00B7} {state}", health.percent.min(100))
+            let today = tr("island.battery.today");
+            format!("{}% \u{00B7} {today} \u{00B7} {state}", health.percent.min(100))
         };
         let readout_col = if hovered_idx.is_some() {
             (SKY_STROKE_RGB.0, SKY_STROKE_RGB.1, SKY_STROKE_RGB.2, 0.98 * a)
@@ -1568,7 +1578,7 @@ impl DynamicIslandView {
 
         // 7 alternating vertical day bands + bottom day labels
         let col_w = pw / 7.0;
-        let fallback_days = ["", "", "", "", "", "", "Today"];
+        let fallback_days = ["", "", "", "", "", "", tr("island.battery.today")];
         for (day_idx, &fallback) in fallback_days.iter().enumerate() {
             let bx = pr.left + day_idx as f32 * col_w;
             if day_idx % 2 == 0 {

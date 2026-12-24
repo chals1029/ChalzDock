@@ -4,6 +4,7 @@ use crate::gfx::dcomp::{
     SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
+use crate::i18n::{tr, tr_fmt};
 use crate::shell::icons::RawIcon;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -635,9 +636,9 @@ impl WindowPreviewPopup {
             let (header_str, header_ink) = match hovered_btn {
                 Some(0) => (
                     if topmost {
-                        "Unpin from Top"
+                        tr("popup.preview.unpin_top")
                     } else {
-                        "Always on Top"
+                        tr("popup.preview.always_on_top")
                     },
                     if topmost {
                         (1.0, 0.86, 0.56, 0.98)
@@ -645,10 +646,10 @@ impl WindowPreviewPopup {
                         (0.97, 0.98, 1.0, 0.98)
                     },
                 ),
-                Some(1) => ("Snap Left", (0.97, 0.98, 1.0, 0.98)),
-                Some(2) => ("Snap Right", (0.97, 0.98, 1.0, 0.98)),
-                Some(3) => ("Minimize", (0.97, 0.98, 1.0, 0.98)),
-                Some(4) => ("Close", (1.0, 0.80, 0.82, 0.98)),
+                Some(1) => (tr("popup.preview.snap_left"), (0.97, 0.98, 1.0, 0.98)),
+                Some(2) => (tr("popup.preview.snap_right"), (0.97, 0.98, 1.0, 0.98)),
+                Some(3) => (tr("popup.preview.minimize"), (0.97, 0.98, 1.0, 0.98)),
+                Some(4) => (tr("popup.preview.close"), (1.0, 0.80, 0.82, 0.98)),
                 _ => {
                     let s = if card.info.title.trim().is_empty() {
                         self.app_name.as_str()
@@ -704,9 +705,9 @@ impl WindowPreviewPopup {
                 }
                 if let Some(ref fmts) = self.formats {
                     let msg = if card.info.is_minimized {
-                        "Minimized"
+                        tr("popup.expose.minimized")
                     } else {
-                        "Preview unavailable"
+                        tr("popup.expose.preview_unavail")
                     };
                     let lbl_r = rect_f(
                         slot_r.left + 8.0,
@@ -732,9 +733,10 @@ impl WindowPreviewPopup {
         if self.overflow_count > 0 {
             if let Some(ref fmts) = self.formats {
                 let label = if self.overflow_count == 1 {
-                    "+1 more window".to_string()
+                    tr("popup.preview.one_more").to_string()
                 } else {
-                    format!("+{} more windows", self.overflow_count)
+                    let cnt = self.overflow_count.to_string();
+                    tr_fmt("popup.preview.n_more", &[("count", &cnt)])
                 };
                 let footer_r = rect_f(
                     OUTER_PAD,

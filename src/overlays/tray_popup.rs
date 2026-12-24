@@ -3,6 +3,7 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
     SurfaceRole, TextAlign, ThemeTokens,
 };
+use crate::i18n::{tr, tr_fmt};
 use crate::shell::tray::{enumerate_running_tray_apps, NativeTrayTarget, TrayAppItem};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -414,7 +415,7 @@ impl TrayPopupView {
         // Minimalist header: "Tray" + count pill on left, icon-only native overflow on right
         self.surface.draw_text_themed(
             cfg,
-            "Tray",
+            tr("popup.tray.title"),
             &self.fmt_hdr,
             layout.title_rect,
             tokens.text_primary,
@@ -477,7 +478,7 @@ impl TrayPopupView {
         if self.state.apps.is_empty() {
             self.surface.draw_text_themed(
                 cfg,
-                "No background apps",
+                tr("popup.tray.empty"),
                 &self.fmt_muted,
                 layout.grid_empty,
                 tokens.text_muted,
@@ -556,13 +557,12 @@ impl TrayPopupView {
             );
         } else {
             let idle = if self.state.apps.is_empty() {
-                "Tray clear".to_string()
+                tr("popup.tray.clear").to_string()
+            } else if self.state.apps.len() == 1 {
+                tr("popup.tray.one_running").to_string()
             } else {
-                format!(
-                    "{} app{} running",
-                    self.state.apps.len(),
-                    if self.state.apps.len() == 1 { "" } else { "s" }
-                )
+                let cnt = self.state.apps.len().to_string();
+                tr_fmt("popup.tray.n_running", &[("count", &cnt)])
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -671,7 +671,7 @@ impl TrayPopupView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Open App",
+            tr("popup.tray.open_app"),
             &self.fmt_hdr,
             rect_f(
                 layout.open_row.left + 36.0,
@@ -699,7 +699,7 @@ impl TrayPopupView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Windows Tray Menu",
+            tr("popup.tray.win_menu"),
             &self.fmt_hdr,
             rect_f(
                 layout.overflow_row.left + 36.0,
@@ -718,7 +718,7 @@ impl TrayPopupView {
                 .stroke_rounded_rect(layout.quit_row, 10.0, 0.9, (0.96, 0.42, 0.44, 0.34));
             self.surface.draw_text_themed(
                 cfg,
-                "Force stop?",
+                tr("popup.tray.force_stop_q"),
                 &self.fmt_footer,
                 layout.confirm_label_rect,
                 (0.98, 0.90, 0.92, 0.96),
@@ -761,7 +761,7 @@ impl TrayPopupView {
                 },
             );
             self.surface.draw_text(
-                "Stop",
+                tr("popup.tray.stop"),
                 &self.fmt_badge,
                 layout.confirm_stop_btn,
                 (1.0, 0.97, 0.97, 1.0),
@@ -783,7 +783,7 @@ impl TrayPopupView {
             );
             self.surface.draw_text_themed(
                 cfg,
-                "Quit App",
+                tr("popup.tray.quit_app"),
                 &self.fmt_hdr,
                 rect_f(
                     layout.quit_row.left + 36.0,

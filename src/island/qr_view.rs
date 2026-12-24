@@ -4,6 +4,7 @@ use super::{
 };
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{point_in_rect, rect_f, GlassButtonStyle};
+use crate::i18n::{tr, tr_fmt};
 use crate::island::converter_view::{format_file_size, source_ext_badge};
 use crate::sys::converter::probe_local_source_file_size;
 use crate::sys::qr_transfer::{
@@ -817,8 +818,8 @@ impl DynamicIslandView {
                 .stroke_rounded_rect(sw_r, 13.0, 0.85, (1.0, 1.0, 1.0, 0.10 * a));
 
             for (mode, seg_r, label) in [
-                (QrMode::Send, send_r, "Send"),
-                (QrMode::Receive, recv_r, "Receive"),
+                (QrMode::Send, send_r, tr("island.qr.send")),
+                (QrMode::Receive, recv_r, tr("island.qr.receive")),
             ] {
                 let selected = self.qr_ui.selected_mode == mode;
                 let hov = self
@@ -1011,8 +1012,8 @@ impl DynamicIslandView {
                         self.qr_ui.snapshot.active_transfer_total,
                     );
                     let verb = match self.qr_ui.snapshot.mode {
-                        QrMode::Send => "Sending",
-                        QrMode::Receive => "Receiving",
+                        QrMode::Send => tr("island.qr.sending"),
+                        QrMode::Receive => tr("island.qr.receiving"),
                     };
                     let lbl = format!("{verb} {name} \u{00B7} {pct}%");
                     self.surface.draw_text_themed(
@@ -1037,14 +1038,14 @@ impl DynamicIslandView {
                 } else {
                     self.surface.draw_text_themed(
                         cfg,
-                        "Scan with phone camera",
+                        tr("island.qr.scan_phone"),
                         &self.fmt_tiny_center,
                         layout.status_r,
                         (0.76, 0.80, 0.88, 0.92 * a),
                     );
                     self.surface.draw_text_themed(
                         cfg,
-                        "Same Wi-Fi \u{00B7} No app needed",
+                        tr("island.qr.same_wifi"),
                         &self.fmt_tiny_center,
                         layout.sub_status_r,
                         (0.58, 0.62, 0.70, 0.86 * a),
@@ -1064,7 +1065,7 @@ impl DynamicIslandView {
                 let tw = (lr.right - lr.left - inset * 2.0).max(0.0);
                 self.surface.draw_text_themed(
                     cfg,
-                    "QR Drop Unavailable",
+                    tr("island.qr.unavailable"),
                     &self.fmt_center,
                     rect_f(lr.left + inset, cy + 40.0, tw, 20.0),
                     (0.96, 0.97, 0.99, 0.96 * a),
@@ -1092,7 +1093,7 @@ impl DynamicIslandView {
                         a,
                     );
                     self.surface.draw_text(
-                        "Retry",
+                        tr("island.qr.retry"),
                         &self.fmt_center,
                         retry_r,
                         (0.08, 0.09, 0.12, 0.98 * a),
@@ -1146,21 +1147,23 @@ impl DynamicIslandView {
 
                     let (title, sub) = if self.qr_ui.selected_mode == QrMode::Receive {
                         (
-                            "Receive paused".to_string(),
-                            "Click below for a fresh QR".to_string(),
+                            tr("island.qr.receive_paused").to_string(),
+                            tr("island.qr.click_fresh_qr").to_string(),
                         )
                     } else if self.qr_ui.staged_paths.is_empty() {
                         (
-                            "Drop files or click + Add".to_string(),
-                            "Share over local Wi-Fi".to_string(),
+                            tr("island.qr.drop_or_add").to_string(),
+                            tr("island.qr.share_wifi").to_string(),
                         )
                     } else {
                         let n = self.qr_ui.staged_paths.len();
-                        let noun = if n == 1 { "file" } else { "files" };
-                        (
-                            format!("{n} {noun} staged"),
-                            "Click Start QR to share".to_string(),
-                        )
+                        let title_s = if n == 1 {
+                            tr("island.qr.one_staged").to_string()
+                        } else {
+                            let ns = n.to_string();
+                            tr_fmt("island.qr.n_staged", &[("count", &ns)])
+                        };
+                        (title_s, tr("island.qr.click_start_qr").to_string())
                     };
                     let tw = (frame_w - 16.0).max(0.0);
                     self.surface.draw_text_themed(
@@ -1206,7 +1209,7 @@ impl DynamicIslandView {
                         );
                         self.surface.draw_text_themed(
                             cfg,
-                            "Start Receive Instead",
+                            tr("island.qr.start_receive_instead"),
                             &self.fmt_tiny_center,
                             alt_r,
                             (0.88, 0.91, 0.96, if hov { 1.0 } else { 0.88 } * a),
@@ -1226,7 +1229,7 @@ impl DynamicIslandView {
                             a,
                         );
                         self.surface.draw_text(
-                            "Start Receive",
+                            tr("island.qr.start_receive"),
                             &self.fmt_center,
                             alt_r,
                             (0.08, 0.09, 0.12, 0.98 * a),
@@ -1268,7 +1271,9 @@ impl DynamicIslandView {
         a: f32,
     ) {
         let count = self.qr_ui.send_file_count();
-        let hdr_lbl = format!("FILES TO SEND ({count}/{MAX_QR_SEND_FILES})");
+        let cnt_s = count.to_string();
+        let max_s = MAX_QR_SEND_FILES.to_string();
+        let hdr_lbl = tr_fmt("island.qr.files_to_send", &[("count", &cnt_s), ("max", &max_s)]);
         self.surface.draw_text_themed(
             cfg,
             &hdr_lbl,
@@ -1326,7 +1331,7 @@ impl DynamicIslandView {
             if max_r - cx >= 60.0 {
                 self.surface.draw_text_themed(
                     cfg,
-                    "Shelf:",
+                    tr("island.qr.shelf_prefix"),
                     &self.fmt_tiny,
                     rect_f(cx, chips_r.top + 4.0, 36.0, 18.0),
                     (0.60, 0.64, 0.72, 0.86 * a),
@@ -1403,14 +1408,14 @@ impl DynamicIslandView {
             let tw = (lr.right - lr.left - 24.0).max(0.0);
             self.surface.draw_text_themed(
                 cfg,
-                "Drop any files here or click +",
+                tr("island.qr.drop_any_files"),
                 &self.fmt_sub_center,
                 rect_f(lr.left + 12.0, mid_y, tw, 18.0),
                 (0.72, 0.76, 0.84, 0.90 * a),
             );
             self.surface.draw_text_themed(
                 cfg,
-                "Up to 12 files \u{00B7} Photos, videos, ZIPs, docs",
+                tr("island.qr.files_hint"),
                 &self.fmt_tiny_center,
                 rect_f(lr.left + 12.0, mid_y + 20.0, tw, 16.0),
                 (0.56, 0.60, 0.68, 0.84 * a),
@@ -1533,9 +1538,15 @@ impl DynamicIslandView {
                         (0.95, 0.96, 0.99, 0.96 * a),
                     );
                     let sub = match size_opt {
-                        Some(sz) if is_active_send => format!("{} \u{00B7} Live", format_file_size(*sz)),
-                        Some(sz) => format!("{} \u{00B7} Staged", format_file_size(*sz)),
-                        None => "Staged".to_string(),
+                        Some(sz) if is_active_send => {
+                            let s = format_file_size(*sz);
+                            tr_fmt("island.qr.size_live", &[("size", &s)])
+                        }
+                        Some(sz) => {
+                            let s = format_file_size(*sz);
+                            tr_fmt("island.qr.size_staged", &[("size", &s)])
+                        }
+                        None => tr("island.qr.staged").to_string(),
                     };
                     self.surface.draw_text_themed(
                         cfg,
@@ -1573,7 +1584,7 @@ impl DynamicIslandView {
                 );
                 self.surface.draw_text_themed(
                     cfg,
-                    "Stop Session",
+                    tr("island.qr.stop_session"),
                     &self.fmt_center,
                     pr,
                     (0.94, 0.96, 0.99, if hov { 1.0 } else { 0.92 } * a),
@@ -1602,7 +1613,7 @@ impl DynamicIslandView {
                     if can_start { a } else { 0.45 * a },
                 );
                 self.surface.draw_text(
-                    "Start QR",
+                    tr("island.qr.start_qr"),
                     &self.fmt_center,
                     pr,
                     if can_start {
@@ -1687,7 +1698,7 @@ impl DynamicIslandView {
                 (0.88, 0.91, 0.96, if hov { 1.0 } else { 0.86 } * a),
             );
             let leaf = folder_leaf_label(&self.qr_ui.snapshot.output_dir);
-            let lbl = format!("Save to: {leaf}");
+            let lbl = tr_fmt("island.qr.save_to", &[("folder", &leaf)]);
             self.surface.draw_text_themed(
                 cfg,
                 &lbl,
@@ -1745,7 +1756,7 @@ impl DynamicIslandView {
             let pw = (pr.right - pr.left - 20.0).max(0.0);
             self.surface.draw_text_themed(
                 cfg,
-                &format!("Receiving {name}"),
+                &tr_fmt("island.qr.receiving_file", &[("name", name)]),
                 &self.fmt_sub,
                 rect_f(pr.left + 10.0, pr.top + 6.0, (pw - 54.0).max(0.0), 16.0),
                 (0.96, 0.97, 0.99, 0.98 * a),
@@ -1782,14 +1793,14 @@ impl DynamicIslandView {
             let tw = (lr.right - lr.left - 24.0).max(0.0);
             self.surface.draw_text_themed(
                 cfg,
-                "Waiting for files from your phone\u{2026}",
+                tr("island.qr.waiting_phone"),
                 &self.fmt_sub_center,
                 rect_f(lr.left + 12.0, mid_y, tw, 18.0),
                 (0.76, 0.80, 0.88, 0.92 * a),
             );
             self.surface.draw_text_themed(
                 cfg,
-                "No app or cables needed \u{2014} scan the QR code.",
+                tr("island.qr.no_app_needed"),
                 &self.fmt_tiny_center,
                 rect_f(lr.left + 12.0, mid_y + 22.0, tw, 16.0),
                 (0.58, 0.62, 0.70, 0.86 * a),
@@ -1938,7 +1949,7 @@ impl DynamicIslandView {
                 );
                 self.surface.draw_text_themed(
                     cfg,
-                    &format!("{} \u{00B7} Saved", format_file_size(file.size_bytes)),
+                    &tr_fmt("island.qr.size_saved", &[("size", &format_file_size(file.size_bytes))]),
                     &self.fmt_tiny,
                     rect_f(text_x, row_r.top + 21.0, text_w, 14.0),
                     (0.62, 0.66, 0.74, 0.86 * a),

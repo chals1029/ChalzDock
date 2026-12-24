@@ -41,12 +41,12 @@ impl ScanCategory {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Ai => "AI",
-            Self::Education => "Education",
-            Self::Dev => "Dev",
-            Self::Creative => "Creative",
-            Self::Comms => "Comms",
-            Self::Gaming => "Gaming",
+            Self::Ai => crate::i18n::tr("scanner.category.ai"),
+            Self::Education => crate::i18n::tr("scanner.category.education"),
+            Self::Dev => crate::i18n::tr("scanner.category.dev"),
+            Self::Creative => crate::i18n::tr("scanner.category.creative"),
+            Self::Comms => crate::i18n::tr("scanner.category.comms"),
+            Self::Gaming => crate::i18n::tr("scanner.category.gaming"),
         }
     }
 

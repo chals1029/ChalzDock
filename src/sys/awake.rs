@@ -47,10 +47,10 @@ impl AwakeMode {
 
     pub fn hud_label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::Mins30 => "30 min",
-            Self::Hour1 => "1 hour",
-            Self::Indefinite => "Indefinite",
+            Self::Off => crate::i18n::tr("awake.off"),
+            Self::Mins30 => crate::i18n::tr("awake.mins30"),
+            Self::Hour1 => crate::i18n::tr("awake.hour1"),
+            Self::Indefinite => crate::i18n::tr("awake.indefinite"),
         }
     }
 }

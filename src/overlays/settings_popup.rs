@@ -1,6 +1,6 @@
 use crate::config::{
-    AppConfig, DockPosition, DockStackConfig, IslandVisibilityMode, SpotlightHotkey, StackColor,
-    StackIcon, ThemePreset, WidgetPlacement, MAX_DOCK_STACKS,
+    AppConfig, DockPosition, DockStackConfig, IslandVisibilityMode, LanguagePref, SpotlightHotkey,
+    StackColor, StackIcon, ThemePreset, WidgetPlacement, MAX_DOCK_STACKS,
 };
 use crate::dock::{draw_glossy_stack_squircle, draw_stack_glyph_preview};
 use crate::gfx::dcomp::{
@@ -8,6 +8,7 @@ use crate::gfx::dcomp::{
     GlassButtonStyle, LiquidDropletParams, SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::Spring;
+use crate::i18n::{tr, tr_fmt};
 use crate::shell::scanner::{ScanCategory, ScannedApp, MAX_SCAN_RESULTS};
 use crate::sys::updater::UpdateStatus;
 use std::collections::{HashMap, HashSet};
@@ -163,6 +164,7 @@ pub enum SettingsAction {
     ToggleScreenTime,
     ResetScreenTime,
     ToggleStartWithWindows,
+    SetLanguage(LanguagePref),
     ToggleAiBlur,
     ToggleAltTab3D,
     ToggleAltTab3DReflections,
@@ -240,27 +242,27 @@ impl SettingsTab {
 
     fn nav_label(self) -> &'static str {
         match self {
-            Self::Dock => "Dock",
-            Self::Island => "Island",
-            Self::Switcher => "Switcher",
-            Self::Widgets => "Widgets",
-            Self::Themes => "Themes",
-            Self::Surface => "Surface",
-            Self::Scan => "Scan",
-            Self::General => "General",
+            Self::Dock => tr("settings.tab.dock"),
+            Self::Island => tr("settings.tab.island"),
+            Self::Switcher => tr("settings.tab.switcher"),
+            Self::Widgets => tr("settings.tab.widgets"),
+            Self::Themes => tr("settings.tab.themes"),
+            Self::Surface => tr("settings.tab.surface"),
+            Self::Scan => tr("settings.tab.scan"),
+            Self::General => tr("settings.tab.general"),
         }
     }
 
     fn header_title(self) -> &'static str {
         match self {
-            Self::Dock => "Dock",
-            Self::Island => "Dynamic Island",
-            Self::Switcher => "3D Switcher",
-            Self::Widgets => "Widgets",
-            Self::Themes => "Themes",
-            Self::Surface => "Surface",
-            Self::Scan => "Auto-Scan",
-            Self::General => "General",
+            Self::Dock => tr("settings.header.dock"),
+            Self::Island => tr("settings.header.island"),
+            Self::Switcher => tr("settings.header.switcher"),
+            Self::Widgets => tr("settings.header.widgets"),
+            Self::Themes => tr("settings.header.themes"),
+            Self::Surface => tr("settings.header.surface"),
+            Self::Scan => tr("settings.header.scan"),
+            Self::General => tr("settings.header.general"),
         }
     }
 }
@@ -369,6 +371,7 @@ enum SegmentedKind {
     DockPosition,
     IslandVisibility,
     IslandPreset,
+    Language,
     SpotlightHotkey,
     ThemePreset,
     WidgetMedia,
@@ -425,6 +428,7 @@ enum RowIcon {
     IslandSize,
     Presets,
     Startup,
+    Language,
     AiBlur,
     WinKey,
     Run,
@@ -459,6 +463,53 @@ enum RowIcon {
 
 pub fn is_header_drag_point(lx: f32, ly: f32) -> bool {
     (0.0..HEADER_H).contains(&ly) && !point_in_rect(lx, ly, close_button_rect())
+}
+
+fn toggle_anim_key(action: &SettingsAction) -> &'static str {
+    match action {
+        SettingsAction::ToggleMagnification => "toggle_magnification",
+        SettingsAction::ToggleSmartAutoHide => "toggle_smart_auto_hide",
+        SettingsAction::ToggleDockFollowCursor => "toggle_dock_follow_cursor",
+        SettingsAction::ToggleDockBadges => "toggle_dock_badges",
+        SettingsAction::ToggleLiquidLens => "toggle_liquid_lens",
+        SettingsAction::SetLaunchAnimation(_) => "set_launch_animation",
+        SettingsAction::SetWindowPreview(_) => "set_window_preview",
+        SettingsAction::SetDockClickExpose(_) => "set_dock_click_expose",
+        SettingsAction::ToggleAcrylic => "toggle_acrylic",
+        SettingsAction::ToggleGlassLiveRefraction => "toggle_glass_live_refraction",
+        SettingsAction::ToggleIslandEnabled => "toggle_island_enabled",
+        SettingsAction::ToggleIslandHideFullscreen => "toggle_island_hide_fullscreen",
+        SettingsAction::ToggleIslandNotifications => "toggle_island_notifications",
+        SettingsAction::ToggleSuppressNativeToasts => "toggle_suppress_native_toasts",
+        SettingsAction::ToggleScreenTime => "toggle_screen_time",
+        SettingsAction::ToggleStartWithWindows => "toggle_start_with_windows",
+        SettingsAction::ToggleAiBlur => "toggle_ai_blur",
+        SettingsAction::ToggleAltTab3D => "toggle_alt_tab_3d",
+        SettingsAction::ToggleAltTab3DReflections => "toggle_alt_tab_3d_reflections",
+        SettingsAction::ToggleInterceptWinKey => "toggle_intercept_win_key",
+        SettingsAction::ToggleInterceptWinR => "toggle_intercept_win_r",
+        SettingsAction::SetInterceptWinA(_) => "set_intercept_win_a",
+        SettingsAction::SetGlobalShortcuts(_) => "set_global_shortcuts",
+        SettingsAction::ToggleAutoCheckUpdates => "toggle_auto_check_updates",
+        SettingsAction::ToggleDockStats => "toggle_dock_stats",
+        SettingsAction::ToggleDockStart => "toggle_dock_start",
+        SettingsAction::ToggleDockSearch => "toggle_dock_search",
+        SettingsAction::ToggleDockAudio => "toggle_dock_audio",
+        SettingsAction::ToggleDockClock => "toggle_dock_clock",
+        SettingsAction::ToggleDockTray => "toggle_dock_tray",
+        SettingsAction::ToggleDockRecycleBin => "toggle_dock_recycle_bin",
+        SettingsAction::ToggleDockBattery => "toggle_dock_battery",
+        SettingsAction::ToggleDockQuickTools => "toggle_dock_quick_tools",
+        SettingsAction::ToggleDockDnd => "toggle_dock_dnd",
+        SettingsAction::ToggleIslandModStats => "toggle_island_mod_stats",
+        SettingsAction::ToggleIslandModScreenTime => "toggle_island_mod_screentime",
+        SettingsAction::ToggleIslandModConverter => "toggle_island_mod_converter",
+        SettingsAction::ToggleIslandModAlerts => "toggle_island_mod_alerts",
+        SettingsAction::ToggleIslandModSearch => "toggle_island_mod_search",
+        SettingsAction::ToggleIslandModTicker => "toggle_island_mod_ticker",
+        SettingsAction::ToggleIslandModBattery => "toggle_island_mod_battery",
+        _ => "toggle_other",
+    }
 }
 
 const THEMES_SECTION_Y: f32 = 56.0;
@@ -525,6 +576,7 @@ pub struct SettingsWindowView {
     tab: SettingsTab,
     dock_scroll: f32,
     widgets_scroll: f32,
+    general_scroll: f32,
     icon_dock: Option<ID2D1Bitmap1>,
     icon_island: Option<ID2D1Bitmap1>,
     icon_themes: Option<ID2D1Bitmap1>,
@@ -626,6 +678,7 @@ impl SettingsWindowView {
             tab: SettingsTab::Dock,
             dock_scroll: 0.0,
             widgets_scroll: 0.0,
+            general_scroll: 0.0,
             icon_dock,
             icon_island,
             icon_themes,
@@ -822,6 +875,7 @@ impl SettingsWindowView {
                     if self.tab != tab {
                         self.dock_scroll = 0.0;
                         self.widgets_scroll = 0.0;
+                        self.general_scroll = 0.0;
                     }
                     self.tab = tab;
                     return None;
@@ -916,6 +970,19 @@ impl SettingsWindowView {
                 let next = (self.widgets_scroll + step).clamp(0.0, max_scroll);
                 if (next - self.widgets_scroll).abs() > f32::EPSILON {
                     self.widgets_scroll = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            SettingsTab::General => {
+                let max_scroll = general_tab_geometry().max_scroll();
+                if max_scroll <= 0.0 {
+                    return false;
+                }
+                let next = (self.general_scroll + step).clamp(0.0, max_scroll);
+                if (next - self.general_scroll).abs() > f32::EPSILON {
+                    self.general_scroll = next;
                     true
                 } else {
                     false
@@ -1525,7 +1592,7 @@ impl SettingsWindowView {
                 } else {
                     rect_f(stage.left + 10.0, stage.top + 8.0, 64.0, 18.0)
                 };
-                self.draw_stage_badge_at(badge_r, "Auto-Hide");
+                self.draw_stage_badge_at(badge_r, tr("settings.dock.auto_hide"));
             }
         } else {
             let is_top = pos.is_top();
@@ -1656,7 +1723,7 @@ impl SettingsWindowView {
                 } else {
                     rect_f(stage.right - 74.0, stage.top + 8.0, 64.0, 18.0)
                 };
-                self.draw_stage_badge_at(badge_r, "Auto-Hide");
+                self.draw_stage_badge_at(badge_r, tr("settings.dock.auto_hide"));
             }
         }
 
@@ -1736,16 +1803,11 @@ impl SettingsWindowView {
                 (0.70, 0.73, 0.80, 0.85),
             );
 
+            let pct_str = format!("{:.0}", (cfg.dynamic_island_scale * 100.0).round());
             let status_text = if cfg.dynamic_island_hide_in_fullscreen {
-                format!(
-                    "{:.0}%  ·  Hides in Fullscreen",
-                    (cfg.dynamic_island_scale * 100.0).round()
-                )
+                tr_fmt("settings.island.preview_hides_fullscreen", &[("pct", &pct_str)])
             } else {
-                format!(
-                    "{:.0}%  ·  Always Visible",
-                    (cfg.dynamic_island_scale * 100.0).round()
-                )
+                tr_fmt("settings.island.preview_always_visible", &[("pct", &pct_str)])
             };
             self.surface.draw_text(
                 &status_text,
@@ -1764,9 +1826,9 @@ impl SettingsWindowView {
                 (1.0, 1.0, 1.0, 0.14),
             );
             let (badge_text, badge_w) = if cfg.dock_position.is_top() {
-                ("Hidden (Top Dock)", 118.0)
+                (tr("settings.island.preview_hidden_top_dock"), 126.0)
             } else {
-                ("Hidden", 64.0)
+                (tr("settings.island.preview_hidden"), 64.0)
             };
             let badge_r = rect_f(
                 stage.left + (CONTENT_W - badge_w) * 0.5,
@@ -1881,11 +1943,11 @@ impl SettingsWindowView {
         self.draw_stage_badge(
             stage,
             if cfg.acrylic_backdrop {
-                "Acrylic"
+                tr("settings.surface.acrylic")
             } else {
-                "Smoked"
+                tr("settings.surface.smoked")
             },
-            54.0,
+            58.0,
         );
 
         self.finish_preview_stage_shell(stage, clipped);
@@ -1923,7 +1985,7 @@ impl SettingsWindowView {
         let stacks_card_y = geom.stacks_card_y - scroll;
 
         // LAYOUT card (4 x 30px: Position + Height/Width + Radius + Gap)
-        self.draw_section_label(cfg, "LAYOUT", layout_label_y);
+        self.draw_section_label(cfg, tr("settings.section.layout"), layout_label_y);
         self.draw_card(
             cfg,
             rect_f(CONTENT_X, layout_card_y, CONTENT_W, 4.0 * DOCK_ROW_H),
@@ -1932,9 +1994,9 @@ impl SettingsWindowView {
         self.draw_dock_position_row(cfg, layout_card_y, DOCK_ROW_H);
 
         let size_label = if cfg.dock_position.is_vertical() {
-            "Width"
+            tr("settings.dock.width")
         } else {
-            "Height"
+            tr("settings.dock.height")
         };
         let dim_rows = [
             (
@@ -1946,14 +2008,14 @@ impl SettingsWindowView {
             ),
             (
                 RowIcon::Radius,
-                "Radius",
+                tr("settings.dock.radius"),
                 SliderKind::DockRadius,
                 cfg.dock_corner_radius,
                 format!("{:.0} px", cfg.dock_corner_radius.round()),
             ),
             (
                 RowIcon::Gap,
-                "Gap",
+                tr("settings.dock.gap"),
                 SliderKind::DockBottomGap,
                 cfg.dock_bottom_gap,
                 format!("{:.0} px", cfg.dock_bottom_gap.round()),
@@ -1966,7 +2028,7 @@ impl SettingsWindowView {
         }
 
         // BEHAVIOR card (5 x 30px)
-        self.draw_section_label(cfg, "BEHAVIOR", beh_label_y);
+        self.draw_section_label(cfg, tr("settings.section.behavior"), beh_label_y);
         self.draw_card(
             cfg,
             rect_f(CONTENT_X, beh_card_y, CONTENT_W, 5.0 * DOCK_ROW_H),
@@ -1979,13 +2041,13 @@ impl SettingsWindowView {
             DOCK_ROW_H,
             (
                 RowIcon::Magnify,
-                "Magnify",
+                tr("settings.dock.magnify"),
                 cfg.magnification_enabled,
                 SettingsAction::ToggleMagnification,
             ),
             (
                 RowIcon::AutoHide,
-                "Auto-Hide",
+                tr("settings.dock.auto_hide"),
                 cfg.smart_auto_hide,
                 SettingsAction::ToggleSmartAutoHide,
             ),
@@ -1998,7 +2060,7 @@ impl SettingsWindowView {
             beh_card_y + DOCK_ROW_H,
             DOCK_ROW_H,
             RowIcon::Zoom,
-            "Zoom",
+            tr("settings.dock.zoom"),
             SliderKind::MagnificationScale,
             cfg.magnification_max_scale,
             &format!("{:.2}×", cfg.magnification_max_scale),
@@ -2013,13 +2075,13 @@ impl SettingsWindowView {
             DOCK_ROW_H,
             (
                 RowIcon::FollowDisplay,
-                "Follow Display",
+                tr("settings.dock.follow_display"),
                 cfg.dock_follow_cursor,
                 SettingsAction::ToggleDockFollowCursor,
             ),
             (
                 RowIcon::AppBadges,
-                "App Badges",
+                tr("settings.dock.app_badges"),
                 cfg.dock_badges_enabled,
                 SettingsAction::ToggleDockBadges,
             ),
@@ -2032,13 +2094,13 @@ impl SettingsWindowView {
             DOCK_ROW_H,
             (
                 RowIcon::LaunchAnim,
-                "Launch Animation",
+                tr("settings.dock.launch_animation"),
                 cfg.launch_animation_enabled,
                 SettingsAction::SetLaunchAnimation(!cfg.launch_animation_enabled),
             ),
             (
                 RowIcon::WindowPreview,
-                "Window Preview",
+                tr("settings.dock.window_preview"),
                 cfg.window_preview_enabled,
                 SettingsAction::SetWindowPreview(!cfg.window_preview_enabled),
             ),
@@ -2050,13 +2112,13 @@ impl SettingsWindowView {
             beh_card_y + 4.0 * DOCK_ROW_H,
             DOCK_ROW_H,
             RowIcon::AppExpose,
-            "Click Multi-Window Exposé",
+            tr("settings.dock.click_expose"),
             cfg.dock_click_expose_enabled,
             SettingsAction::SetDockClickExpose(!cfg.dock_click_expose_enabled),
         );
 
         // STACKS card
-        self.draw_section_label(cfg, "STACKS", stacks_label_y);
+        self.draw_section_label(cfg, tr("settings.section.stacks"), stacks_label_y);
         self.draw_dock_stacks_card(cfg, stacks_card_y);
 
         if clipped {
@@ -2179,10 +2241,16 @@ impl SettingsWindowView {
                 rect_f(x0 + 29.0, y, label_w, h),
                 scale_alpha(tokens.text_primary, dim),
             );
-            self.draw_pill_switch(cfg, label, switch_x, cy - 10.0, on, dim);
+            let toggle_key = toggle_anim_key(&action);
+            self.draw_pill_switch(cfg, toggle_key, switch_x, cy - 10.0, on, dim);
             if interactive {
-                self.hits
-                    .push((cell_r, HitTarget::Toggle { key: label, action }));
+                self.hits.push((
+                    cell_r,
+                    HitTarget::Toggle {
+                        key: toggle_key,
+                        action,
+                    },
+                ));
             }
         }
     }
@@ -2208,7 +2276,7 @@ impl SettingsWindowView {
             );
             self.surface.draw_text_themed(
                 cfg,
-                "No pinned folders",
+                tr("settings.dock.no_pinned_folders"),
                 &self.fmt_meta,
                 rect_f(CONTENT_X + 36.0, card_y, 200.0, DOCK_STACKS_H),
                 if tokens.is_liquid {
@@ -2368,7 +2436,7 @@ impl SettingsWindowView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Position",
+            tr("settings.dock.position"),
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, y, 110.0, h),
             tokens.text_primary,
@@ -2410,7 +2478,7 @@ impl SettingsWindowView {
         let preset_row_h = geom.preset_row_h;
 
         // BEHAVIOR card (y: 170..322, 4 x 38px)
-        self.draw_section_label(cfg, "BEHAVIOR", geom.behavior_label_y);
+        self.draw_section_label(cfg, tr("settings.section.behavior"), geom.behavior_label_y);
         self.draw_card(
             cfg,
             rect_f(
@@ -2427,13 +2495,13 @@ impl SettingsWindowView {
             island_row_h,
             (
                 RowIcon::ShowIsland,
-                "Show Island",
+                tr("settings.island.show_island"),
                 cfg.dynamic_island_enabled,
                 SettingsAction::ToggleIslandEnabled,
             ),
             (
                 RowIcon::HideFullscreen,
-                "Hide Fullscreen",
+                tr("settings.island.hide_fullscreen"),
                 cfg.dynamic_island_hide_in_fullscreen,
                 SettingsAction::ToggleIslandHideFullscreen,
             ),
@@ -2447,14 +2515,14 @@ impl SettingsWindowView {
             island_row_h,
             (
                 RowIcon::Notifications,
-                "Notifications",
+                tr("settings.island.notifications"),
                 cfg.island_notifications_enabled,
                 true,
                 SettingsAction::ToggleIslandNotifications,
             ),
             (
                 RowIcon::SuppressToasts,
-                "Hide Win Toasts",
+                tr("settings.island.hide_win_toasts"),
                 cfg.island_suppress_native_toasts,
                 suppress_interactive,
                 SettingsAction::ToggleSuppressNativeToasts,
@@ -2483,7 +2551,7 @@ impl SettingsWindowView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Visibility",
+            tr("settings.island.visibility"),
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, geom.visibility_row_y, 70.0, island_row_h),
             scale_alpha(tokens.text_primary, dim),
@@ -2514,7 +2582,7 @@ impl SettingsWindowView {
         let hide_delay_interactive = island_hide_delay_interactive(cfg);
         let hide_delay_dim = if hide_delay_interactive { 1.0 } else { 0.38 };
         let hide_delay_label = if cfg.island_hover_hide_delay_ms == 0 {
-            "Off".to_string()
+            tr("settings.island.hide_delay_off").to_string()
         } else {
             format!("{} ms", cfg.island_hover_hide_delay_ms)
         };
@@ -2523,7 +2591,7 @@ impl SettingsWindowView {
             geom.hide_delay_row_y,
             island_row_h,
             RowIcon::FocusTimer,
-            "Hide Delay",
+            tr("settings.island.hide_delay"),
             SliderKind::IslandHideDelay,
             cfg.island_hover_hide_delay_ms as f32,
             &hide_delay_label,
@@ -2558,7 +2626,7 @@ impl SettingsWindowView {
             );
             self.surface.draw_text_themed(
                 cfg,
-                "Screen Time",
+                tr("settings.island.screen_time"),
                 &self.fmt_label,
                 rect_f(CONTENT_X + 38.0, sy, 180.0, island_row_h),
                 tokens.text_primary,
@@ -2591,9 +2659,10 @@ impl SettingsWindowView {
                 r_col,
             );
 
+            let screen_time_key = toggle_anim_key(&SettingsAction::ToggleScreenTime);
             self.draw_pill_switch(
                 cfg,
-                "Screen Time",
+                screen_time_key,
                 switch_x,
                 scy - 10.0,
                 cfg.screen_time_enabled,
@@ -2604,7 +2673,7 @@ impl SettingsWindowView {
             self.hits.push((
                 row_hit,
                 HitTarget::Toggle {
-                    key: "Screen Time",
+                    key: screen_time_key,
                     action: SettingsAction::ToggleScreenTime,
                 },
             ));
@@ -2615,7 +2684,7 @@ impl SettingsWindowView {
         }
 
         // SIZE card (Size slider + Presets segmented row)
-        self.draw_section_label(cfg, "SIZE", geom.size_label_y);
+        self.draw_section_label(cfg, tr("settings.section.size"), geom.size_label_y);
         self.draw_card(
             cfg,
             rect_f(CONTENT_X, geom.size_card_y, CONTENT_W, geom.size_card_h),
@@ -2626,7 +2695,7 @@ impl SettingsWindowView {
             geom.size_card_y,
             island_row_h,
             RowIcon::IslandSize,
-            "Size",
+            tr("settings.island.size"),
             SliderKind::IslandScale,
             cfg.dynamic_island_scale,
             &format!("{:.0}%", (cfg.dynamic_island_scale * 100.0).round()),
@@ -2653,7 +2722,7 @@ impl SettingsWindowView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Presets",
+            tr("settings.island.presets"),
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, py, 110.0, preset_row_h),
             scale_alpha(tokens.text_primary, dim),
@@ -2869,15 +2938,15 @@ impl SettingsWindowView {
             }
 
             let tilt_str = if tilt_deg < 1.0 {
-                "Flat".to_string()
+                tr("settings.switcher.tilt_flat").to_string()
             } else {
                 format!("{:.0}°", tilt_deg.round())
             };
-            let status_text = format!(
-                "{:.0}%  ·  {}  ·  Dim {:.0}%",
-                (scale * 100.0).round(),
-                tilt_str,
-                (dim_alpha * 100.0).round()
+            let size_str = format!("{:.0}", (scale * 100.0).round());
+            let dim_str = format!("{:.0}", (dim_alpha * 100.0).round());
+            let status_text = tr_fmt(
+                "settings.switcher.preview_status",
+                &[("size", &size_str), ("tilt", &tilt_str), ("dim", &dim_str)],
             );
             self.surface.draw_text(
                 &status_text,
@@ -2908,7 +2977,7 @@ impl SettingsWindowView {
                 badge_w,
                 18.0,
             );
-            self.draw_stage_badge_at(badge_r, "Disabled — Windows default Alt+Tab active");
+            self.draw_stage_badge_at(badge_r, tr("settings.switcher.preview_disabled"));
         }
 
         self.finish_preview_stage_shell(stage, clipped);
@@ -2920,7 +2989,7 @@ impl SettingsWindowView {
         let geom = switcher_tab_geometry();
 
         // SWITCHER card (paired toggle row: 3D Alt-Tab | Reflections)
-        self.draw_section_label(cfg, "SWITCHER", geom.beh_label_y);
+        self.draw_section_label(cfg, tr("settings.section.switcher"), geom.beh_label_y);
         self.draw_card(
             cfg,
             rect_f(CONTENT_X, geom.beh_card_y, CONTENT_W, geom.row_h),
@@ -2931,20 +3000,20 @@ impl SettingsWindowView {
             geom.row_h,
             (
                 RowIcon::Switcher3D,
-                "3D Alt-Tab",
+                tr("settings.switcher.enable_3d"),
                 cfg.alt_tab_3d_enabled,
                 SettingsAction::ToggleAltTab3D,
             ),
             (
                 RowIcon::Reflections,
-                "Reflections",
+                tr("settings.switcher.reflections"),
                 cfg.alt_tab_3d_reflections,
                 SettingsAction::ToggleAltTab3DReflections,
             ),
         );
 
         // APPEARANCE card (3 sliders: Card Size, 3D Tilt, Backdrop Dim)
-        self.draw_section_label(cfg, "APPEARANCE", geom.app_label_y);
+        self.draw_section_label(cfg, tr("settings.section.appearance"), geom.app_label_y);
         self.draw_card(
             cfg,
             rect_f(CONTENT_X, geom.app_card_y, CONTENT_W, 3.0 * geom.row_h),
@@ -2958,7 +3027,7 @@ impl SettingsWindowView {
             geom.app_card_y,
             geom.row_h,
             RowIcon::IslandSize,
-            "Card Size",
+            tr("settings.switcher.card_size"),
             SliderKind::AltTabCardScale,
             cfg.alt_tab_3d_card_scale,
             &format!("{:.0}%", (cfg.alt_tab_3d_card_scale * 100.0).round()),
@@ -2968,7 +3037,7 @@ impl SettingsWindowView {
         self.draw_row_divider(cfg, geom.app_card_y + geom.row_h);
 
         let tilt_label = if cfg.alt_tab_3d_tilt_deg < 1.0 {
-            "Flat".to_string()
+            tr("settings.switcher.tilt_flat").to_string()
         } else {
             format!("{:.0}°", cfg.alt_tab_3d_tilt_deg.round())
         };
@@ -2977,7 +3046,7 @@ impl SettingsWindowView {
             geom.app_card_y + geom.row_h,
             geom.row_h,
             RowIcon::Tilt3D,
-            "3D Tilt",
+            tr("settings.switcher.tilt_3d"),
             SliderKind::AltTabTiltDeg,
             cfg.alt_tab_3d_tilt_deg,
             &tilt_label,
@@ -2991,7 +3060,7 @@ impl SettingsWindowView {
             geom.app_card_y + 2.0 * geom.row_h,
             geom.row_h,
             RowIcon::Opacity,
-            "Backdrop Dim",
+            tr("settings.switcher.backdrop_dim"),
             SliderKind::AltTabBackdropDim,
             cfg.alt_tab_3d_backdrop_dim,
             &format!("{:.0}%", (cfg.alt_tab_3d_backdrop_dim * 100.0).round()),
@@ -3423,7 +3492,7 @@ impl SettingsWindowView {
         let clipped = self.surface.push_rounded_clip(scroll_vp, 0.0);
 
         // Section 1: LIVE WIDGETS (6 x 38px rows)
-        self.draw_section_label(cfg, "LIVE WIDGETS", geom.live_label_y - scroll);
+        self.draw_section_label(cfg, tr("settings.section.live_widgets"), geom.live_label_y - scroll);
         let live_card_y = geom.live_card_y - scroll;
         self.draw_card(
             cfg,
@@ -3439,42 +3508,42 @@ impl SettingsWindowView {
         ); 6] = [
             (
                 RowIcon::NowPlaying,
-                "Now Playing",
+                tr("settings.widgets.now_playing"),
                 SegmentedKind::WidgetMedia,
                 cfg.widget_media,
                 SettingsAction::SetWidgetMedia,
             ),
             (
                 RowIcon::Weather,
-                "Weather",
+                tr("settings.widgets.weather"),
                 SegmentedKind::WidgetWeather,
                 cfg.widget_weather,
                 SettingsAction::SetWidgetWeather,
             ),
             (
                 RowIcon::AiSubs,
-                "AI Subs",
+                tr("settings.widgets.ai_subs"),
                 SegmentedKind::WidgetAi,
                 cfg.widget_ai,
                 SettingsAction::SetWidgetAi,
             ),
             (
                 RowIcon::FocusTimer,
-                "Focus Timer",
+                tr("settings.widgets.focus_timer"),
                 SegmentedKind::WidgetTimer,
                 cfg.widget_timer,
                 SettingsAction::SetWidgetTimer,
             ),
             (
                 RowIcon::QuickShelf,
-                "Quick Shelf",
+                tr("settings.widgets.quick_shelf"),
                 SegmentedKind::WidgetShelf,
                 cfg.widget_shelf,
                 SettingsAction::SetWidgetShelf,
             ),
             (
                 RowIcon::KeepAwake,
-                "Keep Awake",
+                tr("settings.widgets.keep_awake"),
                 SegmentedKind::WidgetAwake,
                 cfg.widget_awake,
                 SettingsAction::SetWidgetAwake,
@@ -3498,7 +3567,7 @@ impl SettingsWindowView {
         }
 
         // Section 2: DOCK ELEMENTS (6 x 36px rows: 5 paired + 1 full-width)
-        self.draw_section_label(cfg, "DOCK ELEMENTS", geom.modules_label_y - scroll);
+        self.draw_section_label(cfg, tr("settings.section.dock_elements"), geom.modules_label_y - scroll);
         let modules_card_y = geom.modules_card_y - scroll;
         self.draw_card(
             cfg,
@@ -3510,13 +3579,13 @@ impl SettingsWindowView {
             geom.modules_row_h,
             (
                 RowIcon::DockStats,
-                "System Monitor",
+                tr("settings.widgets.system_monitor"),
                 cfg.dock_stats_enabled,
                 SettingsAction::ToggleDockStats,
             ),
             (
                 RowIcon::Clock,
-                "Clock",
+                tr("settings.widgets.clock"),
                 cfg.dock_clock_enabled,
                 SettingsAction::ToggleDockClock,
             ),
@@ -3528,13 +3597,13 @@ impl SettingsWindowView {
             geom.modules_row_h,
             (
                 RowIcon::WinKey,
-                "Start Button",
+                tr("settings.widgets.start_button"),
                 cfg.dock_start_enabled,
                 SettingsAction::ToggleDockStart,
             ),
             (
                 RowIcon::Search,
-                "Search",
+                tr("settings.widgets.search"),
                 cfg.dock_search_enabled,
                 SettingsAction::ToggleDockSearch,
             ),
@@ -3546,13 +3615,13 @@ impl SettingsWindowView {
             geom.modules_row_h,
             (
                 RowIcon::ControlCenter,
-                "Control Center",
+                tr("settings.widgets.control_center"),
                 cfg.dock_audio_enabled,
                 SettingsAction::ToggleDockAudio,
             ),
             (
                 RowIcon::Tray,
-                "System Tray",
+                tr("settings.widgets.system_tray"),
                 cfg.dock_tray_enabled,
                 SettingsAction::ToggleDockTray,
             ),
@@ -3564,13 +3633,13 @@ impl SettingsWindowView {
             geom.modules_row_h,
             (
                 RowIcon::RecycleBin,
-                "Recycle Bin",
+                tr("settings.widgets.recycle_bin"),
                 cfg.dock_recycle_bin_enabled,
                 SettingsAction::ToggleDockRecycleBin,
             ),
             (
                 RowIcon::Battery,
-                "Battery",
+                tr("settings.widgets.battery"),
                 cfg.dock_battery_enabled,
                 SettingsAction::ToggleDockBattery,
             ),
@@ -3582,13 +3651,13 @@ impl SettingsWindowView {
             geom.modules_row_h,
             (
                 RowIcon::QuickTools,
-                "Quick Tools",
+                tr("settings.widgets.quick_tools"),
                 cfg.dock_quick_tools_enabled,
                 SettingsAction::ToggleDockQuickTools,
             ),
             (
                 RowIcon::FocusDnd,
-                "Focus / DND",
+                tr("settings.widgets.focus_dnd"),
                 cfg.dock_dnd_enabled,
                 SettingsAction::ToggleDockDnd,
             ),
@@ -3599,13 +3668,13 @@ impl SettingsWindowView {
             modules_card_y + 5.0 * geom.modules_row_h,
             geom.modules_row_h,
             RowIcon::LiquidLens,
-            "Glass Bubble Lens",
+            tr("settings.widgets.glass_bubble_lens"),
             cfg.liquid_lens_enabled,
             SettingsAction::ToggleLiquidLens,
         );
 
         // Section 3: ISLAND HUB MODULES (4 x 36px rows: 3 paired + 1 full-width)
-        self.draw_section_label(cfg, "ISLAND HUB MODULES", geom.island_label_y - scroll);
+        self.draw_section_label(cfg, tr("settings.section.island_hub_modules"), geom.island_label_y - scroll);
         let island_card_y = geom.island_card_y - scroll;
         self.draw_card(
             cfg,
@@ -3617,13 +3686,13 @@ impl SettingsWindowView {
             geom.island_row_h,
             (
                 RowIcon::DockStats,
-                "System Stats",
+                tr("settings.widgets.system_stats"),
                 cfg.island_mod_stats,
                 SettingsAction::ToggleIslandModStats,
             ),
             (
                 RowIcon::ScreenTime,
-                "Screen Time",
+                tr("settings.widgets.screen_time"),
                 cfg.island_mod_screentime,
                 SettingsAction::ToggleIslandModScreenTime,
             ),
@@ -3635,13 +3704,13 @@ impl SettingsWindowView {
             geom.island_row_h,
             (
                 RowIcon::Converter,
-                "File Converter",
+                tr("settings.widgets.file_converter"),
                 cfg.island_mod_converter,
                 SettingsAction::ToggleIslandModConverter,
             ),
             (
                 RowIcon::Notifications,
-                "Alerts",
+                tr("settings.widgets.alerts"),
                 cfg.island_mod_alerts,
                 SettingsAction::ToggleIslandModAlerts,
             ),
@@ -3653,13 +3722,13 @@ impl SettingsWindowView {
             geom.island_row_h,
             (
                 RowIcon::Search,
-                "Web Search",
+                tr("settings.widgets.web_search"),
                 cfg.island_mod_search,
                 SettingsAction::ToggleIslandModSearch,
             ),
             (
                 RowIcon::Ticker,
-                "Status Ticker",
+                tr("settings.widgets.status_ticker"),
                 cfg.island_mod_ticker,
                 SettingsAction::ToggleIslandModTicker,
             ),
@@ -3670,7 +3739,7 @@ impl SettingsWindowView {
             island_card_y + 3.0 * geom.island_row_h,
             geom.island_row_h,
             RowIcon::Battery,
-            "Battery Health",
+            tr("settings.widgets.battery_health"),
             cfg.island_mod_battery,
             SettingsAction::ToggleIslandModBattery,
         );
@@ -3678,7 +3747,7 @@ impl SettingsWindowView {
         // Helper caption
         self.surface.draw_text_themed(
             cfg,
-            "Hide unused elements to compact your Dock and Island Hub.",
+            tr("settings.widgets.caption"),
             &self.fmt_cat_tag,
             rect_f(CONTENT_X + 2.0, geom.caption_y - scroll, CONTENT_W - 4.0, 18.0),
             if tokens.is_liquid {
@@ -3723,7 +3792,7 @@ impl SettingsWindowView {
     }
 
     fn draw_themes_tab(&mut self, cfg: &AppConfig) {
-        self.draw_section_label(cfg, "THEME PRESETS", THEMES_SECTION_Y);
+        self.draw_section_label(cfg, tr("settings.section.theme_presets"), THEMES_SECTION_Y);
 
         let theme_target_idx = match cfg.theme {
             ThemePreset::SmokedObsidian => 0.0,
@@ -3754,8 +3823,8 @@ impl SettingsWindowView {
             left_card,
             0,
             ThemePreset::SmokedObsidian,
-            "Smoked Obsidian",
-            "Signature dark smoked glass",
+            tr("settings.themes.smoked_obsidian"),
+            tr("settings.themes.smoked_obsidian_sub"),
             theme_travel,
         );
         self.draw_theme_preset_card(
@@ -3763,8 +3832,8 @@ impl SettingsWindowView {
             right_card,
             1,
             ThemePreset::LiquidGlass,
-            "Liquid Glass",
-            "Optical refraction & frosted glass",
+            tr("settings.themes.liquid_glass"),
+            tr("settings.themes.liquid_glass_sub"),
             theme_travel,
         );
 
@@ -3796,7 +3865,7 @@ impl SettingsWindowView {
         }
 
         // GLASS TUNING header + right-aligned icon-only Reset button (DESIGN.md Rule #2)
-        self.draw_section_label(cfg, "GLASS TUNING", THEMES_TUNING_LABEL_Y);
+        self.draw_section_label(cfg, tr("settings.section.glass_tuning"), THEMES_TUNING_LABEL_Y);
         let tokens = ThemeTokens::from_config(cfg);
         let reset_btn = rect_f(
             CONTENT_X + CONTENT_W - 26.0,
@@ -3863,7 +3932,7 @@ impl SettingsWindowView {
             THEMES_TUNING_CARD_Y,
             THEMES_TUNING_ROW_H,
             RowIcon::LiveRefract,
-            "Live Refraction",
+            tr("settings.themes.live_refraction"),
             cfg.glass_live_refraction,
             optical_on,
             SettingsAction::ToggleGlassLiveRefraction,
@@ -3874,7 +3943,7 @@ impl SettingsWindowView {
             THEMES_TUNING_CARD_Y + THEMES_TUNING_ROW_H,
             THEMES_TUNING_ROW_H,
             RowIcon::Refraction,
-            "Refraction",
+            tr("settings.themes.refraction"),
             SliderKind::GlassRefraction,
             cfg.glass_refraction,
             &format!("{:.0}%", (cfg.glass_refraction * 100.0).round()),
@@ -3887,7 +3956,7 @@ impl SettingsWindowView {
             THEMES_TUNING_CARD_Y + 2.0 * THEMES_TUNING_ROW_H,
             THEMES_TUNING_ROW_H,
             RowIcon::Chromatic,
-            "Chromatic Rim",
+            tr("settings.themes.chromatic_rim"),
             SliderKind::GlassDispersion,
             cfg.glass_dispersion,
             &format!("{:.0}%", (cfg.glass_dispersion * 100.0).round()),
@@ -3900,7 +3969,7 @@ impl SettingsWindowView {
             THEMES_TUNING_CARD_Y + 3.0 * THEMES_TUNING_ROW_H,
             THEMES_TUNING_ROW_H,
             RowIcon::Frost,
-            "Optical Frost",
+            tr("settings.themes.optical_frost"),
             SliderKind::GlassFrost,
             cfg.glass_frost,
             &format!("{:.0}%", (cfg.glass_frost * 100.0).round()),
@@ -3913,7 +3982,7 @@ impl SettingsWindowView {
             THEMES_TUNING_CARD_Y + 4.0 * THEMES_TUNING_ROW_H,
             THEMES_TUNING_ROW_H,
             RowIcon::Opacity,
-            "Glass Tint",
+            tr("settings.themes.glass_tint"),
             SliderKind::GlassTint,
             cfg.glass_tint,
             &format!("{:.0}%", (cfg.glass_tint * 100.0).round()),
@@ -4144,7 +4213,7 @@ impl SettingsWindowView {
                 pill_op,
             );
             self.surface
-                .draw_text("Active", &self.fmt_stage_tag, badge_r, OBSIDIAN_INK);
+                .draw_text(tr("settings.themes.active"), &self.fmt_stage_tag, badge_r, OBSIDIAN_INK);
         } else if hovered {
             self.surface.draw_glass_button_capsule(
                 cfg,
@@ -4155,8 +4224,13 @@ impl SettingsWindowView {
                 0.0,
                 0.95,
             );
-            self.surface
-                .draw_text_themed(cfg, "Apply", &self.fmt_stage_tag, badge_r, tokens.text_primary);
+            self.surface.draw_text_themed(
+                cfg,
+                tr("settings.themes.apply"),
+                &self.fmt_stage_tag,
+                badge_r,
+                tokens.text_primary,
+            );
         }
 
         // Card title + subtitle
@@ -4233,7 +4307,7 @@ impl SettingsWindowView {
 
         // TRANSLUCENCY card (y: 170..250, 2 x 40px)
         let tr_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
-        self.draw_section_label(cfg, "TRANSLUCENCY", tr_label_y);
+        self.draw_section_label(cfg, tr("settings.section.translucency"), tr_label_y);
         let tr_card_y = tr_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
         self.draw_card(cfg, rect_f(CONTENT_X, tr_card_y, CONTENT_W, 2.0 * ROW_H));
 
@@ -4242,7 +4316,7 @@ impl SettingsWindowView {
             tr_card_y,
             ROW_H,
             RowIcon::Opacity,
-            "Dock Opacity",
+            tr("settings.surface.dock_opacity"),
             SliderKind::DockOpacity,
             cfg.dock_opacity,
             &format!("{:.0}%", (cfg.dock_opacity * 100.0).round()),
@@ -4255,7 +4329,7 @@ impl SettingsWindowView {
             tr_card_y + ROW_H,
             ROW_H,
             RowIcon::Opacity,
-            "Island Opacity",
+            tr("settings.surface.island_opacity"),
             SliderKind::IslandOpacity,
             cfg.dynamic_island_opacity,
             &format!("{:.0}%", (cfg.dynamic_island_opacity * 100.0).round()),
@@ -4265,7 +4339,7 @@ impl SettingsWindowView {
 
         // MATERIAL card (y: 284..324, 1 x 40px)
         let mat_label_y = tr_card_y + 2.0 * ROW_H + GROUP_GAP; // 264.0
-        self.draw_section_label(cfg, "MATERIAL", mat_label_y);
+        self.draw_section_label(cfg, tr("settings.section.material"), mat_label_y);
         let mat_card_y = mat_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 284.0
         self.draw_card(cfg, rect_f(CONTENT_X, mat_card_y, CONTENT_W, ROW_H));
 
@@ -4274,7 +4348,7 @@ impl SettingsWindowView {
             mat_card_y,
             ROW_H,
             RowIcon::Acrylic,
-            "Acrylic Popups",
+            tr("settings.surface.acrylic_popups"),
             cfg.acrylic_backdrop,
             SettingsAction::ToggleAcrylic,
         );
@@ -4282,7 +4356,7 @@ impl SettingsWindowView {
 
     fn draw_scan_tab(&mut self, cfg: &AppConfig, scan: &ScanUiState<'_>) {
         // Section 1: CATEGORIES (y: 56..140)
-        self.draw_section_label(cfg, "CATEGORIES", SCAN_CAT_LABEL_Y);
+        self.draw_section_label(cfg, tr("settings.section.categories"), SCAN_CAT_LABEL_Y);
 
         let chip_w = (CONTENT_W - 2.0 * SCAN_CHIP_GAP) / 3.0; // 138.0
         for (idx, cat) in ScanCategory::ALL.into_iter().enumerate() {
@@ -4381,9 +4455,9 @@ impl SettingsWindowView {
             scan_fg,
         );
         self.surface.draw_text(
-            "Scan",
+            tr("settings.scan.btn_scan"),
             &self.fmt_btn_left,
-            rect_f(scan_r.left + 56.0, scan_r.top, 60.0, SCAN_ACTION_H),
+            rect_f(scan_r.left + 56.0, scan_r.top, 64.0, SCAN_ACTION_H),
             scan_fg,
         );
         if can_scan {
@@ -4424,9 +4498,9 @@ impl SettingsWindowView {
             quick_fg,
         );
         self.surface.draw_text(
-            "Quick Pin",
+            tr("settings.scan.btn_quick_pin"),
             &self.fmt_btn_left,
-            rect_f(quick_r.left + 46.0, quick_r.top, 82.0, SCAN_ACTION_H),
+            rect_f(quick_r.left + 46.0, quick_r.top, 84.0, SCAN_ACTION_H),
             quick_fg,
         );
         if can_scan {
@@ -4493,9 +4567,14 @@ impl SettingsWindowView {
         // Section 2: MATCHES (y: 190..388)
         let visible = &scan.results[..scan.results.len().min(MAX_SCAN_RESULTS)];
         if visible.is_empty() {
-            self.draw_section_label(cfg, "MATCHES", SCAN_MATCH_LABEL_Y);
+            self.draw_section_label(cfg, tr("settings.section.matches"), SCAN_MATCH_LABEL_Y);
         } else {
-            let heading = format!("MATCHES · {} / {}", visible.len(), MAX_SCAN_RESULTS);
+            let cnt = visible.len().to_string();
+            let max_s = MAX_SCAN_RESULTS.to_string();
+            let heading = tr_fmt(
+                "settings.section.matches_count",
+                &[("count", &cnt), ("max", &max_s)],
+            );
             self.draw_section_label(cfg, &heading, SCAN_MATCH_LABEL_Y);
         }
 
@@ -4512,7 +4591,7 @@ impl SettingsWindowView {
                 scale_alpha(ICON_GLYPH, 0.85),
             );
             self.surface.draw_text(
-                "Scanning installed apps…",
+                tr("settings.scan.scanning"),
                 &self.fmt_center_muted,
                 rect_f(CONTENT_X + 16.0, cy + 2.0, CONTENT_W - 32.0, 22.0),
                 TEXT_MUTED,
@@ -4529,7 +4608,7 @@ impl SettingsWindowView {
             let empty_msg = scan
                 .status_note
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Pick categories to scan (max 10)");
+                .unwrap_or_else(|| tr("settings.scan.empty"));
             self.surface.draw_text(
                 empty_msg,
                 &self.fmt_center_muted,
@@ -4722,7 +4801,8 @@ impl SettingsWindowView {
                     apply_dim,
                 ),
             );
-            let merge_label = format!("Merge ({})", checked_count);
+            let cnt_str = checked_count.to_string();
+            let merge_label = tr_fmt("settings.scan.merge", &[("count", &cnt_str)]);
             self.surface.draw_text(
                 &merge_label,
                 &self.fmt_btn,
@@ -4778,7 +4858,7 @@ impl SettingsWindowView {
                 ),
             );
             self.surface.draw_text(
-                "Replace",
+                tr("settings.scan.replace"),
                 &self.fmt_btn,
                 replace_r,
                 scale_alpha(if replace_hov { TEXT_HERO } else { TEXT_PRIMARY }, apply_dim),
@@ -4841,7 +4921,7 @@ impl SettingsWindowView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Native Desktop Dock & Dynamic Island",
+            tr("settings.general.tagline"),
             &self.fmt_meta,
             rect_f(CONTENT_X + 56.0, PREVIEW_Y + 24.0, 286.0, 16.0),
             tokens.text_secondary,
@@ -4866,98 +4946,127 @@ impl SettingsWindowView {
             tokens.text_secondary,
         );
 
-        // SYSTEM card (y: 132..190, 2 x 29px)
-        self.draw_section_label(cfg, "SYSTEM", geom.sys_label_y);
+        let max_scroll = geom.max_scroll();
+        self.general_scroll = self.general_scroll.clamp(0.0, max_scroll);
+        let scroll = self.general_scroll;
+        let scroll_vp = geom.scroll_vp();
+
+        let saved_mouse = self.mouse_pos;
+        if let Some((mx, my)) = saved_mouse {
+            if !point_in_rect(mx, my, scroll_vp) {
+                self.mouse_pos = None;
+            }
+        }
+
+        let hits_start = self.hits.len();
+        let clipped = self.surface.push_rounded_clip(scroll_vp, 0.0);
+
+        let sys_label_y = geom.sys_label_y - scroll;
+        let sys_card_y = geom.sys_card_y - scroll;
+        let shortcuts_label_y = geom.shortcuts_label_y - scroll;
+        let shortcuts_card_y = geom.shortcuts_card_y - scroll;
+        let legend_card_y = geom.legend_card_y - scroll;
+        let maint_label_y = geom.maint_label_y - scroll;
+        let maint_card_y = geom.maint_card_y - scroll;
+
+        // SYSTEM card (3 x 28px: Startup/Auto-Check, Hide AI Plan/3D Alt-Tab, Language)
+        self.draw_section_label(cfg, tr("settings.section.system"), sys_label_y);
         self.draw_card(
             cfg,
-            rect_f(CONTENT_X, geom.sys_card_y, CONTENT_W, 2.0 * GENERAL_ROW_H),
+            rect_f(CONTENT_X, sys_card_y, CONTENT_W, 3.0 * GENERAL_ROW_H),
         );
         self.draw_paired_toggle_row(
             cfg,
-            geom.sys_card_y,
+            sys_card_y,
             GENERAL_ROW_H,
             (
                 RowIcon::Startup,
-                "Startup",
+                tr("settings.general.startup"),
                 startup_enabled,
                 SettingsAction::ToggleStartWithWindows,
             ),
             (
                 RowIcon::Update,
-                "Auto-Check",
+                tr("settings.general.auto_check"),
                 auto_check_updates,
                 SettingsAction::ToggleAutoCheckUpdates,
             ),
         );
-        self.draw_row_divider(cfg, geom.sys_card_y + GENERAL_ROW_H);
+        self.draw_row_divider(cfg, sys_card_y + GENERAL_ROW_H);
         self.draw_paired_toggle_row(
             cfg,
-            geom.sys_card_y + GENERAL_ROW_H,
+            sys_card_y + GENERAL_ROW_H,
             GENERAL_ROW_H,
             (
                 RowIcon::AiBlur,
-                "Hide AI Plan",
+                tr("settings.general.hide_ai_plan"),
                 ai_blur_enabled,
                 SettingsAction::ToggleAiBlur,
             ),
             (
                 RowIcon::Shortcut,
-                "3D Alt-Tab",
+                tr("settings.general.alt_tab_3d"),
                 cfg.alt_tab_3d_enabled,
                 SettingsAction::ToggleAltTab3D,
             ),
         );
+        self.draw_row_divider(cfg, sys_card_y + 2.0 * GENERAL_ROW_H);
+        self.draw_language_row(
+            cfg,
+            sys_card_y + 2.0 * GENERAL_ROW_H,
+            GENERAL_ROW_H,
+        );
 
-        // SHORTCUTS card (y: 216..303, 3 x 29px)
-        self.draw_section_label(cfg, "SHORTCUTS", geom.shortcuts_label_y);
+        // SHORTCUTS card (3 x 28px)
+        self.draw_section_label(cfg, tr("settings.section.shortcuts"), shortcuts_label_y);
         self.draw_card(
             cfg,
             rect_f(
                 CONTENT_X,
-                geom.shortcuts_card_y,
+                shortcuts_card_y,
                 CONTENT_W,
                 3.0 * GENERAL_ROW_H,
             ),
         );
         self.draw_paired_toggle_row(
             cfg,
-            geom.shortcuts_card_y,
+            shortcuts_card_y,
             GENERAL_ROW_H,
             (
                 RowIcon::WinKey,
-                "Win Key",
+                tr("settings.general.win_key"),
                 intercept_win_key,
                 SettingsAction::ToggleInterceptWinKey,
             ),
             (
                 RowIcon::Run,
-                "Win+R Run",
+                tr("settings.general.win_r_run"),
                 intercept_win_r,
                 SettingsAction::ToggleInterceptWinR,
             ),
         );
-        self.draw_row_divider(cfg, geom.shortcuts_card_y + GENERAL_ROW_H);
+        self.draw_row_divider(cfg, shortcuts_card_y + GENERAL_ROW_H);
         self.draw_paired_toggle_row(
             cfg,
-            geom.shortcuts_card_y + GENERAL_ROW_H,
+            shortcuts_card_y + GENERAL_ROW_H,
             GENERAL_ROW_H,
             (
                 RowIcon::ControlCenter,
-                "Win+A Control",
+                tr("settings.general.win_a_control"),
                 intercept_win_a,
                 SettingsAction::SetInterceptWinA(!intercept_win_a),
             ),
             (
                 RowIcon::Shortcut,
-                "Global Hotkeys",
+                tr("settings.general.global_hotkeys"),
                 global_shortcuts_enabled,
                 SettingsAction::SetGlobalShortcuts(!global_shortcuts_enabled),
             ),
         );
-        self.draw_row_divider(cfg, geom.shortcuts_card_y + 2.0 * GENERAL_ROW_H);
+        self.draw_row_divider(cfg, shortcuts_card_y + 2.0 * GENERAL_ROW_H);
         self.draw_spotlight_hotkey_row(
             cfg,
-            geom.shortcuts_card_y + 2.0 * GENERAL_ROW_H,
+            shortcuts_card_y + 2.0 * GENERAL_ROW_H,
             GENERAL_ROW_H,
             spotlight_hotkey,
         );
@@ -4965,18 +5074,92 @@ impl SettingsWindowView {
         // 2-column monochrome shortcut legend strip (6 rows within GENERAL_LEGEND_H = 100px)
         self.draw_shortcut_legend_strip(
             cfg,
-            geom.legend_card_y,
+            legend_card_y,
             intercept_win_a,
             global_shortcuts_enabled,
         );
 
-        // MAINTENANCE bar (y: 427..461, h = 34px) — Updates status + icon-only Refresh / Reset / Quit
-        self.draw_section_label(cfg, "MAINTENANCE", geom.maint_label_y);
+        // MAINTENANCE bar (h = 34px) — Updates status + icon-only Refresh / Reset / Quit
+        self.draw_section_label(cfg, tr("settings.section.maintenance"), maint_label_y);
         self.draw_card(
             cfg,
-            rect_f(CONTENT_X, geom.maint_card_y, CONTENT_W, GENERAL_MAINT_H),
+            rect_f(CONTENT_X, maint_card_y, CONTENT_W, GENERAL_MAINT_H),
         );
-        self.draw_updates_row(cfg, geom.maint_card_y, GENERAL_MAINT_H, update_status);
+        self.draw_updates_row(cfg, maint_card_y, GENERAL_MAINT_H, update_status);
+
+        if clipped {
+            self.surface.pop_rounded_clip();
+        }
+        self.mouse_pos = saved_mouse;
+
+        let mut idx = hits_start;
+        while idx < self.hits.len() {
+            let r = &mut self.hits[idx].0;
+            r.left = r.left.max(scroll_vp.left);
+            r.top = r.top.max(scroll_vp.top);
+            r.right = r.right.min(scroll_vp.right);
+            r.bottom = r.bottom.min(scroll_vp.bottom);
+            if r.left >= r.right || r.top >= r.bottom {
+                self.hits.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+
+        if max_scroll > 0.5 {
+            let track_h = geom.scroll_h - 8.0;
+            let thumb_h = (track_h * (geom.scroll_h / geom.content_total_h)).clamp(28.0, track_h);
+            let thumb_y = geom.scroll_top + 4.0 + (track_h - thumb_h) * (scroll / max_scroll);
+            self.surface.fill_rounded_rect(
+                rect_f(scroll_vp.right + 4.0, thumb_y, 3.0, thumb_h),
+                1.5,
+                (0.89, 0.90, 0.93, 0.38),
+            );
+        }
+    }
+
+    fn draw_language_row(&mut self, cfg: &AppConfig, y: f32, h: f32) {
+        let tokens = ThemeTokens::from_config(cfg);
+        let cy = y + h * 0.5;
+        self.draw_row_icon(
+            RowIcon::Language,
+            CONTENT_X + 14.0,
+            cy - 7.5,
+            if tokens.is_liquid {
+                tokens.text_secondary
+            } else {
+                ICON_GLYPH
+            },
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            tr("settings.general.language"),
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, y, 160.0, h),
+            tokens.text_primary,
+        );
+
+        let trough = language_trough_rect(y, h);
+        let options: Vec<(&str, SettingsAction)> = LanguagePref::ALL
+            .into_iter()
+            .map(|pref| (pref.label(), SettingsAction::SetLanguage(pref)))
+            .collect();
+        let selected_idx = LanguagePref::ALL
+            .into_iter()
+            .position(|pref| pref == cfg.language);
+
+        self.draw_segmented_control(
+            cfg,
+            SegmentedKind::Language,
+            trough,
+            7.5,
+            2.5,
+            2.0,
+            &options,
+            selected_idx,
+            true,
+            1.0,
+        );
     }
 
     fn draw_shortcut_legend_strip(
@@ -5130,7 +5313,7 @@ impl SettingsWindowView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Spotlight",
+            tr("settings.general.spotlight"),
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, y, 160.0, h),
             tokens.text_primary,
@@ -5180,35 +5363,66 @@ impl SettingsWindowView {
         );
         self.surface.draw_text_themed(
             cfg,
-            "Updates",
+            tr("settings.general.updates"),
             &self.fmt_label,
             rect_f(CONTENT_X + 38.0, y, 76.0, h),
             tokens.text_primary,
         );
 
         let (status_text, status_col, btn_action, is_available) = match update_status {
-            UpdateStatus::Idle => ("Ready", TEXT_MUTED, Some(SettingsAction::CheckForUpdates), false),
-            UpdateStatus::Checking => ("Checking…", TEXT_MUTED, None, false),
-            UpdateStatus::UpToDate => ("Up to date", TEXT_MUTED, Some(SettingsAction::CheckForUpdates), false),
+            UpdateStatus::Idle => (
+                tr("settings.general.update_ready"),
+                TEXT_MUTED,
+                Some(SettingsAction::CheckForUpdates),
+                false,
+            ),
+            UpdateStatus::Checking => (
+                tr("settings.general.update_checking"),
+                TEXT_MUTED,
+                None,
+                false,
+            ),
+            UpdateStatus::UpToDate => (
+                tr("settings.general.update_up_to_date"),
+                TEXT_MUTED,
+                Some(SettingsAction::CheckForUpdates),
+                false,
+            ),
             UpdateStatus::Available(info) => (
                 info.tag.as_str(),
                 (0.95, 0.97, 1.0, 1.0),
                 Some(SettingsAction::OpenUpdateRelease(info.url.clone())),
                 true,
             ),
-            UpdateStatus::Downloading(_) => ("Downloading…", (0.68, 0.85, 0.98, 1.0), None, false),
-            UpdateStatus::Installing(_) => ("Restarting…", (0.68, 0.85, 0.98, 1.0), None, false),
+            UpdateStatus::Downloading(_) => (
+                tr("settings.general.update_downloading"),
+                (0.68, 0.85, 0.98, 1.0),
+                None,
+                false,
+            ),
+            UpdateStatus::Installing(_) => (
+                tr("settings.general.update_restarting"),
+                (0.68, 0.85, 0.98, 1.0),
+                None,
+                false,
+            ),
             UpdateStatus::Error(_) => (
-                "Check failed",
+                tr("settings.general.update_failed"),
                 (0.96, 0.55, 0.55, 0.95),
                 Some(SettingsAction::CheckForUpdates),
                 false,
             ),
         };
         let display_status = match update_status {
-            UpdateStatus::Available(info) => format!("Update {} ready", info.tag),
-            UpdateStatus::Downloading(tag) => format!("Downloading {tag}…"),
-            UpdateStatus::Installing(tag) => format!("Restarting to {tag}…"),
+            UpdateStatus::Available(info) => {
+                tr_fmt("settings.general.update_available_fmt", &[("tag", &info.tag)])
+            }
+            UpdateStatus::Downloading(tag) => {
+                tr_fmt("settings.general.update_downloading_fmt", &[("tag", tag)])
+            }
+            UpdateStatus::Installing(tag) => {
+                tr_fmt("settings.general.update_restarting_fmt", &[("tag", tag)])
+            }
             _ => status_text.to_string(),
         };
         self.surface.draw_text(
@@ -5595,9 +5809,23 @@ impl SettingsWindowView {
             scale_alpha(tokens.text_primary, dim),
         );
 
-        self.draw_pill_switch(cfg, label, CONTENT_X + CONTENT_W - 14.0 - 36.0, cy - 10.0, on, dim);
+        let toggle_key = toggle_anim_key(&action);
+        self.draw_pill_switch(
+            cfg,
+            toggle_key,
+            CONTENT_X + CONTENT_W - 14.0 - 36.0,
+            cy - 10.0,
+            on,
+            dim,
+        );
         if enabled {
-            self.hits.push((row_r, HitTarget::Toggle { key: label, action }));
+            self.hits.push((
+                row_r,
+                HitTarget::Toggle {
+                    key: toggle_key,
+                    action,
+                },
+            ));
         }
     }
 
@@ -6137,6 +6365,14 @@ impl SettingsWindowView {
                     .fill_rounded_rect(rect_f(x + 2.0, y + 8.2, 4.8, 4.8), 1.0, col);
                 self.surface
                     .fill_rounded_rect(rect_f(x + 8.2, y + 8.2, 4.8, 4.8), 1.0, col);
+            }
+            RowIcon::Language => {
+                let cx = x + 7.5;
+                let cy = y + 7.5;
+                self.surface.stroke_ellipse(cx, cy, 5.4, 5.4, 1.3, col);
+                self.surface.stroke_ellipse(cx, cy, 2.4, 5.4, 1.15, col);
+                self.surface
+                    .draw_line(cx - 5.2, cy, cx + 5.2, cy, 1.15, col);
             }
             RowIcon::AiBlur => {
                 self.surface
@@ -7222,7 +7458,7 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 0,
             col: 0,
-            label: "Control",
+            label: tr("settings.legend.control"),
             caps: if intercept_win_a {
                 if global_shortcuts_enabled {
                     &[("Win+A", 42.0, true), ("Ctrl+Alt+C", 68.0, true)]
@@ -7238,7 +7474,7 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 0,
             col: 1,
-            label: "Monitor",
+            label: tr("settings.legend.monitor"),
             caps: if global_shortcuts_enabled {
                 &[("Ctrl+Alt+M", 70.0, true)]
             } else {
@@ -7248,7 +7484,7 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 1,
             col: 0,
-            label: "Clock",
+            label: tr("settings.legend.clock"),
             caps: if global_shortcuts_enabled {
                 &[("Ctrl+Alt+T", 68.0, true)]
             } else {
@@ -7258,7 +7494,7 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 1,
             col: 1,
-            label: "Island",
+            label: tr("settings.legend.island"),
             caps: if global_shortcuts_enabled {
                 &[("Ctrl+Alt+I", 66.0, true)]
             } else {
@@ -7268,7 +7504,7 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 2,
             col: 0,
-            label: "Settings",
+            label: tr("settings.legend.settings"),
             caps: if global_shortcuts_enabled {
                 &[("Ctrl+Alt+,", 66.0, true)]
             } else {
@@ -7278,13 +7514,13 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 2,
             col: 1,
-            label: "Dock",
+            label: tr("settings.legend.dock"),
             caps: &[("Ctrl+Alt+D", 68.0, true)],
         },
         ShortcutLegendEntry {
             row: 3,
             col: 0,
-            label: "Color",
+            label: tr("settings.legend.color"),
             caps: if global_shortcuts_enabled {
                 &[("Ctrl+Alt+P", 66.0, true)]
             } else {
@@ -7294,7 +7530,7 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 3,
             col: 1,
-            label: "Snip",
+            label: tr("settings.legend.snip"),
             caps: if global_shortcuts_enabled {
                 &[("Ctrl+Alt+S", 66.0, true)]
             } else {
@@ -7304,7 +7540,7 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 4,
             col: 0,
-            label: "OCR",
+            label: tr("settings.legend.ocr"),
             caps: if global_shortcuts_enabled {
                 &[("Ctrl+Alt+O", 68.0, true)]
             } else {
@@ -7314,7 +7550,7 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 4,
             col: 1,
-            label: "Clipboard",
+            label: tr("settings.legend.clipboard"),
             caps: if global_shortcuts_enabled {
                 &[("Ctrl+Alt+V", 68.0, true)]
             } else {
@@ -7324,7 +7560,7 @@ fn shortcut_legend_entries(
         ShortcutLegendEntry {
             row: 5,
             col: 0,
-            label: "Snap",
+            label: tr("settings.legend.snap"),
             caps: if global_shortcuts_enabled {
                 &[("Ctrl+Alt+Arrows", 98.0, true)]
             } else {
@@ -7336,6 +7572,8 @@ fn shortcut_legend_entries(
 
 #[derive(Debug, Clone, Copy)]
 struct GeneralTabGeometry {
+    scroll_top: f32,
+    scroll_h: f32,
     sys_label_y: f32,
     sys_card_y: f32,
     shortcuts_label_y: f32,
@@ -7345,19 +7583,44 @@ struct GeneralTabGeometry {
     maint_card_y: f32,
     #[cfg_attr(not(test), allow(dead_code))]
     maint_bottom: f32,
+    content_total_h: f32,
+}
+
+impl GeneralTabGeometry {
+    fn scroll_vp(&self) -> D2D_RECT_F {
+        rect_f(CONTENT_X, self.scroll_top, CONTENT_W, self.scroll_h)
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.content_total_h - self.scroll_h).max(0.0)
+    }
+}
+
+fn language_trough_rect(y: f32, h: f32) -> D2D_RECT_F {
+    let trough_w = 166.0;
+    let trough_h = (h - 6.0).clamp(20.0, 24.0);
+    let trough_x = CONTENT_X + CONTENT_W - 14.0 - trough_w;
+    let trough_y = y + (h - trough_h) * 0.5;
+    rect_f(trough_x, trough_y, trough_w, trough_h)
 }
 
 fn general_tab_geometry() -> GeneralTabGeometry {
     let header_span = SECTION_LABEL_H + GENERAL_LABEL_TO_CARD_GAP;
-    let sys_label_y = PREVIEW_Y + GENERAL_BRAND_H + GENERAL_GROUP_GAP;
+    let scroll_top = PREVIEW_Y + GENERAL_BRAND_H + GENERAL_GROUP_GAP;
+    let scroll_bottom = 462.0;
+    let scroll_h = scroll_bottom - scroll_top;
+    let sys_label_y = scroll_top;
     let sys_card_y = sys_label_y + header_span;
-    let shortcuts_label_y = sys_card_y + 2.0 * GENERAL_ROW_H + GENERAL_GROUP_GAP;
+    let shortcuts_label_y = sys_card_y + 3.0 * GENERAL_ROW_H + GENERAL_GROUP_GAP;
     let shortcuts_card_y = shortcuts_label_y + header_span;
     let legend_card_y = shortcuts_card_y + 3.0 * GENERAL_ROW_H + GENERAL_GROUP_GAP;
     let maint_label_y = legend_card_y + GENERAL_LEGEND_H + GENERAL_GROUP_GAP;
     let maint_card_y = maint_label_y + header_span;
     let maint_bottom = maint_card_y + GENERAL_MAINT_H;
+    let content_total_h = maint_bottom - scroll_top;
     GeneralTabGeometry {
+        scroll_top,
+        scroll_h,
         sys_label_y,
         sys_card_y,
         shortcuts_label_y,
@@ -7366,6 +7629,7 @@ fn general_tab_geometry() -> GeneralTabGeometry {
         maint_label_y,
         maint_card_y,
         maint_bottom,
+        content_total_h,
     }
 }
 
@@ -7533,46 +7797,76 @@ fn dock_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32, scroll: f32) -> Option<
 }
 
 #[cfg(test)]
-fn general_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAction> {
+fn language_segment_rects(y: f32, h: f32) -> [D2D_RECT_F; 3] {
+    let trough = language_trough_rect(y, h);
+    let pad = 2.5;
+    let seg_gap = 2.0;
+    let trough_w = trough.right - trough.left;
+    let trough_h = trough.bottom - trough.top;
+    let seg_w = (trough_w - pad * 2.0 - seg_gap * 2.0) / 3.0;
+    let seg_h = trough_h - pad * 2.0;
+    std::array::from_fn(|idx| {
+        rect_f(
+            trough.left + pad + idx as f32 * (seg_w + seg_gap),
+            trough.top + pad,
+            seg_w,
+            seg_h,
+        )
+    })
+}
+
+#[cfg(test)]
+fn general_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32, scroll: f32) -> Option<SettingsAction> {
     let geom = general_tab_geometry();
+    let scroll = scroll.clamp(0.0, geom.max_scroll());
+    if !point_in_rect(lx, ly, geom.scroll_vp()) {
+        return None;
+    }
+    let cy = ly + scroll;
     let (startup_r, auto_upd_r) = dock_paired_toggle_rects(geom.sys_card_y, GENERAL_ROW_H);
-    if point_in_rect(lx, ly, startup_r) {
+    if point_in_rect(lx, cy, startup_r) {
         return Some(SettingsAction::ToggleStartWithWindows);
     }
-    if point_in_rect(lx, ly, auto_upd_r) {
+    if point_in_rect(lx, cy, auto_upd_r) {
         return Some(SettingsAction::ToggleAutoCheckUpdates);
     }
     let (ai_blur_r, alt_tab_3d_r) =
         dock_paired_toggle_rects(geom.sys_card_y + GENERAL_ROW_H, GENERAL_ROW_H);
-    if point_in_rect(lx, ly, ai_blur_r) {
+    if point_in_rect(lx, cy, ai_blur_r) {
         return Some(SettingsAction::ToggleAiBlur);
     }
-    if point_in_rect(lx, ly, alt_tab_3d_r) {
+    if point_in_rect(lx, cy, alt_tab_3d_r) {
         return Some(SettingsAction::ToggleAltTab3D);
     }
+    let lang_segs = language_segment_rects(geom.sys_card_y + 2.0 * GENERAL_ROW_H, GENERAL_ROW_H);
+    for (idx, pref) in LanguagePref::ALL.into_iter().enumerate() {
+        if point_in_rect(lx, cy, lang_segs[idx]) {
+            return Some(SettingsAction::SetLanguage(pref));
+        }
+    }
     let (win_r, win_run_r) = dock_paired_toggle_rects(geom.shortcuts_card_y, GENERAL_ROW_H);
-    if point_in_rect(lx, ly, win_r) {
+    if point_in_rect(lx, cy, win_r) {
         return Some(SettingsAction::ToggleInterceptWinKey);
     }
-    if point_in_rect(lx, ly, win_run_r) {
+    if point_in_rect(lx, cy, win_run_r) {
         return Some(SettingsAction::ToggleInterceptWinR);
     }
     let (win_a_r, global_r) =
         dock_paired_toggle_rects(geom.shortcuts_card_y + GENERAL_ROW_H, GENERAL_ROW_H);
-    if point_in_rect(lx, ly, win_a_r) {
+    if point_in_rect(lx, cy, win_a_r) {
         return Some(SettingsAction::SetInterceptWinA(!cfg.intercept_win_a));
     }
-    if point_in_rect(lx, ly, global_r) {
+    if point_in_rect(lx, cy, global_r) {
         return Some(SettingsAction::SetGlobalShortcuts(
             !cfg.global_shortcuts_enabled,
         ));
     }
     let (_upd_r, reset_r, quit_r) =
         general_maint_button_rects(geom.maint_card_y, GENERAL_MAINT_H);
-    if point_in_rect(lx, ly, reset_r) {
+    if point_in_rect(lx, cy, reset_r) {
         return Some(SettingsAction::ResetDefaults);
     }
-    if point_in_rect(lx, ly, quit_r) {
+    if point_in_rect(lx, cy, quit_r) {
         return Some(SettingsAction::ExitChalzDock);
     }
     None
@@ -7580,12 +7874,12 @@ fn general_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAc
 
 fn scan_category_short_tag(category: ScanCategory) -> &'static str {
     match category {
-        ScanCategory::Ai => "AI",
-        ScanCategory::Education => "Edu",
-        ScanCategory::Dev => "Dev",
-        ScanCategory::Creative => "Art",
-        ScanCategory::Comms => "Chat",
-        ScanCategory::Gaming => "Game",
+        ScanCategory::Ai => tr("scanner.tag.ai"),
+        ScanCategory::Education => tr("scanner.tag.education"),
+        ScanCategory::Dev => tr("scanner.tag.dev"),
+        ScanCategory::Creative => tr("scanner.tag.creative"),
+        ScanCategory::Comms => tr("scanner.tag.comms"),
+        ScanCategory::Gaming => tr("scanner.tag.gaming"),
     }
 }
 
@@ -7868,15 +8162,17 @@ mod tests {
         const { assert!(SCAN_BTN_W + 8.0 + SCAN_QUICK_PIN_W + 8.0 + SCAN_UNDO_SIZE <= CONTENT_W) };
         const { assert!(SCAN_MERGE_W + 8.0 + SCAN_REPLACE_W <= CONTENT_W) };
 
-        // General tab: Brand (60..106) + SYSTEM (2x28) + SHORTCUTS (3x28) + Legend (96) + MAINTENANCE (34)
+        // General tab: Brand (60..106) + scrollable viewport (112..462) with SYSTEM (3x28) + SHORTCUTS (3x28) + Legend (100) + MAINTENANCE (34)
         let general_geom = general_tab_geometry();
         assert!(general_geom.sys_label_y > PREVIEW_Y + GENERAL_BRAND_H);
-        assert!(general_geom.shortcuts_label_y > general_geom.sys_card_y + 2.0 * GENERAL_ROW_H);
+        assert!(general_geom.shortcuts_label_y > general_geom.sys_card_y + 3.0 * GENERAL_ROW_H);
         assert!(general_geom.legend_card_y > general_geom.shortcuts_card_y + 3.0 * GENERAL_ROW_H);
         assert!(general_geom.maint_label_y > general_geom.legend_card_y + GENERAL_LEGEND_H);
-        assert!(general_geom.maint_bottom <= 462.0);
-        assert!(general_geom.maint_bottom <= max_bottom);
-        assert!(SETTINGS_H as f32 - general_geom.maint_bottom >= 8.0);
+        let general_scroll_bottom = general_geom.scroll_top + general_geom.scroll_h;
+        assert!(general_geom.maint_bottom - general_geom.max_scroll() <= 462.0);
+        assert!(general_scroll_bottom <= 462.0);
+        assert!(general_scroll_bottom <= max_bottom);
+        assert!(SETTINGS_H as f32 - general_scroll_bottom >= 8.0);
 
         // Left sidebar: 8 nav tabs + bottom footer buttons
         assert_eq!(SettingsTab::ALL.len(), 8);
@@ -8123,8 +8419,10 @@ mod tests {
             ..AppConfig::default()
         };
         let geom = general_tab_geometry();
-        assert!(geom.maint_bottom <= SETTINGS_H as f32 - 12.0);
-        assert!(geom.maint_bottom <= 462.0);
+        let scroll_bottom = geom.scroll_top + geom.scroll_h;
+        assert!(scroll_bottom <= SETTINGS_H as f32 - 12.0);
+        assert!(scroll_bottom <= 462.0);
+        assert!(geom.maint_bottom - geom.max_scroll() <= 462.0);
 
         let (win_r, win_run_r) = dock_paired_toggle_rects(geom.shortcuts_card_y, GENERAL_ROW_H);
         let (win_a_r, global_r) =
@@ -8140,6 +8438,7 @@ mod tests {
                 &cfg,
                 (win_a_r.left + win_a_r.right) * 0.5,
                 (win_a_r.top + win_a_r.bottom) * 0.5,
+                0.0,
             ),
             Some(SettingsAction::SetInterceptWinA(false))
         );
@@ -8148,6 +8447,7 @@ mod tests {
                 &cfg,
                 (global_r.left + global_r.right) * 0.5,
                 (global_r.top + global_r.bottom) * 0.5,
+                0.0,
             ),
             Some(SettingsAction::SetGlobalShortcuts(true))
         );
@@ -8158,6 +8458,25 @@ mod tests {
         assert!(reset_r.right < quit_r.left);
         assert!(quit_r.right <= CONTENT_X + CONTENT_W);
         assert!(quit_r.bottom <= geom.maint_bottom);
+        let max_scroll = geom.max_scroll();
+        assert_eq!(
+            general_tab_action_at(
+                &cfg,
+                (reset_r.left + reset_r.right) * 0.5,
+                (reset_r.top + reset_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ResetDefaults)
+        );
+        assert_eq!(
+            general_tab_action_at(
+                &cfg,
+                (quit_r.left + quit_r.right) * 0.5,
+                (quit_r.top + quit_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ExitChalzDock)
+        );
 
         // All 11 shortcut legend entries (incl. OCR, Clipboard, Snap) fit inside GENERAL_LEGEND_H with zero overlap
         let entries = shortcut_legend_entries(true, true);
@@ -8283,7 +8602,7 @@ mod tests {
     fn general_tab_system_row2_paired_ai_blur_and_alt_tab_3d_hit_cleanly() {
         let cfg = AppConfig::default();
         let geom = general_tab_geometry();
-        assert!(geom.maint_bottom <= 462.0);
+        assert!(geom.scroll_top + geom.scroll_h <= 462.0);
 
         let (ai_blur_r, alt_tab_3d_r) =
             dock_paired_toggle_rects(geom.sys_card_y + GENERAL_ROW_H, GENERAL_ROW_H);
@@ -8295,6 +8614,7 @@ mod tests {
                 &cfg,
                 (ai_blur_r.left + ai_blur_r.right) * 0.5,
                 (ai_blur_r.top + ai_blur_r.bottom) * 0.5,
+                0.0,
             ),
             Some(SettingsAction::ToggleAiBlur)
         );
@@ -8303,9 +8623,29 @@ mod tests {
                 &cfg,
                 (alt_tab_3d_r.left + alt_tab_3d_r.right) * 0.5,
                 (alt_tab_3d_r.top + alt_tab_3d_r.bottom) * 0.5,
+                0.0,
             ),
             Some(SettingsAction::ToggleAltTab3D)
         );
+
+        // Row 2: Language segmented control (Auto | EN | 中文) fits cleanly & hits all 3 options
+        let lang_row_y = geom.sys_card_y + 2.0 * GENERAL_ROW_H;
+        let lang_segs = language_segment_rects(lang_row_y, GENERAL_ROW_H);
+        for (idx, pref) in LanguagePref::ALL.into_iter().enumerate() {
+            assert!(lang_segs[idx].right <= CONTENT_X + CONTENT_W - 14.0 + 1e-4);
+            if idx + 1 < 3 {
+                assert!(lang_segs[idx].right < lang_segs[idx + 1].left);
+            }
+            assert_eq!(
+                general_tab_action_at(
+                    &cfg,
+                    (lang_segs[idx].left + lang_segs[idx].right) * 0.5,
+                    (lang_segs[idx].top + lang_segs[idx].bottom) * 0.5,
+                    0.0,
+                ),
+                Some(SettingsAction::SetLanguage(pref))
+            );
+        }
     }
 
     fn switcher_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAction> {

@@ -3,6 +3,7 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
     SurfaceRole, TextAlign, ThemeTokens,
 };
+use crate::i18n::{tr, tr_fmt};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -207,7 +208,9 @@ struct ClockPopupState {
 
 impl ClockPopupState {
     fn new(today: (i32, u32, u32), notes: CalendarNotesStore) -> Self {
-        let error_msg = notes.load_failed.then(|| "Could not read notes".to_string());
+        let error_msg = notes
+            .load_failed
+            .then(|| tr("popup.clock.read_error").to_string());
         Self {
             view_year: today.0,
             view_month: today.1,
@@ -342,7 +345,7 @@ impl ClockPopupState {
                     }
                     Ok(false) => false,
                     Err(_) => {
-                        self.error_msg = Some("Could not save note".to_string());
+                        self.error_msg = Some(tr("popup.clock.save_error").to_string());
                         true
                     }
                 }
@@ -392,7 +395,7 @@ impl ClockPopupState {
             }
             Ok(false) => false,
             Err(_) => {
-                self.error_msg = Some("Could not save note".to_string());
+                self.error_msg = Some(tr("popup.clock.save_error").to_string());
                 true
             }
         }
@@ -614,7 +617,7 @@ impl ClockPopupView {
             },
         );
         self.surface.draw_text(
-            "Today",
+            tr("popup.clock.today"),
             &self.fmt_btn,
             today_btn,
             if !viewing_today || today_hov {
@@ -869,7 +872,7 @@ impl ClockPopupView {
         // Selected-day heading + note count
         let (sy, sm, sd) = self.state.selected_date;
         let sel_heading = if (sy, sm, sd) == (today_y, today_m, today_d) {
-            "Today".to_string()
+            tr("popup.clock.today").to_string()
         } else {
             let dow = day_of_week(sy, sm, sd) as usize;
             format!(
@@ -890,9 +893,10 @@ impl ClockPopupView {
         let day_notes: Vec<String> = self.state.notes.notes_for(sy, sm, sd).to_vec();
         if !day_notes.is_empty() {
             let count_lbl = if day_notes.len() == 1 {
-                "1 note".to_string()
+                tr("popup.clock.one_note").to_string()
             } else {
-                format!("{} notes", day_notes.len())
+                let cnt = day_notes.len().to_string();
+                tr_fmt("popup.clock.n_notes", &[("count", &cnt)])
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -925,7 +929,7 @@ impl ClockPopupView {
 
         if day_notes.is_empty() {
             self.surface.draw_text(
-                "No notes yet",
+                tr("popup.clock.no_notes"),
                 &self.fmt_empty,
                 rect_f(rx, 179.0, rw, 22.0),
                 (0.92, 0.95, 1.0, 0.95),
@@ -1064,14 +1068,14 @@ impl ClockPopupView {
                 }
                 let placeholder_r = rect_f(text_r.left + 5.5, text_r.top, 124.5, 30.0);
                 self.surface.draw_text(
-                    "Add note...",
+                    tr("popup.clock.add_note"),
                     &self.fmt_input,
                     placeholder_r,
                     (0.86, 0.90, 0.96, 0.92),
                 );
             } else {
                 self.surface.draw_text(
-                    "Add note...",
+                    tr("popup.clock.add_note"),
                     &self.fmt_input,
                     text_r,
                     (0.86, 0.90, 0.96, 0.92),
