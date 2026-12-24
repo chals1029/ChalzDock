@@ -16,7 +16,7 @@ use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
 use crate::config::{
     AppConfig, DockPosition, DockStackConfig, SavedWeatherLocation, SpotlightHotkey, StackColor,
-    StackIcon, StartPinnedApp, MAX_DOCK_STACKS,
+    StackIcon, StartPinnedApp, WallpaperFit, MAX_DOCK_STACKS,
 };
 use crate::dock::{
     badge_keys_for_app_item, decode_custom_stack_icon, normalize_badge_app_key, DockAction,
@@ -94,6 +94,10 @@ use crate::sys::run_dialog::{
 use crate::sys::updater::{
     check_latest_release, download_and_stage_update, is_safe_release_url,
     spawn_apply_update_helper, StagedUpdate, UpdateInfo, UpdateStatus,
+};
+use crate::sys::wallpaper::{
+    apply_static_wallpaper, apply_wallpaper_fit_latest, browse_for_wallpaper_image,
+    open_chalzwall_or_download, ChalzWallLaunch, WallpaperFitApplyStatus,
 };
 use crate::sys::media::{MediaCommand, MediaService};
 use crate::sys::notifications::{NotificationService, SystemNotification};
@@ -4049,6 +4053,80 @@ fn spawn_stack_icon_picker(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WallpaperPickerOutcome {
+    Cancelled,
+    Applied,
+    Failed(String),
+}
+
+struct PendingWallpaperPicker {
+    disabled_settings: bool,
+    rx: mpsc::Receiver<WallpaperPickerOutcome>,
+}
+
+fn poll_wallpaper_picker_rx(
+    slot: &mut Option<PendingWallpaperPicker>,
+) -> Option<(bool, WallpaperPickerOutcome)> {
+    let state = slot.as_ref()?.rx.try_recv();
+    match state {
+        Ok(outcome) => {
+            let pending = slot.take()?;
+            Some((pending.disabled_settings, outcome))
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            let pending = slot.take()?;
+            Some((pending.disabled_settings, WallpaperPickerOutcome::Cancelled))
+        }
+        Err(mpsc::TryRecvError::Empty) => None,
+    }
+}
+
+fn spawn_wallpaper_picker(
+    owner: HWND,
+    fit: WallpaperFit,
+    disable_settings_hwnd: Option<HWND>,
+    slot: &mut Option<PendingWallpaperPicker>,
+) -> std::io::Result<()> {
+    if let Some(shwnd) = disable_settings_hwnd {
+        release_settings_capture(shwnd);
+        unsafe {
+            let _ = EnableWindow(shwnd, false);
+        }
+    }
+    let owner_raw = owner.0 as isize;
+    let (tx, rx) = mpsc::channel::<WallpaperPickerOutcome>();
+    match std::thread::Builder::new()
+        .name("wallpaper-picker".into())
+        .spawn(move || {
+            let owner_hwnd = HWND(owner_raw as *mut std::ffi::c_void);
+            let outcome = match browse_for_wallpaper_image(owner_hwnd) {
+                Some(path) => match apply_static_wallpaper(&path, fit) {
+                    Ok(_) => WallpaperPickerOutcome::Applied,
+                    Err(err) => WallpaperPickerOutcome::Failed(err),
+                },
+                None => WallpaperPickerOutcome::Cancelled,
+            };
+            let _ = tx.send(outcome);
+        }) {
+        Ok(_) => {
+            *slot = Some(PendingWallpaperPicker {
+                disabled_settings: disable_settings_hwnd.is_some(),
+                rx,
+            });
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(shwnd) = disable_settings_hwnd {
+                unsafe {
+                    let _ = EnableWindow(shwnd, true);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 fn spawn_stack_custom_icons_loader(
     stacks: &[DockStackConfig],
 ) -> Option<mpsc::Receiver<(String, Option<RawIcon>)>> {
@@ -6219,6 +6297,11 @@ fn main() {
     let mut screen_tool_overlay: Option<ScreenToolOverlay> = None;
     let mut folder_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>> = None;
     let mut icon_picker_rx: Option<PendingIconPicker> = None;
+    let mut wallpaper_picker_rx: Option<PendingWallpaperPicker> = None;
+    let (wallpaper_fit_tx, wallpaper_fit_rx) =
+        mpsc::channel::<(u64, WallpaperFit, Result<WallpaperFitApplyStatus, String>)>();
+    let wallpaper_fit_latest_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (chalzwall_tx, chalzwall_rx) = mpsc::channel::<Result<ChalzWallLaunch, String>>();
     let mut convert_picker_rx: Option<mpsc::Receiver<Vec<PathBuf>>> = None;
     let mut convert_dir_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>> = None;
     let mut qr_files_picker_rx: Option<mpsc::Receiver<Vec<PathBuf>>> = None;
@@ -8720,7 +8803,9 @@ fn main() {
                     if !settings_visible {
                         continue;
                     }
-                    if (folder_picker_rx.is_some() || icon_picker_rx.is_some())
+                    if (folder_picker_rx.is_some()
+                        || icon_picker_rx.is_some()
+                        || wallpaper_picker_rx.is_some())
                         && !matches!(event, UiEvent::SettingsPaint)
                     {
                         continue;
@@ -8793,6 +8878,7 @@ fn main() {
                             if cfg.dock_stacks.len() < MAX_DOCK_STACKS
                                 && folder_picker_rx.is_none()
                                 && icon_picker_rx.is_none()
+                                && wallpaper_picker_rx.is_none()
                             {
                                 release_settings_capture(settings_hwnd);
                                 unsafe {
@@ -9006,6 +9092,58 @@ fn main() {
                                 &mut scan_status_note,
                                 try_save_pinned_apps,
                             );
+                            continue;
+                        }
+                        SettingsAction::PickWallpaperImage => {
+                            if folder_picker_rx.is_none()
+                                && icon_picker_rx.is_none()
+                                && wallpaper_picker_rx.is_none()
+                            {
+                                if let Err(err) = spawn_wallpaper_picker(
+                                    settings_hwnd,
+                                    cfg.wallpaper_fit,
+                                    Some(settings_hwnd),
+                                    &mut wallpaper_picker_rx,
+                                ) {
+                                    eprintln!("[wallpaper] failed to spawn wallpaper picker: {err}");
+                                    requeue_interrupted_notification(
+                                        island_view.has_notification_toast(),
+                                        &mut active_notif,
+                                        &mut pending_notifs,
+                                        &mut resume_pending_notif,
+                                    );
+                                    island_view.post_toast(
+                                        crate::i18n::tr("toast.wallpaper.error.title").into(),
+                                        crate::i18n::tr("toast.wallpaper.error.body").into(),
+                                        3400,
+                                    );
+                                    force_island_render = true;
+                                }
+                            }
+                            continue;
+                        }
+                        SettingsAction::OpenChalzWall => {
+                            let tx = chalzwall_tx.clone();
+                            if let Err(err) = std::thread::Builder::new()
+                                .name("chalzwall-launch".into())
+                                .spawn(move || {
+                                    let _ = tx.send(open_chalzwall_or_download());
+                                })
+                            {
+                                eprintln!("[wallpaper] failed to spawn chalzwall launcher: {err}");
+                                requeue_interrupted_notification(
+                                    island_view.has_notification_toast(),
+                                    &mut active_notif,
+                                    &mut pending_notifs,
+                                    &mut resume_pending_notif,
+                                );
+                                island_view.post_toast(
+                                    crate::i18n::tr("toast.chalzwall.error.title").into(),
+                                    crate::i18n::tr("toast.chalzwall.error.body").into(),
+                                    3200,
+                                );
+                                force_island_render = true;
+                            }
                             continue;
                         }
                         _ => {}
@@ -9372,6 +9510,34 @@ fn main() {
 
                     if cfg.acrylic_backdrop != old_acrylic {
                         sync_all_popup_backdrops(&cfg, &popup_hwnds);
+                    }
+                    if let SettingsAction::SetWallpaperFit(fit) = action {
+                        let gen_id = wallpaper_fit_latest_gen
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                            + 1;
+                        let latest = std::sync::Arc::clone(&wallpaper_fit_latest_gen);
+                        let tx = wallpaper_fit_tx.clone();
+                        if let Err(err) = std::thread::Builder::new()
+                            .name("wallpaper-fit".into())
+                            .spawn(move || {
+                                let res = apply_wallpaper_fit_latest(fit, gen_id, &latest);
+                                let _ = tx.send((gen_id, fit, res));
+                            })
+                        {
+                            eprintln!("[wallpaper] failed to spawn fit worker: {err}");
+                            requeue_interrupted_notification(
+                                island_view.has_notification_toast(),
+                                &mut active_notif,
+                                &mut pending_notifs,
+                                &mut resume_pending_notif,
+                            );
+                            island_view.post_toast(
+                                crate::i18n::tr("toast.wallpaper.error.title").into(),
+                                crate::i18n::tr("toast.wallpaper.error.body").into(),
+                                3400,
+                            );
+                            force_island_render = true;
+                        }
                     }
                     if matches!(
                         action,
@@ -11583,7 +11749,10 @@ fn main() {
                             }
                             StackAction::PickStackCustomIcon(id) => {
                                 close_stack_popup(&mut stack_pop, stack_hwnd);
-                                if folder_picker_rx.is_none() && icon_picker_rx.is_none() {
+                                if folder_picker_rx.is_none()
+                                    && icon_picker_rx.is_none()
+                                    && wallpaper_picker_rx.is_none()
+                                {
                                     spawn_stack_icon_picker(
                                         id,
                                         HWND::default(),
@@ -11619,7 +11788,10 @@ fn main() {
                         match act {
                             StackAction::PickStackCustomIcon(id) => {
                                 close_stack_popup(&mut stack_pop, stack_hwnd);
-                                if folder_picker_rx.is_none() && icon_picker_rx.is_none() {
+                                if folder_picker_rx.is_none()
+                                    && icon_picker_rx.is_none()
+                                    && wallpaper_picker_rx.is_none()
+                                {
                                     spawn_stack_icon_picker(
                                         id,
                                         HWND::default(),
@@ -12254,7 +12426,10 @@ fn main() {
                     }
                 }
                 UiEvent::HotkeySettings => {
-                    if folder_picker_rx.is_some() || icon_picker_rx.is_some() {
+                    if folder_picker_rx.is_some()
+                        || icon_picker_rx.is_some()
+                        || wallpaper_picker_rx.is_some()
+                    {
                         continue;
                     }
                     if settings_visible {
@@ -13944,6 +14119,133 @@ fn main() {
             }
         }
 
+        if let Some((disabled_settings, outcome)) =
+            poll_wallpaper_picker_rx(&mut wallpaper_picker_rx)
+        {
+            if disabled_settings {
+                unsafe {
+                    let _ = EnableWindow(settings_hwnd, true);
+                }
+            }
+            match outcome {
+                WallpaperPickerOutcome::Applied => {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.wallpaper.updated.title").into(),
+                        crate::i18n::tr("toast.wallpaper.updated.body").into(),
+                        2800,
+                    );
+                    push_event(UiEvent::WallpaperChanged);
+                    force_island_render = true;
+                    settings_dirty = true;
+                }
+                WallpaperPickerOutcome::Failed(err) => {
+                    eprintln!("[wallpaper] failed to apply static wallpaper: {err}");
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.wallpaper.error.title").into(),
+                        crate::i18n::tr("toast.wallpaper.error.body").into(),
+                        3400,
+                    );
+                    force_island_render = true;
+                }
+                WallpaperPickerOutcome::Cancelled => {}
+            }
+            if disabled_settings && settings_visible {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(std::process::id());
+                    let _ = SetForegroundWindow(settings_hwnd);
+                }
+                settings_dirty = true;
+            }
+        }
+
+        while let Ok((gen_id, fit, res)) = wallpaper_fit_rx.try_recv() {
+            if gen_id != wallpaper_fit_latest_gen.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            match res {
+                Ok(WallpaperFitApplyStatus::SkippedStale) => {}
+                Ok(WallpaperFitApplyStatus::Applied) => {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.wallpaper.updated.title").into(),
+                        crate::i18n::tr_fmt(
+                            "toast.wallpaper.fit_updated.body",
+                            &[("fit", fit.label())],
+                        ),
+                        2400,
+                    );
+                    push_event(UiEvent::WallpaperChanged);
+                    force_island_render = true;
+                }
+                Err(err) => {
+                    eprintln!("[wallpaper] failed to apply wallpaper fit: {err}");
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.wallpaper.error.title").into(),
+                        crate::i18n::tr("toast.wallpaper.error.body").into(),
+                        3400,
+                    );
+                    force_island_render = true;
+                }
+            }
+        }
+
+        while let Ok(res) = chalzwall_rx.try_recv() {
+            requeue_interrupted_notification(
+                island_view.has_notification_toast(),
+                &mut active_notif,
+                &mut pending_notifs,
+                &mut resume_pending_notif,
+            );
+            match res {
+                Ok(ChalzWallLaunch::Launched) => {
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.chalzwall.opening.title").into(),
+                        crate::i18n::tr("toast.chalzwall.opening.body").into(),
+                        2600,
+                    );
+                }
+                Ok(ChalzWallLaunch::OpenedDownload) => {
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.chalzwall.download.title").into(),
+                        crate::i18n::tr("toast.chalzwall.download.body").into(),
+                        3000,
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[wallpaper] failed to open ChalzWall: {err}");
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.chalzwall.error.title").into(),
+                        crate::i18n::tr("toast.chalzwall.error.body").into(),
+                        3200,
+                    );
+                }
+            }
+            force_island_render = true;
+        }
+
         if let Some(rx) = stack_icons_rx.as_ref() {
             let mut disconnected = false;
             let mut updated = false;
@@ -15366,6 +15668,7 @@ fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> b
         SettingsAction::SetDockClickExpose(v) => cfg.dock_click_expose_enabled = *v,
         SettingsAction::RemoveDockStack(id) => cfg.dock_stacks.retain(|s| s.id != *id),
         SettingsAction::ToggleAcrylic => cfg.acrylic_backdrop = !cfg.acrylic_backdrop,
+        SettingsAction::SetWallpaperFit(fit) => cfg.wallpaper_fit = *fit,
         SettingsAction::SetTheme(preset) => cfg.select_theme(*preset),
         SettingsAction::ToggleGlassLiveRefraction => {
             cfg.glass_live_refraction = !cfg.glass_live_refraction;
@@ -15445,7 +15748,11 @@ fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> b
             cfg.auto_check_updates = !cfg.auto_check_updates;
         }
         SettingsAction::SetLanguage(lang) => cfg.language = *lang,
-        SettingsAction::ResetDefaults => *cfg = AppConfig::default(),
+        SettingsAction::ResetDefaults => {
+            let preserved_wallpaper_fit = cfg.wallpaper_fit;
+            *cfg = AppConfig::default();
+            cfg.wallpaper_fit = preserved_wallpaper_fit;
+        }
         _ => return false,
     }
     true
@@ -18464,6 +18771,51 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_picker_rx_handles_result_and_worker_disconnect() {
+        let (tx, rx) = mpsc::channel();
+        let mut slot = Some(PendingWallpaperPicker {
+            disabled_settings: true,
+            rx,
+        });
+        assert!(poll_wallpaper_picker_rx(&mut slot).is_none());
+        assert!(slot.is_some());
+
+        tx.send(WallpaperPickerOutcome::Applied).unwrap();
+        assert_eq!(
+            poll_wallpaper_picker_rx(&mut slot),
+            Some((true, WallpaperPickerOutcome::Applied))
+        );
+        assert!(slot.is_none());
+
+        let (tx_err, rx_err) = mpsc::channel();
+        let mut slot_err = Some(PendingWallpaperPicker {
+            disabled_settings: true,
+            rx: rx_err,
+        });
+        tx_err
+            .send(WallpaperPickerOutcome::Failed("bad image".into()))
+            .unwrap();
+        assert_eq!(
+            poll_wallpaper_picker_rx(&mut slot_err),
+            Some((true, WallpaperPickerOutcome::Failed("bad image".into())))
+        );
+        assert!(slot_err.is_none());
+
+        // Worker panic/disconnect yields Cancelled so Settings always re-enables
+        let (tx_drop, rx_drop) = mpsc::channel::<WallpaperPickerOutcome>();
+        let mut slot_drop = Some(PendingWallpaperPicker {
+            disabled_settings: true,
+            rx: rx_drop,
+        });
+        drop(tx_drop);
+        assert_eq!(
+            poll_wallpaper_picker_rx(&mut slot_drop),
+            Some((true, WallpaperPickerOutcome::Cancelled))
+        );
+        assert!(slot_drop.is_none());
+    }
+
+    #[test]
     fn icon_picker_rx_and_cycle_stack_icon_clear_custom_path() {
         let (tx, rx) = mpsc::channel();
         let mut slot = Some(PendingIconPicker {
@@ -20910,5 +21262,50 @@ mod tests {
         });
         let sig_after = dock_items_signature(&[item]);
         assert_ne!(sig_before, sig_after);
+    }
+
+    #[test]
+    fn settings_transaction_rolls_back_wallpaper_fit_on_save_failure() {
+        let mut cfg = AppConfig {
+            wallpaper_fit: WallpaperFit::Fill,
+            ..AppConfig::default()
+        };
+        let mut reg = Some(SpotlightHotkey::AltSpace);
+        let mut backend = FakeSettingsBackend::new(reg);
+        backend.save_ok = false;
+
+        let out_abort = execute_settings_transaction(
+            &SettingsAction::SetWallpaperFit(WallpaperFit::Fit),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(
+            out_abort,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        assert_eq!(cfg.wallpaper_fit, WallpaperFit::Fill);
+
+        backend.save_ok = true;
+        let out_ok = execute_settings_transaction(
+            &SettingsAction::SetWallpaperFit(WallpaperFit::Center),
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(out_ok, SettingsTxOutcome::Committed { .. }));
+        assert_eq!(cfg.wallpaper_fit, WallpaperFit::Center);
+
+        // ResetDefaults must preserve current wallpaper_fit so Dock reset never desyncs Windows wallpaper fit.
+        let out_reset = execute_settings_transaction(
+            &SettingsAction::ResetDefaults,
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert!(matches!(out_reset, SettingsTxOutcome::Committed { .. }));
+        assert_eq!(cfg.wallpaper_fit, WallpaperFit::Center);
     }
 }

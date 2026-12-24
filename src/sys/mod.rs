@@ -18,6 +18,7 @@ pub mod stats;
 pub mod storage;
 #[allow(dead_code)]
 pub mod updater;
+pub mod wallpaper;
 pub mod weather;
 
 // Shared local civil calendar for Screen Time and CLI log analytics.

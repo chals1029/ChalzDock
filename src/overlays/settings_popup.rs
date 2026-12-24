@@ -1,6 +1,6 @@
 use crate::config::{
     AppConfig, DockPosition, DockStackConfig, IslandVisibilityMode, LanguagePref, SpotlightHotkey,
-    StackColor, StackIcon, ThemePreset, WidgetPlacement, MAX_DOCK_STACKS,
+    StackColor, StackIcon, ThemePreset, WallpaperFit, WidgetPlacement, MAX_DOCK_STACKS,
 };
 use crate::dock::{draw_glossy_stack_squircle, draw_stack_glyph_preview};
 use crate::gfx::dcomp::{
@@ -146,6 +146,9 @@ pub enum SettingsAction {
     RemoveDockStack(String),
     OpenStackCustomizer(String),
     ToggleAcrylic,
+    PickWallpaperImage,
+    SetWallpaperFit(WallpaperFit),
+    OpenChalzWall,
     SetTheme(ThemePreset),
     ToggleGlassLiveRefraction,
     SetGlassRefraction(f32),
@@ -374,6 +377,7 @@ enum SegmentedKind {
     Language,
     SpotlightHotkey,
     ThemePreset,
+    WallpaperFit,
     WidgetMedia,
     WidgetWeather,
     WidgetAi,
@@ -416,6 +420,8 @@ enum RowIcon {
     AppExpose,
     Folder,
     Acrylic,
+    Wallpaper,
+    LiveVideo,
     LiveRefract,
     Refraction,
     Chromatic,
@@ -4305,15 +4311,19 @@ impl SettingsWindowView {
     fn draw_surface_tab(&mut self, cfg: &AppConfig) {
         self.draw_surface_preview(cfg);
 
+        let geom = surface_tab_geometry();
+        let tokens = ThemeTokens::from_config(cfg);
+
         // TRANSLUCENCY card (y: 170..250, 2 x 40px)
-        let tr_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
-        self.draw_section_label(cfg, tr("settings.section.translucency"), tr_label_y);
-        let tr_card_y = tr_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 170.0
-        self.draw_card(cfg, rect_f(CONTENT_X, tr_card_y, CONTENT_W, 2.0 * ROW_H));
+        self.draw_section_label(cfg, tr("settings.section.translucency"), geom.tr_label_y);
+        self.draw_card(
+            cfg,
+            rect_f(CONTENT_X, geom.tr_card_y, CONTENT_W, 2.0 * ROW_H),
+        );
 
         self.draw_slider_row(
             cfg,
-            tr_card_y,
+            geom.tr_card_y,
             ROW_H,
             RowIcon::Opacity,
             tr("settings.surface.dock_opacity"),
@@ -4323,10 +4333,10 @@ impl SettingsWindowView {
             true,
             1.0,
         );
-        self.draw_row_divider(cfg, tr_card_y + ROW_H);
+        self.draw_row_divider(cfg, geom.tr_card_y + ROW_H);
         self.draw_slider_row(
             cfg,
-            tr_card_y + ROW_H,
+            geom.tr_card_y + ROW_H,
             ROW_H,
             RowIcon::Opacity,
             tr("settings.surface.island_opacity"),
@@ -4338,20 +4348,166 @@ impl SettingsWindowView {
         );
 
         // MATERIAL card (y: 284..324, 1 x 40px)
-        let mat_label_y = tr_card_y + 2.0 * ROW_H + GROUP_GAP; // 264.0
-        self.draw_section_label(cfg, tr("settings.section.material"), mat_label_y);
-        let mat_card_y = mat_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 284.0
-        self.draw_card(cfg, rect_f(CONTENT_X, mat_card_y, CONTENT_W, ROW_H));
+        self.draw_section_label(cfg, tr("settings.section.material"), geom.mat_label_y);
+        self.draw_card(cfg, rect_f(CONTENT_X, geom.mat_card_y, CONTENT_W, ROW_H));
 
         self.draw_toggle_row(
             cfg,
-            mat_card_y,
+            geom.mat_card_y,
             ROW_H,
             RowIcon::Acrylic,
             tr("settings.surface.acrylic_popups"),
             cfg.acrylic_backdrop,
             SettingsAction::ToggleAcrylic,
         );
+
+        // WALLPAPER card (y: 358..438, 2 x 40px)
+        self.draw_section_label(cfg, tr("settings.section.wallpaper"), geom.wall_label_y);
+        self.draw_card(
+            cfg,
+            rect_f(CONTENT_X, geom.wall_card_y, CONTENT_W, 2.0 * ROW_H),
+        );
+
+        let icon_col = if tokens.is_liquid {
+            tokens.text_secondary
+        } else {
+            ICON_GLYPH
+        };
+
+        // Row 1 (y: 358..398): Wallpaper + Fill | Fit | Center + icon-only Browse button
+        {
+            let y = geom.wall_row1_y;
+            let cy = y + ROW_H * 0.5;
+            let (fit_trough, _, browse_r) = surface_wallpaper_row1_rects(y);
+
+            self.draw_row_icon(RowIcon::Wallpaper, CONTENT_X + 14.0, cy - 7.5, icon_col);
+            let label_w = (fit_trough.left - (CONTENT_X + 38.0) - 8.0).max(80.0);
+            self.surface.draw_text_themed(
+                cfg,
+                tr("settings.surface.wallpaper"),
+                &self.fmt_label,
+                rect_f(CONTENT_X + 38.0, y, label_w, ROW_H),
+                tokens.text_primary,
+            );
+
+            let fit_options: Vec<(&str, SettingsAction)> = WallpaperFit::ALL
+                .into_iter()
+                .map(|fit| (fit.label(), SettingsAction::SetWallpaperFit(fit)))
+                .collect();
+            let fit_selected = WallpaperFit::ALL
+                .into_iter()
+                .position(|fit| fit == cfg.wallpaper_fit);
+            self.draw_segmented_control(
+                cfg,
+                SegmentedKind::WallpaperFit,
+                fit_trough,
+                7.5,
+                2.5,
+                2.0,
+                &fit_options,
+                fit_selected,
+                true,
+                1.0,
+            );
+
+            // Right-aligned icon-only browse button (DESIGN.md Rule #2)
+            let browse_hov = self.is_hovered(browse_r);
+            let (b_fill, b_border, b_fg) = if browse_hov {
+                (PLATINUM_FILL, (1.0, 1.0, 1.0, 0.40), OBSIDIAN_INK)
+            } else {
+                (
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.12 } else { 0.065 }),
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.22 } else { 0.12 }),
+                    tokens.text_primary,
+                )
+            };
+            self.surface.fill_rounded_rect(browse_r, 7.0, b_fill);
+            self.surface
+                .stroke_rounded_rect(browse_r, 7.0, 0.9, b_border);
+            self.draw_row_icon(
+                RowIcon::Folder,
+                (browse_r.left + browse_r.right) * 0.5 - 7.5,
+                (browse_r.top + browse_r.bottom) * 0.5 - 7.5,
+                b_fg,
+            );
+            self.hits.push((
+                browse_r,
+                HitTarget::Action(SettingsAction::PickWallpaperImage),
+            ));
+        }
+
+        // Row 2 (y: 398..438): Live Video + right-aligned ChalzWall status pill
+        self.draw_row_divider(cfg, geom.wall_row2_y);
+        {
+            let y = geom.wall_row2_y;
+            let cy = y + ROW_H * 0.5;
+            let (row_r, pill_r) = surface_wallpaper_row2_rects(y);
+            let hovered = self.is_hovered(row_r);
+
+            if hovered {
+                self.surface.fill_rounded_rect(
+                    row_r,
+                    8.5,
+                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.045 }),
+                );
+            }
+            self.draw_row_icon(RowIcon::LiveVideo, CONTENT_X + 14.0, cy - 7.5, icon_col);
+            let label_w = (pill_r.left - (CONTENT_X + 38.0) - 8.0).max(100.0);
+            self.surface.draw_text_themed(
+                cfg,
+                tr("settings.surface.live_video"),
+                &self.fmt_label,
+                rect_f(CONTENT_X + 38.0, y, label_w, ROW_H),
+                tokens.text_primary,
+            );
+
+            // Subtle monochrome ChalzWall pill + crisp external-launch chevron
+            let pill_fill = if hovered {
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.11 })
+            } else {
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.055 })
+            };
+            let pill_border = if hovered {
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.30 } else { 0.20 })
+            } else {
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.18 } else { 0.10 })
+            };
+            let pill_fg = if hovered {
+                TEXT_HERO
+            } else if tokens.is_liquid {
+                tokens.text_primary
+            } else {
+                TEXT_VALUE
+            };
+            self.surface.fill_rounded_rect(pill_r, 7.0, pill_fill);
+            self.surface
+                .stroke_rounded_rect(pill_r, 7.0, 0.9, pill_border);
+            self.surface.draw_text(
+                "ChalzWall",
+                &self.fmt_chip,
+                rect_f(
+                    pill_r.left + 8.0,
+                    pill_r.top,
+                    (pill_r.right - pill_r.left) - 24.0,
+                    pill_r.bottom - pill_r.top,
+                ),
+                pill_fg,
+            );
+            // Crisp external-launch arrow (↗) inside the right side of the pill
+            let ax = pill_r.right - 14.0;
+            let ay = (pill_r.top + pill_r.bottom) * 0.5;
+            self.surface
+                .draw_line(ax - 3.0, ay + 3.0, ax + 3.0, ay - 3.0, 1.25, pill_fg);
+            self.surface
+                .draw_line(ax - 1.5, ay - 3.0, ax + 3.0, ay - 3.0, 1.25, pill_fg);
+            self.surface
+                .draw_line(ax + 3.0, ay - 3.0, ax + 3.0, ay + 1.5, 1.25, pill_fg);
+
+            self.hits.push((
+                row_r,
+                HitTarget::Action(SettingsAction::OpenChalzWall),
+            ));
+        }
     }
 
     fn draw_scan_tab(&mut self, cfg: &AppConfig, scan: &ScanUiState<'_>) {
@@ -6227,6 +6383,39 @@ impl SettingsWindowView {
                     col,
                 );
             }
+            RowIcon::Wallpaper => {
+                // Crisp 15x15 monochrome picture frame + sun + mountain ridge
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.5, y + 2.4, 12.0, 10.2),
+                    2.0,
+                    1.25,
+                    col,
+                );
+                self.surface.fill_ellipse(x + 4.8, y + 5.5, 1.15, 1.15, col);
+                self.surface
+                    .draw_line(x + 3.0, y + 11.2, x + 6.4, y + 7.6, 1.2, col);
+                self.surface
+                    .draw_line(x + 6.4, y + 7.6, x + 8.6, y + 9.8, 1.2, col);
+                self.surface
+                    .draw_line(x + 8.6, y + 9.8, x + 10.5, y + 7.2, 1.2, col);
+                self.surface
+                    .draw_line(x + 10.5, y + 7.2, x + 12.4, y + 11.2, 1.2, col);
+            }
+            RowIcon::LiveVideo => {
+                // Crisp 15x15 monochrome video frame + centered play triangle
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 1.5, y + 2.4, 12.0, 10.2),
+                    2.0,
+                    1.25,
+                    col,
+                );
+                self.surface
+                    .draw_line(x + 6.0, y + 5.0, x + 6.0, y + 10.0, 1.25, col);
+                self.surface
+                    .draw_line(x + 6.0, y + 5.0, x + 10.4, y + 7.5, 1.25, col);
+                self.surface
+                    .draw_line(x + 10.4, y + 7.5, x + 6.0, y + 10.0, 1.25, col);
+            }
             RowIcon::LiveRefract => {
                 // Live monitor frame + optical droplet lens inside
                 self.surface.stroke_rounded_rect(
@@ -7977,6 +8166,113 @@ fn lerp_rgba(
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SurfaceTabGeometry {
+    tr_label_y: f32,
+    tr_card_y: f32,
+    mat_label_y: f32,
+    mat_card_y: f32,
+    wall_label_y: f32,
+    wall_card_y: f32,
+    wall_row1_y: f32,
+    wall_row2_y: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    wallpaper_bottom: f32,
+}
+
+fn surface_tab_geometry() -> SurfaceTabGeometry {
+    let header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
+    let tr_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP; // 150.0
+    let tr_card_y = tr_label_y + header_span; // 170.0
+    let mat_label_y = tr_card_y + 2.0 * ROW_H + GROUP_GAP; // 264.0
+    let mat_card_y = mat_label_y + header_span; // 284.0
+    let wall_label_y = mat_card_y + ROW_H + GROUP_GAP; // 338.0
+    let wall_card_y = wall_label_y + header_span; // 358.0
+    let wall_row1_y = wall_card_y; // 358.0
+    let wall_row2_y = wall_card_y + ROW_H; // 398.0
+    let wallpaper_bottom = wall_card_y + 2.0 * ROW_H; // 438.0
+    SurfaceTabGeometry {
+        tr_label_y,
+        tr_card_y,
+        mat_label_y,
+        mat_card_y,
+        wall_label_y,
+        wall_card_y,
+        wall_row1_y,
+        wall_row2_y,
+        wallpaper_bottom,
+    }
+}
+
+fn surface_wallpaper_row1_rects(row_y: f32) -> (D2D_RECT_F, [D2D_RECT_F; 3], D2D_RECT_F) {
+    let cy = row_y + ROW_H * 0.5;
+    let browse_w = 28.0;
+    let browse_h = 26.0;
+    let browse_x = CONTENT_X + CONTENT_W - 14.0 - browse_w;
+    let browse_r = rect_f(browse_x, cy - browse_h * 0.5, browse_w, browse_h);
+
+    let trough_w = 186.0;
+    let trough_h = 26.0;
+    let gap = 8.0;
+    let trough_x = browse_x - gap - trough_w;
+    let trough = rect_f(trough_x, cy - trough_h * 0.5, trough_w, trough_h);
+
+    let pad = 2.5;
+    let seg_gap = 2.0;
+    let seg_w = (trough_w - pad * 2.0 - seg_gap * 2.0) / 3.0;
+    let seg_h = trough_h - pad * 2.0;
+    let segs = [0, 1, 2].map(|idx| {
+        rect_f(
+            trough.left + pad + idx as f32 * (seg_w + seg_gap),
+            trough.top + pad,
+            seg_w,
+            seg_h,
+        )
+    });
+    (trough, segs, browse_r)
+}
+
+fn surface_wallpaper_row2_rects(row_y: f32) -> (D2D_RECT_F, D2D_RECT_F) {
+    let row_r = rect_f(CONTENT_X + 3.0, row_y + 2.5, CONTENT_W - 6.0, ROW_H - 5.0);
+    let pill_w = 104.0;
+    let pill_h = 26.0;
+    let pill_x = CONTENT_X + CONTENT_W - 14.0 - pill_w;
+    let pill_y = row_y + (ROW_H - pill_h) * 0.5;
+    let pill_r = rect_f(pill_x, pill_y, pill_w, pill_h);
+    (row_r, pill_r)
+}
+
+#[cfg(test)]
+fn surface_tab_action_at(lx: f32, ly: f32) -> Option<SettingsAction> {
+    let geom = surface_tab_geometry();
+    let mat_row = rect_f(
+        CONTENT_X + 3.0,
+        geom.mat_card_y + 2.5,
+        CONTENT_W - 6.0,
+        ROW_H - 5.0,
+    );
+    if point_in_rect(lx, ly, mat_row) {
+        return Some(SettingsAction::ToggleAcrylic);
+    }
+
+    let (_, segs, browse_r) = surface_wallpaper_row1_rects(geom.wall_row1_y);
+    if point_in_rect(lx, ly, browse_r) {
+        return Some(SettingsAction::PickWallpaperImage);
+    }
+    for (fit, seg_r) in WallpaperFit::ALL.into_iter().zip(segs) {
+        if point_in_rect(lx, ly, seg_r) {
+            return Some(SettingsAction::SetWallpaperFit(fit));
+        }
+    }
+
+    let (row2_r, _) = surface_wallpaper_row2_rects(geom.wall_row2_y);
+    if point_in_rect(lx, ly, row2_r) {
+        return Some(SettingsAction::OpenChalzWall);
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8100,8 +8396,6 @@ mod tests {
         let max_bottom = SETTINGS_H as f32 - 12.0; // 464.0
         assert!(max_bottom <= 464.0);
 
-        let group_header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
-
         // Dock tab: Preview (60..112) + scrollable viewport (120..462) with LAYOUT (4x30) + BEHAVIOR (5x30) + STACKS (32)
         let dock_geom = dock_tab_geometry();
         assert!(dock_geom.layout_card_y > PREVIEW_Y + DOCK_PREVIEW_H);
@@ -8136,12 +8430,17 @@ mod tests {
         assert!(themes_tuning_bottom <= 462.0);
         assert!(themes_tuning_bottom <= max_bottom);
 
-        // Surface tab: Preview (60..136) + TRANSLUCENCY (2x40) + MATERIAL (1x40)
-        let surface_card1_bottom =
-            PREVIEW_Y + PREVIEW_H + GROUP_GAP + group_header_span + 2.0 * ROW_H;
-        let surface_card2_bottom = surface_card1_bottom + GROUP_GAP + group_header_span + ROW_H;
-        assert!(surface_card2_bottom <= 462.0);
-        assert!(surface_card2_bottom <= max_bottom);
+        // Surface tab: Preview (60..136) + TRANSLUCENCY (2x40) + MATERIAL (1x40) + WALLPAPER (2x40)
+        let surf_geom = surface_tab_geometry();
+        assert_eq!(surf_geom.wall_label_y, 338.0);
+        assert_eq!(surf_geom.wall_card_y, 358.0);
+        assert_eq!(surf_geom.wallpaper_bottom, 438.0);
+        assert!(surf_geom.tr_label_y > PREVIEW_Y + PREVIEW_H);
+        assert!(surf_geom.mat_label_y > surf_geom.tr_card_y + 2.0 * ROW_H);
+        assert!(surf_geom.wall_label_y > surf_geom.mat_card_y + ROW_H);
+        assert!(surf_geom.wallpaper_bottom <= 462.0);
+        assert!(surf_geom.wallpaper_bottom <= max_bottom);
+        assert!(SETTINGS_H as f32 - surf_geom.wallpaper_bottom >= 8.0);
 
         // Scan tab: CATEGORIES (56..140) + Action bar (148..180) + MATCHES (190..388) + Apply (398..432) + Status (438..456)
         let scan_chips_bottom = SCAN_CHIP_Y + 2.0 * SCAN_CHIP_H + SCAN_CHIP_GAP;
@@ -9426,5 +9725,62 @@ mod tests {
                 assert!(tr.right - tr.left >= 26.0, "{label}: dock '92%' text box too narrow");
             }
         }
+    }
+
+    #[test]
+    fn surface_tab_wallpaper_layout_and_hit_testing() {
+        let geom = surface_tab_geometry();
+        assert_eq!(geom.wall_label_y, 338.0);
+        assert_eq!(geom.wall_card_y, 358.0);
+        assert_eq!(geom.wall_row1_y, 358.0);
+        assert_eq!(geom.wall_row2_y, 398.0);
+        assert_eq!(geom.wallpaper_bottom, 438.0);
+        assert!(geom.wallpaper_bottom <= 462.0);
+        assert!(SETTINGS_H as f32 - geom.wallpaper_bottom >= 8.0);
+
+        let (trough, segs, browse_r) = surface_wallpaper_row1_rects(geom.wall_row1_y);
+        assert!(trough.left > CONTENT_X + 38.0 + 80.0);
+        assert!(trough.right < browse_r.left);
+        assert!(browse_r.right <= CONTENT_X + CONTENT_W - 10.0);
+        assert!(trough.top >= geom.wall_row1_y && trough.bottom <= geom.wall_row2_y);
+        assert!(browse_r.top >= geom.wall_row1_y && browse_r.bottom <= geom.wall_row2_y);
+        for pair in segs.windows(2) {
+            assert!(pair[0].right < pair[1].left);
+        }
+        assert!(segs[2].right < browse_r.left);
+
+        // Exact hit-testing for Fill | Fit | Center segments & icon-only browse button
+        for (fit, seg_r) in WallpaperFit::ALL.into_iter().zip(segs) {
+            let cx = (seg_r.left + seg_r.right) * 0.5;
+            let cy = (seg_r.top + seg_r.bottom) * 0.5;
+            assert_eq!(
+                surface_tab_action_at(cx, cy),
+                Some(SettingsAction::SetWallpaperFit(fit))
+            );
+        }
+        assert_eq!(
+            surface_tab_action_at(
+                (browse_r.left + browse_r.right) * 0.5,
+                (browse_r.top + browse_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::PickWallpaperImage)
+        );
+
+        // Exact hit-testing & bounds for Row 2 Live Video / ChalzWall pill
+        let (row2_r, pill_r) = surface_wallpaper_row2_rects(geom.wall_row2_y);
+        assert!(row2_r.top >= geom.wall_row2_y && row2_r.bottom <= geom.wallpaper_bottom);
+        assert!(pill_r.left >= row2_r.left && pill_r.right <= row2_r.right);
+        assert!(pill_r.top >= row2_r.top && pill_r.bottom <= row2_r.bottom);
+        assert_eq!(
+            surface_tab_action_at(
+                (pill_r.left + pill_r.right) * 0.5,
+                (pill_r.top + pill_r.bottom) * 0.5,
+            ),
+            Some(SettingsAction::OpenChalzWall)
+        );
+        assert_eq!(
+            surface_tab_action_at(CONTENT_X + 60.0, geom.wall_row2_y + ROW_H * 0.5),
+            Some(SettingsAction::OpenChalzWall)
+        );
     }
 }

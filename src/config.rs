@@ -42,6 +42,35 @@ pub enum ThemePreset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum WallpaperFit {
+    #[default]
+    Fill,
+    Fit,
+    Center,
+}
+
+impl WallpaperFit {
+    pub const ALL: [Self; 3] = [Self::Fill, Self::Fit, Self::Center];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fill => tr("config.wallpaper_fit.fill"),
+            Self::Fit => tr("config.wallpaper_fit.fit"),
+            Self::Center => tr("config.wallpaper_fit.center"),
+        }
+    }
+
+    pub fn registry_values(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Fill => ("10", "0"),
+            Self::Fit => ("6", "0"),
+            Self::Center => ("0", "0"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TickerFont {
     #[default]
     CleanSans,
@@ -688,6 +717,8 @@ pub struct AppConfig {
     pub screen_time_enabled: bool,
     #[serde(default)]
     pub language: LanguagePref,
+    #[serde(default)]
+    pub wallpaper_fit: WallpaperFit,
     #[serde(default = "default_dock_stacks")]
     pub dock_stacks: Vec<DockStackConfig>,
 }
@@ -773,6 +804,7 @@ impl Default for AppConfig {
             weather_use_fahrenheit: false,
             screen_time_enabled: true,
             language: LanguagePref::Auto,
+            wallpaper_fit: WallpaperFit::Fill,
             dock_stacks: default_dock_stacks(),
         }
     }
@@ -882,10 +914,7 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("ChalzDock").join("config.json")
+        config_dir().join("config.json")
     }
 
     pub fn load_with_first_run() -> (Self, bool) {
@@ -960,6 +989,13 @@ impl AppConfig {
     fn save_to(&self, path: &std::path::Path) {
         let _ = self.try_save_to(path);
     }
+}
+
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("ChalzDock")
 }
 
 fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {

@@ -16,11 +16,11 @@
   <img src="site/public/screens/v170_dock_bar.png" alt="ChalzDock Liquid Glass Dock Bar on Windows 11" width="100%" />
 </p>
 <p align="center">
-  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.9.3 12-Module Dynamic Island Bento Home Hub" width="66%" />
+  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.9.4 12-Module Dynamic Island Bento Home Hub" width="66%" />
 </p>
 
 - Native **Direct3D 11 HLSL Liquid Glass Dock** with **Floating App Exposé** (click any multi-window Dock icon to fan out live zero-copy DWM previews over your wallpaper) + **12-module Dynamic Island** plus **QR Drop** local Wi-Fi file transfer.
-- Ships as a single **~4.35 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
+- Ships as a single **~4.40 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
 - Automatically reaps idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
 - Free, open-source (`GPL-3.0-only`), and local-first — zero telemetry, zero cloud accounts, zero ads.
 
@@ -78,7 +78,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ---
 
-## Visual Showcase (v1.9.3)
+## Visual Showcase (v1.9.4)
 
 <table>
   <tr>
@@ -142,7 +142,8 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ## Features & Keyboard Shortcuts
 
-**Flagship in `v1.9.3` (Embedded Localization &amp; Simplified Chinese):**
+**Flagship in `v1.9.4` (Lossless Static Wallpaper Picker &amp; ChalzWall Bridge):**
+- **Lossless Static Wallpaper Picker &amp; ChalzWall Bridge (`Settings → Surface`):** Non-blocking WIC image picker with EXIF auto-rotation (`WICBitmapCacheOnLoad`), `32bppPBGRA` alpha compositing, and atomic 24-bpp lossless BMP transcode bypassing Windows's 85% JPEG compression at 0 MB extra idle RAM — paired with safe `IDesktopWallpaper::SetPosition` (`Fill` | `Fit` | `Center`) preserving solid-color, slideshow, and multi-monitor setups, instant Liquid Glass refresh, and 1-click **ChalzWall** live-video companion launch (with `chalzwall.vercel.app` fallback).
 - **Embedded UI Localization (i18n) &amp; Simplified Chinese (`zh-CN` — Issue #4):** Compile-time embedded `en.json` and `zh-CN.json` catalogs (**953 keys**, exact key &amp; placeholder parity, zero runtime files or network reads, single standalone EXE preserved) with automatic Windows OS language detection (`GetUserDefaultUILanguage()`), instant live switching (**Auto | EN | 中文**) in `Settings → General → SYSTEM` with no restart, authentic `zh-cn` DirectWrite glyph shaping, CJK-aware Ticker width estimation, and full localization across Settings, Dock, App Menu, Start Menu, Spotlight, Dynamic Island (all 8 subviews), Control Center, System Monitor, Clock, Tray, Run, Stack, Exposé, Preview, Clipboard, and toasts.
 - **Hide/Show Dock Elements:** Toggle `System Monitor`, `Clock`, `Start Button`, `Search`, `Control Center`, `System Tray`, and `Recycle Bin` in `Settings → Widgets → DOCK ELEMENTS` (plus right-click shortcut on Dock widgets jumping straight to Widgets), cleanly collapsing width/height across all 4 Dock edges with zero orphan dividers or icon overlap.
 - **Richer App Right-Click Menu (Dock, Start Menu &amp; Spotlight):** Added `Run as Administrator` (preserving `.lnk` arguments &amp; working directory), `Open File Location` (Explorer `/select`), and `Pin to ChalzDock Start` / `Unpin from ChalzDock Start` across Dock icons, Start Menu tiles, and Spotlight app rows — with cursor-anchored high-DPI clamping, target-scoped pin identity, and atomic config save/rollback.
@@ -209,7 +210,7 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 <summary>Runtime &amp; worker architecture</summary>
 
 ```text
-ChalzDock.exe (~4.35 MiB · Single Native Rust EXE)
+ChalzDock.exe (~4.40 MiB · Single Native Rust EXE)
  ├── --watchdog mode     -> Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
  └── Main UI thread
       ├── Win32 Event Loop  (DwmFlush VSync -> 55ms Visualizers -> 150ms MsgWait idle sleep)
@@ -232,8 +233,7 @@ ChalzDock.exe (~4.35 MiB · Single Native Rust EXE)
 ## Privacy & License
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
-- **Release verification (`v1.9.3`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
-  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,557,312` bytes (`4.35 MiB`)
-  - **SHA-256:** `CBF631DC1A27F6BF2DA3FA130C766649FA044C07C0B428C4397D2E57D7E9E74F` ([GitHub Releases `v1.9.3`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.3))
+- **Release verification (`v1.9.4`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** Verify exact size and `SHA256SUMS.txt` published alongside the binary on [GitHub Releases `v1.9.4`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.4).
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).
