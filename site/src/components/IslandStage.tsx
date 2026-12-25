@@ -10,14 +10,15 @@ const STYLES: Array<{ id: IslandStyle; label: string }> = [
   { id: 'notch', label: 'Top Notch' },
 ];
 
-/** The pill lands first, then opens. A click at any point takes over. */
+/** The pill lands as the dock rises, then opens. A click at any point takes over. */
 const PILL_AT_MS = 480;
 const OPEN_AT_MS = 1080;
 
 /**
- * Working model of the Island on a desktop. Both styles are real v1.9.6 renders stacked on
- * one plate; the plate's `clip-path` does the pill, hub, and notch shapes (see `.isl` in
- * index.css). CSS transitions retarget from wherever they are, so it can be interrupted.
+ * Working model of a desktop: Island on the top edge, dock on the bottom one. Everything is a
+ * real v1.9.6 render. Both Island styles are stacked on one plate, whose `clip-path` does the
+ * pill, hub, and notch shapes (see `.isl` in index.css). CSS transitions retarget from wherever
+ * they are, so it can be interrupted.
  */
 export function IslandStage() {
   const reduceMotion = useReducedMotion() ?? false;
@@ -121,46 +122,61 @@ export function IslandStage() {
           </div>
         </div>
 
-        <div className="desk-controls">
-          <div role="group" aria-label="Island style" className="desk-segment">
-            {STYLES.map((s) => {
-              const selected = s.id === style;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => chooseStyle(s.id)}
-                  className={`press relative rounded-full px-3.5 py-2 text-[13px] font-medium sm:px-4 ${
-                    selected
-                      ? 'text-[var(--tab-pill-ink)]'
-                      : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
-                  }`}
-                >
-                  {selected && (
-                    <motion.span
-                      layoutId="island-style-pill"
-                      transition={reduceMotion ? REDUCED_INSTANT : SPRING_SLIDE}
-                      aria-hidden="true"
-                      className="absolute inset-0 rounded-full bg-[var(--tab-pill-bg)]"
-                    />
-                  )}
-                  <span className="relative z-10 whitespace-nowrap">{s.label}</span>
-                </button>
-              );
-            })}
-          </div>
-          <button
-            type="button"
-            aria-expanded={open}
-            aria-label={open ? 'Collapse Island' : 'Expand Island'}
-            title={open ? 'Collapse' : 'Expand'}
-            onClick={toggleOpen}
-            className="press desk-icon-button"
-          >
-            <ToggleIcon className="h-4 w-4" aria-hidden="true" />
-          </button>
+        <div className="desk-dock" data-arrived={arrived}>
+          <picture>
+            <source media="(max-width: 600px)" srcSet="/screens/v196_cut_dock_compact.webp" />
+            <img
+              src="/screens/v196_cut_dock.webp"
+              alt="The ChalzDock dock along the bottom edge of the screen, with sample apps and a clock"
+              width={1829}
+              height={104}
+              decoding="async"
+              fetchPriority="high"
+              draggable={false}
+            />
+          </picture>
         </div>
+      </div>
+
+      <div className="desk-controls">
+        <div role="group" aria-label="Island style" className="desk-segment">
+          {STYLES.map((s) => {
+            const selected = s.id === style;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => chooseStyle(s.id)}
+                className={`press relative rounded-full px-3.5 py-2 text-[13px] font-medium sm:px-4 ${
+                  selected
+                    ? 'text-[var(--tab-pill-ink)]'
+                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                {selected && (
+                  <motion.span
+                    layoutId="island-style-pill"
+                    transition={reduceMotion ? REDUCED_INSTANT : SPRING_SLIDE}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-full bg-[var(--tab-pill-bg)]"
+                  />
+                )}
+                <span className="relative z-10 whitespace-nowrap">{s.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={open ? 'Collapse Island' : 'Expand Island'}
+          title={open ? 'Collapse' : 'Expand'}
+          onClick={toggleOpen}
+          className="press desk-icon-button"
+        >
+          <ToggleIcon className="h-4 w-4" aria-hidden="true" />
+        </button>
       </div>
       <figcaption className="mt-3 text-center text-xs text-[var(--ink-muted)]">
         Real v1.9.6 interface, sample data

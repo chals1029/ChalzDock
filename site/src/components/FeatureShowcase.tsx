@@ -122,7 +122,7 @@ export function FeatureShowcase() {
   return (
     <section id="island" className="scroll-mt-12 py-20 sm:py-28">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
-        <SectionHeader emblem="/brand/island.png" title="Everything lives in the Island." />
+        <SectionHeader emblem="/brand/dock.png" title="Dock at the bottom. Island up top." />
 
         <Reveal className="grid gap-5 lg:grid-cols-[212px_minmax(0,1fr)] lg:gap-7">
           <div

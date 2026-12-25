@@ -410,7 +410,7 @@ html[data-theme="light"] .studio-stage {
   }
 }
 
-/* ----------------------------------------------------- live Island stage */
+/* ------------------------------------------------ live desktop: Island + dock */
 
 .desk-frame {
   container-type: inline-size;
@@ -419,9 +419,14 @@ html[data-theme="light"] .studio-stage {
 /* --u is one app pixel (DIP) at the size the Island is drawn here. */
 .desk {
   --u: min(1.08px, calc(93cqw / 600));
+  /* The same for the dock, which is wider than the Hub and has to fit on its own. */
+  --dock-w: 847;
+  --d: min(1.08px, calc(94cqw / var(--dock-w)));
+  --edge: 14px;
   position: relative;
   overflow: hidden;
-  height: calc(318 * var(--u) + 104px);
+  /* Hub, clear air, dock. The Hub can never reach the dock at any width. */
+  height: calc(318 * var(--u) + clamp(34px, 4.6cqw, 48px) + 48 * var(--d) + 2 * var(--edge));
   border-radius: 26px;
   background: linear-gradient(180deg, #24262b 0%, #101114 100%);
   box-shadow: var(--shadow-screen);
@@ -481,7 +486,7 @@ html[data-theme="light"] .desk-aurora {
 
 .isl[data-arrived="true"] {
   opacity: 1;
-  transform: translate3d(-50%, 14px, 0);
+  transform: translate3d(-50%, var(--edge), 0);
 }
 
 .isl[data-arrived="true"][data-style="notch"] {
@@ -587,19 +592,59 @@ html[data-theme="light"] .isl-shadow {
   }
 }
 
-.desk-controls {
+.desk-dock {
   position: absolute;
-  inset: auto 0 18px;
+  bottom: var(--edge);
+  left: 50%;
+  width: calc(var(--dock-w) * var(--d));
+  height: calc(48 * var(--d));
+  border-radius: calc(14 * var(--d));
+  box-shadow:
+    0 14px 30px rgba(0, 0, 0, 0.36),
+    0 3px 8px rgba(0, 0, 0, 0.24);
+  opacity: 0;
+  transform: translate3d(-50%, calc(100% + 2 * var(--edge)), 0);
+  transition:
+    transform 640ms var(--ease-out) 60ms,
+    opacity 200ms var(--ease-out) 60ms;
+}
+
+.desk-dock[data-arrived="true"] {
+  opacity: 1;
+  transform: translate3d(-50%, 0, 0);
+}
+
+html[data-theme="light"] .desk-dock {
+  box-shadow:
+    0 14px 30px rgba(15, 23, 42, 0.28),
+    0 3px 8px rgba(15, 23, 42, 0.18);
+}
+
+.desk-dock img {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+}
+
+/* Matches the `media` on the dock's <source>: a shorter dock, so its icons stay readable. */
+@media (max-width: 600px) {
+  .desk {
+    --dock-w: 456;
+  }
+}
+
+.desk-controls {
   display: flex;
   justify-content: center;
   gap: 8px;
+  margin-top: 16px;
 }
 
 .desk-segment,
 .desk-icon-button {
   border: 1px solid var(--rim-control);
   background: var(--stage-badge-bg);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  box-shadow: var(--shadow-glass-btn);
 }
 
 .desk-segment {
@@ -686,7 +731,8 @@ html[data-theme-reveal]::view-transition-new(root) {
   }
 
   .isl,
-  .isl-plate {
+  .isl-plate,
+  .desk-dock {
     transition: none;
   }
 

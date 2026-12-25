@@ -6,7 +6,7 @@ import type { Theme } from '../hooks/useTheme';
 import { ScrollProgressBeam } from './MotionPrimitives';
 
 const NAV_LINKS = [
-  { href: '#island', label: 'Island', external: false },
+  { href: '#island', label: 'Features', external: false },
   { href: '#optimization', label: 'Performance', external: false },
   { href: '#architecture', label: 'Architecture', external: false },
   { href: '#features', label: 'Tools', external: false },

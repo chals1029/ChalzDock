@@ -21,7 +21,7 @@ export function HeroDesktopStage({ stats }: HeroDesktopStageProps) {
 
   return (
     <section id="top" className="relative mx-auto max-w-6xl px-4 pb-16 pt-24 sm:px-6 sm:pb-20">
-      <div className="hero-copy mx-auto max-w-4xl text-center">
+      <div className="hero-copy mx-auto max-w-5xl text-center">
         <WordRise
           text="One of the best, most optimized Windows docks ever built."
           baseDelayMs={60}

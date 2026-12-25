@@ -15,9 +15,9 @@ export const WINDOWS_RELEASE = {
 
 export type ShowcaseId =
   | 'hub'
+  | 'dock'
   | 'pulse'
   | 'style'
-  | 'dock'
   | 'battery'
   | 'qr'
   | 'ticker'
@@ -57,6 +57,19 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     isNew: true,
   },
   {
+    id: 'dock',
+    tabLabel: 'Dock & Exposé',
+    title: 'A dock that fans out your windows',
+    summary:
+      'Click an icon with two or more windows and live previews spread over your wallpaper. Pick one, or close it from there.',
+    src: '/screens/v196_dock_bar.png',
+    webp: '/screens/v196_dock_bar.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 dock with sample apps, CPU, RAM, and GPU readouts, a clock, and folder stacks, with Exposé above it showing three sample Notepad windows and the first one selected',
+    highlights: ['Live window previews', 'Arrows, Enter, and Esc work', 'Any of the four screen edges'],
+  },
+  {
     id: 'pulse',
     tabLabel: 'Creator Pulse',
     title: 'Your year in commits, plus your audience',
@@ -83,19 +96,6 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     alt: 'ChalzDock v1.9.6 Settings on the Island tab: Island Style set to Top Notch, with a live notch preview above and visibility, hide delay, and size controls below',
     highlights: ['Switches live, no restart', '104 × 6 idle handle', 'Four visibility modes'],
     isNew: true,
-  },
-  {
-    id: 'dock',
-    tabLabel: 'Dock & Exposé',
-    title: 'A dock that fans out your windows',
-    summary:
-      'Click an icon with two or more windows and live previews spread over your wallpaper. Pick one, or close it from there.',
-    src: '/screens/v196_dock_bar.png',
-    webp: '/screens/v196_dock_bar.webp',
-    width: 1600,
-    height: 1000,
-    alt: 'ChalzDock v1.9.6 dock with sample apps, CPU, RAM, and GPU readouts, a clock, and folder stacks, with Exposé above it showing three sample Notepad windows and the first one selected',
-    highlights: ['Live window previews', 'Arrows, Enter, and Esc work', 'Any of the four screen edges'],
   },
   {
     id: 'battery',
