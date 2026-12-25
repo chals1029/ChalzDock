@@ -324,7 +324,7 @@ export function OptimizationCompare() {
                     <SpecIcon className="h-4 w-4 text-[var(--ink-muted)]" />
                     {spec.label}
                   </h3>
-                  <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">v1.9.4 Spec</span>
+                  <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">v1.9.5 Spec</span>
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -369,7 +369,7 @@ export function OptimizationCompare() {
           <span className="font-mono-tabular text-[var(--ink-badge)]">51.6 MB</span> active) and measured
           Win11 Shell UI (<span className="font-mono-tabular text-[var(--ink-badge)]">239.7 MB</span>{' '}
           combined hosts). Current{' '}
-          <span className="font-mono-tabular text-[var(--ink-badge)]">v1.9.4</span> runs{' '}
+          <span className="font-mono-tabular text-[var(--ink-badge)]">v1.9.5</span> runs{' '}
           <span className="font-mono-tabular text-[var(--ink-badge)]">~49–56 MB</span> cold idle plus{' '}
           <span className="font-mono-tabular text-[var(--ink-badge)]">~2.5 MB</span>{' '}
           <span className="font-mono-tabular text-[var(--ink-badge)]">--watchdog</span>; WPF and Electron

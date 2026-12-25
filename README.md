@@ -16,7 +16,7 @@
   <img src="site/public/screens/v170_dock_bar.png" alt="ChalzDock Liquid Glass Dock Bar on Windows 11" width="100%" />
 </p>
 <p align="center">
-  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.9.4 12-Module Dynamic Island Bento Home Hub" width="66%" />
+  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.9.5 12-Module Dynamic Island Bento Home Hub" width="66%" />
 </p>
 
 - Native **Direct3D 11 HLSL Liquid Glass Dock** with **Floating App Exposé** (click any multi-window Dock icon to fan out live zero-copy DWM previews over your wallpaper) + **12-module Dynamic Island** plus **QR Drop** local Wi-Fi file transfer.
@@ -78,7 +78,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ---
 
-## Visual Showcase (v1.9.4)
+## Visual Showcase (v1.9.5)
 
 <table>
   <tr>
@@ -142,7 +142,8 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ## Features & Keyboard Shortcuts
 
-**Flagship in `v1.9.4` (Lossless Static Wallpaper Picker &amp; ChalzWall Bridge):**
+**Flagship in `v1.9.5` (Simplified Chinese Localization Polish &amp; Lossless Static Wallpaper Picker):**
+- **Simplified Chinese (`zh-CN`) Localization Polish (`v1.9.5` — Issue #4):** Refined opacity labels (`不透明度`), unified Dock terminology (`程序坞`), compact battery pill countdowns (`剩 {h}时{m}分` / `剩 {m} 分`), and half-width Keep Awake parenthesis formatting.
 - **Lossless Static Wallpaper Picker &amp; ChalzWall Bridge (`Settings → Surface`):** Non-blocking WIC image picker with EXIF auto-rotation (`WICBitmapCacheOnLoad`), `32bppPBGRA` alpha compositing, and atomic transcoding to a lossless 24-bpp BMP for Windows without running a background wallpaper renderer — applying `Fill` | `Fit` | `Center` via native `IDesktopWallpaper::SetPosition` (preserving solid-color, slideshow, and multi-monitor setups), instant Liquid Glass refresh, and 1-click **ChalzWall** live-video companion launch (with `chalzwall.vercel.app` fallback).
 
 **Earlier highlights:**
@@ -235,8 +236,7 @@ ChalzDock.exe (~4.38 MiB · Single Native Rust EXE)
 ## Privacy & License
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
-- **Release verification (`v1.9.4`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
-  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,597,760` bytes (`4.38 MiB`)
-  - **SHA-256:** `A6A85B14DF31B4C54A10B5B945BF922E382729F00D3617EB0D87DE7568C75C8F` ([GitHub Releases `v1.9.4`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.4))
+- **Release verification (`v1.9.5`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** Verify exact size and `SHA256SUMS.txt` published alongside the binary on [GitHub Releases `v1.9.5`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.5).
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).

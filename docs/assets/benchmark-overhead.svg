@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 250" width="860" height="250" role="img" aria-labelledby="ovh-title ovh-desc">
-  <title id="ovh-title">ChalzDock Binary Size and Runtime Engine Profile (v1.9.4)</title>
+  <title id="ovh-title">ChalzDock Binary Size and Runtime Engine Profile (v1.9.5)</title>
   <desc id="ovh-desc">Two-panel technical schematic comparing ChalzDock executable footprint against .NET Desktop and Electron bundles, alongside ChalzDock 3-tier adaptive pacing and GPU surface lifecycle.</desc>
   <defs>
     <style>
@@ -23,7 +23,7 @@
   <rect x="0.5" y="0.5" width="859" height="249" rx="12" fill="#0D1117" stroke="#21262D" stroke-width="1"/>
 
   <!-- Header -->
-  <text x="26" y="33" class="sans title">Binary Size &amp; Runtime Engine Profile (v1.9.4)</text>
+  <text x="26" y="33" class="sans title">Binary Size &amp; Runtime Engine Profile (v1.9.5)</text>
   <text x="26" y="51" class="sans subtitle">Single native Rust executable · Direct3D 11 HLSL · Adaptive event pacing</text>
   <line x1="26" y1="64" x2="834" y2="64" stroke="#21262D" stroke-width="1"/>
 
