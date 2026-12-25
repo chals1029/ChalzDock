@@ -13,8 +13,11 @@ export const WINDOWS_RELEASE = {
   licenseUrl: 'https://github.com/chals1029/ChalzDock/blob/main/LICENSE',
 } as const;
 
-export type IslandModuleId =
+export type ShowcaseId =
   | 'hub'
+  | 'pulse'
+  | 'style'
+  | 'dock'
   | 'battery'
   | 'qr'
   | 'ticker'
@@ -24,192 +27,171 @@ export type IslandModuleId =
   | 'converter'
   | 'screentime';
 
-export interface IslandStudioModule {
-  id: IslandModuleId;
+export interface ShowcaseModule {
+  id: ShowcaseId;
   tabLabel: string;
   title: string;
-  eyebrow: string;
   summary: string;
   src: string;
+  /** Present on the full-frame v1.9.6 captures. Older captures are shown framed at native size. */
+  webp?: string;
   width: number;
   height: number;
   alt: string;
-  badge: string;
   highlights: string[];
-  brandSrc: string;
+  isNew?: boolean;
 }
 
-export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
+export const SHOWCASE_MODULES: ShowcaseModule[] = [
   {
     id: 'hub',
-    tabLabel: 'Hub',
-    title: '13-Module Bento Home Hub',
-    eyebrow: '13 Modules · QR Drop',
+    tabLabel: 'Home Hub',
+    title: 'Thirteen modules, one hub',
     summary:
-      'Thirteen daily utilities plus 1-click QR Drop inside one DirectComposition smoked-glass hub.',
-    src: '/screens/v180_island_hub.png',
-    width: 508,
-    height: 273,
-    alt: 'ChalzDock v1.8.0 Dynamic Island 12-module Bento Home Hub showing Media, Weather, Stats, Screen Time, AI, Convert, Shelf, Timer, Alerts, Search, Ticker, Battery, and QR Drop',
-    badge: 'Hover · Scroll Cycle',
-    highlights: [
-      'Media, Weather, Stats, AI, Convert, Battery & more',
-      'Auto-hide with browser-tab click-through',
-      'Scroll collapsed pill to cycle live widgets',
-    ],
-    brandSrc: '/brand/island.png',
+      'Music and weather up top, live stats, AI usage, and Creator Pulse in the middle, everyday tools below. Hide what you don\'t use and the grid closes the gap.',
+    src: '/screens/v196_island_hub.png',
+    webp: '/screens/v196_island_hub.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 Home Hub with sample data: media player and four-hour weather on top, then Stats, AI, and Creator Pulse, then Screen Time, Battery, Timer, Alerts, Shelf, Convert, Ticker, and Search',
+    highlights: ['Hover to open, scroll to cycle', 'Tabs underneath stay clickable', 'QR Drop in one click'],
+    isNew: true,
+  },
+  {
+    id: 'pulse',
+    tabLabel: 'Creator Pulse',
+    title: 'Your year in commits, plus your audience',
+    summary:
+      'A twelve-month GitHub heatmap beside live YouTube and X counts. Click a counter to open the profile.',
+    src: '/screens/v196_island_pulse.png',
+    webp: '/screens/v196_island_pulse.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 Creator Pulse with sample data: January to December GitHub contribution heatmap, day, week, streak, and year totals, and YouTube and X counter cards',
+    highlights: ['Paste a profile URL to set up', 'Heatmap also sits in the Hub', 'No requests until you turn it on'],
+    isNew: true,
+  },
+  {
+    id: 'style',
+    tabLabel: 'Island Style',
+    title: 'Floating pill or flush notch',
+    summary:
+      'Pick Dynamic Island or Top Notch in Settings and watch the preview change. When idle, the notch tucks into a thin handle on the top edge.',
+    src: '/screens/v196_settings_island.png',
+    webp: '/screens/v196_settings_island.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 Settings on the Island tab: Island Style set to Top Notch, with a live notch preview above and visibility, hide delay, and size controls below',
+    highlights: ['Switches live, no restart', '104 × 6 idle handle', 'Four visibility modes'],
+    isNew: true,
+  },
+  {
+    id: 'dock',
+    tabLabel: 'Dock & Exposé',
+    title: 'A dock that fans out your windows',
+    summary:
+      'Click an icon with two or more windows and live previews spread over your wallpaper. Pick one, or close it from there.',
+    src: '/screens/v170_dock_bar.png',
+    width: 1366,
+    height: 96,
+    alt: 'ChalzDock dock bar with app icons, CPU, RAM, and GPU readouts, clock, system tray, and folder stacks',
+    highlights: ['Live window previews', 'Arrows, Enter, and Esc work', 'Any of the four screen edges'],
   },
   {
     id: 'battery',
     tabLabel: 'Battery',
-    title: 'Battery Health & Device Rings',
-    eyebrow: '7-Day Curve · BT Rings',
+    title: 'Battery health and device rings',
     summary:
-      'Live laptop battery health, wattage, cycles, 7-day charge curve, and Bluetooth peripheral rings.',
+      'Laptop health, wattage, and cycle count, a seven-day charge curve, and a ring for each Bluetooth device.',
     src: '/screens/v180_island_battery.png',
     width: 556,
     height: 377,
     alt: 'ChalzDock v1.8.0 Dynamic Island Battery module showing laptop level, battery health, Bluetooth headset ring, voltage, wattage, cycle count, and 7-day charge curve',
-    badge: 'Local ACPI · BT',
-    highlights: [
-      'Live battery health, voltage, wattage & cycle count',
-      'Bluetooth peripheral battery rings via Windows PnP',
-      '7-day local charge history graph stored on device',
-    ],
-    brandSrc: '/brand/scan.png',
+    highlights: ['Voltage, wattage, and cycles', 'Bluetooth battery levels', 'History stays on your PC'],
   },
   {
     id: 'qr',
     tabLabel: 'QR Drop',
-    title: 'QR Drop Wi-Fi File Transfer',
-    eyebrow: 'Local Wi-Fi · Zero App',
+    title: 'Send files to your phone with a scan',
     summary:
-      'Send or receive files between your PC and phone over local Wi-Fi with one QR scan.',
+      'Move files either way between PC and phone over your own Wi-Fi. The phone only needs its browser.',
     src: '/screens/v180_island_qr.png',
     width: 556,
     height: 338,
     alt: 'ChalzDock v1.8.0 Dynamic Island QR Drop showing Send and Receive modes, local LAN QR code, 5-minute auto-stop timer, and Downloads save folder',
-    badge: '128-Bit Token · 5m',
-    highlights: [
-      'Two-way Send & Receive via any phone browser',
-      '128-bit ephemeral URL token with 5-minute auto-stop',
-      'Direct local LAN transfer with zero cloud relay',
-    ],
-    brandSrc: '/brand/island.png',
+    highlights: ['Send and receive', '128-bit link, gone in 5 minutes', 'No cloud in between'],
   },
   {
     id: 'ticker',
     tabLabel: 'Ticker',
-    title: 'Idle Pill Message Ticker',
-    eyebrow: '10 Vector Icons · 5 Moods',
+    title: 'Put a message on the pill',
     summary:
-      'Pin a live status banner onto your collapsed pill with vector icons, moods, and countdowns.',
+      'Pin a status, a focus countdown, or a reminder to the collapsed pill.',
     src: '/screens/v180_island_ticker.png',
     width: 556,
     height: 334,
     alt: 'ChalzDock v1.8.0 Island Message Ticker with live Focus mode 15:00 pill preview, 10 modern vector icons, 5 glass moods, 4 fonts including Dot Matrix, and timer presets',
-    badge: '10 Icons · 5 Moods',
-    highlights: [
-      '10 crisp monochrome vector icons & 5 glass moods',
-      '4 type styles including brushed-platinum Dot Matrix',
-      'Marquee or static display with quick timers',
-    ],
-    brandSrc: '/brand/island.png',
+    highlights: ['10 icons and 5 moods', '4 type styles with Dot Matrix', 'Scrolling or still'],
   },
   {
     id: 'ai',
     tabLabel: 'AI',
-    title: 'Codex & Claude CLI Telemetry',
-    eyebrow: 'Codex 7D · Local CLI',
+    title: 'Codex and Claude usage at a glance',
     summary:
-      'Track local Codex and Claude CLI tokens, spend, and quotas with zero extensions.',
+      'Tokens, prompts, tool calls, and quota bars, read from the CLI logs already on your PC.',
     src: '/screens/v170_island_ai.png',
     width: 556,
     height: 370,
     alt: 'ChalzDock v1.8.0 Dynamic Island AI module showing ChatGPT Codex 7D analytics with 161.5M tokens, 167 prompts, 1,421 tool calls, $118.92 API-equivalent spend, 4d streak, and session quota bars',
-    badge: 'Local CLI · 1D–1Y',
-    highlights: [
-      '161.5M tokens · 1,421 tool calls (7D)',
-      'Switch Codex and Claude across 1D–1Y',
-      'Live 5-hour and weekly quota meters',
-    ],
-    brandSrc: '/brand/ai/chatgpt.png',
+    highlights: ['One day to one year', '5-hour and weekly quotas', 'No browser extension'],
   },
   {
     id: 'weather',
     tabLabel: 'Weather',
-    title: 'Atmospheric Sky & Forecast',
-    eyebrow: 'Live Sky · °C / °F',
+    title: 'A forecast with a living sky',
     summary:
-      'Dynamic sky renderer paired with live conditions, UV risk, and 7-day thermal bars.',
+      'The backdrop follows the time of day and conditions, with hourly and seven-day forecasts on top.',
     src: '/screens/v170_island_weather.png',
     width: 556,
     height: 362,
     alt: 'ChalzDock v1.8.0 Dynamic Island Atmospheric Weather showing 26 degrees Clear sky, hourly conditions, feels-like, humidity, wind, UV index, and 7-day thermal forecast bars',
-    badge: 'Off-Thread Cache',
-    highlights: [
-      'Live sky adapts to time and weather',
-      'Instant °C / °F and multi-city picker',
-      '7-day rain chance and thermal gradient bars',
-    ],
-    brandSrc: '/brand/appearance.png',
+    highlights: ['°C and °F', 'City search', 'Rain chance and UV'],
   },
   {
     id: 'stats',
     tabLabel: 'Stats',
-    title: 'Hardware Telemetry & Peak Hours',
-    eyebrow: 'PDH · DXGI · ACPI',
+    title: 'What your PC is doing right now',
     summary:
-      'Off-thread CPU, RAM, battery, network, and top process metrics without stalling frames.',
+      'CPU, memory, network, disk, and the apps using the most power, sampled off the UI thread.',
     src: '/screens/v170_island_stats.png',
     width: 556,
     height: 377,
     alt: 'ChalzDock v1.8.0 Dynamic Island System Stats showing CPU and Memory rings, Network, Disk, CPU History graph, Battery health and cycle count, Peak Hours heatmap, and Energy & Load top apps',
-    badge: 'Off-Thread Worker',
-    highlights: [
-      'CPU/RAM rings, disk free, and live graph',
-      'Battery health, cycles, uptime, and wattage',
-      'Weekly peak-hours heatmap and top apps',
-    ],
-    brandSrc: '/brand/scan.png',
+    highlights: ['Live CPU history', 'Weekly peak hours', 'Top apps by load'],
   },
   {
     id: 'converter',
     tabLabel: 'Convert',
-    title: 'Offline Batch File Converter',
-    eyebrow: 'JPG · PNG · HEIC · PDF',
+    title: 'Convert files without uploading them',
     summary:
-      'Drop up to 12 images or PDFs for instant local conversion with EXIF stripping.',
+      'Drop in up to 12 images or PDFs and convert them on your own machine.',
     src: '/screens/v170_island_converter.png',
     width: 556,
     height: 332,
     alt: 'ChalzDock v1.8.0 Glass Prism Studio File Converter supporting JPG, PNG, HEIC, and PDF with 80% quality slider, Orig/4K/2K/1080p scaling, Strip EXIF, and local output folder selector',
-    badge: '100% Local',
-    highlights: [
-      'Batch JPG, PNG, HEIC, and PDF locally',
-      'Quality slider, 4K–1080p scale, strip EXIF',
-      'Dynamic Win10 PDF DLL loading on demand',
-    ],
-    brandSrc: '/brand/appearance.png',
+    highlights: ['JPG, PNG, HEIC, and PDF', 'Quality and 4K to 1080p size', 'Strips EXIF'],
   },
   {
     id: 'screentime',
     tabLabel: 'Screen Time',
-    title: 'Private Local Screen Time',
-    eyebrow: 'Day / Week / Month',
+    title: 'Screen time that stays private',
     summary:
-      'On-device focus categories, app switches, and Most Used leaderboard with zero cloud tracking.',
+      'See where the day went by app and category. Nothing leaves your PC.',
     src: '/screens/v170_island_screentime.png',
     width: 556,
     height: 374,
     alt: 'ChalzDock v1.8.0 Local Screen Time showing 2h 50m total, 175 app switches, 5 color-coded activity categories, and Most Used apps with native icons',
-    badge: 'Zero Cloud',
-    highlights: [
-      'Day, Week, and Month category breakdowns',
-      'Unlocks, switches/hr, and longest focus streak',
-      'Most Used leaderboard with native Win32 icons',
-    ],
-    brandSrc: '/brand/scan.png',
+    highlights: ['Day, week, and month', 'App switches and focus streaks', 'Most used apps'],
   },
 ];
 
@@ -480,7 +462,8 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
 export interface SuiteCapability {
   id: string;
   title: string;
-  shortcut?: string;
+  /** One entry per key, in press order. */
+  keys?: string[];
   category: string;
   summary: string;
 }
@@ -513,49 +496,49 @@ export const SUITE_CAPABILITIES: SuiteCapability[] = [
   {
     id: 'clipboard-manager',
     title: 'Liquid Glass Clipboard',
-    shortcut: 'Ctrl+Alt+V',
+    keys: ['Ctrl', 'Alt', 'V'],
     category: 'Productivity',
     summary: '40-item history with search, pin, and auto-paste.',
   },
   {
     id: 'window-snapping',
     title: 'Keyboard Window Snapping',
-    shortcut: 'Ctrl+Alt+Arrows · 1–4',
+    keys: ['Ctrl', 'Alt', '← →'],
     category: 'Windowing',
-    summary: 'Flush halves, quadrants, center, and maximize via DWM.',
+    summary: 'Flush halves, quadrants (1–4), center, and maximize via DWM.',
   },
   {
     id: 'alt-tab-3d',
     title: '3D Alt-Tab Cinema Wall',
-    shortcut: 'Alt+Tab',
+    keys: ['Alt', 'Tab'],
     category: 'Windowing',
     summary: 'Curved D3D11 window carousel with live GPU thumbnails.',
   },
   {
     id: 'spotlight-suite',
     title: 'Spotlight & kill <app>',
-    shortcut: 'Alt+Space',
+    keys: ['Alt', 'Space'],
     category: 'Launcher',
     summary: 'Offline unit converter, app launcher, and process kill.',
   },
   {
     id: 'screen-ocr',
     title: 'Offline Screen OCR',
-    shortcut: 'Ctrl+Alt+O',
+    keys: ['Ctrl', 'Alt', 'O'],
     category: 'Capture Tools',
     summary: 'Drag over any region to copy text offline.',
   },
   {
     id: 'color-picker',
     title: 'Liquid Glass Color Picker',
-    shortcut: 'Ctrl+Alt+P',
+    keys: ['Ctrl', 'Alt', 'P'],
     category: 'Capture Tools',
     summary: 'Pixel loupe copying HEX and RGB across monitors.',
   },
   {
     id: 'region-snip',
     title: 'Region Snip to Shelf',
-    shortcut: 'Ctrl+Alt+S',
+    keys: ['Ctrl', 'Alt', 'S'],
     category: 'Capture Tools',
     summary: 'Capture any screen region straight to Island Shelf.',
   },
@@ -566,3 +549,10 @@ export const SUITE_CAPABILITIES: SuiteCapability[] = [
     summary: 'Local screen time, live mic dot, 1-click mute, and self-updater.',
   },
 ];
+
+/** Separate companion app by the same author. */
+export const CHALZWALL = {
+  version: 'v0.2.0',
+  sizeLabel: '888 KB',
+  url: 'https://chalzwall.vercel.app',
+} as const;

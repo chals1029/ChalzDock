@@ -7,15 +7,16 @@ import { ScrollProgressBeam } from './MotionPrimitives';
 
 const NAV_LINKS = [
   { href: '#island', label: 'Island', external: false },
-  { href: '#optimization', label: 'Optimization', external: false },
-  { href: '#features', label: 'Features', external: false },
+  { href: '#optimization', label: 'Performance', external: false },
+  { href: '#architecture', label: 'Architecture', external: false },
+  { href: '#features', label: 'Tools', external: false },
   { href: WINDOWS_RELEASE.repoUrl, label: 'GitHub', external: true },
 ] as const;
 
 export interface NavbarProps {
   stats: GitHubStats;
   theme: Theme;
-  onToggleTheme: () => void;
+  onToggleTheme: (origin?: { x: number; y: number }) => void;
 }
 
 export function Navbar({ stats, theme, onToggleTheme }: NavbarProps) {
@@ -78,7 +79,7 @@ export function Navbar({ stats, theme, onToggleTheme }: NavbarProps) {
             rel="noopener noreferrer"
             aria-label={`ChalzDock has ${stats.stars} GitHub stars — view repository`}
             title={stats.live ? 'Live GitHub Stars' : 'GitHub Stars'}
-            className="font-mono-tabular ml-0.5 inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--rim-control)] bg-[var(--bg-glass-btn)] px-2.5 text-[11px] font-medium text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] backdrop-blur-md transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-pill-hover-strong)] hover:text-[var(--ink-primary)] motion-safe:active:scale-[0.97]"
+            className="font-mono-tabular press nav-stars ml-0.5 inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--rim-control)] bg-[var(--bg-glass-btn)] px-3 text-xs font-medium text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-pill-hover-strong)] hover:text-[var(--ink-primary)]"
           >
             <Star className="h-3 w-3 shrink-0 fill-current text-current" aria-hidden="true" />
             <span>{stats.stars.toLocaleString('en-US')}</span>
@@ -88,25 +89,29 @@ export function Navbar({ stats, theme, onToggleTheme }: NavbarProps) {
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={onToggleTheme}
+            onClick={(e) =>
+              // `detail` is 0 for keyboard activation, which switches without the reveal.
+              onToggleTheme(e.detail > 0 ? { x: e.clientX, y: e.clientY } : undefined)
+            }
             aria-label="Light mode"
             aria-pressed={isLight}
             title="Toggle light mode"
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--rim-control)] bg-[var(--bg-glass-btn)] text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] backdrop-blur-md transition-[background-color,border-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-pill-hover-strong)] hover:text-[var(--ink-primary)] active:scale-[0.95] motion-reduce:active:scale-100"
+            className="press relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--rim-control)] bg-[var(--bg-glass-btn)] text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-pill-hover-strong)] hover:text-[var(--ink-primary)]"
           >
-            {isLight ? (
-              <Moon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            ) : (
-              <Sun className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            )}
+            <span className="icon-swap" data-show={isLight}>
+              <Moon className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <span className="icon-swap" data-show={!isLight}>
+              <Sun className="h-4 w-4" aria-hidden="true" />
+            </span>
           </button>
 
           <a
             href={WINDOWS_RELEASE.downloadUrl}
             download={WINDOWS_RELEASE.fileName}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[var(--cta-primary-bg)] px-3.5 text-xs font-semibold text-[var(--cta-primary-ink)] shadow-[var(--cta-nav-shadow)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[var(--cta-primary-bg-hover)] motion-safe:active:scale-[0.97]"
+            className="press inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-[var(--cta-primary-bg)] px-4 text-[13px] font-semibold text-[var(--cta-primary-ink)] shadow-[var(--cta-nav-shadow)] hover:bg-[var(--cta-primary-bg-hover)]"
           >
-            <Download className="h-3.5 w-3.5 shrink-0 stroke-[2.25]" />
+            <Download className="h-3.5 w-3.5 shrink-0 stroke-[2.25]" aria-hidden="true" />
             <span className="whitespace-nowrap">Download</span>
           </a>
         </div>

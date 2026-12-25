@@ -3,38 +3,35 @@
 :root {
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  /* Spring with a small overshoot, for the Island only. */
+  --spring-island: linear(
+    0, 0.009, 0.035 2.1%, 0.141 4.4%, 0.723 12.9%, 0.938 16.7%, 1.017 19.4%, 1.051 22.4%,
+    1.061 25.4%, 1.057 28.7%, 1.012 39.8%, 0.997 47.6%, 0.996 55.2%, 1 74%, 1
+  );
 
   /* Smoked Obsidian Dark Mode (Locked Default) */
   --bg-canvas: #08090b;
   --bg-surface: #0e1015;
-  --bg-surface-subtle: #0c0e13;
   --bg-surface-hover: #171a22;
   --bg-raised: #14171e;
   --bg-card-active: #151821;
   --bg-card-idle: #0d0f14;
-  --bg-card-hover: #12151c;
-  --bg-spec-featured: #12151c;
   --bg-nav-scrolled: rgba(8, 9, 11, 0.82);
   --bg-pill: rgba(255, 255, 255, 0.04);
   --bg-pill-subtle: rgba(255, 255, 255, 0.03);
   --bg-pill-hover: rgba(255, 255, 255, 0.07);
   --bg-pill-hover-strong: rgba(255, 255, 255, 0.09);
   --bg-row-hover: rgba(255, 255, 255, 0.025);
-  --bg-code: rgba(255, 255, 255, 0.06);
   --bg-glass-btn: rgba(255, 255, 255, 0.04);
   --bg-track: rgba(255, 255, 255, 0.05);
-  --bg-track-subtle: rgba(255, 255, 255, 0.04);
 
   /* Typography & Ink */
   --ink-primary: #f4f4f5;
   --ink-platinum: #e4e4e7;
   --ink-secondary: #d4d4d8;
-  --ink-badge: #c4c7d0;
   --ink-muted: #9ea3b0;
-  --ink-subtle: #7d8494;
   --ink-metric-label: #8f96a3;
   --ink-footnote: #8a909e;
-  --ink-divider-dot: #3f3f46;
 
   /* Primary CTA & Active Pills */
   --cta-primary-bg: #e4e4e7;
@@ -47,18 +44,11 @@
   --tab-pill-ink: #08090b;
   --tab-pill-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
 
-  /* Semantic Emerald Accent */
-  --accent-emerald: #34d399;
-  --accent-emerald-dot: #10b981;
-  --accent-emerald-bg: rgba(16, 185, 129, 0.12);
-  --accent-emerald-border: rgba(52, 211, 153, 0.25);
-
   /* Hairlines & Borders */
   --rim-hairline: rgba(255, 255, 255, 0.08);
   --rim-subtle: rgba(255, 255, 255, 0.09);
   --rim-control: rgba(255, 255, 255, 0.11);
   --rim-cta: rgba(255, 255, 255, 0.12);
-  --rim-featured: rgba(255, 255, 255, 0.14);
   --rim-hover: rgba(255, 255, 255, 0.25);
   --rim-active: rgba(228, 228, 231, 0.55);
   --rim-screen: rgba(255, 255, 255, 0.12);
@@ -72,30 +62,14 @@
   --shadow-mascot: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.8));
 
   /* Unified Island Showcase Stage */
-  --stage-surface-bg: linear-gradient(180deg, #101319 0%, #0b0d11 100%);
-  --stage-ambient-glow: radial-gradient(
-    64% 62% at 50% 48%,
-    rgba(228, 228, 231, 0.11) 0%,
-    rgba(228, 228, 231, 0.032) 48%,
-    rgba(228, 228, 231, 0) 76%
-  );
-  --stage-footer-bg: #0d0f14;
-  --stage-chip-bg: rgba(255, 255, 255, 0.02);
-  --stage-badge-bg: rgba(14, 16, 21, 0.78);
-  --stage-rail-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 28px rgba(0, 0, 0, 0.32);
-  --shadow-unified-stage:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 32px 90px rgba(0, 0, 0, 0.72);
+  --stage-badge-bg: rgba(14, 16, 21, 0.92);
+  --companion-glow: rgba(228, 228, 231, 0.2);
 
   /* Benchmark Lanes */
   --bar-chalz: #e4e4e7;
-  --bar-chalz-shadow: 0 0 16px rgba(228, 228, 231, 0.28);
   --bar-winshell: #a6acb9;
-  --bar-winshell-dot: #a6acb9;
   --bar-wpf: #858b99;
-  --bar-wpf-dot: #858b99;
   --bar-electron: #686e7b;
-  --bar-electron-dot: #686e7b;
 
   /* Selection, Scrollbar, Focus */
   --selection-bg: rgba(228, 228, 231, 0.24);
@@ -113,9 +87,6 @@
     rgba(255, 255, 255, 0.95)
   );
   --scroll-beam-shadow: 0 0 12px rgba(228, 228, 231, 0.35);
-  --beam-stop-1: rgba(228, 228, 231, 0.14);
-  --beam-stop-2: rgba(244, 244, 245, 0.72);
-  --beam-stop-3: rgba(228, 228, 231, 0.12);
   --spot-color-1: rgba(228, 228, 231, 0.09);
   --spot-color-2: rgba(228, 228, 231, 0.028);
 
@@ -129,12 +100,9 @@
   --svg-node-fill-active: #171b24;
   --svg-node-stroke: rgba(255, 255, 255, 0.1);
   --svg-node-stroke-active: rgba(228, 228, 231, 0.7);
-  --svg-ring-active: rgba(228, 228, 231, 0.35);
   --svg-label: #d4d4d8;
   --svg-label-active: #f4f4f5;
   --svg-sub: #8f96a3;
-  --svg-port: rgba(228, 228, 231, 0.5);
-  --svg-port-active: rgba(244, 244, 245, 0.92);
 }
 
 html[data-theme="light"] {
@@ -143,34 +111,26 @@ html[data-theme="light"] {
   /* Frosted Alabaster Light Mode */
   --bg-canvas: #f8f9fb;
   --bg-surface: #ffffff;
-  --bg-surface-subtle: #f1f3f6;
   --bg-surface-hover: #f1f3f6;
   --bg-raised: #ffffff;
   --bg-card-active: #ffffff;
   --bg-card-idle: #f8f9fb;
-  --bg-card-hover: #f1f3f6;
-  --bg-spec-featured: #ffffff;
   --bg-nav-scrolled: rgba(248, 249, 251, 0.82);
   --bg-pill: rgba(15, 23, 42, 0.045);
   --bg-pill-subtle: rgba(255, 255, 255, 0.78);
   --bg-pill-hover: rgba(15, 23, 42, 0.075);
   --bg-pill-hover-strong: rgba(15, 23, 42, 0.085);
   --bg-row-hover: rgba(15, 23, 42, 0.035);
-  --bg-code: rgba(15, 23, 42, 0.06);
   --bg-glass-btn: rgba(255, 255, 255, 0.78);
   --bg-track: #e7ebf1;
-  --bg-track-subtle: #eceff4;
 
   /* Typography & Ink (WCAG AA >= 4.5:1 on #F8F9FB and #FFFFFF) */
   --ink-primary: #0b0d12;
   --ink-platinum: #0b0d12;
   --ink-secondary: #272a34;
-  --ink-badge: #272a34;
   --ink-muted: #525a6a;
-  --ink-subtle: #5a6273;
   --ink-metric-label: #525a6a;
   --ink-footnote: #525a6a;
-  --ink-divider-dot: #cbd2de;
 
   /* Inverted Obsidian Primary CTA & Active Pills */
   --cta-primary-bg: #0b0d12;
@@ -183,18 +143,11 @@ html[data-theme="light"] {
   --tab-pill-ink: #f8f9fb;
   --tab-pill-shadow: 0 6px 16px rgba(15, 23, 42, 0.16);
 
-  /* Semantic Emerald Accent (Darkened for WCAG AA on Alabaster/White) */
-  --accent-emerald: #047857;
-  --accent-emerald-dot: #059669;
-  --accent-emerald-bg: rgba(5, 150, 105, 0.1);
-  --accent-emerald-border: rgba(4, 120, 87, 0.24);
-
   /* Hairlines & Borders */
   --rim-hairline: rgba(15, 23, 42, 0.09);
   --rim-subtle: rgba(15, 23, 42, 0.1);
   --rim-control: rgba(15, 23, 42, 0.12);
   --rim-cta: rgba(15, 23, 42, 0.14);
-  --rim-featured: rgba(15, 23, 42, 0.18);
   --rim-hover: rgba(15, 23, 42, 0.28);
   --rim-active: rgba(11, 13, 18, 0.44);
   --rim-screen: rgba(15, 23, 42, 0.14);
@@ -208,30 +161,14 @@ html[data-theme="light"] {
   --shadow-mascot: drop-shadow(0 4px 8px rgba(15, 23, 42, 0.28));
 
   /* Unified Island Showcase Stage */
-  --stage-surface-bg: linear-gradient(180deg, #f3f5f9 0%, #e7ebf2 100%);
-  --stage-ambient-glow: radial-gradient(
-    64% 62% at 50% 48%,
-    rgba(255, 255, 255, 0.94) 0%,
-    rgba(255, 255, 255, 0.42) 48%,
-    rgba(255, 255, 255, 0) 78%
-  );
-  --stage-footer-bg: #ffffff;
-  --stage-chip-bg: rgba(15, 23, 42, 0.022);
-  --stage-badge-bg: rgba(255, 255, 255, 0.84);
-  --stage-rail-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 6px 20px rgba(15, 23, 42, 0.06);
-  --shadow-unified-stage:
-    inset 0 1px 0 rgba(255, 255, 255, 0.9),
-    0 24px 64px rgba(15, 23, 42, 0.1);
+  --stage-badge-bg: rgba(255, 255, 255, 0.94);
+  --companion-glow: rgba(148, 158, 176, 0.34);
 
   /* Benchmark Lanes */
   --bar-chalz: #0b0d12;
-  --bar-chalz-shadow: 0 2px 10px rgba(11, 13, 18, 0.18);
   --bar-winshell: #475569;
-  --bar-winshell-dot: #475569;
   --bar-wpf: #5e6a7e;
-  --bar-wpf-dot: #5e6a7e;
   --bar-electron: #737f93;
-  --bar-electron-dot: #737f93;
 
   /* Selection, Scrollbar, Focus */
   --selection-bg: rgba(11, 13, 18, 0.14);
@@ -249,9 +186,6 @@ html[data-theme="light"] {
     #0b0d12
   );
   --scroll-beam-shadow: 0 0 10px rgba(15, 23, 42, 0.22);
-  --beam-stop-1: rgba(15, 23, 42, 0.1);
-  --beam-stop-2: rgba(15, 23, 42, 0.56);
-  --beam-stop-3: rgba(15, 23, 42, 0.1);
   --spot-color-1: rgba(15, 23, 42, 0.055);
   --spot-color-2: rgba(15, 23, 42, 0.018);
 
@@ -265,12 +199,9 @@ html[data-theme="light"] {
   --svg-node-fill-active: #f1f4f9;
   --svg-node-stroke: rgba(15, 23, 42, 0.14);
   --svg-node-stroke-active: rgba(11, 13, 18, 0.72);
-  --svg-ring-active: rgba(11, 13, 18, 0.25);
   --svg-label: #272a34;
   --svg-label-active: #0b0d12;
   --svg-sub: #525a6a;
-  --svg-port: rgba(15, 23, 42, 0.56);
-  --svg-port-active: rgba(11, 13, 18, 0.92);
 }
 
 html,
@@ -314,33 +245,15 @@ html {
   background: var(--scrollbar-thumb-hover);
 }
 
-:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
 }
 
-/* Smoked obsidian glass plinths matching ChalzDock's native Direct3D 11 aesthetic */
-.glass-smoked {
-  background-color: rgba(14, 16, 21, 0.68);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 24px 64px rgba(0, 0, 0, 0.62);
-  backdrop-filter: blur(22px) saturate(125%);
-  -webkit-backdrop-filter: blur(22px) saturate(125%);
-}
+/* ---------------------------------------------------------------- surfaces */
 
-html[data-theme="light"] .glass-smoked {
-  background-color: rgba(255, 255, 255, 0.78);
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.9),
-    0 20px 50px rgba(15, 23, 42, 0.08);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
-}
-
-/* Subtle top specular atmosphere for studio image stages — strictly monochrome obsidian/platinum */
 .studio-stage {
   background:
     radial-gradient(85% 65% at 50% 0%, rgba(228, 228, 231, 0.07) 0%, rgba(228, 228, 231, 0) 68%),
@@ -348,18 +261,24 @@ html[data-theme="light"] .glass-smoked {
   border: 1px solid rgba(255, 255, 255, 0.09);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 32px 90px rgba(0, 0, 0, 0.72);
+    0 32px 90px rgba(0, 0, 0, 0.6);
 }
 
-/* Brushed-silver/alabaster studio frame for dark Liquid Glass captures in Light Mode */
 html[data-theme="light"] .studio-stage {
-  background:
-    radial-gradient(85% 65% at 50% 0%, rgba(255, 255, 255, 0.85) 0%, rgba(255, 255, 255, 0) 68%),
-    linear-gradient(180deg, #f2f4f8 0%, #e6e9f0 100%);
+  background: linear-gradient(180deg, #f4f6f9 0%, #e8ebf1 100%);
   border: 1px solid rgba(15, 23, 42, 0.1);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.85),
     0 24px 60px rgba(15, 23, 42, 0.1);
+}
+
+/* A dark display in both themes, because the app itself is dark. */
+.screen-stage {
+  background:
+    radial-gradient(90% 70% at 74% 0%, rgba(228, 228, 231, 0.2) 0%, rgba(228, 228, 231, 0) 62%),
+    radial-gradient(70% 60% at 8% 78%, rgba(228, 228, 231, 0.12) 0%, rgba(228, 228, 231, 0) 66%),
+    #0d0e11;
+  box-shadow: var(--shadow-screen);
 }
 
 .scroll-progress-beam {
@@ -367,65 +286,73 @@ html[data-theme="light"] .studio-stage {
   box-shadow: var(--scroll-beam-shadow);
 }
 
-/* Hover lift only on fine pointer devices (prevents sticky touch hover) */
-@media (hover: hover) and (pointer: fine) {
-  .hover-lift {
-    transition: transform 180ms var(--ease-out), border-color 180ms var(--ease-out),
-      background-color 180ms var(--ease-out);
-  }
+/* ------------------------------------------------------------- interaction */
 
-  .hover-lift:hover {
-    transform: translateY(-2px);
-  }
+/* Every pressable control: quick press, colour on hover, never `transition: all`. */
+.press {
+  transition:
+    transform 140ms var(--ease-out),
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out);
 }
 
-/* Composite-only rotating border beam (transform: rotate inside 1px masked rim) */
-@keyframes beam-spin {
-  from {
-    transform: translate3d(-50%, -50%, 0) rotate(0deg);
-  }
-  to {
-    transform: translate3d(-50%, -50%, 0) rotate(360deg);
-  }
+.press:active {
+  transform: scale(0.97);
 }
 
-.border-beam-mask {
-  padding: 1px;
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  mask-composite: exclude;
-}
-
-.border-beam-rotor {
+.icon-swap {
   position: absolute;
-  left: 50%;
-  top: 50%;
-  width: max(180%, 960px);
-  aspect-ratio: 1 / 1;
-  background: conic-gradient(
-    from 0deg,
-    transparent 0deg,
-    transparent 255deg,
-    var(--beam-stop-1) 295deg,
-    var(--beam-stop-2) 332deg,
-    var(--beam-stop-3) 352deg,
-    transparent 360deg
-  );
-  animation: beam-spin var(--beam-duration, 7.5s) linear infinite;
+  display: inline-flex;
+  opacity: 0;
+  transform: scale(0.7) rotate(-30deg);
+  transition:
+    opacity 140ms var(--ease-out),
+    transform 200ms var(--ease-out);
 }
 
-/* Leaf-node specular glass sheen for SpotlightCard (fine pointers only) */
+.icon-swap[data-show="true"] {
+  opacity: 1;
+  transform: none;
+}
+
+.keycap {
+  min-width: 26px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--rim-control);
+  background: var(--bg-raised);
+  box-shadow: 0 2px 0 var(--rim-control);
+  color: var(--ink-platinum);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: center;
+  transition: transform 130ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tool-cell:hover .keycap {
+    transform: translateY(2px);
+  }
+
+  .companion .companion-arrow {
+    transition: transform 200ms var(--ease-out);
+  }
+
+  .companion:hover .companion-arrow {
+    transform: translate(3px, -3px);
+  }
+}
+
+/* Fixed-size sheen; SpotlightCard moves it with `transform`. */
 .spotlight-overlay {
   background: radial-gradient(
-    var(--spot-size, 280px) circle at var(--spot-x, 50%) var(--spot-y, 50%),
+    closest-side,
     var(--spot-color-1),
-    var(--spot-color-2) 42%,
-    transparent 72%
+    var(--spot-color-2) 48%,
+    transparent 100%
   );
   transition: opacity 200ms var(--ease-out);
 }
@@ -436,56 +363,339 @@ html[data-theme="light"] .studio-stage {
   }
 }
 
-/* Exact-path GPU offset-path hairline light streaks for ArchitectureFlow */
-@keyframes circuit-travel {
-  0% {
-    offset-distance: 0%;
-    opacity: 0;
+.showcase-rail {
+  scrollbar-width: none;
+}
+
+.showcase-rail::-webkit-scrollbar {
+  display: none;
+}
+
+/* ---------------------------------------------------------- hero entrance */
+
+.word-mask {
+  display: inline-block;
+  overflow: clip;
+  /* Room for descenders and tight leading, without moving the line. */
+  padding: 0.12em 0.04em 0.16em;
+  margin: -0.12em -0.04em -0.16em;
+}
+
+.word-rise {
+  display: inline-block;
+  animation: word-rise 680ms var(--ease-out) both;
+}
+
+@keyframes word-rise {
+  from {
+    transform: translateY(118%);
   }
-  12% {
-    opacity: 0.9;
-  }
-  86% {
-    opacity: 0.9;
-  }
-  100% {
-    offset-distance: 100%;
-    opacity: 0;
+  to {
+    transform: translateY(0);
   }
 }
 
-.circuit-streak {
-  offset-rotate: auto;
-  animation: circuit-travel var(--streak-dur, 2.8s) cubic-bezier(0.4, 0, 0.2, 1)
-    var(--streak-delay, 0s) infinite;
+.rise {
+  animation: rise 560ms var(--ease-out) both;
 }
 
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ----------------------------------------------------- live Island stage */
+
+.desk-frame {
+  container-type: inline-size;
+}
+
+/* --u is one app pixel (DIP) at the size the Island is drawn here. */
+.desk {
+  --u: min(1.08px, calc(93cqw / 600));
+  position: relative;
+  overflow: hidden;
+  height: calc(318 * var(--u) + 104px);
+  border-radius: 26px;
+  background: linear-gradient(180deg, #24262b 0%, #101114 100%);
+  box-shadow: var(--shadow-screen);
+}
+
+html[data-theme="light"] .desk {
+  background: linear-gradient(180deg, #e9ecf1 0%, #cfd4dd 100%);
+}
+
+/* Hairline above the notch, so the bezel edge stays crisp. */
+.desk::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--rim-screen);
+  pointer-events: none;
+}
+
+.desk-aurora {
+  position: absolute;
+  inset: -30% -20%;
+  background:
+    linear-gradient(162deg, transparent 38%, rgba(236, 238, 243, 0.5) 49%, rgba(236, 238, 243, 0.12) 56%, transparent 64%),
+    linear-gradient(158deg, transparent 58%, rgba(236, 238, 243, 0.24) 68%, transparent 80%);
+  filter: blur(26px);
+  animation: aurora-drift 26s var(--ease-in-out) infinite alternate;
+}
+
+html[data-theme="light"] .desk-aurora {
+  background:
+    linear-gradient(162deg, transparent 34%, rgba(255, 255, 255, 0.95) 48%, rgba(255, 255, 255, 0.3) 57%, transparent 66%),
+    linear-gradient(158deg, transparent 58%, rgba(120, 130, 148, 0.3) 68%, transparent 80%);
+}
+
+@keyframes aurora-drift {
+  from {
+    transform: translate3d(-4%, -3%, 0) rotate(-2deg);
+  }
+  to {
+    transform: translate3d(5%, 4%, 0) rotate(3deg);
+  }
+}
+
+.isl {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: calc(600 * var(--u));
+  height: calc(318 * var(--u));
+  opacity: 0;
+  transform: translate3d(-50%, calc(-56 * var(--u)), 0);
+  transition:
+    transform 720ms var(--spring-island),
+    opacity 160ms var(--ease-out);
+}
+
+.isl[data-arrived="true"] {
+  opacity: 1;
+  transform: translate3d(-50%, 14px, 0);
+}
+
+.isl[data-arrived="true"][data-style="notch"] {
+  transform: translate3d(-50%, 0, 0);
+}
+
+/* One plate, four shapes. The pill is drawn larger on narrow screens so it stays readable. */
+.isl-plate {
+  --pill: 1;
+  --pill-x: calc((600 - 124 * var(--pill)) / 2 * var(--u));
+  --pill-b: calc((318 - 30 * var(--pill)) * var(--u));
+  --pill-r: calc(15 * var(--pill) * var(--u));
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+  background: #0f1013;
+  clip-path: inset(0 var(--pill-x) var(--pill-b) var(--pill-x) round var(--pill-r));
+  transition: clip-path 620ms var(--spring-island);
+}
+
+.isl[data-style="notch"] .isl-plate {
+  clip-path: inset(0 var(--pill-x) var(--pill-b) var(--pill-x) round 0 0 var(--pill-r) var(--pill-r));
+}
+
+.isl[data-open="true"] .isl-plate {
+  clip-path: inset(0 0 0 0 round calc(28 * var(--u)));
+}
+
+.isl[data-open="true"][data-style="notch"] .isl-plate {
+  clip-path: inset(0 0 0 0 round 0 0 calc(28 * var(--u)) calc(28 * var(--u)));
+}
+
+/* Leaving is faster than arriving, and the old content is gone before the new shows. */
+.isl-hub {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  opacity: 0;
+  transform: translateY(-6px) scale(0.975);
+  transform-origin: 50% 0;
+  transition:
+    opacity 110ms var(--ease-out),
+    transform 200ms var(--ease-out);
+}
+
+.isl[data-open="true"][data-style="island"] .isl-hub[data-for="island"],
+.isl[data-open="true"][data-style="notch"] .isl-hub[data-for="notch"] {
+  opacity: 1;
+}
+
+.isl[data-open="true"] .isl-hub {
+  transform: none;
+  transition:
+    opacity 260ms var(--ease-out) 90ms,
+    transform 520ms var(--ease-out) 60ms;
+}
+
+.isl-pill {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: calc(124 * var(--pill) * var(--u));
+  height: calc(30 * var(--pill) * var(--u));
+  max-width: none;
+  opacity: 0;
+  transform: translateX(-50%);
+  transition: opacity 90ms var(--ease-out);
+}
+
+.isl[data-open="false"][data-style="island"] .isl-pill[data-for="island"],
+.isl[data-open="false"][data-style="notch"] .isl-pill[data-for="notch"] {
+  opacity: 1;
+  transition: opacity 180ms var(--ease-out) 170ms;
+}
+
+.isl-shadow {
+  position: absolute;
+  inset: 0;
+  border-radius: calc(28 * var(--u));
+  box-shadow:
+    0 30px 60px rgba(0, 0, 0, 0.5),
+    0 8px 20px rgba(0, 0, 0, 0.35);
+  opacity: 0;
+  transition: opacity 140ms var(--ease-out);
+}
+
+html[data-theme="light"] .isl-shadow {
+  box-shadow:
+    0 30px 60px rgba(15, 23, 42, 0.3),
+    0 8px 20px rgba(15, 23, 42, 0.2);
+}
+
+.isl[data-open="true"] .isl-shadow {
+  opacity: 1;
+  transition: opacity 360ms var(--ease-out) 160ms;
+}
+
+@container (max-width: 560px) {
+  .isl-plate {
+    --pill: 1.7;
+  }
+}
+
+.desk-controls {
+  position: absolute;
+  inset: auto 0 18px;
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.desk-segment,
+.desk-icon-button {
+  border: 1px solid var(--rim-control);
+  background: var(--stage-badge-bg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+}
+
+.desk-segment {
+  display: inline-flex;
+  border-radius: 999px;
+  padding: 4px;
+}
+
+.desk-icon-button {
+  display: inline-flex;
+  width: 44px;
+  height: 44px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  color: var(--ink-platinum);
+}
+
+/* -------------------------------------------------------- ChalzWall band */
+
+.companion {
+  background: var(--bg-surface);
+}
+
+.companion-aurora {
+  position: absolute;
+  inset: -80% -10%;
+  background: linear-gradient(160deg, transparent 40%, var(--companion-glow) 52%, transparent 66%);
+  filter: blur(22px);
+  animation: aurora-drift 22s var(--ease-in-out) infinite alternate;
+}
+
+/* ----------------------------------------------------------- theme reveal */
+
+/* The new theme opens from the toggle. Scoped, so nothing else gets a page transition. */
+html[data-theme-reveal]::view-transition-old(root),
+html[data-theme-reveal]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html[data-theme-reveal]::view-transition-new(root) {
+  animation: theme-reveal 560ms var(--ease-in-out) both;
+}
+
+@keyframes theme-reveal {
+  from {
+    clip-path: circle(0 at var(--reveal-x) var(--reveal-y));
+  }
+  to {
+    clip-path: circle(var(--reveal-r) at var(--reveal-x) var(--reveal-y));
+  }
+}
+
+/* --------------------------------------------------------- reduced motion */
+
+/* Fades stay, travel goes. */
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
   }
 
   .motion-continuous,
-  .border-beam-rotor {
-    animation: none !important;
-    transform: none !important;
-  }
-
-  .border-beam-rotor {
-    transform: translate3d(-50%, -50%, 0) !important;
-    opacity: 0.2 !important;
-  }
-
-  .circuit-streak {
-    display: none;
+  .word-rise {
     animation: none;
   }
 
-  .spotlight-overlay {
-    opacity: 0 !important;
+  .rise {
+    animation: fade 200ms linear both;
   }
 
-  .hover-lift:hover {
-    transform: none !important;
+  @keyframes fade {
+    from {
+      opacity: 0;
+    }
+  }
+
+  .press:active,
+  .tool-cell:hover .keycap,
+  .companion:hover .companion-arrow,
+  .icon-swap,
+  .isl-hub {
+    transform: none;
+  }
+
+  .isl,
+  .isl-plate {
+    transition: none;
+  }
+
+  .isl-hub,
+  .isl[data-open="true"] .isl-hub {
+    transition: opacity 150ms linear;
+  }
+
+  .spotlight-overlay {
+    display: none;
   }
 }

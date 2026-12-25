@@ -13,16 +13,26 @@
 </p>
 
 <p align="center">
-  <img src="site/public/screens/v170_dock_bar.png" alt="ChalzDock Liquid Glass Dock Bar on Windows 11" width="100%" />
+  <img src="site/public/screens/v196_island_hub.png" alt="ChalzDock v1.9.6 Home Hub with media, weather, live stats, AI usage, Creator Pulse, and eight more modules" width="100%" />
 </p>
 <p align="center">
-  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock Dynamic Island Bento Home Hub" width="66%" />
+  <img src="site/public/screens/v170_dock_bar.png" alt="ChalzDock Liquid Glass Dock Bar on Windows 11" width="100%" />
 </p>
 
-- Native **Direct3D 11 HLSL Liquid Glass Dock** with **Floating App Exposé** (click any multi-window Dock icon to fan out live zero-copy DWM previews over your wallpaper) + **13-module Dynamic Island** plus **QR Drop** local Wi-Fi file transfer.
-- Ships as a single **~4.52 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
-- Automatically reaps idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
-- Free, open-source (`GPL-3.0-only`), and local-first — zero telemetry, zero cloud accounts, zero ads.
+<p align="center">
+  <a href="https://github.com/chals1029/ChalzDock/releases/latest"><b>Download</b></a> ·
+  <a href="#visual-showcase-v196">Showcase</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#features--keyboard-shortcuts">Features &amp; Shortcuts</a> ·
+  <a href="#building-from-source--architecture">Build</a> ·
+  <a href="#privacy--license">Privacy &amp; License</a>
+</p>
+
+- **Dock:** Direct3D 11 HLSL Liquid Glass with Floating App Exposé. Click an icon with several windows to fan out live previews over your wallpaper.
+- **Island:** a **13-module Dynamic Island** plus QR Drop local Wi-Fi file transfer, shown as a floating pill or a flush **Top Notch**.
+- **Small:** one **~4.52 MiB** Rust executable (`ChalzDock.exe`) with no Electron, Chromium, WebView2, or `.NET` runtime.
+- **Quiet:** frees idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
+- **Yours:** free, open source (`GPL-3.0-only`), and local-first, with no telemetry, cloud accounts, or ads.
 
 ---
 
@@ -80,58 +90,78 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ## Visual Showcase (v1.9.6)
 
+**New in `v1.9.6`**
+
+<p align="center">
+  <img src="site/public/screens/v196_island_hub.png" alt="3-tier Bento Home Hub" width="100%" />
+  <br />
+  <sub><b>3-Tier Bento Home Hub</b> — Media and a 4-hour forecast on top, live Stats, AI, and Creator Pulse in the middle, and two compact rows for Screen Time, Battery, Timer, Alerts, Shelf, Convert, Ticker, and Search. QR Drop sits in the header.</sub>
+</p>
+
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="site/public/screens/v180_island_hub.png" alt="12-Module Bento Home Hub" width="100%" />
+      <img src="site/public/screens/v196_island_pulse.png" alt="Creator Pulse with a 12-month GitHub heatmap and YouTube and X counters" width="100%" />
       <br />
-      <sub><b>12-Module Bento Home Hub</b> — Smoked-glass grid with live Media, Weather, Stats, Screen Time, AI, Convert, Shelf, Timer, Alerts, Search, Ticker, Battery, and 1-click QR Drop.</sub>
+      <sub><b>Creator Pulse</b> — Twelve months of GitHub contributions, plus YouTube and X counters that open your profile when clicked.</sub>
     </td>
+    <td width="50%" valign="top">
+      <img src="site/public/screens/v196_settings_island.png" alt="Settings, Island tab, with Island Style set to Top Notch" width="100%" />
+      <br />
+      <sub><b>Island Style</b> — Switch between <code>Dynamic Island</code> and <code>Top Notch</code> with a live preview in <code>Settings → Island</code>.</sub>
+    </td>
+  </tr>
+</table>
+
+<sub>The three <code>v1.9.6</code> images are rendered by the app's own drawing code with sample data. The images below are from earlier releases.</sub>
+
+**More modules**
+
+<table>
+  <tr>
     <td width="50%" valign="top">
       <img src="site/public/screens/v180_island_battery.png" alt="Battery and Bluetooth Device Rings" width="100%" />
       <br />
       <sub><b>Battery &amp; Bluetooth Device Rings</b> — Live laptop battery health, wattage, cycle count, Bluetooth peripheral rings, and 7-day local charge curve.</sub>
     </td>
-  </tr>
-  <tr>
     <td width="50%" valign="top">
       <img src="site/public/screens/v180_island_qr.png" alt="QR Drop local Wi-Fi file transfer" width="100%" />
       <br />
       <sub><b>QR Drop — Zero-Wire PC ↔ Phone Wi-Fi Transfer</b> — Two-way Send &amp; Receive over local LAN via phone browser with a 128-bit token and 5-minute auto-stop.</sub>
     </td>
+  </tr>
+  <tr>
     <td width="50%" valign="top">
       <img src="site/public/screens/v180_island_ticker.png" alt="Ticker with 10 vector icons and 5 glass moods" width="100%" />
       <br />
       <sub><b>Ticker — 10 Modern Vector Icons &amp; Glass Moods</b> — Live idle pill banner with 10 monochrome vector glyphs, 5 glass moods, 4 fonts (including Dot Matrix), and quick timers.</sub>
     </td>
-  </tr>
-  <tr>
     <td width="50%" valign="top">
       <img src="site/public/screens/v170_island_ai.png" alt="ChatGPT Codex 7D and Claude CLI Telemetry" width="100%" />
       <br />
       <sub><b>ChatGPT / Codex 7D &amp; Claude CLI Telemetry</b> — Local token, prompt, tool-call, streak, and 5-hour / weekly quota tracking across 1D–1Y windows.</sub>
     </td>
+  </tr>
+  <tr>
     <td width="50%" valign="top">
       <img src="site/public/screens/v170_island_weather.png" alt="Atmospheric Weather" width="100%" />
       <br />
       <sub><b>Atmospheric Weather</b> — Dynamic sky renderer, instant <code>°C/°F</code> toggle, UV index, wind, hourly strip, and 7-day thermal bars.</sub>
     </td>
-  </tr>
-  <tr>
     <td width="50%" valign="top">
       <img src="site/public/screens/v170_island_stats.png" alt="Off-Thread System Stats" width="100%" />
       <br />
       <sub><b>Off-Thread System Stats</b> — CPU/RAM rings, live Network/Disk, CPU history curve, battery cycles, Peak Hours heatmap, and Energy &amp; Load top apps.</sub>
     </td>
+  </tr>
+  <tr>
     <td width="50%" valign="top">
       <img src="site/public/screens/v170_island_converter.png" alt="Glass Prism Offline File Converter" width="100%" />
       <br />
       <sub><b>Glass Prism Offline File Converter</b> — Batch JPG / PNG / HEIC / PDF conversion with 10–100% quality slider, 4K–1080p scaling, and Strip EXIF.</sub>
     </td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center" valign="top">
-      <img src="site/public/screens/v170_island_screentime.png" alt="Private Local Screen Time" width="56%" />
+    <td width="50%" valign="top">
+      <img src="site/public/screens/v170_island_screentime.png" alt="Private Local Screen Time" width="100%" />
       <br />
       <sub><b>Private Local Screen Time</b> — On-device Day/Week/Month focus analytics, app switches, categories, and Most Used leaderboard with native Win32 icons.</sub>
     </td>

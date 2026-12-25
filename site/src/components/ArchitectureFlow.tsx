@@ -1,13 +1,11 @@
-import { useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion, useInView, useReducedMotion } from 'motion/react';
 import { ARCH_SCHEMATIC_NODES, WINDOWS_RELEASE, type ArchNodeId } from '../data/dockData';
-import {
-  EASE_OUT_STRONG,
-  REDUCED_INSTANT,
-  SPRING_MASCOT,
-  SPRING_NODE,
-} from '../lib/motionTokens';
-import { BorderBeam } from './MotionPrimitives';
+import { EASE_OUT_STRONG, REDUCED_INSTANT, SPRING_SLIDE, waveDelay } from '../lib/motionTokens';
+import { Reveal, SectionHeader } from './MotionPrimitives';
+
+const VIEW_W = 880;
+const VIEW_H = 326;
 
 interface SvgNodePlacement<T extends string> {
   id: T;
@@ -139,324 +137,295 @@ const CIRCUIT_CONDUITS: CircuitConduit[] = [
   },
 ];
 
-const CIRCUIT_STREAKS = [
-  {
-    id: 'streak-main-bus',
-    d: 'M 164 153 L 684 153',
-    dur: '2.8s',
-    delay: '0s',
-  },
-  {
-    id: 'streak-watchdog-bus',
-    d: 'M 164 140 L 194 140 Q 204 140 204 130 L 204 62 Q 204 52 214 52 L 540 52',
-    dur: '4.2s',
-    delay: '1.1s',
-  },
-  {
-    id: 'streak-worker-stats',
-    d: 'M 299 256 L 299 182',
-    dur: '2.6s',
-    delay: '0s',
-  },
-  {
-    id: 'streak-worker-converter',
-    d: 'M 461 256 L 461 227 Q 461 219 469 219 L 506 219 Q 514 219 514 211 L 514 182',
-    dur: '3.2s',
-    delay: '0.9s',
-  },
-  {
-    id: 'streak-worker-monitors',
-    d: 'M 623 256 L 623 227 Q 623 219 615 219 L 582 219 Q 574 219 574 211 L 574 182',
-    dur: '3.4s',
-    delay: '1.7s',
-  },
-  {
-    id: 'streak-worker-media',
-    d: 'M 788 256 L 788 182',
-    dur: '2.9s',
-    delay: '2.4s',
-  },
-] as const;
+/** Travel speed in viewBox units per second, so long and short traces read as one current. */
+const PULSE_SPEED = 210;
+const PULSE_LENGTH = 22;
+const SVG_NS = 'http://www.w3.org/2000/svg';
 
-// Non-uniform wave delays capped under 240ms
-const NODE_DELAYS = [0, 0.035, 0.068, 0.098, 0.125, 0.15, 0.172, 0.192, 0.21, 0.226] as const;
+/** Samples a trace into `transform` keyframes, then rests until the next cycle. */
+function pulseKeyframes(d: string, cycleMs: number): Keyframe[] {
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', d);
+  const length = path.getTotalLength();
+  const share = Math.min(0.92, ((length / PULSE_SPEED) * 1000) / cycleMs);
+  const samples = Math.max(8, Math.round(length / 8));
+  const frames: Keyframe[] = [];
+  let lastAngle: number | null = null;
 
-export function ArchitectureFlow() {
-  const [selectedWinId, setSelectedWinId] = useState<ArchNodeId>('dcomp');
-  const reduceMotion = useReducedMotion() ?? false;
-  const schematicRef = useRef<HTMLDivElement | null>(null);
-  const schematicInView = useInView(schematicRef, { once: true, amount: 0.2 });
+  for (let i = 0; i <= samples; i += 1) {
+    const at = (i / samples) * length;
+    const point = path.getPointAtLength(at);
+    const ahead = path.getPointAtLength(Math.min(length, at + 1));
+    const behind = path.getPointAtLength(Math.max(0, at - 1));
+    let angle = (Math.atan2(ahead.y - behind.y, ahead.x - behind.x) * 180) / Math.PI;
+    if (lastAngle !== null) {
+      while (angle - lastAngle > 180) angle -= 360;
+      while (angle - lastAngle < -180) angle += 360;
+    }
+    lastAngle = angle;
+    const progress = i / samples;
+    frames.push({
+      offset: progress * share,
+      transform: `translate(${point.x}px, ${point.y}px) rotate(${angle}deg)`,
+      opacity: progress < 0.12 ? progress / 0.12 : progress > 0.86 ? (1 - progress) / 0.14 : 1,
+    });
+  }
+  frames.push({ offset: 1, transform: String(frames[frames.length - 1].transform), opacity: 0 });
+  return frames;
+}
 
-  const activeNode =
-    ARCH_SCHEMATIC_NODES.find((node) => node.id === selectedWinId) ?? ARCH_SCHEMATIC_NODES[0];
+interface CircuitPulseProps {
+  d: string;
+  lit: boolean;
+  index: number;
+}
 
-  const isConduitActive = (conduit: CircuitConduit) =>
-    selectedWinId === conduit.from ||
-    selectedWinId === conduit.to ||
-    (selectedWinId === 'root' && Boolean(conduit.mainBus));
+function CircuitPulse({ d, lit, index }: CircuitPulseProps) {
+  const ref = useRef<SVGGElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    // Lit traces pulse at once and often. The rest tick over quietly, out of step.
+    const duration = lit ? 1700 : 6400;
+    const animation = el.animate(pulseKeyframes(d, duration), {
+      duration,
+      delay: lit ? 0 : 500 + index * 730,
+      iterations: Infinity,
+      fill: 'backwards',
+    });
+    return () => animation.cancel();
+  }, [d, index, lit]);
 
   return (
-    <section id="architecture" className="scroll-mt-16 border-t border-[var(--rim-hairline)] py-20 sm:py-24">
+    <g ref={ref} opacity={0}>
+      <rect
+        x={-PULSE_LENGTH}
+        y={-1.2}
+        width={PULSE_LENGTH}
+        height={2.4}
+        rx={1.2}
+        fill="url(#circuit-pulse-grad)"
+      />
+    </g>
+  );
+}
+
+export function ArchitectureFlow() {
+  const [selectedId, setSelectedId] = useState<ArchNodeId>('dcomp');
+  const [hoveredId, setHoveredId] = useState<ArchNodeId | null>(null);
+  const reduceMotion = useReducedMotion() ?? false;
+  const schematicRef = useRef<HTMLDivElement | null>(null);
+  const seen = useInView(schematicRef, { once: true, amount: 0.2 });
+  // Pulses only run while the schematic is on screen.
+  const onScreen = useInView(schematicRef, { amount: 0.1 });
+
+  const litId = hoveredId ?? selectedId;
+  const activeNode =
+    ARCH_SCHEMATIC_NODES.find((node) => node.id === selectedId) ?? ARCH_SCHEMATIC_NODES[0];
+  const isLit = (c: CircuitConduit) =>
+    litId === c.from || litId === c.to || (litId === 'root' && Boolean(c.mainBus));
+
+  return (
+    <section
+      id="architecture"
+      className="scroll-mt-12 border-t border-[var(--rim-hairline)] py-20 sm:py-28"
+    >
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
-        {/* Header */}
-        <div className="mb-10 flex items-start gap-4">
-          <motion.img
-            src="/brand/settings.png"
-            alt="ChalzDock Engine Architecture emblem"
-            width={48}
-            height={48}
-            whileHover={reduceMotion ? undefined : { rotate: -6, scale: 1.05 }}
-            transition={SPRING_MASCOT}
-            className="mt-0.5 h-12 w-12 shrink-0 rounded-[13px] shadow-[var(--shadow-emblem)]"
-          />
-          <div>
-            <p className="font-mono-tabular text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--ink-muted)]">
-              Process &amp; Worker Topology
-            </p>
-            <h2 className="mt-1.5 text-2xl font-bold tracking-[-0.03em] text-[var(--ink-primary)] sm:text-4xl">
-              Direct to the Windows GPU.
-            </h2>
-            <p className="mt-1.5 text-sm text-[var(--ink-muted)]">
-              Select any node to inspect its Rust module.
-            </p>
+        <SectionHeader emblem="/brand/settings.png" title="Direct to the Windows GPU.">
+          <p className="mt-2 text-[15px] text-[var(--ink-muted)]">
+            Pick a part to see its Rust module.
+          </p>
+        </SectionHeader>
+
+        <div
+          ref={schematicRef}
+          className="studio-stage hidden w-full rounded-[24px] px-6 py-7 md:block"
+        >
+          <div className="relative">
+            <svg
+              viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
+              className="block h-auto w-full select-none"
+              aria-hidden="true"
+            >
+              <defs>
+                <linearGradient
+                  id="circuit-pulse-grad"
+                  gradientUnits="userSpaceOnUse"
+                  x1={-PULSE_LENGTH}
+                  y1="0"
+                  x2="0"
+                  y2="0"
+                >
+                  <stop offset="0%" style={{ stopColor: 'var(--svg-streak-0)' }} />
+                  <stop offset="70%" style={{ stopColor: 'var(--svg-streak-70)' }} />
+                  <stop offset="100%" style={{ stopColor: 'var(--svg-streak-100)' }} />
+                </linearGradient>
+              </defs>
+
+              {CIRCUIT_CONDUITS.map((conduit) => {
+                const lit = isLit(conduit);
+                return (
+                  <path
+                    key={conduit.id}
+                    d={conduit.d}
+                    fill="none"
+                    stroke={lit ? 'var(--svg-conduit-active)' : 'var(--svg-conduit)'}
+                    strokeWidth={1.4}
+                    strokeDasharray={conduit.dashed ? '4 4' : undefined}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="transition-[stroke] duration-200"
+                  />
+                );
+              })}
+
+              {!reduceMotion &&
+                onScreen &&
+                CIRCUIT_CONDUITS.map((conduit, idx) => (
+                  <CircuitPulse key={conduit.id} d={conduit.d} lit={isLit(conduit)} index={idx} />
+                ))}
+
+              {WIN_SVG_NODES.map((node, idx) => {
+                const meta = ARCH_SCHEMATIC_NODES.find((n) => n.id === node.id)!;
+                const selected = selectedId === node.id;
+                const hot = selected || hoveredId === node.id;
+                return (
+                  <motion.g
+                    key={node.id}
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: seen ? 1 : 0 }}
+                    transition={
+                      reduceMotion
+                        ? { duration: 0.2 }
+                        : { duration: 0.42, delay: waveDelay(idx, 0.06), ease: EASE_OUT_STRONG }
+                    }
+                  >
+                    <rect
+                      x={node.x}
+                      y={node.y}
+                      width={node.w}
+                      height={node.h}
+                      rx={12}
+                      fill={hot ? 'var(--svg-node-fill-active)' : 'var(--svg-node-fill)'}
+                      stroke="var(--svg-node-stroke)"
+                      className="transition-[fill] duration-150"
+                    />
+                    <text
+                      x={node.x + 13}
+                      y={node.y + node.h / 2 - 4}
+                      fill={hot ? 'var(--svg-label-active)' : 'var(--svg-label)'}
+                      fontSize="12.5"
+                      fontWeight="600"
+                      fontFamily="Geist, system-ui, sans-serif"
+                    >
+                      {meta.shortLabel}
+                    </text>
+                    <text
+                      x={node.x + 13}
+                      y={node.y + node.h / 2 + 13}
+                      fill="var(--svg-sub)"
+                      fontSize="10.2"
+                      fontFamily="Geist, system-ui, sans-serif"
+                    >
+                      {node.sub}
+                    </text>
+                  </motion.g>
+                );
+              })}
+            </svg>
+
+            {/* Real buttons over the drawing: hit area, focus ring, and the sliding selection. */}
+            <div role="group" aria-label="Architecture parts" className="absolute inset-0">
+              {WIN_SVG_NODES.map((node) => {
+                const meta = ARCH_SCHEMATIC_NODES.find((n) => n.id === node.id)!;
+                const selected = selectedId === node.id;
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    aria-pressed={selected}
+                    aria-label={meta.title}
+                    onClick={() => setSelectedId(node.id)}
+                    onPointerEnter={(e) => e.pointerType === 'mouse' && setHoveredId(node.id)}
+                    onPointerLeave={() => setHoveredId(null)}
+                    style={{
+                      left: `${(node.x / VIEW_W) * 100}%`,
+                      top: `${(node.y / VIEW_H) * 100}%`,
+                      width: `${(node.w / VIEW_W) * 100}%`,
+                      height: `${(node.h / VIEW_H) * 100}%`,
+                    }}
+                    className="absolute cursor-pointer rounded-[15px]"
+                  >
+                    {selected && (
+                      <motion.span
+                        layoutId="arch-selection"
+                        transition={reduceMotion ? REDUCED_INSTANT : SPRING_SLIDE}
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-[15px] border-[1.5px] border-[var(--svg-node-stroke-active)]"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
 
-        {/* Desktop Visual Packet Schematic with Rounded-Elbow Circuit Traces & Exact offset-path Streaks */}
-        <div
-          ref={schematicRef}
-          className="studio-stage relative hidden w-full overflow-hidden rounded-[20px] px-4 py-5 md:block"
-        >
-          <BorderBeam duration={9.5} />
-
-          <svg viewBox="0 0 880 326" className="relative z-10 h-auto w-full select-none" aria-hidden="true">
-            <defs>
-              <linearGradient
-                id="circuit-streak-grad"
-                gradientUnits="userSpaceOnUse"
-                x1="-16"
-                y1="0"
-                x2="2"
-                y2="0"
-              >
-                <stop offset="0%" style={{ stopColor: 'var(--svg-streak-0)' }} />
-                <stop offset="70%" style={{ stopColor: 'var(--svg-streak-70)' }} />
-                <stop offset="100%" style={{ stopColor: 'var(--svg-streak-100)' }} />
-              </linearGradient>
-            </defs>
-
-            {/* Rounded-elbow circuit conduits with active endpoint lighting */}
-            {CIRCUIT_CONDUITS.map((conduit) => {
-              const active = isConduitActive(conduit);
-              return (
-                <path
-                  key={conduit.id}
-                  d={conduit.d}
-                  fill="none"
-                  stroke={active ? 'var(--svg-conduit-active)' : 'var(--svg-conduit)'}
-                  strokeWidth={active ? 1.6 : conduit.mainBus ? 1.4 : 1.25}
-                  strokeDasharray={conduit.dashed && !active ? '4 4' : undefined}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  className="transition-[stroke] duration-200"
-                />
-              );
-            })}
-
-            {/* Exact-path GPU offset-path hairline streaks (rendered behind nodes) */}
-            {!reduceMotion &&
-              CIRCUIT_STREAKS.map((streak) => (
-                <g
-                  key={streak.id}
-                  className="circuit-streak"
-                  style={
-                    {
-                      offsetPath: `path("${streak.d}")`,
-                      ['--streak-dur' as string]: streak.dur,
-                      ['--streak-delay' as string]: streak.delay,
-                    } as CSSProperties
-                  }
-                >
-                  <rect
-                    x="-16"
-                    y="-0.85"
-                    width="18"
-                    height="1.7"
-                    rx="0.85"
-                    fill="url(#circuit-streak-grad)"
-                  />
-                </g>
-              ))}
-
-            {WIN_SVG_NODES.map((placement, idx) => {
-              const meta = ARCH_SCHEMATIC_NODES.find((n) => n.id === placement.id)!;
-              const isSelected = selectedWinId === placement.id;
-
-              return (
-                <motion.g
-                  key={placement.id}
-                  onClick={() => setSelectedWinId(placement.id)}
-                  initial={reduceMotion ? false : { opacity: 0, y: 8 }}
-                  animate={schematicInView || reduceMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 8 }}
-                  transition={
-                    reduceMotion
-                      ? REDUCED_INSTANT
-                      : {
-                          duration: 0.38,
-                          delay: NODE_DELAYS[idx] ?? 0.22,
-                          ease: EASE_OUT_STRONG,
-                        }
-                  }
-                  className="cursor-pointer"
-                >
-                  <rect
-                    x={placement.x}
-                    y={placement.y}
-                    width={placement.w}
-                    height={placement.h}
-                    rx={12}
-                    fill={isSelected ? 'var(--svg-node-fill-active)' : 'var(--svg-node-fill)'}
-                    stroke={isSelected ? 'var(--svg-node-stroke-active)' : 'var(--svg-node-stroke)'}
-                    strokeWidth={isSelected ? 1.5 : 1}
-                  />
-                  {isSelected && (
-                    <motion.rect
-                      layoutId="arch-active-ring-win"
-                      x={placement.x - 3}
-                      y={placement.y - 3}
-                      width={placement.w + 6}
-                      height={placement.h + 6}
-                      rx={14}
-                      fill="none"
-                      stroke="var(--svg-ring-active)"
-                      strokeWidth="1.25"
-                      transition={reduceMotion ? REDUCED_INSTANT : SPRING_NODE}
-                    />
-                  )}
-                  <text
-                    x={placement.x + 12}
-                    y={placement.y + 22}
-                    fill={isSelected ? 'var(--svg-label-active)' : 'var(--svg-label)'}
-                    fontSize="12.5"
-                    fontWeight="600"
-                    fontFamily="Geist, system-ui, sans-serif"
-                  >
-                    {meta.shortLabel}
-                  </text>
-                  <text
-                    x={placement.x + 12}
-                    y={placement.y + 40}
-                    fill="var(--svg-sub)"
-                    fontSize="10.2"
-                    fontFamily="JetBrains Mono, ui-monospace, monospace"
-                  >
-                    {placement.sub}
-                  </text>
-                </motion.g>
-              );
-            })}
-
-            {/* Subtle terminal port dots along node borders */}
-            {CIRCUIT_CONDUITS.map((conduit) => {
-              const active = isConduitActive(conduit);
-              const fill = active ? 'var(--svg-port-active)' : 'var(--svg-port)';
-              return (
-                <g key={`${conduit.id}-ports`}>
-                  <circle
-                    cx={conduit.ports[0][0]}
-                    cy={conduit.ports[0][1]}
-                    r="2"
-                    fill={fill}
-                    className="transition-[fill] duration-200"
-                  />
-                  <circle
-                    cx={conduit.ports[1][0]}
-                    cy={conduit.ports[1][1]}
-                    r="2"
-                    fill={fill}
-                    className="transition-[fill] duration-200"
-                  />
-                </g>
-              );
-            })}
-          </svg>
-        </div>
-
-        {/* Accessible Semantic HTML Node Selector Grid */}
         <div
           role="group"
-          aria-label="Windows architecture modules"
-          className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5"
+          aria-label="Architecture parts"
+          className="grid grid-cols-2 gap-2 md:hidden"
         >
-          {ARCH_SCHEMATIC_NODES.map((node, idx) => {
-            const isSelected = selectedWinId === node.id;
+          {ARCH_SCHEMATIC_NODES.map((node) => {
+            const selected = selectedId === node.id;
             return (
-              <motion.button
+              <button
                 key={node.id}
                 type="button"
-                aria-pressed={isSelected}
-                onClick={() => setSelectedWinId(node.id)}
-                initial={reduceMotion ? false : { opacity: 0, y: 8 }}
-                whileInView={{ opacity: 1, y: 0 }}
-                viewport={{ once: true, amount: 0.2 }}
-                transition={
-                  reduceMotion
-                    ? REDUCED_INSTANT
-                    : {
-                        duration: 0.36,
-                        delay: NODE_DELAYS[idx] ?? 0.22,
-                        ease: EASE_OUT_STRONG,
-                      }
-                }
-                className={`relative flex flex-col items-start rounded-xl border p-3.5 text-left transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] motion-safe:active:scale-[0.98] ${
-                  isSelected
-                    ? 'border-[var(--rim-active)] bg-[var(--bg-card-active)] shadow-[var(--shadow-glass-btn)]'
-                    : 'border-[var(--rim-hairline)] bg-[var(--bg-card-idle)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-card-hover)]'
+                aria-pressed={selected}
+                onClick={() => setSelectedId(node.id)}
+                className={`press min-h-[52px] rounded-xl border px-3.5 py-2.5 text-left text-[13px] font-semibold leading-snug ${
+                  selected
+                    ? 'border-[var(--rim-active)] bg-[var(--bg-card-active)] text-[var(--ink-primary)]'
+                    : 'border-[var(--rim-hairline)] bg-[var(--bg-card-idle)] text-[var(--ink-secondary)]'
                 }`}
               >
-                {isSelected && (
-                  <motion.span
-                    layoutId="arch-card-active-win"
-                    transition={reduceMotion ? REDUCED_INSTANT : SPRING_NODE}
-                    aria-hidden="true"
-                    className="pointer-events-none absolute -inset-px rounded-xl border border-[var(--rim-active)]"
-                  />
-                )}
-                <span className="relative z-10 text-[13px] font-semibold leading-snug text-[var(--ink-primary)]">
-                  {node.shortLabel}
-                </span>
-                <span className="font-mono-tabular relative z-10 mt-1 text-[11px] leading-snug text-[var(--ink-muted)]">
-                  {node.badge}
-                </span>
-              </motion.button>
+                {node.shortLabel}
+              </button>
             );
           })}
         </div>
 
-        {/* Selected Module Inspection Strip */}
-        <div className="mt-5 flex flex-col justify-between gap-4 border-t border-[var(--rim-hairline)] pt-5 sm:flex-row sm:items-center">
-          <div className="flex items-center gap-3.5">
+        <Reveal className="mt-7 min-h-[104px]">
+          <motion.div
+            key={activeNode.id}
+            initial={{ opacity: 0, transform: reduceMotion ? 'none' : 'translateY(6px)' }}
+            animate={{ opacity: 1, transform: reduceMotion ? 'none' : 'translateY(0px)' }}
+            transition={{ duration: 0.24, ease: EASE_OUT_STRONG }}
+            className="flex items-start gap-4"
+            aria-live="polite"
+          >
             <img
               src={activeNode.mascotSrc}
               alt=""
-              width={40}
-              height={40}
-              className="h-10 w-10 shrink-0 rounded-[11px] border border-[var(--rim-subtle)]"
+              width={48}
+              height={48}
+              className="h-12 w-12 shrink-0 rounded-[13px]"
             />
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-semibold text-[var(--ink-primary)]">{activeNode.title}</span>
-                <code className="font-mono-tabular rounded bg-[var(--bg-code)] px-2 py-0.5 text-[11px] text-[var(--ink-platinum)]">
-                  {activeNode.file}
-                </code>
-                <span className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
-                  {activeNode.badge}
-                </span>
-              </div>
-              <p className="mt-1 text-xs leading-relaxed text-[var(--ink-muted)]">{activeNode.role}</p>
+            <div className="min-w-0">
+              <h3 className="text-lg font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+                {activeNode.title}
+              </h3>
+              <p className="mt-1 max-w-2xl text-[15px] leading-relaxed text-[var(--ink-muted)]">
+                {activeNode.role}
+              </p>
+              <code className="font-mono-tabular mt-2 inline-block text-[13px] text-[var(--ink-secondary)]">
+                {activeNode.file}
+              </code>
             </div>
-          </div>
-        </div>
+          </motion.div>
+        </Reveal>
       </div>
     </section>
   );

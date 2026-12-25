@@ -1,31 +1,69 @@
-import { motion, useReducedMotion } from 'motion/react';
-import { Download, Github } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, Copy, Download, Github } from 'lucide-react';
 import { WINDOWS_RELEASE } from '../data/dockData';
-import { SPRING_MASCOT } from '../lib/motionTokens';
-import { MagneticButton } from './MotionPrimitives';
+import { MagneticButton, Reveal } from './MotionPrimitives';
 
-export function FooterCta() {
-  const reduceMotion = useReducedMotion() ?? false;
+const FOOTER_LINKS = [
+  { label: 'GitHub', href: WINDOWS_RELEASE.repoUrl },
+  { label: 'Releases', href: WINDOWS_RELEASE.releasesUrl },
+  { label: 'Privacy', href: WINDOWS_RELEASE.privacyUrl },
+  { label: 'GPL-3.0-only', href: WINDOWS_RELEASE.licenseUrl },
+];
+
+function CopyHashButton() {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(WINDOWS_RELEASE.sha256);
+    } catch {
+      return; // Clipboard blocked: the hash is still selectable.
+    }
+    setCopied(true);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopied(false), 1600);
+  };
 
   return (
-    <footer className="border-t border-[var(--rim-hairline)] pb-12 pt-20 sm:pt-24">
-      <div className="mx-auto max-w-6xl px-4 sm:px-6">
-        <div className="flex flex-col items-center text-center">
-          <motion.img
-            src="/brand/logo.png"
-            alt="ChalzDock"
-            width={60}
-            height={60}
-            whileHover={reduceMotion ? undefined : { rotate: -4, scale: 1.04 }}
-            transition={SPRING_MASCOT}
-            className="mb-5 h-[60px] w-[60px] select-none rounded-[16px] shadow-[var(--shadow-logo-footer)]"
-          />
+    <button
+      type="button"
+      onClick={copy}
+      aria-label="Copy SHA-256"
+      title="Copy SHA-256"
+      className="press relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--rim-control)] bg-[var(--bg-surface)] text-[var(--ink-platinum)] hover:border-[var(--rim-hover)]"
+    >
+      <span className="icon-swap" data-show={!copied}>
+        <Copy className="h-4 w-4" aria-hidden="true" />
+      </span>
+      <span className="icon-swap" data-show={copied}>
+        <Check className="h-4 w-4" aria-hidden="true" />
+      </span>
+      <span role="status" className="sr-only">
+        {copied ? 'Copied' : ''}
+      </span>
+    </button>
+  );
+}
 
-          <h2 className="text-balance text-2xl font-bold tracking-[-0.03em] text-[var(--ink-primary)] sm:text-4xl">
+export function FooterCta() {
+  return (
+    <footer className="border-t border-[var(--rim-hairline)] pb-10 pt-20 sm:pt-28">
+      <div className="mx-auto max-w-6xl px-4 sm:px-6">
+        <Reveal className="flex flex-col items-center text-center">
+          <img
+            src="/brand/logo.png"
+            alt=""
+            width={72}
+            height={72}
+            className="mb-6 h-[72px] w-[72px] select-none rounded-[19px] shadow-[var(--shadow-logo-footer)]"
+          />
+          <h2 className="text-balance text-[2rem] font-bold leading-[1.02] tracking-[-0.04em] text-[var(--ink-primary)] sm:text-[3.4rem]">
             Native Rust glass for Windows.
           </h2>
-          <p className="mt-3 max-w-xl text-sm leading-relaxed text-[var(--ink-muted)]">
-            Single {WINDOWS_RELEASE.sizeLabel} executable. Zero Electron or .NET.
+          <p className="mt-4 max-w-xl text-[15px] leading-relaxed text-[var(--ink-muted)] sm:text-[17px]">
+            One {WINDOWS_RELEASE.sizeLabel} file. No installer, no admin prompt, no Electron or .NET.
           </p>
 
           <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5">
@@ -33,76 +71,54 @@ export function FooterCta() {
               <a
                 href={WINDOWS_RELEASE.downloadUrl}
                 download={WINDOWS_RELEASE.fileName}
-                className="inline-flex items-center gap-2 rounded-full bg-[var(--cta-primary-bg)] px-5 py-2.5 text-sm font-semibold text-[var(--cta-primary-ink)] shadow-[var(--cta-footer-shadow)] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-[var(--cta-primary-bg-hover)] motion-safe:active:scale-[0.97]"
+                className="press inline-flex items-center gap-2 rounded-full bg-[var(--cta-primary-bg)] px-5 py-2.5 text-sm font-semibold text-[var(--cta-primary-ink)] shadow-[var(--cta-footer-shadow)] hover:bg-[var(--cta-primary-bg-hover)]"
               >
-                <Download className="h-4 w-4 stroke-[2.3]" />
+                <Download className="h-4 w-4 stroke-[2.3]" aria-hidden="true" />
                 <span>Download {WINDOWS_RELEASE.version}</span>
               </a>
             </MagneticButton>
-
             <a
               href={WINDOWS_RELEASE.releaseUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 rounded-full border border-[var(--rim-cta)] bg-[var(--bg-pill-subtle)] px-4 py-2.5 text-sm font-medium text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-pill-hover)] motion-safe:active:scale-[0.97]"
+              className="press inline-flex items-center gap-2 rounded-full border border-[var(--rim-cta)] bg-[var(--bg-pill-subtle)] px-4 py-2.5 text-sm font-medium text-[var(--ink-platinum)] shadow-[var(--shadow-glass-btn)] hover:border-[var(--rim-hover)] hover:bg-[var(--bg-pill-hover)]"
             >
-              <Github className="h-4 w-4" />
-              <span>Release Notes</span>
+              <Github className="h-4 w-4" aria-hidden="true" />
+              <span>Release notes</span>
             </a>
-          </div>
-        </div>
-
-        {/* Clean Editorial Footer Bar */}
-        <div className="mt-16 flex flex-col items-center justify-between gap-3 border-t border-[var(--rim-hairline)] pt-6 text-xs text-[var(--ink-subtle)] sm:flex-row">
-          <div className="flex items-center gap-2 text-[var(--ink-muted)]">
-            <img
-              src="/brand/logo.png"
-              alt=""
-              width={18}
-              height={18}
-              className="h-[18px] w-[18px] rounded-[5px]"
-            />
-            <span className="font-medium text-[var(--ink-platinum)]">ChalzDock</span>
-            <span>· Native Rust for Windows 10 &amp; 11</span>
           </div>
 
-          <div className="flex flex-wrap items-center justify-center gap-3 text-[var(--ink-muted)]">
-            <a
-              href={WINDOWS_RELEASE.repoUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="transition-colors duration-150 hover:text-[var(--ink-primary)]"
-            >
-              GitHub
-            </a>
-            <span aria-hidden="true" className="text-[var(--ink-divider-dot)]">·</span>
-            <a
-              href={WINDOWS_RELEASE.releasesUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="transition-colors duration-150 hover:text-[var(--ink-primary)]"
-            >
-              Releases
-            </a>
-            <span aria-hidden="true" className="text-[var(--ink-divider-dot)]">·</span>
-            <a
-              href={WINDOWS_RELEASE.privacyUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="transition-colors duration-150 hover:text-[var(--ink-primary)]"
-            >
-              PRIVACY.md
-            </a>
-            <span aria-hidden="true" className="text-[var(--ink-divider-dot)]">·</span>
-            <a
-              href={WINDOWS_RELEASE.licenseUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="transition-colors duration-150 hover:text-[var(--ink-primary)]"
-            >
-              LICENSE (GPL-3.0-only)
-            </a>
+          <div className="mt-12 flex w-full max-w-3xl items-center gap-4 text-left">
+            <div className="min-w-0 flex-1">
+              <p className="text-[13px] text-[var(--ink-muted)]">
+                Check your download: {WINDOWS_RELEASE.sizeBytes}, SHA-256
+              </p>
+              <p className="font-mono-tabular mt-1 break-all text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                {WINDOWS_RELEASE.sha256}
+              </p>
+            </div>
+            <CopyHashButton />
           </div>
+        </Reveal>
+
+        <div className="mt-20 flex flex-col items-center justify-between gap-4 border-t border-[var(--rim-hairline)] pt-6 text-[13px] text-[var(--ink-muted)] sm:flex-row">
+          <p>
+            <span className="font-medium text-[var(--ink-platinum)]">ChalzDock</span> for Windows 10
+            and 11
+          </p>
+          <nav aria-label="Footer" className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2">
+            {FOOTER_LINKS.map((link) => (
+              <a
+                key={link.label}
+                href={link.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded py-1 transition-colors duration-150 hover:text-[var(--ink-primary)]"
+              >
+                {link.label}
+              </a>
+            ))}
+          </nav>
         </div>
       </div>
     </footer>

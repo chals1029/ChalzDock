@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 
 export type Theme = 'dark' | 'light';
 
@@ -40,6 +41,7 @@ function persistTheme(theme: Theme): void {
 export function useTheme() {
   const [theme, setThemeState] = useState<Theme>(readInitialTheme);
   const themeRef = useRef<Theme>(theme);
+  const revealSeqRef = useRef(0);
   themeRef.current = theme;
 
   useEffect(() => {
@@ -64,12 +66,40 @@ export function useTheme() {
     setThemeState(next);
   }, []);
 
-  const toggleTheme = useCallback(() => {
-    const next: Theme = themeRef.current === 'light' ? 'dark' : 'light';
-    themeRef.current = next;
-    persistTheme(next);
-    setThemeState(next);
-  }, []);
+  /**
+   * With an origin (a pointer click) the new theme opens as a circle from that point.
+   * Keyboard use, reduced motion, and browsers without View Transitions switch at once.
+   */
+  const toggleTheme = useCallback(
+    (origin?: { x: number; y: number }) => {
+      const next: Theme = themeRef.current === 'light' ? 'dark' : 'light';
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!origin || reduced || !document.startViewTransition) {
+        setTheme(next);
+        return;
+      }
+      const root = document.documentElement;
+      root.style.setProperty('--reveal-x', `${origin.x}px`);
+      root.style.setProperty('--reveal-y', `${origin.y}px`);
+      const farX = Math.max(origin.x, window.innerWidth - origin.x);
+      const farY = Math.max(origin.y, window.innerHeight - origin.y);
+      root.style.setProperty('--reveal-r', `${Math.ceil(Math.hypot(farX, farY))}px`);
+      root.dataset.themeReveal = '';
+      const seq = ++revealSeqRef.current;
+      const transition = document.startViewTransition(() => {
+        flushSync(() => setTheme(next));
+        applyThemeToDocument(next);
+      });
+      transition.finished
+        .catch(() => {})
+        .finally(() => {
+          if (revealSeqRef.current === seq) {
+            delete root.dataset.themeReveal;
+          }
+        });
+    },
+    [setTheme]
+  );
 
   return {
     theme,
