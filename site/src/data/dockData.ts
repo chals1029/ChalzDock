@@ -1,9 +1,9 @@
 export const WINDOWS_RELEASE = {
   version: 'v1.9.6',
-  sizeLabel: '4.53 MiB',
-  sizeBytes: '4,753,920 B',
-  sha256: 'PENDING_CI_SYNC',
-  sha256Short: 'CI SHA256SUMS',
+  sizeLabel: '4.52 MiB',
+  sizeBytes: '4,742,144 B',
+  sha256: '594808D5FA797CA4A4F0F6210F742250909F7FB6A75414C47A22F75BA37F6B71',
+  sha256Short: '594808D5...F6B71',
   downloadUrl: 'https://github.com/chals1029/ChalzDock/releases/latest/download/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
@@ -43,10 +43,10 @@ export const ISLAND_STUDIO_MODULES: IslandStudioModule[] = [
   {
     id: 'hub',
     tabLabel: 'Hub',
-    title: '12-Module Bento Home Hub',
-    eyebrow: '12 Modules · QR Drop',
+    title: '13-Module Bento Home Hub',
+    eyebrow: '13 Modules · QR Drop',
     summary:
-      'Twelve daily utilities plus 1-click QR Drop inside one DirectComposition smoked-glass hub.',
+      'Thirteen daily utilities plus 1-click QR Drop inside one DirectComposition smoked-glass hub.',
     src: '/screens/v180_island_hub.png',
     width: 508,
     height: 273,
@@ -238,7 +238,7 @@ export interface OptimizationPillar {
 export const OPTIMIZATION_PILLARS: OptimizationPillar[] = [
   {
     id: 'single-exe',
-    metric: '4.53 MiB',
+    metric: '4.52 MiB',
     title: 'Single Native Rust EXE',
     detail: 'Standalone binary with zero Electron, WebView2, or .NET.',
     source: 'ChalzDock.exe',
@@ -332,7 +332,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '4.53 MiB single EXE (4,753,920 B)',
+    chalz: '4.52 MiB single EXE (4,742,144 B)',
     wpf: 'App + .NET desktop runtime',
     electron: 'App + Chromium + Node bundle',
   },
@@ -389,7 +389,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '4.53 MiB Single EXE',
+    badge: '4.52 MiB Single EXE',
     file: 'src/main.rs',
     role: 'Branches into --watchdog or boots the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',

@@ -16,11 +16,11 @@
   <img src="site/public/screens/v170_dock_bar.png" alt="ChalzDock Liquid Glass Dock Bar on Windows 11" width="100%" />
 </p>
 <p align="center">
-  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock v1.9.6 12-Module Dynamic Island Bento Home Hub" width="66%" />
+  <img src="site/public/screens/v180_island_hub.png" alt="ChalzDock Dynamic Island Bento Home Hub" width="66%" />
 </p>
 
-- Native **Direct3D 11 HLSL Liquid Glass Dock** with **Floating App Exposé** (click any multi-window Dock icon to fan out live zero-copy DWM previews over your wallpaper) + **12-module Dynamic Island** plus **QR Drop** local Wi-Fi file transfer.
-- Ships as a single **~4.53 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
+- Native **Direct3D 11 HLSL Liquid Glass Dock** with **Floating App Exposé** (click any multi-window Dock icon to fan out live zero-copy DWM previews over your wallpaper) + **13-module Dynamic Island** plus **QR Drop** local Wi-Fi file transfer.
+- Ships as a single **~4.52 MiB** Rust executable (`ChalzDock.exe`) with zero Electron, Chromium, WebView2, or `.NET` runtime overhead.
 - Automatically reaps idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
 - Free, open-source (`GPL-3.0-only`), and local-first — zero telemetry, zero cloud accounts, zero ads.
 
@@ -168,7 +168,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 | Capability | Shortcut | Highlights |
 | :--- | :--- | :--- |
 | **Floating App Exposé** | Left-click multi-window Dock icon | Live zero-copy DWM window grid (`2-up` to `2×3` + `+N more`), frosted `icon + title` pills, hover `×` close, `Arrows`/`Enter`/`Esc` nav |
-| **Dynamic Island Bento Hub** | Hover Pill / Scroll | 12 native modules + QR Drop, collapsed pill scroll cycling, clickable toast banners, independent visibility with browser-tab click-through |
+| **Dynamic Island Bento Hub** | Hover Pill / Scroll | 13 native modules + QR Drop, collapsed pill scroll cycling, clickable toast banners, independent visibility with browser-tab click-through |
 | **Control Center → Displays &amp; Devices** | Dock Control Center | Native Win32 DDC/CI per-monitor brightness/contrast/audio, projection modes, Bluetooth battery rings, and connected USB/2.4G peripherals |
 | **Follow Display Multi-Monitor Dock** | Cursor Edge | Cursor-edge dock follow across monitors at native per-monitor DPI on a single swapchain + Per-App Dock Notification Badges |
 | **Spotlight Unit Converter &amp; Commands** | `Alt+Space` | Offline unit, data, and CSS conversions, system actions, web search, and verified `kill <app>` |
@@ -216,11 +216,11 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 <summary>Runtime &amp; worker architecture</summary>
 
 ```text
-ChalzDock.exe (~4.53 MiB · Single Native Rust EXE)
+ChalzDock.exe (~4.52 MiB · Single Native Rust EXE)
  ├── --watchdog mode     -> Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
  └── Main UI thread
       ├── Win32 Event Loop  (DwmFlush VSync -> 55ms Visualizers -> 150ms MsgWait idle sleep)
-      ├── DirectComposition (Dock Bar, 12-Module Dynamic Island, D3D11 HLSL .cso Glass, 10s LazyPopup<T> reap)
+      ├── DirectComposition (Dock Bar, 13-Module Dynamic Island, D3D11 HLSL .cso Glass, 10s LazyPopup<T> reap)
       ├── Physics Springs   (60/120 Hz cosine magnification + spring convergence)
       └── Off-Thread Workers
            ├── StatsWorker            (PDH / DXGI / ACPI telemetry, 7-day Battery curve, BT & USB Devices)
@@ -240,6 +240,7 @@ ChalzDock.exe (~4.53 MiB · Single Native Rust EXE)
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), Creator Pulse (opt-in, when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
 - **Release verification (`v1.9.6`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
-  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** Verify exact size and `SHA256SUMS.txt` published alongside the binary on [GitHub Releases `v1.9.6`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.6).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,742,144` bytes (`4.52 MiB`)
+  - **SHA-256:** `594808D5FA797CA4A4F0F6210F742250909F7FB6A75414C47A22F75BA37F6B71` ([GitHub Releases `v1.9.6`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.6))
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).

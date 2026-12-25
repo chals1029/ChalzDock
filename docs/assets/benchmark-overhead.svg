@@ -33,9 +33,9 @@
   <text x="404" y="96" text-anchor="end" class="sans sub">Lower is Better</text>
   <line x1="40" y1="104" x2="404" y2="104" stroke="#21262D" stroke-width="1"/>
 
-  <!-- Bar 1: ChalzDock.exe (~4.53 MiB out of 150 MiB -> ~11px crisp bar) -->
+  <!-- Bar 1: ChalzDock.exe (~4.52 MiB out of 150 MiB -> ~11px crisp bar) -->
   <text x="40" y="123" class="sans item-hi">ChalzDock.exe</text>
-  <text x="404" y="123" text-anchor="end" class="mono val-hi">~4.53 MiB</text>
+  <text x="404" y="123" text-anchor="end" class="mono val-hi">~4.52 MiB</text>
   <rect x="40" y="129" width="364" height="9" rx="3" fill="#1B212B"/>
   <rect x="40" y="129" width="11" height="9" rx="3" fill="#E4E4E7"/>
   <text x="40" y="148" class="sans sub">1 standalone EXE · zero Chromium, WebView2, or .NET</text>
