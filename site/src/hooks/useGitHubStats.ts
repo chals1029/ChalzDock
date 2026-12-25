@@ -9,9 +9,9 @@ export interface GitHubStats {
 }
 
 export const FALLBACK_GITHUB_STATS: GitHubStats = {
-  stars: 14,
-  downloads: 294,
-  releases: 17,
+  stars: 16,
+  downloads: 443,
+  releases: 26,
   forks: 1,
   live: false,
 };
@@ -104,7 +104,12 @@ function accumulateReleasePage(pageJson: unknown): { releases: number; downloads
   return { releases, downloads };
 }
 
-function readFreshCache(): GitHubStats | null {
+interface ReadCacheResult {
+  stats: GitHubStats;
+  fresh: boolean;
+}
+
+function readCachedStats(): ReadCacheResult | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(CACHE_KEY);
@@ -115,7 +120,6 @@ function readFreshCache(): GitHubStats | null {
       typeof parsed.fetchedAt !== 'number' ||
       !Number.isFinite(parsed.fetchedAt) ||
       parsed.fetchedAt > now ||
-      now - parsed.fetchedAt >= CACHE_TTL_MS ||
       !parsed.stats ||
       typeof parsed.stats !== 'object'
     ) {
@@ -129,18 +133,31 @@ function readFreshCache(): GitHubStats | null {
       isNonNegativeSafeInt(releases) &&
       isNonNegativeSafeInt(forks)
     ) {
+      const fresh = now - parsed.fetchedAt < CACHE_TTL_MS;
       return {
-        stars,
-        downloads,
-        releases,
-        forks,
-        live: true,
+        fresh,
+        stats: {
+          stars,
+          downloads,
+          releases,
+          forks,
+          live: fresh,
+        },
       };
     }
     return null;
   } catch {
     return null;
   }
+}
+
+function getInitialStats(): GitHubStats {
+  const cached = readCachedStats();
+  if (!cached) return FALLBACK_GITHUB_STATS;
+  if (cached.fresh) return cached.stats;
+  return cached.stats.downloads >= FALLBACK_GITHUB_STATS.downloads
+    ? cached.stats
+    : FALLBACK_GITHUB_STATS;
 }
 
 function writeCache(stats: GitHubStats): void {
@@ -157,12 +174,12 @@ function writeCache(stats: GitHubStats): void {
 }
 
 export function useGitHubStats(): GitHubStats {
-  const [stats, setStats] = useState<GitHubStats>(() => readFreshCache() ?? FALLBACK_GITHUB_STATS);
+  const [stats, setStats] = useState<GitHubStats>(getInitialStats);
 
   useEffect(() => {
-    const cached = readFreshCache();
-    if (cached) {
-      setStats(cached);
+    const cached = readCachedStats();
+    if (cached?.fresh) {
+      setStats(cached.stats);
       return;
     }
 
