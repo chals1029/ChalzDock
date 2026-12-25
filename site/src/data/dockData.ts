@@ -33,8 +33,7 @@ export interface ShowcaseModule {
   title: string;
   summary: string;
   src: string;
-  /** Present on the full-frame v1.9.6 captures. Older captures are shown framed at native size. */
-  webp?: string;
+  webp: string;
   width: number;
   height: number;
   alt: string;
@@ -91,10 +90,11 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     title: 'A dock that fans out your windows',
     summary:
       'Click an icon with two or more windows and live previews spread over your wallpaper. Pick one, or close it from there.',
-    src: '/screens/v170_dock_bar.png',
-    width: 1366,
-    height: 96,
-    alt: 'ChalzDock dock bar with app icons, CPU, RAM, and GPU readouts, clock, system tray, and folder stacks',
+    src: '/screens/v196_dock_bar.png',
+    webp: '/screens/v196_dock_bar.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 dock with sample apps, CPU, RAM, and GPU readouts, a clock, and folder stacks, with Exposé above it showing three sample Notepad windows and the first one selected',
     highlights: ['Live window previews', 'Arrows, Enter, and Esc work', 'Any of the four screen edges'],
   },
   {
@@ -103,10 +103,11 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     title: 'Battery health and device rings',
     summary:
       'Laptop health, wattage, and cycle count, a seven-day charge curve, and a ring for each Bluetooth device.',
-    src: '/screens/v180_island_battery.png',
-    width: 556,
-    height: 377,
-    alt: 'ChalzDock v1.8.0 Dynamic Island Battery module showing laptop level, battery health, Bluetooth headset ring, voltage, wattage, cycle count, and 7-day charge curve',
+    src: '/screens/v196_island_battery.png',
+    webp: '/screens/v196_island_battery.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 Battery module with sample data: level at 86%, health at 94%, rings for a laptop, headphones, mouse, and keyboard, capacity, voltage, and cycle details, and a seven-day charge curve',
     highlights: ['Voltage, wattage, and cycles', 'Bluetooth battery levels', 'History stays on your PC'],
   },
   {
@@ -115,10 +116,11 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     title: 'Send files to your phone with a scan',
     summary:
       'Move files either way between PC and phone over your own Wi-Fi. The phone only needs its browser.',
-    src: '/screens/v180_island_qr.png',
-    width: 556,
-    height: 338,
-    alt: 'ChalzDock v1.8.0 Dynamic Island QR Drop showing Send and Receive modes, local LAN QR code, 5-minute auto-stop timer, and Downloads save folder',
+    src: '/screens/v196_island_qr.png',
+    webp: '/screens/v196_island_qr.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 QR Drop in Send mode with sample data: a QR code for a documentation address, a countdown at 4:47, and three files ready to send',
     highlights: ['Send and receive', '128-bit link, gone in 5 minutes', 'No cloud in between'],
   },
   {
@@ -127,10 +129,11 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     title: 'Put a message on the pill',
     summary:
       'Pin a status, a focus countdown, or a reminder to the collapsed pill.',
-    src: '/screens/v180_island_ticker.png',
-    width: 556,
-    height: 334,
-    alt: 'ChalzDock v1.8.0 Island Message Ticker with live Focus mode 15:00 pill preview, 10 modern vector icons, 5 glass moods, 4 fonts including Dot Matrix, and timer presets',
+    src: '/screens/v196_island_ticker.png',
+    webp: '/screens/v196_island_ticker.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 Ticker with a live preview reading Deep work, back at 10:10, and controls for icon, mood, font, motion, and timer',
     highlights: ['10 icons and 5 moods', '4 type styles with Dot Matrix', 'Scrolling or still'],
   },
   {
@@ -139,10 +142,11 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     title: 'Codex and Claude usage at a glance',
     summary:
       'Tokens, prompts, tool calls, and quota bars, read from the CLI logs already on your PC.',
-    src: '/screens/v170_island_ai.png',
-    width: 556,
-    height: 370,
-    alt: 'ChalzDock v1.8.0 Dynamic Island AI module showing ChatGPT Codex 7D analytics with 161.5M tokens, 167 prompts, 1,421 tool calls, $118.92 API-equivalent spend, 4d streak, and session quota bars',
+    src: '/screens/v196_island_ai.png',
+    webp: '/screens/v196_island_ai.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 AI module on ChatGPT with sample seven-day data: tokens, prompts, tool calls, and spend, a daily activity chart, and 5-hour and weekly quota bars, with a Claude tab beside it',
     highlights: ['One day to one year', '5-hour and weekly quotas', 'No browser extension'],
   },
   {
@@ -151,10 +155,11 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     title: 'A forecast with a living sky',
     summary:
       'The backdrop follows the time of day and conditions, with hourly and seven-day forecasts on top.',
-    src: '/screens/v170_island_weather.png',
-    width: 556,
-    height: 362,
-    alt: 'ChalzDock v1.8.0 Dynamic Island Atmospheric Weather showing 26 degrees Clear sky, hourly conditions, feels-like, humidity, wind, UV index, and 7-day thermal forecast bars',
+    src: '/screens/v196_island_weather.png',
+    webp: '/screens/v196_island_weather.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 Weather with sample data for San Francisco: 21 degrees and partly cloudy, an hourly strip, a seven-day forecast, feels-like, humidity, wind, and UV',
     highlights: ['°C and °F', 'City search', 'Rain chance and UV'],
   },
   {
@@ -163,10 +168,11 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     title: 'What your PC is doing right now',
     summary:
       'CPU, memory, network, disk, and the apps using the most power, sampled off the UI thread.',
-    src: '/screens/v170_island_stats.png',
-    width: 556,
-    height: 377,
-    alt: 'ChalzDock v1.8.0 Dynamic Island System Stats showing CPU and Memory rings, Network, Disk, CPU History graph, Battery health and cycle count, Peak Hours heatmap, and Energy & Load top apps',
+    src: '/screens/v196_island_stats.png',
+    webp: '/screens/v196_island_stats.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 Stats with sample data: CPU, memory, network, and disk cards, CPU history, battery, a weekly peak hours heatmap, and the top apps by load',
     highlights: ['Live CPU history', 'Weekly peak hours', 'Top apps by load'],
   },
   {
@@ -175,10 +181,11 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     title: 'Convert files without uploading them',
     summary:
       'Drop in up to 12 images or PDFs and convert them on your own machine.',
-    src: '/screens/v170_island_converter.png',
-    width: 556,
-    height: 332,
-    alt: 'ChalzDock v1.8.0 Glass Prism Studio File Converter supporting JPG, PNG, HEIC, and PDF with 80% quality slider, Orig/4K/2K/1080p scaling, Strip EXIF, and local output folder selector',
+    src: '/screens/v196_island_converter.png',
+    webp: '/screens/v196_island_converter.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 file converter with four sample files queued for JPG, a quality slider at 80%, size choices from original to 1080p, and Strip EXIF turned on',
     highlights: ['JPG, PNG, HEIC, and PDF', 'Quality and 4K to 1080p size', 'Strips EXIF'],
   },
   {
@@ -187,10 +194,11 @@ export const SHOWCASE_MODULES: ShowcaseModule[] = [
     title: 'Screen time that stays private',
     summary:
       'See where the day went by app and category. Nothing leaves your PC.',
-    src: '/screens/v170_island_screentime.png',
-    width: 556,
-    height: 374,
-    alt: 'ChalzDock v1.8.0 Local Screen Time showing 2h 50m total, 175 app switches, 5 color-coded activity categories, and Most Used apps with native icons',
+    src: '/screens/v196_island_screentime.png',
+    webp: '/screens/v196_island_screentime.webp',
+    width: 1600,
+    height: 1000,
+    alt: 'ChalzDock v1.9.6 Screen Time with a sample week of 35h 47m: a stacked chart by category, unlocks, app switches, longest focus, and the most used apps',
     highlights: ['Day, week, and month', 'App switches and focus streaks', 'Most used apps'],
   },
 ];

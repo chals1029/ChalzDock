@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { AnimatePresence, motion, useInView, useReducedMotion } from 'motion/react';
+import { motion, useInView, useReducedMotion } from 'motion/react';
 import {
   Activity,
   BatteryCharging,
@@ -41,56 +41,34 @@ const MODULE_ICONS: Record<ShowcaseId, LucideIcon> = {
   screentime: Clock,
 };
 
-/** `dir` is 1 or -1 for pointer changes, 0 for keyboard changes (those only fade). */
-const shotVariants = {
-  enter: (dir: number) => ({
-    opacity: 0,
-    transform: `translateX(${dir * 36}px) scale(${dir === 0 ? 1 : 0.97})`,
-  }),
-  center: { opacity: 1, transform: 'translateX(0px) scale(1)' },
-  exit: (dir: number) => ({
-    opacity: 0,
-    transform: `translateX(${dir * -22}px) scale(${dir === 0 ? 1 : 0.985})`,
-    transition: { duration: 0.16, ease: EASE_OUT_STRONG },
-  }),
-};
-
 const copyVariants = {
   enter: { opacity: 0, transform: 'translateY(8px)' },
   center: { opacity: 1, transform: 'translateY(0px)' },
 };
 
 function Shot({ mod }: { mod: ShowcaseModule }) {
-  if (mod.webp) {
-    return (
-      <picture>
-        <source srcSet={mod.webp} type="image/webp" />
-        <img
-          src={mod.src}
-          alt={mod.alt}
-          width={mod.width}
-          height={mod.height}
-          draggable={false}
-          className="absolute inset-0 h-full w-full object-cover"
-        />
-      </picture>
-    );
-  }
   return (
-    <img
-      src={mod.src}
-      alt={mod.alt}
-      width={mod.width}
-      height={mod.height}
-      draggable={false}
-      className="h-auto max-h-[86%] w-auto max-w-[92%] rounded-[14px] border border-white/10 object-contain shadow-[0_26px_70px_rgba(0,0,0,0.7)] sm:max-w-[88%]"
-    />
+    <picture>
+      <source srcSet={mod.webp} type="image/webp" />
+      <img
+        src={mod.src}
+        alt={mod.alt}
+        width={mod.width}
+        height={mod.height}
+        decoding="sync"
+        draggable={false}
+        className="absolute inset-0 h-full w-full object-cover"
+      />
+    </picture>
   );
 }
 
 export function FeatureShowcase() {
   const reduceMotion = useReducedMotion() ?? false;
-  const [[activeIndex, direction], setActive] = useState<[number, number]>([0, 0]);
+  // Every capture has the same backdrop, pixel for pixel. A new shot fades in on top of the old
+  // ones, which stay put until it covers them, so only the panel appears to change.
+  const [shots, setShots] = useState([{ turn: 0, index: 0, viaKeyboard: false }]);
+  const { index: activeIndex, viaKeyboard } = shots[shots.length - 1];
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const railRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -103,13 +81,16 @@ export function FeatureShowcase() {
   useEffect(() => {
     if (!nearStage) return;
     SHOWCASE_MODULES.forEach((mod) => {
-      new Image().src = mod.webp ?? mod.src;
+      new Image().src = mod.webp;
     });
   }, [nearStage]);
 
   const select = useCallback(
-    (next: number, dir: number, viaKeyboard = false) => {
-      setActive([next, viaKeyboard ? 0 : dir]);
+    (next: number, viaKeyboard = false) => {
+      setShots((prev) => {
+        const top = prev[prev.length - 1];
+        return top.index === next ? prev : [...prev, { turn: top.turn + 1, index: next, viaKeyboard }];
+      });
       const tab = tabRefs.current[next];
       const rail = railRef.current;
       if (viaKeyboard) tab?.focus({ preventScroll: true });
@@ -125,22 +106,18 @@ export function FeatureShowcase() {
   );
 
   const step = (delta: 1 | -1, viaKeyboard = false) =>
-    select((activeIndex + delta + total) % total, delta, viaKeyboard);
+    select((activeIndex + delta + total) % total, viaKeyboard);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowRight') step(1, true);
     else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') step(-1, true);
-    else if (e.key === 'Home') select(0, 0, true);
-    else if (e.key === 'End') select(total - 1, 0, true);
+    else if (e.key === 'Home') select(0, true);
+    else if (e.key === 'End') select(total - 1, true);
     else return;
     e.preventDefault();
   };
 
-  const shotTransition = reduceMotion
-    ? { duration: 0.15 }
-    : direction === 0
-      ? { duration: 0.12, ease: EASE_OUT_STRONG }
-      : { duration: 0.42, ease: EASE_OUT_STRONG };
+  const shotFade = reduceMotion ? 0.15 : viaKeyboard ? 0.12 : 0.22;
 
   return (
     <section id="island" className="scroll-mt-12 py-20 sm:py-28">
@@ -170,7 +147,7 @@ export function FeatureShowcase() {
                   tabIndex={selected ? 0 : -1}
                   aria-selected={selected}
                   aria-controls="island-studio-panel"
-                  onClick={() => select(idx, idx >= activeIndex ? 1 : -1)}
+                  onClick={() => select(idx)}
                   className={`press relative inline-flex shrink-0 items-center gap-2.5 whitespace-nowrap rounded-full px-3.5 py-2.5 text-[13px] font-medium lg:w-full lg:rounded-xl ${
                     selected
                       ? 'text-[var(--tab-pill-ink)]'
@@ -205,24 +182,19 @@ export function FeatureShowcase() {
             className="min-w-0 rounded-[24px]"
           >
             <div ref={stageRef} className="screen-stage relative aspect-[16/10] overflow-hidden rounded-[24px]">
-              <AnimatePresence initial={false} custom={direction}>
+              {shots.map(({ turn, index }, i) => (
                 <motion.div
-                  key={current.id}
-                  custom={direction}
-                  variants={
-                    reduceMotion
-                      ? { enter: { opacity: 0 }, center: { opacity: 1 }, exit: { opacity: 0 } }
-                      : shotVariants
-                  }
-                  initial="enter"
-                  animate="center"
-                  exit="exit"
-                  transition={shotTransition}
-                  className="absolute inset-0 flex items-center justify-center"
+                  key={turn}
+                  initial={turn === 0 ? false : { opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={{ duration: shotFade, ease: EASE_OUT_STRONG }}
+                  onAnimationComplete={() => setShots((prev) => prev.filter((shot) => shot.turn >= turn))}
+                  aria-hidden={i < shots.length - 1 || undefined}
+                  className="absolute inset-0"
                 >
-                  <Shot mod={current} />
+                  <Shot mod={SHOWCASE_MODULES[index]} />
                 </motion.div>
-              </AnimatePresence>
+              ))}
             </div>
 
             <div className="mt-5 flex items-start justify-between gap-5 sm:mt-6">
@@ -234,7 +206,7 @@ export function FeatureShowcase() {
                 transition={
                   reduceMotion
                     ? { duration: 0.15 }
-                    : { duration: direction === 0 ? 0.12 : 0.32, delay: direction === 0 ? 0 : 0.06, ease: EASE_OUT_STRONG }
+                    : { duration: viaKeyboard ? 0.12 : 0.32, delay: viaKeyboard ? 0 : 0.06, ease: EASE_OUT_STRONG }
                 }
                 className="min-w-0 sm:min-h-[132px]"
               >
