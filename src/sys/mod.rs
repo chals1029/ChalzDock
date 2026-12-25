@@ -9,6 +9,7 @@ pub mod monitors;
 pub mod notifications;
 pub mod ocr;
 pub mod power;
+pub mod pulse;
 pub mod qr_transfer;
 pub mod quick_controls;
 pub mod run_dialog;

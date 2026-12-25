@@ -15,8 +15,8 @@ use crate::ai::oauth::AuthToastEvent;
 use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
 use crate::config::{
-    AppConfig, DockPosition, DockStackConfig, SavedWeatherLocation, SpotlightHotkey, StackColor,
-    StackIcon, StartPinnedApp, WallpaperFit, MAX_DOCK_STACKS,
+    AppConfig, DockPosition, DockStackConfig, IslandStyle, SavedWeatherLocation, SpotlightHotkey,
+    StackColor, StackIcon, StartPinnedApp, WallpaperFit, MAX_DOCK_STACKS,
 };
 use crate::dock::{
     badge_keys_for_app_item, decode_custom_stack_icon, normalize_badge_app_key, DockAction,
@@ -27,8 +27,8 @@ use crate::gfx::dcomp::{
     CompositionSurface, GfxContext,
 };
 use crate::island::{
-    visible_shelf_file_paths, DropRoute, DynamicIslandView, IslandAction, IslandPage, LockKeyKind,
-    ISLAND_HOST_H, ISLAND_HOST_W,
+    island_corner_radius, visible_shelf_file_paths, DropRoute, DynamicIslandView, IslandAction,
+    IslandPage, LockKeyKind, ISLAND_HOST_H, ISLAND_HOST_W, PEEK_W,
 };
 use crate::overlays::alt_tab_3d::{
     capture_window_bgra, AltTab3DView, AltTabWindowEntry, MAX_ALT_TAB_CARDS,
@@ -103,6 +103,9 @@ use crate::sys::media::{MediaCommand, MediaService};
 use crate::sys::notifications::{NotificationService, SystemNotification};
 use crate::sys::power::{
     BatteryHealth, ConnectedBatteryDevice, ConnectedPeripheral, PowerEvent, PowerMonitor,
+};
+use crate::sys::pulse::{
+    sanitize_github_username, sanitize_x_handle, sanitize_youtube_handle, PulseWorker,
 };
 use crate::sys::qr_transfer::{QrMode, QrTransferService};
 use crate::sys::screentime::{ScreenTimeRange, ScreenTimeService};
@@ -437,6 +440,7 @@ struct HitState {
     dock_host_h: f32,
     island_hit_rect: (f32, f32, f32, f32),
     island_hidden: bool,
+    island_style: IslandStyle,
     island_keyboard_input_active: bool,
     dpi_scale: f32,
     island_scale: f32,
@@ -466,6 +470,7 @@ impl Default for HitState {
             dock_host_h: DOCK_HOST_H as f32,
             island_hit_rect: (0.0, 0.0, 0.0, 0.0),
             island_hidden: false,
+            island_style: IslandStyle::DynamicIsland,
             island_keyboard_input_active: false,
             dpi_scale: 1.0,
             island_scale: 1.0,
@@ -923,7 +928,11 @@ fn screen_pt_to_island_dip(hwnd: HWND, screen_pt: (i32, i32), scale: f32) -> Opt
     }
 }
 
+/// Half the width, in Island DIP, of the strip around the Top Notch's peek handle that wakes it.
+const NOTCH_WAKE_HALF_W: f32 = PEEK_W * 0.5 + 8.0;
+
 fn cursor_at_island_top_edge(
+    style: IslandStyle,
     pt: POINT,
     bounds: RECT,
     dock_pos: DockPosition,
@@ -940,12 +949,22 @@ fn cursor_at_island_top_edge(
         1.0
     };
     let top_edge_px = ((4.0 * scale).round() as i32).max(4);
-    let edge_inset_px =
-        ((40.0 * scale).round() as i32).clamp(20, (island_w_px as i32 / 4).max(20));
+    let half_px = match style {
+        IslandStyle::DynamicIsland => {
+            let edge_inset_px =
+                ((40.0 * scale).round() as i32).clamp(20, (island_w_px as i32 / 4).max(20));
+            island_w_px as i32 / 2 - edge_inset_px
+        }
+        // Only the strip around the peek handle wakes the notch, so browser tabs beside it stay
+        // free.
+        IslandStyle::TopNotch => {
+            (island_w_px as f32 * NOTCH_WAKE_HALF_W / ISLAND_HOST_W as f32).round() as i32
+        }
+    };
+    let center_x = island_x + island_w_px as i32 / 2;
     pt.y >= bounds.top
         && pt.y <= bounds.top + top_edge_px
-        && pt.x >= island_x + edge_inset_px
-        && pt.x <= island_x + island_w_px as i32 - edge_inset_px
+        && (pt.x - center_x).abs() <= half_px
 }
 
 fn reposition_dock_for_edge(
@@ -1340,7 +1359,11 @@ unsafe extern "system" fn island_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 let ly = pt.y as f32 / st.island_scale;
                 if st.island_hidden {
                     let cx = ISLAND_HOST_W as f32 * 0.5;
-                    ly <= 5.0 && lx >= (cx - 170.0) && lx <= (cx + 170.0)
+                    let half_w = match st.island_style {
+                        IslandStyle::DynamicIsland => 170.0,
+                        IslandStyle::TopNotch => NOTCH_WAKE_HALF_W,
+                    };
+                    ly <= 5.0 && (lx - cx).abs() <= half_w
                 } else {
                     lx >= st.island_hit_rect.0
                         && lx <= st.island_hit_rect.2
@@ -6225,6 +6248,7 @@ fn main() {
         Err(_) => return,
     };
     island_view.set_dnd_active(cfg.dnd_enabled);
+    island_view.set_style(cfg.island_style);
     island_view.set_visibility_mode(cfg.island_visibility_mode);
     island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
     island_view.sync_converter_and_ticker_config(&cfg);
@@ -6479,6 +6503,16 @@ fn main() {
     let mut weather_snap = weather_svc.snapshot();
     let mut last_weather_version: u64 = weather_svc.version();
     let mut last_weather_search_version: u64 = u64::MAX;
+    let mut pulse_wanted = pulse_service_wanted(&cfg);
+    let pulse_worker = PulseWorker::start_if(
+        pulse_wanted,
+        &cfg.pulse_github_user,
+        &cfg.pulse_youtube_handle,
+        &cfg.pulse_x_handle,
+    );
+    let mut pulse_snap = pulse_worker.snapshot();
+    let mut last_pulse_version: u64 = pulse_worker.version();
+    island_view.set_pulse_snapshot(pulse_snap.clone());
     let mut last_island_clock_check = Instant::now();
     let mut last_island_clock_min: (u16, u16) = unsafe {
         let st = windows::Win32::System::SystemInformation::GetLocalTime();
@@ -7438,6 +7472,30 @@ fn main() {
                                 );
                                 force_dock_render = true;
                             }
+                            DockAction::OpenPulseWidget => {
+                                if cfg.dock_pulse_enabled {
+                                    dock_view.trigger_droplet_pulse(&cfg);
+                                    force_dock_render = true;
+                                    if dynamic_island_effectively_visible(
+                                        &cfg,
+                                        suppressed_fullscreen,
+                                    ) {
+                                        island_view.sync_module_visibility(&cfg);
+                                        if island_view.expand_to_pulse() {
+                                            force_island_render = true;
+                                        }
+                                    } else if cfg.pulse_github_user.is_empty()
+                                        && cfg.pulse_youtube_handle.is_empty()
+                                        && cfg.pulse_x_handle.is_empty()
+                                    {
+                                        push_event(UiEvent::OpenSettingsWidgets(
+                                            WidgetsScrollTarget::DockElements,
+                                        ));
+                                    } else {
+                                        pulse_worker.request_refresh();
+                                    }
+                                }
+                            }
                             DockAction::StartColorPicker => {
                                 dock_view.trigger_droplet_pulse(&cfg);
                                 start_screen_tool(
@@ -7719,7 +7777,8 @@ fn main() {
                         | DockAction::ToggleDndWidget
                         | DockAction::StartColorPicker
                         | DockAction::StartRegionSnip
-                        | DockAction::StartTextExtract,
+                        | DockAction::StartTextExtract
+                        | DockAction::OpenPulseWidget,
                     ) => {
                         island_view.expanded = false;
                         force_island_render = true;
@@ -8112,6 +8171,41 @@ fn main() {
                                     if cfg.widget_weather.on_dock() {
                                         force_dock_render = true;
                                     }
+                                }
+                            }
+                            IslandAction::RefreshPulse => {
+                                pulse_worker.request_refresh();
+                            }
+                            IslandAction::SavePulseHandles { github, youtube, x } => {
+                                handle_pulse_save_and_focus(
+                                    &mut cfg,
+                                    &github,
+                                    &youtube,
+                                    &x,
+                                    &pulse_worker,
+                                    &mut pulse_snap,
+                                    &mut last_pulse_version,
+                                    &mut island_view,
+                                    island_hwnd,
+                                    &mut weather_prev_fg,
+                                    &mut force_dock_render,
+                                );
+                            }
+                            IslandAction::PulseEditFocusChanged(focused) => {
+                                set_island_keyboard_focus(island_hwnd, focused, &mut weather_prev_fg);
+                                HIT_STATE.with(|h| {
+                                    h.borrow_mut().island_keyboard_input_active =
+                                        island_view.is_keyboard_input_active();
+                                });
+                            }
+                            IslandAction::PulseRequestPaste => {
+                                if let Some(text) = read_clipboard_text() {
+                                    island_view.paste_pulse_text(&text);
+                                }
+                            }
+                            IslandAction::OpenPulseExternalUrl(url) => {
+                                if is_allowed_pulse_external_url(&url) {
+                                    open_http_url_in_default_browser(&url);
                                 }
                             }
                             IslandAction::OpenSystemMonitor => {
@@ -8522,7 +8616,8 @@ fn main() {
                                     }
                                 }
                                 IslandAction::WebSearchFocusChanged(focused)
-                                | IslandAction::TickerInputFocusChanged(focused) => {
+                                | IslandAction::TickerInputFocusChanged(focused)
+                                | IslandAction::PulseEditFocusChanged(focused) => {
                                     set_island_keyboard_focus(
                                         island_hwnd,
                                         focused,
@@ -8532,6 +8627,26 @@ fn main() {
                                         h.borrow_mut().island_keyboard_input_active =
                                             island_view.is_keyboard_input_active();
                                     });
+                                }
+                                IslandAction::PulseRequestPaste => {
+                                    if let Some(text) = read_clipboard_text() {
+                                        island_view.paste_pulse_text(&text);
+                                    }
+                                }
+                                IslandAction::SavePulseHandles { github, youtube, x } => {
+                                    handle_pulse_save_and_focus(
+                                        &mut cfg,
+                                        &github,
+                                        &youtube,
+                                        &x,
+                                        &pulse_worker,
+                                        &mut pulse_snap,
+                                        &mut last_pulse_version,
+                                        &mut island_view,
+                                        island_hwnd,
+                                        &mut weather_prev_fg,
+                                        &mut force_dock_render,
+                                    );
                                 }
                                 IslandAction::WebSearch(query) => {
                                     set_island_keyboard_focus(
@@ -8605,7 +8720,8 @@ fn main() {
                                     }
                                 }
                                 IslandAction::WebSearchFocusChanged(focused)
-                                | IslandAction::TickerInputFocusChanged(focused) => {
+                                | IslandAction::TickerInputFocusChanged(focused)
+                                | IslandAction::PulseEditFocusChanged(focused) => {
                                     set_island_keyboard_focus(
                                         island_hwnd,
                                         focused,
@@ -8615,6 +8731,26 @@ fn main() {
                                         h.borrow_mut().island_keyboard_input_active =
                                             island_view.is_keyboard_input_active();
                                     });
+                                }
+                                IslandAction::PulseRequestPaste => {
+                                    if let Some(text) = read_clipboard_text() {
+                                        island_view.paste_pulse_text(&text);
+                                    }
+                                }
+                                IslandAction::SavePulseHandles { github, youtube, x } => {
+                                    handle_pulse_save_and_focus(
+                                        &mut cfg,
+                                        &github,
+                                        &youtube,
+                                        &x,
+                                        &pulse_worker,
+                                        &mut pulse_snap,
+                                        &mut last_pulse_version,
+                                        &mut island_view,
+                                        island_hwnd,
+                                        &mut weather_prev_fg,
+                                        &mut force_dock_render,
+                                    );
                                 }
                                 IslandAction::WebSearch(query) => {
                                     set_island_keyboard_focus(
@@ -8642,6 +8778,7 @@ fn main() {
                         island_view.close_weather_search();
                         island_view.close_web_search();
                         island_view.close_ticker_input();
+                        island_view.close_pulse_edit();
                         set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
                         HIT_STATE.with(|h| h.borrow_mut().island_keyboard_input_active = false);
                         weather_svc.clear_search();
@@ -8660,6 +8797,7 @@ fn main() {
                     island_view.close_weather_search();
                     island_view.close_web_search();
                     island_view.close_ticker_input();
+                    island_view.close_pulse_edit();
                     island_view.cancel_pointer_drag();
                     sync_island_slider_capture(island_hwnd, island_view.is_slider_dragging());
                     set_island_keyboard_focus(island_hwnd, false, &mut weather_prev_fg);
@@ -9280,6 +9418,7 @@ fn main() {
                             stv.invalidate_catalog();
                         }
                     }
+                    island_view.set_style(cfg.island_style);
                     island_view.set_visibility_mode(cfg.island_visibility_mode);
                     island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
                     island_view.sync_module_visibility(&cfg);
@@ -9678,6 +9817,33 @@ fn main() {
                         weather_started = false;
                         weather_snap = weather_svc.snapshot();
                         last_weather_version = weather_svc.version();
+                        if island_visible {
+                            force_island_render = true;
+                        }
+                    }
+                    let next_pulse_wanted = pulse_service_wanted(&cfg);
+                    if next_pulse_wanted != pulse_wanted {
+                        pulse_wanted = next_pulse_wanted;
+                        pulse_worker.set_enabled(pulse_wanted);
+                        pulse_snap = pulse_worker.snapshot();
+                        last_pulse_version = pulse_worker.version();
+                        island_view.set_pulse_snapshot(pulse_snap.clone());
+                        if island_visible {
+                            force_island_render = true;
+                        }
+                    }
+                    if cfg.pulse_github_user != prev_cfg.pulse_github_user
+                        || cfg.pulse_youtube_handle != prev_cfg.pulse_youtube_handle
+                        || cfg.pulse_x_handle != prev_cfg.pulse_x_handle
+                    {
+                        pulse_worker.set_handles(
+                            &cfg.pulse_github_user,
+                            &cfg.pulse_youtube_handle,
+                            &cfg.pulse_x_handle,
+                        );
+                        pulse_snap = pulse_worker.snapshot();
+                        last_pulse_version = pulse_worker.version();
+                        island_view.set_pulse_snapshot(pulse_snap.clone());
                         if island_visible {
                             force_island_render = true;
                         }
@@ -13921,6 +14087,7 @@ fn main() {
                 let primary_dpi_scale = dpi_to_scale(monitor_dpi_for_rect(primary_mon.bounds));
                 cursor_at_top_center = island_effectively_visible
                     && (cursor_at_island_top_edge(
+                        cfg.island_style,
                         pt,
                         primary_mon.work,
                         cfg.dock_position,
@@ -14639,6 +14806,18 @@ fn main() {
                 force_dock_render = true;
             }
         }
+        let pulse_ver = pulse_worker.version();
+        if pulse_ver != last_pulse_version {
+            last_pulse_version = pulse_ver;
+            pulse_snap = pulse_worker.snapshot();
+            island_view.set_pulse_snapshot(pulse_snap.clone());
+            if !island_view.is_fully_hidden() {
+                force_island_render = true;
+            }
+            if cfg.dock_pulse_enabled {
+                force_dock_render = true;
+            }
+        }
         if island_view.is_weather_search_open() {
             let search_state = weather_svc.search_snapshot();
             if search_state.version != last_weather_search_version {
@@ -14733,13 +14912,13 @@ fn main() {
                 }
             }
         }
+        island_view.set_style(cfg.island_style);
         island_view.set_visibility_mode(cfg.island_visibility_mode);
         island_view.set_hover_hide_delay_ms(cfg.island_hover_hide_delay_ms);
         island_view.set_effectively_visible(island_effectively_visible);
         let (island_spring, island_wave, island_timer_tick) = island_view.tick(
             dt,
             &media_snap,
-            &weather_snap,
             dock_view.is_hidden,
             cursor_at_top_center,
         );
@@ -14801,6 +14980,11 @@ fn main() {
             } else {
                 None
             };
+            let (pulse_label, pulse_tooltip, pulse_active) = if cfg.dock_pulse_enabled {
+                island::format_dock_pulse_summary(&pulse_snap, island_effectively_visible)
+            } else {
+                (String::new(), String::new(), false)
+            };
             let dock_widgets_data = DockWidgetsData {
                 media: &media_snap,
                 weather: &weather_snap,
@@ -14819,6 +15003,9 @@ fn main() {
                 battery_charging: battery_health.charging,
                 battery_ac_online: battery_health.ac_online,
                 dnd_enabled: cfg.dnd_enabled,
+                pulse_label: &pulse_label,
+                pulse_tooltip: &pulse_tooltip,
+                pulse_active,
             };
             dock_view.render(
                 &gfx,
@@ -14873,6 +15060,7 @@ fn main() {
                 island_view.pill_rect.bottom,
             );
             st.island_hidden = island_view.is_hidden || !island_effectively_visible;
+            st.island_style = island_view.style();
             st.island_keyboard_input_active = kb_open_now;
         });
 
@@ -14954,6 +15142,7 @@ fn main() {
             (0, 0, 0, 0, 0)
         } else {
             island_hit_region_bounds(
+                island_view.style(),
                 island_view.pill_rect.left,
                 island_view.pill_rect.top,
                 island_view.pill_rect.right,
@@ -15121,7 +15310,7 @@ fn main() {
         if dock_anim
             || dock_view.is_animating()
             || dock_dragging
-            || (island_effectively_visible && island_spring)
+            || (island_effectively_visible && (island_spring || island_view.has_pending_layout()))
             || start_anim
             || spot_anim
             || run_anim
@@ -15692,6 +15881,7 @@ fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> b
         }
         SettingsAction::SetIslandScale(v) => cfg.dynamic_island_scale = *v,
         SettingsAction::SetIslandOpacity(v) => cfg.dynamic_island_opacity = *v,
+        SettingsAction::SetIslandStyle(style) => cfg.island_style = *style,
         SettingsAction::SetIslandVisibilityMode(mode) => cfg.island_visibility_mode = *mode,
         SettingsAction::SetIslandHoverHideDelayMs(ms) => {
             let _ = apply_island_hover_hide_delay(cfg, *ms);
@@ -15729,6 +15919,7 @@ fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> b
             cfg.dock_quick_tools_enabled = !cfg.dock_quick_tools_enabled;
         }
         SettingsAction::ToggleDockDnd => cfg.dock_dnd_enabled = !cfg.dock_dnd_enabled,
+        SettingsAction::ToggleDockPulse => cfg.dock_pulse_enabled = !cfg.dock_pulse_enabled,
         SettingsAction::ToggleIslandModStats => cfg.island_mod_stats = !cfg.island_mod_stats,
         SettingsAction::ToggleIslandModScreenTime => {
             cfg.island_mod_screentime = !cfg.island_mod_screentime;
@@ -15741,6 +15932,9 @@ fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> b
         SettingsAction::ToggleIslandModTicker => cfg.island_mod_ticker = !cfg.island_mod_ticker,
         SettingsAction::ToggleIslandModBattery => {
             cfg.island_mod_battery = !cfg.island_mod_battery;
+        }
+        SettingsAction::ToggleIslandModPulse => {
+            cfg.island_mod_pulse = !cfg.island_mod_pulse;
         }
         SettingsAction::SetGlobalShortcuts(v) => cfg.global_shortcuts_enabled = *v,
         SettingsAction::SetSpotlightHotkey(hk) => cfg.spotlight_hotkey = *hk,
@@ -15756,6 +15950,110 @@ fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> b
         _ => return false,
     }
     true
+}
+
+fn is_allowed_pulse_external_url(url: &str) -> bool {
+    if !is_safe_http_url(url) {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("https://github.com/") {
+        return sanitize_github_username(rest).as_deref() == Some(rest);
+    }
+    if let Some(rest) = url.strip_prefix("https://www.youtube.com/@") {
+        return sanitize_youtube_handle(rest).as_deref() == Some(rest);
+    }
+    if let Some(rest) = url.strip_prefix("https://x.com/") {
+        return sanitize_x_handle(rest).as_deref() == Some(rest);
+    }
+    false
+}
+
+fn commit_pulse_handles_with_saver<F>(
+    cfg: &mut AppConfig,
+    raw_github: &str,
+    raw_youtube: &str,
+    raw_x: &str,
+    save_fn: F,
+) -> Result<(String, String, String), String>
+where
+    F: FnOnce(&AppConfig) -> std::io::Result<()>,
+{
+    let gh_raw = raw_github.trim();
+    let gh_clean = if gh_raw.is_empty() || gh_raw == "@" {
+        String::new()
+    } else {
+        sanitize_github_username(gh_raw)
+            .ok_or_else(|| crate::i18n::tr("island.pulse.invalid_github").to_string())?
+    };
+
+    let yt_raw = raw_youtube.trim();
+    let yt_clean = if yt_raw.is_empty() || yt_raw == "@" {
+        String::new()
+    } else {
+        sanitize_youtube_handle(yt_raw)
+            .ok_or_else(|| crate::i18n::tr("island.pulse.invalid_youtube").to_string())?
+    };
+
+    let x_raw = raw_x.trim();
+    let x_clean = if x_raw.is_empty() || x_raw == "@" {
+        String::new()
+    } else {
+        sanitize_x_handle(x_raw)
+            .ok_or_else(|| crate::i18n::tr("island.pulse.invalid_x").to_string())?
+    };
+
+    let mut next_cfg = cfg.clone();
+    next_cfg.pulse_github_user = gh_clean.clone();
+    next_cfg.pulse_youtube_handle = yt_clean.clone();
+    next_cfg.pulse_x_handle = x_clean.clone();
+    save_fn(&next_cfg).map_err(|_| crate::i18n::tr("island.pulse.save_failed").to_string())?;
+    *cfg = next_cfg;
+    Ok((gh_clean, yt_clean, x_clean))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pulse_save_and_focus(
+    cfg: &mut AppConfig,
+    github: &str,
+    youtube: &str,
+    x: &str,
+    pulse_worker: &PulseWorker,
+    pulse_snap: &mut crate::sys::pulse::PulseSnapshot,
+    last_pulse_version: &mut u64,
+    island_view: &mut DynamicIslandView,
+    island_hwnd: HWND,
+    weather_prev_fg: &mut Option<HWND>,
+    force_dock_render: &mut bool,
+) {
+    match commit_pulse_handles_with_saver(cfg, github, youtube, x, |next| next.try_save()) {
+        Ok((gh_clean, yt_clean, x_clean)) => {
+            island_view.finish_pulse_edit_saved(gh_clean, yt_clean, x_clean);
+            pulse_worker.set_handles(
+                &cfg.pulse_github_user,
+                &cfg.pulse_youtube_handle,
+                &cfg.pulse_x_handle,
+            );
+            *pulse_snap = pulse_worker.snapshot();
+            *last_pulse_version = pulse_worker.version();
+            island_view.set_pulse_snapshot(pulse_snap.clone());
+            if cfg.dock_pulse_enabled {
+                *force_dock_render = true;
+            }
+            set_island_keyboard_focus(island_hwnd, false, weather_prev_fg);
+            HIT_STATE.with(|h| {
+                h.borrow_mut().island_keyboard_input_active =
+                    island_view.is_keyboard_input_active();
+            });
+        }
+        Err(err_msg) => {
+            island_view.fail_pulse_edit_save(err_msg);
+            set_island_keyboard_focus(island_hwnd, true, weather_prev_fg);
+            HIT_STATE.with(|h| {
+                h.borrow_mut().island_keyboard_input_active =
+                    island_view.is_keyboard_input_active();
+            });
+        }
+    }
 }
 
 fn begin_and_save_settings_tx<B: SettingsTxBackend>(
@@ -17457,6 +17755,11 @@ fn weather_service_wanted(
         || widget_weather.on_dock()
 }
 
+fn pulse_service_wanted(cfg: &AppConfig) -> bool {
+    (cfg.island_mod_pulse && cfg.dynamic_island_enabled && !cfg.dock_position.is_top())
+        || cfg.dock_pulse_enabled
+}
+
 fn should_start_weather_service(
     dynamic_island_enabled: bool,
     dock_is_top: bool,
@@ -17480,6 +17783,7 @@ fn should_poll_island_clock(
 
 #[allow(clippy::too_many_arguments)]
 fn island_hit_region_bounds(
+    style: IslandStyle,
     left: f32,
     top: f32,
     right: f32,
@@ -17490,16 +17794,22 @@ fn island_hit_region_bounds(
     drag_hover_active: bool,
 ) -> (i32, i32, i32, i32, i32) {
     let x1 = (left * island_scale).floor().max(0.0) as i32;
+    let radius = island_corner_radius(style, bottom - top) * island_scale;
     let y1 = if drag_hover_active {
         0
     } else {
         (top * island_scale).ceil() as i32
     };
+    let (y1, diam) = match style {
+        IslandStyle::DynamicIsland => (y1, (2.0 * radius).round() as i32),
+        // The notch meets the screen edge with square corners, so its rounded top sits above it.
+        IslandStyle::TopNotch => {
+            let radius_px = radius.round() as i32;
+            (y1 - radius_px, radius_px * 2)
+        }
+    };
     let x2 = (right * island_scale).ceil().min(host_w_px as f32) as i32;
     let y2 = (bottom * island_scale).ceil().min(host_h_px as f32) as i32;
-    let h_dip = bottom - top;
-    let corner_r = if h_dip <= 60.0 { h_dip * 0.5 } else { 28.0 };
-    let diam = (2.0 * corner_r * island_scale).round() as i32;
     (x1, y1, x2, y2, diam)
 }
 
@@ -18332,6 +18642,7 @@ mod tests {
         let island_x = 1280;
         let island_w_px = 1280;
         assert!(cursor_at_island_top_edge(
+            IslandStyle::DynamicIsland,
             POINT { x: 1920, y: 8 },
             bounds_4k,
             DockPosition::Bottom,
@@ -18340,6 +18651,7 @@ mod tests {
             2.0,
         ));
         assert!(!cursor_at_island_top_edge(
+            IslandStyle::DynamicIsland,
             POINT { x: 1920, y: 9 },
             bounds_4k,
             DockPosition::Bottom,
@@ -18349,6 +18661,7 @@ mod tests {
         ));
         // Cursor on upper stacked monitor (y < bounds.top) must not trigger
         assert!(!cursor_at_island_top_edge(
+            IslandStyle::DynamicIsland,
             POINT { x: 1920, y: -1 },
             bounds_4k,
             DockPosition::Bottom,
@@ -18358,6 +18671,7 @@ mod tests {
         ));
         // Top dock disables island top-edge trigger
         assert!(!cursor_at_island_top_edge(
+            IslandStyle::DynamicIsland,
             POINT { x: 1920, y: 2 },
             bounds_4k,
             DockPosition::Top,
@@ -18369,6 +18683,7 @@ mod tests {
         let scale_100 = dpi_to_scale(96.0);
         assert_eq!(scale_100, 1.0);
         assert!(cursor_at_island_top_edge(
+            IslandStyle::DynamicIsland,
             POINT { x: 960, y: 4 },
             RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
             DockPosition::Bottom,
@@ -18377,6 +18692,7 @@ mod tests {
             scale_100,
         ));
         assert!(!cursor_at_island_top_edge(
+            IslandStyle::DynamicIsland,
             POINT { x: 960, y: 5 },
             RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
             DockPosition::Bottom,
@@ -19431,29 +19747,90 @@ mod tests {
     }
 
     #[test]
-    fn island_hit_region_bounds_match_exact_pill_and_stadium_diameter_across_dpi() {
-        let left = 146.0_f32;
-        let top = 10.0_f32;
-        let right = 314.0_f32;
-        let bottom = 40.0_f32; // h = 30.0, r = 15.0
+    fn top_notch_hit_region_is_flush_with_the_screen_edge_across_dpi() {
+        // Peek handle, collapsed notch and Hub, at 80% Island scale up to 200% DPI
+        for (w, h) in [(PEEK_W, 6.0_f32), (170.0, 30.0), (600.0, 318.0)] {
+            for scale in [0.8_f32, 1.0, 1.25, 1.5, 2.0] {
+                let host_w = (ISLAND_HOST_W as f32 * scale).round() as u32;
+                let host_h = (ISLAND_HOST_H as f32 * scale).round() as u32;
+                let left = (ISLAND_HOST_W as f32 - w) * 0.5;
+                for drag in [false, true] {
+                    let (x1, y1, x2, y2, diam) = island_hit_region_bounds(
+                        IslandStyle::TopNotch, left, 0.0, left + w, h, scale, host_w, host_h, drag,
+                    );
+                    assert_eq!(x1, (left * scale).floor() as i32);
+                    assert_eq!(x2, ((left + w) * scale).ceil() as i32);
+                    // Not one pixel below the glass takes a click from the window underneath
+                    assert_eq!(y2, (h * scale).ceil() as i32);
+                    // The rounded top is above the edge, so the visible top corners are square
+                    assert_eq!(y1 + diam / 2, 0);
+                    let radius = island_corner_radius(IslandStyle::TopNotch, h);
+                    assert_eq!(diam, 2 * (radius * scale).round() as i32);
+                }
+            }
+        }
+    }
 
-        for (dpi, expected_diam) in [(1.0_f32, 30), (1.25_f32, 38), (1.5_f32, 45)] {
-            let host_w = (460.0 * dpi).round() as u32;
-            let host_h = (410.0 * dpi).round() as u32;
-            let (x1, y1, x2, y2, diam) =
-                island_hit_region_bounds(left, top, right, bottom, dpi, host_w, host_h, false);
-            assert_eq!(x1, (left * dpi).floor() as i32);
-            assert_eq!(y1, (top * dpi).ceil() as i32);
-            assert!(y1 >= (top * dpi).floor() as i32);
-            assert_eq!(x2, (right * dpi).ceil() as i32);
-            assert_eq!(y2, (bottom * dpi).ceil() as i32);
-            assert_eq!(diam, expected_diam);
+    #[test]
+    fn dynamic_island_hit_region_floats_below_the_edge_and_matches_the_capsule_across_dpi() {
+        let style = IslandStyle::DynamicIsland;
+        for (w, h) in [(125.0_f32, 30.0_f32), (171.0, 30.0), (600.0, 318.0)] {
+            for scale in [0.8_f32, 1.0, 1.25, 1.5, 2.0] {
+                let host_w = (ISLAND_HOST_W as f32 * scale).round() as u32;
+                let host_h = (ISLAND_HOST_H as f32 * scale).round() as u32;
+                let left = (ISLAND_HOST_W as f32 - w) * 0.5;
+                let bounds = |drag: bool| {
+                    island_hit_region_bounds(
+                        style, left, 8.0, left + w, 8.0 + h, scale, host_w, host_h, drag,
+                    )
+                };
+                let (x1, y1, x2, y2, diam) = bounds(false);
+                assert_eq!(x1, (left * scale).floor() as i32);
+                assert_eq!(x2, ((left + w) * scale).ceil() as i32);
+                // Clicks in the gap above the pill go to the window underneath
+                assert_eq!(y1, (8.0 * scale).ceil() as i32);
+                assert_eq!(y2, ((8.0 + h) * scale).ceil() as i32);
+                // Rounded on all four corners: a full capsule at pill height, 28 DIP when open
+                let radius = if h == 30.0 { 15.0 } else { 28.0 };
+                assert_eq!(diam, (2.0_f32 * radius * scale).round() as i32);
+                // Drag-hover pins the region to the top edge so edge drops stay active
+                assert_eq!(bounds(true).1, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn peek_handle_leaves_browser_tabs_beside_and_below_it_clickable() {
+        let bounds = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // Island at 80%: 544 px host centred on a 1080p screen
+        let (island_x, island_w_px) = (688, 544_u32);
+        let wakes = |x: i32, y: i32| {
+            cursor_at_island_top_edge(
+                IslandStyle::TopNotch,
+                POINT { x, y },
+                bounds,
+                DockPosition::Bottom,
+                island_x,
+                island_w_px,
+                1.0,
+            )
+        };
+        assert!(wakes(960, 0));
+        assert!(wakes(960 - 45, 0) && wakes(960 + 45, 0));
+        for x in [700, 800, 900, 1020, 1120, 1220] {
+            assert!(!wakes(x, 0), "tab at x={x} must not wake the Island");
+        }
+        for y in [6, 12, 20, 30] {
+            assert!(!wakes(960, y), "tab at y={y} must not wake the Island");
         }
 
-        // Drag-hover still pins y1 to 0 so top-edge drops stay active
-        let (_, drag_y1, _, _, _) =
-            island_hit_region_bounds(left, top, right, bottom, 1.25, 575, 513, true);
-        assert_eq!(drag_y1, 0);
+        // The click region ends with the 6 DIP handle: 5 px at this scale
+        let left = (ISLAND_HOST_W as f32 - PEEK_W) * 0.5;
+        let (x1, _, x2, y2, _) = island_hit_region_bounds(
+            IslandStyle::TopNotch, left, 0.0, left + PEEK_W, 6.0, 0.8, island_w_px, 368, false,
+        );
+        assert_eq!(y2, 5);
+        assert!(x2 - x1 <= 85);
     }
 
     #[test]
@@ -20713,6 +21090,58 @@ mod tests {
     }
 
     #[test]
+    fn island_style_change_saves_atomically_and_rolls_back_on_failure() {
+        let mut cfg = AppConfig::default();
+        let mut reg = Some(SpotlightHotkey::AltSpace);
+        let mut backend = FakeSettingsBackend::new(reg);
+        let pick = SettingsAction::SetIslandStyle(IslandStyle::TopNotch);
+
+        // A failed save keeps the floating pill and tells the user
+        backend.save_ok = false;
+        let out = execute_settings_transaction(&pick, &mut cfg, &mut reg, &mut backend);
+        assert!(matches!(
+            out,
+            SettingsTxOutcome::Aborted {
+                feedback: SettingsFeedback::SaveFailed
+            }
+        ));
+        let json = |cfg: &AppConfig| serde_json::to_value(cfg).unwrap();
+        assert_eq!(json(&cfg), json(&AppConfig::default()));
+        assert!(matches!(
+            backend.events.as_slice(),
+            [
+                FakeTxEvent::SaveConfig { ok: false, .. },
+                FakeTxEvent::Feedback(SettingsFeedback::SaveFailed),
+                FakeTxEvent::ReconcileUiAfterAbort,
+            ]
+        ));
+
+        // A successful save changes the style and nothing else
+        backend.save_ok = true;
+        let out = execute_settings_transaction(&pick, &mut cfg, &mut reg, &mut backend);
+        let SettingsTxOutcome::Committed { prev_cfg, .. } = out else {
+            panic!("expected commit, got {out:?}");
+        };
+        assert_eq!(prev_cfg.island_style, IslandStyle::DynamicIsland);
+        assert_eq!(
+            json(&cfg),
+            json(&AppConfig {
+                island_style: IslandStyle::TopNotch,
+                ..AppConfig::default()
+            })
+        );
+
+        // Reset returns to the default style
+        execute_settings_transaction(
+            &SettingsAction::ResetDefaults,
+            &mut cfg,
+            &mut reg,
+            &mut backend,
+        );
+        assert_eq!(cfg.island_style, IslandStyle::DynamicIsland);
+    }
+
+    #[test]
     fn settings_transaction_defers_screen_time_and_handles_spotlight_registered_and_unregistered_paths()
     {
         // 1. ToggleScreenTime: injected save failure must NOT mutate runtime screen_time
@@ -21307,5 +21736,118 @@ mod tests {
         );
         assert!(matches!(out_reset, SettingsTxOutcome::Committed { .. }));
         assert_eq!(cfg.wallpaper_fit, WallpaperFit::Center);
+    }
+
+    #[test]
+    fn pulse_handle_save_transaction_commits_on_success_and_rolls_back_on_save_failure() {
+        let mut cfg = AppConfig {
+            pulse_github_user: "oldgh".into(),
+            pulse_youtube_handle: "oldyt".into(),
+            pulse_x_handle: "oldx".into(),
+            ..AppConfig::default()
+        };
+
+        // Failed persistence rolls back all 3 handles and returns localized save error
+        let err = commit_pulse_handles_with_saver(&mut cfg, "@newgh", "@newyt", "@newx", |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "disk read-only",
+            ))
+        })
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(cfg.pulse_github_user, "oldgh");
+        assert_eq!(cfg.pulse_youtube_handle, "oldyt");
+        assert_eq!(cfg.pulse_x_handle, "oldx");
+
+        // Invalid handles fail validation before touching persistence or config
+        let invalid =
+            commit_pulse_handles_with_saver(&mut cfg, "../bad", "ok_yt", "ok_x", |_| {
+                panic!("saver must not be called for invalid handles")
+            });
+        assert!(invalid.is_err());
+        assert_eq!(cfg.pulse_github_user, "oldgh");
+        assert_eq!(cfg.pulse_youtube_handle, "oldyt");
+        assert_eq!(cfg.pulse_x_handle, "oldx");
+
+        let invalid_x =
+            commit_pulse_handles_with_saver(&mut cfg, "okgh", "ok_yt", "bad-dash", |_| {
+                panic!("saver must not be called for invalid X handle")
+            });
+        assert!(invalid_x.is_err());
+        assert_eq!(cfg.pulse_x_handle, "oldx");
+
+        // Successful persistence commits all 3 normalized handles atomically
+        let saved = commit_pulse_handles_with_saver(
+            &mut cfg,
+            " @imnotchalz ",
+            " @imnotchalz ",
+            " @imnotchalz ",
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            saved,
+            (
+                "imnotchalz".into(),
+                "imnotchalz".into(),
+                "imnotchalz".into()
+            )
+        );
+        assert_eq!(cfg.pulse_github_user, "imnotchalz");
+        assert_eq!(cfg.pulse_youtube_handle, "imnotchalz");
+        assert_eq!(cfg.pulse_x_handle, "imnotchalz");
+    }
+
+    #[test]
+    fn pulse_external_url_allowlist_permits_only_sanitized_github_youtube_and_x() {
+        assert!(is_allowed_pulse_external_url("https://github.com/imnotchalz"));
+        assert!(is_allowed_pulse_external_url(
+            "https://www.youtube.com/@imnotchalz"
+        ));
+        assert!(is_allowed_pulse_external_url("https://x.com/imnotchalz"));
+        assert!(is_allowed_pulse_external_url("https://x.com/Chalz_01"));
+
+        for bad in [
+            "https://x.com/bad-dash",
+            "https://x.com/imnotchalz/status/123",
+            "https://x.com/imnotchalz?foo=bar",
+            "https://twitter.com/imnotchalz",
+            "http://x.com/imnotchalz",
+            "https://evil.com/x.com/imnotchalz",
+            "javascript:alert(1)",
+            "https://github.com/imnotchalz/repo",
+            "https://www.youtube.com/@imnotchalz/videos",
+        ] {
+            assert!(
+                !is_allowed_pulse_external_url(bad),
+                "expected URL rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pulse_service_wanted_stops_polling_when_disabled_everywhere() {
+        let mut cfg = AppConfig::default();
+        assert!(pulse_service_wanted(&cfg));
+
+        // Disabling Island Hub module with Dock pill off stops polling
+        cfg.island_mod_pulse = false;
+        cfg.dock_pulse_enabled = false;
+        assert!(!pulse_service_wanted(&cfg));
+
+        // Enabling Dock pill resumes polling even if Island Hub module is off
+        cfg.dock_pulse_enabled = true;
+        assert!(pulse_service_wanted(&cfg));
+
+        // Top dock or disabled Dynamic Island with Dock pill off stops polling
+        cfg.island_mod_pulse = true;
+        cfg.dock_pulse_enabled = false;
+        cfg.dock_position = DockPosition::Top;
+        assert!(!pulse_service_wanted(&cfg));
+
+        cfg.dock_position = DockPosition::Bottom;
+        cfg.dynamic_island_enabled = false;
+        assert!(!pulse_service_wanted(&cfg));
     }
 }

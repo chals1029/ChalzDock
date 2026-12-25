@@ -197,6 +197,27 @@ impl TickerAccent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum IslandStyle {
+    /// Floating pill, rounded on all four corners.
+    #[default]
+    DynamicIsland,
+    /// Notch flush with the top screen edge that tucks into a thin handle when idle.
+    TopNotch,
+}
+
+impl IslandStyle {
+    pub const ALL: [Self; 2] = [Self::DynamicIsland, Self::TopNotch];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DynamicIsland => tr("config.island_style.dynamic_island"),
+            Self::TopNotch => tr("config.island_style.top_notch"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IslandVisibilityMode {
     #[default]
     FollowDock,
@@ -602,6 +623,8 @@ pub struct AppConfig {
     pub dynamic_island_scale: f32,
     #[serde(default)]
     pub island_visibility_mode: IslandVisibilityMode,
+    #[serde(default)]
+    pub island_style: IslandStyle,
     #[serde(default = "default_island_hover_hide_delay_ms")]
     pub island_hover_hide_delay_ms: u32,
     #[serde(default)]
@@ -670,6 +693,8 @@ pub struct AppConfig {
     pub dock_quick_tools_enabled: bool,
     #[serde(default)]
     pub dock_dnd_enabled: bool,
+    #[serde(default)]
+    pub dock_pulse_enabled: bool,
     #[serde(default = "default_true")]
     pub island_mod_stats: bool,
     #[serde(default = "default_true")]
@@ -684,6 +709,14 @@ pub struct AppConfig {
     pub island_mod_ticker: bool,
     #[serde(default = "default_true")]
     pub island_mod_battery: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_pulse: bool,
+    #[serde(default)]
+    pub pulse_github_user: String,
+    #[serde(default)]
+    pub pulse_youtube_handle: String,
+    #[serde(default)]
+    pub pulse_x_handle: String,
     #[serde(default)]
     pub start_pinned_apps: Vec<StartPinnedApp>,
     #[serde(default)]
@@ -744,6 +777,7 @@ impl Default for AppConfig {
             dynamic_island_opacity: 0.84,
             dynamic_island_scale: 1.0,
             island_visibility_mode: IslandVisibilityMode::FollowDock,
+            island_style: IslandStyle::DynamicIsland,
             island_hover_hide_delay_ms: 450,
             converter_output_dir: None,
             ticker_font: TickerFont::default(),
@@ -780,6 +814,7 @@ impl Default for AppConfig {
             dock_battery_enabled: false,
             dock_quick_tools_enabled: false,
             dock_dnd_enabled: false,
+            dock_pulse_enabled: false,
             island_mod_stats: true,
             island_mod_screentime: true,
             island_mod_converter: true,
@@ -787,6 +822,10 @@ impl Default for AppConfig {
             island_mod_search: true,
             island_mod_ticker: true,
             island_mod_battery: true,
+            island_mod_pulse: true,
+            pulse_github_user: String::new(),
+            pulse_youtube_handle: String::new(),
+            pulse_x_handle: String::new(),
             start_pinned_apps: Vec::new(),
             start_unpinned_apps: Vec::new(),
             global_shortcuts_enabled: true,
@@ -900,6 +939,13 @@ impl AppConfig {
                 self.weather_location = None;
             }
         }
+        self.pulse_github_user = crate::sys::pulse::sanitize_github_username(&self.pulse_github_user)
+            .unwrap_or_default();
+        self.pulse_youtube_handle =
+            crate::sys::pulse::sanitize_youtube_handle(&self.pulse_youtube_handle)
+                .unwrap_or_default();
+        self.pulse_x_handle =
+            crate::sys::pulse::sanitize_x_handle(&self.pulse_x_handle).unwrap_or_default();
         self.dock_stacks.retain(|s| !s.path.trim().is_empty());
         self.dock_stacks.truncate(MAX_DOCK_STACKS);
         for stack in &mut self.dock_stacks {
@@ -1797,6 +1843,37 @@ mod tests {
     }
 
     #[test]
+    fn island_style_defaults_to_dynamic_island_and_round_trips() {
+        assert_eq!(AppConfig::default().island_style, IslandStyle::DynamicIsland);
+        assert_eq!(IslandStyle::default(), IslandStyle::DynamicIsland);
+        assert_eq!(
+            IslandStyle::ALL.map(IslandStyle::label),
+            ["Dynamic Island", "Top Notch"]
+        );
+
+        // Existing users have no `island_style` key and keep the floating pill
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"dock_height":50,"island_visibility_mode":"auto_hide"}"#)
+                .unwrap();
+        assert_eq!(legacy.island_style, IslandStyle::DynamicIsland);
+        assert_eq!(legacy.island_visibility_mode, IslandVisibilityMode::AutoHide);
+
+        for (style, wire) in [
+            (IslandStyle::DynamicIsland, "dynamic_island"),
+            (IslandStyle::TopNotch, "top_notch"),
+        ] {
+            let cfg = AppConfig {
+                island_style: style,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["island_style"], wire);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.clamped().island_style, style);
+        }
+    }
+
+    #[test]
     fn island_visibility_mode_defaults_round_trip_and_legacy_json() {
         assert_eq!(
             AppConfig::default().island_visibility_mode,
@@ -1971,6 +2048,64 @@ mod tests {
             let restored: AppConfig = serde_json::from_value(json).unwrap();
             assert_eq!(restored.language, pref);
         }
+    }
+
+    #[test]
+    fn pulse_config_defaults_round_trip_and_sanitizes_on_clamp() {
+        let defaults = AppConfig::default();
+        assert!(defaults.island_mod_pulse);
+        assert!(!defaults.dock_pulse_enabled);
+        assert!(defaults.pulse_github_user.is_empty());
+        assert!(defaults.pulse_youtube_handle.is_empty());
+        assert!(defaults.pulse_x_handle.is_empty());
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":50}"#).unwrap();
+        assert!(legacy.island_mod_pulse);
+        assert!(!legacy.dock_pulse_enabled);
+        assert!(legacy.pulse_github_user.is_empty());
+        assert!(legacy.pulse_youtube_handle.is_empty());
+        assert!(legacy.pulse_x_handle.is_empty());
+
+        let custom = AppConfig {
+            island_mod_pulse: false,
+            dock_pulse_enabled: true,
+            pulse_github_user: "imnotchalz".into(),
+            pulse_youtube_handle: "imnotchalz".into(),
+            pulse_x_handle: "imnotchalz".into(),
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_value(&custom).unwrap();
+        assert_eq!(json["island_mod_pulse"], false);
+        assert_eq!(json["dock_pulse_enabled"], true);
+        assert_eq!(json["pulse_github_user"], "imnotchalz");
+        assert_eq!(json["pulse_youtube_handle"], "imnotchalz");
+        assert_eq!(json["pulse_x_handle"], "imnotchalz");
+
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(!restored.island_mod_pulse);
+        assert!(restored.dock_pulse_enabled);
+        assert_eq!(restored.pulse_github_user, "imnotchalz");
+        assert_eq!(restored.pulse_youtube_handle, "imnotchalz");
+        assert_eq!(restored.pulse_x_handle, "imnotchalz");
+
+        // Clamping strips invalid handles and normalizes leading '@'
+        let dirty = AppConfig {
+            pulse_github_user: " @Chalz-Dev ".into(),
+            pulse_youtube_handle: "../bad/path".into(),
+            pulse_x_handle: " @Chalz_01 ".into(),
+            ..AppConfig::default()
+        }
+        .clamped();
+        assert_eq!(dirty.pulse_github_user, "Chalz-Dev");
+        assert_eq!(dirty.pulse_youtube_handle, "");
+        assert_eq!(dirty.pulse_x_handle, "Chalz_01");
+
+        let bad_x = AppConfig {
+            pulse_x_handle: "bad-dash".into(),
+            ..AppConfig::default()
+        }
+        .clamped();
+        assert_eq!(bad_x.pulse_x_handle, "");
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {

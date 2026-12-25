@@ -43,6 +43,39 @@ pub fn request(
     })
 }
 
+/// Like `request`, but fails closed with an error if the response body exceeds `max_bytes`
+/// instead of returning truncated data.
+pub fn request_with_limit(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    max_bytes: usize,
+) -> Result<HttpResponse, String> {
+    let response = open_response(method, url, headers, body, false)?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 65_536];
+    loop {
+        let read = response.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        append_bounded_chunk(&mut bytes, &chunk[..read], max_bytes)?;
+    }
+    Ok(HttpResponse {
+        status: response.status,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+fn append_bounded_chunk(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result<(), String> {
+    if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+        return Err(format!("HTTP response exceeds {max_bytes} bytes"));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
 pub fn download_file(
     url: &str,
     headers: &[(&str, &str)],
@@ -85,31 +118,6 @@ pub fn download_file(
 
 fn create_download(dest: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(dest)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn download_creation_cannot_overwrite_an_existing_file() {
-        let mut nonce = [0; 16];
-        getrandom::getrandom(&mut nonce).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "chalzdock-download-{:032x}.part",
-            u128::from_ne_bytes(nonce)
-        ));
-        let mut original = File::create_new(&path).unwrap();
-        original.write_all(b"original").unwrap();
-        drop(original);
-
-        let error = create_download(&path).unwrap_err();
-        let contents = fs::read(&path);
-        fs::remove_file(path).unwrap();
-
-        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(contents.unwrap(), b"original");
-    }
 }
 
 struct InternetHandle(*mut c_void);
@@ -274,5 +282,42 @@ fn open_response(
             _session: session,
             status,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_creation_cannot_overwrite_an_existing_file() {
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "chalzdock-download-{:032x}.part",
+            u128::from_ne_bytes(nonce)
+        ));
+        let mut original = File::create_new(&path).unwrap();
+        original.write_all(b"original").unwrap();
+        drop(original);
+
+        let error = create_download(&path).unwrap_err();
+        let contents = fs::read(&path);
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(contents.unwrap(), b"original");
+    }
+
+    #[test]
+    fn append_bounded_chunk_fails_closed_when_response_exceeds_limit() {
+        let mut buf = Vec::new();
+        assert!(append_bounded_chunk(&mut buf, b"hello", 8).is_ok());
+        assert!(append_bounded_chunk(&mut buf, b"123", 8).is_ok());
+        assert_eq!(buf, b"hello123");
+
+        let err = append_bounded_chunk(&mut buf, b"x", 8).unwrap_err();
+        assert!(err.contains("exceeds 8 bytes"));
+        assert_eq!(buf, b"hello123");
     }
 }

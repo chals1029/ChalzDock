@@ -1,8 +1,8 @@
 use super::{
     DynamicIslandView, HitBox, HitTarget, IslandAction, DETAIL_HEADER_H, DETAIL_HEADER_TOP,
-    IDLE_PILL_H, IDLE_PILL_TOP_Y, VK_BACK, VK_ESCAPE, VK_RETURN,
+    IDLE_PILL_H, VK_BACK, VK_ESCAPE, VK_RETURN,
 };
-use crate::config::{AppConfig, TickerAccent, TickerFont, TickerIcon, TickerMotion};
+use crate::config::{AppConfig, IslandStyle, TickerAccent, TickerFont, TickerIcon, TickerMotion};
 use crate::gfx::dcomp::{point_in_rect, rect_f, GlassButtonStyle};
 use crate::i18n::{current_locale, tr, tr_fmt, Locale};
 use std::time::{Duration, Instant};
@@ -361,11 +361,7 @@ pub fn estimate_ticker_text_width(text: &str, font: TickerFont) -> f32 {
     }
 }
 
-pub fn ticker_idle_pill_target_size(
-    text: &str,
-    has_countdown: bool,
-    hovered: bool,
-) -> (f32, f32, f32) {
+pub fn ticker_idle_pill_target_size(text: &str, has_countdown: bool, hovered: bool) -> (f32, f32) {
     let text_est = weighted_text_width(text, 6.8, 13.0).clamp(80.0, 210.0);
     let chrome = if has_countdown { 130.0 } else { 78.0 };
     let mut w = (text_est + chrome).clamp(280.0, 340.0);
@@ -375,7 +371,7 @@ pub fn ticker_idle_pill_target_size(
     } else {
         IDLE_PILL_H
     };
-    (w, h, IDLE_PILL_TOP_Y)
+    (w, h)
 }
 
 pub fn ticker_idle_pill_stop_rect(pill_r: D2D_RECT_F) -> D2D_RECT_F {
@@ -1558,23 +1554,27 @@ impl DynamicIslandView {
         let mid_y = pill_r.top + h * 0.5;
         let tok = ticker_accent_tokens(accent);
 
-        // Subtle glass mood accent top-rim sheen
+        // Subtle glass mood accent top-rim sheen. The live Top Notch has no top rim: it meets the
+        // screen edge.
+        let is_live_notch = show_stop_btn && self.style == IslandStyle::TopNotch;
         let sheen_inset = (radius * 0.72).min(w * 0.3);
-        self.surface.draw_line(
-            pill_r.left + sheen_inset,
-            pill_r.top + 0.9,
-            pill_r.right - sheen_inset,
-            pill_r.top + 0.9,
-            0.95,
-            (
-                tok.rim_glow_rgba.0,
-                tok.rim_glow_rgba.1,
-                tok.rim_glow_rgba.2,
-                tok.rim_glow_rgba.3 * a,
-            ),
-        );
+        if !is_live_notch {
+            self.surface.draw_line(
+                pill_r.left + sheen_inset,
+                pill_r.top + 0.9,
+                pill_r.right - sheen_inset,
+                pill_r.top + 0.9,
+                0.95,
+                (
+                    tok.rim_glow_rgba.0,
+                    tok.rim_glow_rgba.1,
+                    tok.rim_glow_rgba.2,
+                    tok.rim_glow_rgba.3 * a,
+                ),
+            );
+        }
 
-        if hovered {
+        if hovered && !is_live_notch {
             self.surface.stroke_rounded_rect(
                 rect_f(pill_r.left + 0.75, pill_r.top + 0.75, w - 1.5, h - 1.5),
                 (radius - 0.75).max(0.0),
@@ -2878,7 +2878,8 @@ mod tests {
 
     #[test]
     fn collapsed_ticker_idle_pill_stop_button_and_body_hit_test_cleanly() {
-        let (w, h, y0) = ticker_idle_pill_target_size("Focus mode", true, false);
+        let (w, h) = ticker_idle_pill_target_size("Focus mode", true, false);
+        let y0 = TOP_MARGIN;
         let x0 = (ISLAND_HOST_W as f32 - w) * 0.5;
         let pill = rect_f(x0, y0, w, h);
         let stop_r = ticker_idle_pill_stop_rect(pill);
@@ -3026,7 +3027,7 @@ mod tests {
         }
 
         // Idle pill fits "5 分钟后回来" (with countdown chrome) without clipping
-        let (pill_w, _, _) = ticker_idle_pill_target_size(zh_preset, true, false);
+        let (pill_w, _) = ticker_idle_pill_target_size(zh_preset, true, false);
         let text_viewport_w = pill_w - 130.0;
         let zh_est = estimate_ticker_text_width(zh_preset, TickerFont::CleanSans);
         assert!(
@@ -3038,8 +3039,8 @@ mod tests {
         let zh_long = "正在开会，请稍后再联系我";
         let ascii_long = "abcdefghijkl";
         assert_eq!(zh_long.chars().count(), ascii_long.chars().count());
-        let (zh_pill_w, _, _) = ticker_idle_pill_target_size(zh_long, true, false);
-        let (asc_pill_w, _, _) = ticker_idle_pill_target_size(ascii_long, true, false);
+        let (zh_pill_w, _) = ticker_idle_pill_target_size(zh_long, true, false);
+        let (asc_pill_w, _) = ticker_idle_pill_target_size(ascii_long, true, false);
         assert!(
             zh_pill_w > asc_pill_w,
             "CJK pill ({zh_pill_w}) should widen beyond equal-char ASCII pill ({asc_pill_w})"

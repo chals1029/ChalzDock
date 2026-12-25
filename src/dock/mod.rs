@@ -71,6 +71,7 @@ pub enum DockAction {
     OpenShelfWidget,
     CycleAwakeWidget,
     ToggleDndWidget,
+    OpenPulseWidget,
     StartColorPicker,
     StartRegionSnip,
     StartTextExtract,
@@ -94,6 +95,9 @@ pub struct DockWidgetsData<'a> {
     pub battery_charging: bool,
     pub battery_ac_online: bool,
     pub dnd_enabled: bool,
+    pub pulse_label: &'a str,
+    pub pulse_tooltip: &'a str,
+    pub pulse_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,11 +594,14 @@ const HORIZ_TOOLS_WIDGET_W: f32 = 70.0;
 const HORIZ_TOOLS_WIDGET_SLOT: f32 = HORIZ_TOOLS_WIDGET_W + 8.0;
 const HORIZ_DND_WIDGET_W: f32 = 34.0;
 const HORIZ_DND_WIDGET_SLOT: f32 = HORIZ_DND_WIDGET_W + 8.0;
+const HORIZ_PULSE_WIDGET_W: f32 = 66.0;
+const HORIZ_PULSE_WIDGET_SLOT: f32 = HORIZ_PULSE_WIDGET_W + 8.0;
 
 const VERT_STATS_H: f32 = 48.0;
 const VERT_MEDIA_SLOT: f32 = 36.0;
 const VERT_WEATHER_SLOT: f32 = 36.0;
 const VERT_DND_SLOT: f32 = 30.0;
+const VERT_PULSE_SLOT: f32 = 32.0;
 const VERT_AWAKE_SLOT: f32 = 32.0;
 const VERT_BATTERY_SLOT: f32 = 32.0;
 const VERT_AI_SLOT: f32 = 32.0;
@@ -606,6 +613,7 @@ const VERT_TOOLS_SLOT: f32 = 64.0;
 struct DockWidgetFlags {
     has_update: bool,
     want_dnd: bool,
+    want_pulse: bool,
     want_awake: bool,
     want_battery: bool,
     want_weather: bool,
@@ -621,6 +629,7 @@ impl DockWidgetFlags {
         Self {
             has_update,
             want_dnd: cfg.dock_dnd_enabled,
+            want_pulse: cfg.dock_pulse_enabled,
             want_awake: cfg.widget_awake.on_dock(),
             want_battery: cfg.dock_battery_enabled,
             want_weather: cfg.widget_weather.on_dock(),
@@ -703,6 +712,7 @@ struct DockDividerLayout {
 impl DockWidgetFlags {
     fn any_inline_widget(self) -> bool {
         self.want_dnd
+            || self.want_pulse
             || self.want_awake
             || self.want_battery
             || self.want_weather
@@ -733,6 +743,7 @@ fn compute_horizontal_fixed_non_item_w_for_selection(
     let audio_w = if core.show_audio { 44.0 } else { 0.0 };
     let stats_w = if stats_enabled { HORIZ_STATS_W } else { 0.0 };
     let widgets_w = (if selected.want_dnd { HORIZ_DND_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_pulse { HORIZ_PULSE_WIDGET_SLOT } else { 0.0 })
         + (if selected.want_awake { HORIZ_AWAKE_WIDGET_SLOT } else { 0.0 })
         + (if selected.want_battery { HORIZ_BATTERY_WIDGET_SLOT } else { 0.0 })
         + (if selected.want_weather { HORIZ_WEATHER_WIDGET_SLOT } else { 0.0 })
@@ -829,6 +840,7 @@ struct HorizontalDockWidgetsBudget {
     show_stats: bool,
     show_update_btn: bool,
     show_dnd: bool,
+    show_pulse: bool,
     show_awake: bool,
     show_battery: bool,
     show_weather: bool,
@@ -974,6 +986,7 @@ fn compute_horizontal_dock_widgets_budget_with_core(
 
     try_horiz!(has_update);
     try_horiz!(want_dnd);
+    try_horiz!(want_pulse);
     try_horiz!(want_awake);
     try_horiz!(want_battery);
     try_horiz!(want_weather);
@@ -1007,6 +1020,7 @@ fn compute_horizontal_dock_widgets_budget_with_core(
         show_stats,
         show_update_btn: selected.has_update,
         show_dnd: selected.want_dnd,
+        show_pulse: selected.want_pulse,
         show_awake: selected.want_awake,
         show_battery: selected.want_battery,
         show_weather: selected.want_weather,
@@ -1056,7 +1070,8 @@ fn compute_vertical_fixed_non_item_h_for_selection(
         + (if selected.want_awake { VERT_AWAKE_SLOT } else { 0.0 })
         + (if selected.want_battery { VERT_BATTERY_SLOT } else { 0.0 })
         + (if selected.want_tools { VERT_TOOLS_SLOT } else { 0.0 })
-        + (if selected.want_dnd { VERT_DND_SLOT } else { 0.0 });
+        + (if selected.want_dnd { VERT_DND_SLOT } else { 0.0 })
+        + (if selected.want_pulse { VERT_PULSE_SLOT } else { 0.0 });
     let clock_h = if core.show_clock { 36.0 } else { 0.0 };
     let bottom_controls_h = (if dividers.show_right_divider { 10.0 } else { 0.0 })
         + (if core.show_tray { 28.0 } else { 0.0 })
@@ -1196,6 +1211,7 @@ struct VerticalDockBudget {
     show_stats: bool,
     show_update_btn: bool,
     show_dnd: bool,
+    show_pulse: bool,
     show_awake: bool,
     show_battery: bool,
     show_weather: bool,
@@ -1271,6 +1287,7 @@ fn compute_vertical_dock_budget_for_avail(
         show_stats,
         show_update_btn: selected.has_update,
         show_dnd: selected.want_dnd,
+        show_pulse: selected.want_pulse,
         show_awake: selected.want_awake,
         show_battery: selected.want_battery,
         show_weather: selected.want_weather,
@@ -1393,6 +1410,7 @@ fn compute_vertical_dock_budget_with_core(
 
     try_vert!(has_update);
     try_vert!(want_dnd);
+    try_vert!(want_pulse);
     try_vert!(want_awake);
     try_vert!(want_battery);
     try_vert!(want_weather);
@@ -3735,6 +3753,58 @@ impl DockView {
                 cx += HORIZ_DND_WIDGET_SLOT;
             }
 
+            // 5j. Inline Creator Pulse Pill
+            if budget.show_pulse {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_PULSE_WIDGET_W, pill_h);
+                let hit = rect_f(cx, hit_y_top, HORIZ_PULSE_WIDGET_W, hit_y_h);
+                let pulse_rgb = if widgets.pulse_active {
+                    (0.29, 0.87, 0.50)
+                } else {
+                    (0.84, 0.86, 0.90)
+                };
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    10.0,
+                    Some(pulse_rgb),
+                    if widgets.pulse_active { 0.10 } else { 0.04 },
+                );
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 10.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        widgets.pulse_tooltip.to_string(),
+                        rect.left + HORIZ_PULSE_WIDGET_W * 0.5,
+                        mid_y,
+                        0.0,
+                    ));
+                }
+                let flame_col = (pulse_rgb.0, pulse_rgb.1, pulse_rgb.2, 0.96);
+                self.draw_pulse_glyph(rect.left + 13.5, mid_y, flame_col);
+                self.surface.draw_text_themed(
+                    cfg,
+                    widgets.pulse_label,
+                    &self.fmt_widget_val,
+                    rect_f(
+                        rect.left + 23.0,
+                        rect.top,
+                        HORIZ_PULSE_WIDGET_W - 27.0,
+                        pill_h,
+                    ),
+                    (0.95, 0.96, 0.99, 0.96),
+                );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::OpenPulseWidget,
+                    accent: pulse_rgb,
+                    tooltip: Some(widgets.pulse_tooltip.to_string()),
+                });
+                cx += HORIZ_PULSE_WIDGET_SLOT;
+            }
+
             // 6. Compact Clock
             if core.show_clock {
                 let clock_rect = rect_f(cx, y0 + 5.0, clock_w - 4.0, dock_h - 10.0);
@@ -4829,6 +4899,48 @@ impl DockView {
                 cy += VERT_DND_SLOT;
             }
 
+            // 5j. Compact Vertical Creator Pulse Tile
+            if budget.show_pulse {
+                let rect = rect_f(mid_x - 16.0, cy + 2.0, 32.0, VERT_PULSE_SLOT - 4.0);
+                let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_PULSE_SLOT);
+                let pulse_rgb = if widgets.pulse_active {
+                    (0.29, 0.87, 0.50)
+                } else {
+                    (0.84, 0.86, 0.90)
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        widgets.pulse_tooltip.to_string(),
+                        mid_x,
+                        cy + VERT_PULSE_SLOT * 0.5,
+                        0.0,
+                    ));
+                }
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    8.0,
+                    Some(pulse_rgb),
+                    if widgets.pulse_active { 0.10 } else { 0.04 },
+                );
+                self.draw_pulse_glyph(
+                    mid_x,
+                    cy + VERT_PULSE_SLOT * 0.5,
+                    (pulse_rgb.0, pulse_rgb.1, pulse_rgb.2, 0.96),
+                );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::OpenPulseWidget,
+                    accent: pulse_rgb,
+                    tooltip: Some(widgets.pulse_tooltip.to_string()),
+                });
+                cy += VERT_PULSE_SLOT;
+            }
+
             // 6. Compact 2-line Clock
             if core.show_clock {
                 let clock_rect = rect_f(x0 + 4.0, cy + 1.0, dock_w - 8.0, clock_h - 2.0);
@@ -5752,6 +5864,24 @@ impl DockView {
         self.surface
             .draw_arc(cx + 2.3, cy - 1.6, 3.8, 72.0, 165.0, 1.2, col);
         self.surface.fill_ellipse(cx + 3.2, cy - 3.6, 0.9, 0.9, col);
+    }
+
+    fn draw_pulse_glyph(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
+        // Compact vector flame/pulse emblem for Dock pill
+        self.surface.fill_triangle(
+            (cx, cy - 5.6),
+            (cx - 3.9, cy + 1.2),
+            (cx + 3.9, cy + 1.2),
+            col,
+        );
+        self.surface.fill_ellipse(cx, cy + 1.8, 3.8, 3.4, col);
+        self.surface.fill_ellipse(
+            cx,
+            cy + 2.4,
+            1.6,
+            1.8,
+            (0.08, 0.10, 0.14, col.3 * 0.85),
+        );
     }
 
     fn draw_music_note_squircle(&self, rect: D2D_RECT_F, radius: f32, is_liquid: bool) {
@@ -6867,7 +6997,8 @@ fn droplet_target_for_zone(
         | DockAction::OpenAiWidget
         | DockAction::OpenTimerWidget
         | DockAction::OpenShelfWidget
-        | DockAction::CycleAwakeWidget => {
+        | DockAction::CycleAwakeWidget
+        | DockAction::OpenPulseWidget => {
             if vertical {
                 (raw_w.clamp(28.0, max_cross), raw_h.clamp(28.0, 36.0))
             } else {
@@ -8124,6 +8255,7 @@ mod tests {
         let all_flags = DockWidgetFlags {
             has_update: true,
             want_dnd: true,
+            want_pulse: true,
             want_awake: true,
             want_battery: true,
             want_weather: true,
@@ -8134,11 +8266,12 @@ mod tests {
             want_media: true,
         };
 
-        // 1920px wide viewport with 8 apps & 3 stacks: all 10 widgets fit cleanly
+        // 1920px wide viewport with 8 apps & 3 stacks: all 11 widgets fit cleanly
         let wide_max = 1920.0 - 16.0;
         let wide = compute_horizontal_dock_widgets_budget(3, 8, wide_max, true, all_flags);
         assert!(wide.show_update_btn);
         assert!(wide.show_dnd);
+        assert!(wide.show_pulse);
         assert!(wide.show_awake);
         assert!(wide.show_battery);
         assert!(wide.show_weather);
@@ -8177,6 +8310,7 @@ mod tests {
         let all_flags = DockWidgetFlags {
             has_update: true,
             want_dnd: true,
+            want_pulse: true,
             want_awake: true,
             want_battery: true,
             want_weather: true,
@@ -8197,6 +8331,89 @@ mod tests {
                 "vertical dock ({total_h}) must fit within {max_h} at {host_h}px"
             );
         }
+    }
+
+    #[test]
+    fn pulse_dock_pill_toggles_cleanly_across_horizontal_and_vertical_edges_with_no_orphan_dividers() {
+        let mut cfg_off = AppConfig {
+            dock_stats_enabled: false,
+            dock_audio_enabled: false,
+            dock_clock_enabled: false,
+            dock_pulse_enabled: false,
+            ..AppConfig::default()
+        };
+        let core = DockCoreElements::from_cfg(&cfg_off);
+
+        let h_off = compute_horizontal_dock_widgets_budget_with_core(
+            0,
+            4,
+            1280.0,
+            48.0,
+            cfg_off.dock_stats_enabled,
+            DockWidgetFlags::from_cfg(&cfg_off, false),
+            core,
+        );
+        assert!(!h_off.show_pulse);
+
+        cfg_off.dock_pulse_enabled = true;
+        let h_on = compute_horizontal_dock_widgets_budget_with_core(
+            0,
+            4,
+            1280.0,
+            48.0,
+            cfg_off.dock_stats_enabled,
+            DockWidgetFlags::from_cfg(&cfg_off, false),
+            core,
+        );
+        assert!(h_on.show_pulse);
+        assert!(
+            ((h_on.fixed_w - h_off.fixed_w) - HORIZ_PULSE_WIDGET_SLOT).abs() < 0.01,
+            "horizontal width delta must equal HORIZ_PULSE_WIDGET_SLOT"
+        );
+
+        // Zero apps + zero other middle items: turning Pulse OFF leaves zero orphan dividers
+        let minimal_core = DockCoreElements {
+            show_start: true,
+            show_search: false,
+            show_audio: false,
+            show_clock: false,
+            show_tray: false,
+            show_recycle_bin: false,
+        };
+        let (_, divs_off) = compute_horizontal_fixed_non_item_w_for_selection(
+            0,
+            0,
+            false,
+            DockWidgetFlags::default(),
+            minimal_core,
+        );
+        assert!(!divs_off.show_left_divider);
+        assert!(!divs_off.show_right_divider);
+
+        let v_off = compute_vertical_dock_budget_with_core(
+            4,
+            0,
+            900.0,
+            48.0,
+            false,
+            DockWidgetFlags::default(),
+            core,
+        );
+        let v_on = compute_vertical_dock_budget_with_core(
+            4,
+            0,
+            900.0,
+            48.0,
+            false,
+            DockWidgetFlags {
+                want_pulse: true,
+                ..DockWidgetFlags::default()
+            },
+            core,
+        );
+        assert!(!v_off.show_pulse);
+        assert!(v_on.show_pulse);
+        assert!(((v_on.fixed_non_item_h - v_off.fixed_non_item_h) - VERT_PULSE_SLOT).abs() < 0.01);
     }
 
     #[test]

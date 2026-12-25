@@ -1,5 +1,5 @@
 use crate::config::{
-    AppConfig, DockPosition, DockStackConfig, IslandVisibilityMode, LanguagePref, SpotlightHotkey,
+    AppConfig, DockPosition, DockStackConfig, IslandStyle, IslandVisibilityMode, LanguagePref, SpotlightHotkey,
     StackColor, StackIcon, ThemePreset, WallpaperFit, WidgetPlacement, MAX_DOCK_STACKS,
 };
 use crate::dock::{draw_glossy_stack_squircle, draw_stack_glyph_preview};
@@ -162,6 +162,7 @@ pub enum SettingsAction {
     ToggleSuppressNativeToasts,
     SetIslandScale(f32),
     SetIslandOpacity(f32),
+    SetIslandStyle(IslandStyle),
     SetIslandVisibilityMode(IslandVisibilityMode),
     SetIslandHoverHideDelayMs(u32),
     ToggleScreenTime,
@@ -208,6 +209,7 @@ pub enum SettingsAction {
     ToggleDockBattery,
     ToggleDockQuickTools,
     ToggleDockDnd,
+    ToggleDockPulse,
     ToggleIslandModStats,
     ToggleIslandModScreenTime,
     ToggleIslandModConverter,
@@ -215,6 +217,7 @@ pub enum SettingsAction {
     ToggleIslandModSearch,
     ToggleIslandModTicker,
     ToggleIslandModBattery,
+    ToggleIslandModPulse,
     ResetDefaults,
     ExitChalzDock,
 }
@@ -372,6 +375,7 @@ struct SliderHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SegmentedKind {
     DockPosition,
+    IslandStyle,
     IslandVisibility,
     IslandPreset,
     Language,
@@ -427,6 +431,7 @@ enum RowIcon {
     Chromatic,
     Frost,
     ShowIsland,
+    IslandStyle,
     HideFullscreen,
     Notifications,
     SuppressToasts,
@@ -465,6 +470,7 @@ enum RowIcon {
     RecycleBin,
     Converter,
     Ticker,
+    Pulse,
 }
 
 pub fn is_header_drag_point(lx: f32, ly: f32) -> bool {
@@ -507,6 +513,7 @@ fn toggle_anim_key(action: &SettingsAction) -> &'static str {
         SettingsAction::ToggleDockBattery => "toggle_dock_battery",
         SettingsAction::ToggleDockQuickTools => "toggle_dock_quick_tools",
         SettingsAction::ToggleDockDnd => "toggle_dock_dnd",
+        SettingsAction::ToggleDockPulse => "toggle_dock_pulse",
         SettingsAction::ToggleIslandModStats => "toggle_island_mod_stats",
         SettingsAction::ToggleIslandModScreenTime => "toggle_island_mod_screentime",
         SettingsAction::ToggleIslandModConverter => "toggle_island_mod_converter",
@@ -514,6 +521,7 @@ fn toggle_anim_key(action: &SettingsAction) -> &'static str {
         SettingsAction::ToggleIslandModSearch => "toggle_island_mod_search",
         SettingsAction::ToggleIslandModTicker => "toggle_island_mod_ticker",
         SettingsAction::ToggleIslandModBattery => "toggle_island_mod_battery",
+        SettingsAction::ToggleIslandModPulse => "toggle_island_mod_pulse",
         _ => "toggle_other",
     }
 }
@@ -1752,21 +1760,21 @@ impl SettingsWindowView {
         let mini_w = (156.0 * cfg.dynamic_island_scale).clamp(120.0, 204.0);
         let mini_h = (25.0 * cfg.dynamic_island_scale).clamp(20.0, 32.0);
         let pill_x = stage.left + (CONTENT_W - mini_w) * 0.5;
-        let pill_y = stage.top + 12.0;
-        let pill_r = rect_f(pill_x, pill_y, mini_w, mini_h);
-        let radius = mini_h * 0.5;
+        let mini = MiniIsland::new(cfg.island_style, pill_x, stage.top, 12.0, mini_w, mini_h);
+        let pill_y = mini.rect.top;
+        let radius = mini.radius;
 
         if cfg.dynamic_island_enabled && !cfg.dock_position.is_top() {
             let alpha = cfg.dynamic_island_opacity.clamp(0.45, 0.95);
             self.surface.fill_rounded_rect(
-                rect_f(pill_x + 3.0, pill_y + 3.0, mini_w - 6.0, mini_h),
+                mini.shadow(3.0),
                 radius,
                 (0.0, 0.0, 0.0, 0.38),
             );
             self.surface
-                .fill_rounded_rect(pill_r, radius, (0.04, 0.045, 0.055, alpha));
+                .fill_rounded_rect(mini.body, radius, (0.04, 0.045, 0.055, alpha));
             self.surface.stroke_rounded_rect(
-                rect_f(pill_x + 0.5, pill_y + 0.5, mini_w - 1.0, mini_h - 1.0),
+                mini.rim(),
                 (radius - 0.5).max(1.0),
                 1.0,
                 (1.0, 1.0, 1.0, 0.16 + alpha * 0.08),
@@ -1824,9 +1832,9 @@ impl SettingsWindowView {
         } else {
             // Dimmed ghosted pill + badge when Dynamic Island is off or suppressed by Top Dock
             self.surface
-                .fill_rounded_rect(pill_r, radius, (1.0, 1.0, 1.0, 0.03));
+                .fill_rounded_rect(mini.body, radius, (1.0, 1.0, 1.0, 0.03));
             self.surface.stroke_rounded_rect(
-                rect_f(pill_x + 0.5, pill_y + 0.5, mini_w - 1.0, mini_h - 1.0),
+                mini.rim(),
                 (radius - 0.5).max(1.0),
                 1.0,
                 (1.0, 1.0, 1.0, 0.14),
@@ -1877,16 +1885,14 @@ impl SettingsWindowView {
         let isl_w = 136.0;
         let isl_h = 19.0;
         let isl_x = stage.left + (CONTENT_W - isl_w) * 0.5;
-        let isl_y = stage.top + 10.0;
+        let isl = MiniIsland::new(cfg.island_style, isl_x, stage.top, 10.0, isl_w, isl_h);
+        let isl_y = isl.rect.top;
         let isl_alpha = cfg.dynamic_island_opacity.clamp(0.45, 0.95);
-        self.surface.fill_rounded_rect(
-            rect_f(isl_x, isl_y, isl_w, isl_h),
-            isl_h * 0.5,
-            (0.05, 0.055, 0.07, isl_alpha),
-        );
+        self.surface
+            .fill_rounded_rect(isl.body, isl.radius, (0.05, 0.055, 0.07, isl_alpha));
         self.surface.stroke_rounded_rect(
-            rect_f(isl_x + 0.5, isl_y + 0.5, isl_w - 1.0, isl_h - 1.0),
-            isl_h * 0.5 - 0.5,
+            isl.rim(),
+            isl.radius - 0.5,
             1.0,
             (
                 1.0,
@@ -2483,7 +2489,7 @@ impl SettingsWindowView {
         let island_row_h = geom.row_h;
         let preset_row_h = geom.preset_row_h;
 
-        // BEHAVIOR card (y: 170..322, 4 x 38px)
+        // BEHAVIOR card (6 rows)
         self.draw_section_label(cfg, tr("settings.section.behavior"), geom.behavior_label_y);
         self.draw_card(
             cfg,
@@ -2534,13 +2540,50 @@ impl SettingsWindowView {
                 SettingsAction::ToggleSuppressNativeToasts,
             ),
         );
-        self.draw_row_divider(cfg, geom.visibility_row_y);
+        self.draw_row_divider(cfg, geom.style_row_y);
 
         let interactive = cfg.dynamic_island_enabled;
         let dim = if interactive { 1.0 } else { 0.38 };
         let tokens = ThemeTokens::from_config(cfg);
 
-        // Row 3: Visibility 4-way segmented control
+        // Row 3: Island Style 2-way segmented control
+        self.draw_row_icon(
+            RowIcon::IslandStyle,
+            CONTENT_X + 14.0,
+            geom.style_row_y + island_row_h * 0.5 - 7.5,
+            scale_alpha(
+                if tokens.is_liquid {
+                    tokens.text_secondary
+                } else {
+                    ICON_GLYPH
+                },
+                dim,
+            ),
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            tr("settings.island.style"),
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, geom.style_row_y, 110.0, island_row_h),
+            scale_alpha(tokens.text_primary, dim),
+        );
+        self.draw_segmented_control(
+            cfg,
+            SegmentedKind::IslandStyle,
+            island_style_trough_rect(geom.style_row_y, island_row_h),
+            7.5,
+            2.5,
+            2.0,
+            &IslandStyle::ALL.map(|style| (style.label(), SettingsAction::SetIslandStyle(style))),
+            IslandStyle::ALL
+                .into_iter()
+                .position(|style| style == cfg.island_style),
+            interactive,
+            dim,
+        );
+        self.draw_row_divider(cfg, geom.visibility_row_y);
+
+        // Row 4: Visibility 4-way segmented control
         let vis_cy = geom.visibility_row_y + island_row_h * 0.5;
         self.draw_row_icon(
             RowIcon::AutoHide,
@@ -2584,7 +2627,7 @@ impl SettingsWindowView {
         );
         self.draw_row_divider(cfg, geom.hide_delay_row_y);
 
-        // Row 4: Hide Delay slider (dimmed & disabled when Island disabled or AlwaysVisible)
+        // Row 5: Hide Delay slider (dimmed & disabled when Island disabled or AlwaysVisible)
         let hide_delay_interactive = island_hide_delay_interactive(cfg);
         let hide_delay_dim = if hide_delay_interactive { 1.0 } else { 0.38 };
         let hide_delay_label = if cfg.island_hover_hide_delay_ms == 0 {
@@ -2606,7 +2649,7 @@ impl SettingsWindowView {
         );
         self.draw_row_divider(cfg, geom.screentime_row_y);
 
-        // Row 5: Screen Time toggle + icon-only Reset button (Active Project Rule #2: icon-only)
+        // Row 6: Screen Time toggle + icon-only Reset button (Active Project Rule #2: icon-only)
         {
             let sy = geom.screentime_row_y;
             let scy = sy + island_row_h * 0.5;
@@ -3141,24 +3184,19 @@ impl SettingsWindowView {
         );
 
         // 1. Miniature Dynamic Island pill (top of preview)
-        let island_r = preview.island_r;
-        let island_x = island_r.left;
-        let island_y = island_r.top;
-        let island_w = island_r.right - island_r.left;
-        let island_h = island_r.bottom - island_r.top;
-        let island_cy = island_y + island_h * 0.5;
-        let island_rad = island_h * 0.5;
+        let island = &preview.island;
+        let island_cy = (island.rect.top + island.rect.bottom) * 0.5;
 
         self.surface.fill_rounded_rect(
-            rect_f(island_x + 2.0, island_y + 2.0, island_w - 4.0, island_h),
-            island_rad,
+            island.shadow(2.0),
+            island.radius,
             (0.0, 0.0, 0.0, 0.36),
         );
         self.surface
-            .fill_rounded_rect(island_r, island_rad, (0.04, 0.045, 0.055, 0.90));
+            .fill_rounded_rect(island.body, island.radius, (0.04, 0.045, 0.055, 0.90));
         self.surface.stroke_rounded_rect(
-            rect_f(island_x + 0.5, island_y + 0.5, island_w - 1.0, island_h - 1.0),
-            island_rad - 0.5,
+            island.rim(),
+            island.radius - 0.5,
             1.0,
             (1.0, 1.0, 1.0, 0.20),
         );
@@ -3572,7 +3610,7 @@ impl SettingsWindowView {
             );
         }
 
-        // Section 2: DOCK ELEMENTS (6 x 36px rows: 5 paired + 1 full-width)
+        // Section 2: DOCK ELEMENTS (6 x 36px paired rows)
         self.draw_section_label(cfg, tr("settings.section.dock_elements"), geom.modules_label_y - scroll);
         let modules_card_y = geom.modules_card_y - scroll;
         self.draw_card(
@@ -3669,17 +3707,25 @@ impl SettingsWindowView {
             ),
         );
         self.draw_row_divider(cfg, modules_card_y + 5.0 * geom.modules_row_h);
-        self.draw_toggle_row(
+        self.draw_paired_toggle_row(
             cfg,
             modules_card_y + 5.0 * geom.modules_row_h,
             geom.modules_row_h,
-            RowIcon::LiquidLens,
-            tr("settings.widgets.glass_bubble_lens"),
-            cfg.liquid_lens_enabled,
-            SettingsAction::ToggleLiquidLens,
+            (
+                RowIcon::LiquidLens,
+                tr("settings.widgets.glass_bubble_lens"),
+                cfg.liquid_lens_enabled,
+                SettingsAction::ToggleLiquidLens,
+            ),
+            (
+                RowIcon::Pulse,
+                tr("settings.widgets.pulse"),
+                cfg.dock_pulse_enabled,
+                SettingsAction::ToggleDockPulse,
+            ),
         );
 
-        // Section 3: ISLAND HUB MODULES (4 x 36px rows: 3 paired + 1 full-width)
+        // Section 3: ISLAND HUB MODULES (4 x 36px paired rows)
         self.draw_section_label(cfg, tr("settings.section.island_hub_modules"), geom.island_label_y - scroll);
         let island_card_y = geom.island_card_y - scroll;
         self.draw_card(
@@ -3740,14 +3786,22 @@ impl SettingsWindowView {
             ),
         );
         self.draw_row_divider(cfg, island_card_y + 3.0 * geom.island_row_h);
-        self.draw_toggle_row(
+        self.draw_paired_toggle_row(
             cfg,
             island_card_y + 3.0 * geom.island_row_h,
             geom.island_row_h,
-            RowIcon::Battery,
-            tr("settings.widgets.battery_health"),
-            cfg.island_mod_battery,
-            SettingsAction::ToggleIslandModBattery,
+            (
+                RowIcon::Battery,
+                tr("settings.widgets.battery_health"),
+                cfg.island_mod_battery,
+                SettingsAction::ToggleIslandModBattery,
+            ),
+            (
+                RowIcon::Pulse,
+                tr("settings.widgets.pulse"),
+                cfg.island_mod_pulse,
+                SettingsAction::ToggleIslandModPulse,
+            ),
         );
 
         // Helper caption
@@ -6475,6 +6529,19 @@ impl SettingsWindowView {
                 );
                 self.surface.fill_ellipse(x + 10.4, y + 7.5, 1.25, 1.25, col);
             }
+            RowIcon::IslandStyle => {
+                // A notch on the screen edge above a floating pill
+                self.surface
+                    .draw_line(x + 1.5, y + 2.4, x + 13.5, y + 2.4, 1.3, col);
+                self.surface
+                    .fill_rounded_rect(rect_f(x + 4.3, y + 2.4, 6.4, 3.6), 1.5, col);
+                self.surface.stroke_rounded_rect(
+                    rect_f(x + 2.6, y + 8.6, 9.8, 4.4),
+                    2.2,
+                    1.3,
+                    col,
+                );
+            }
             RowIcon::HideFullscreen => {
                 self.surface
                     .draw_line(x + 2.2, y + 5.2, x + 2.2, y + 2.2, 1.35, col);
@@ -7019,6 +7086,21 @@ impl SettingsWindowView {
                 self.surface
                     .draw_arc(x + 10.2, y + 6.7, 3.6, 130.0, 190.0, 1.15, scale_alpha(col, 0.7));
             }
+            RowIcon::Pulse => {
+                // Crisp monochrome flame/pulse emblem
+                let cx = x + 7.5;
+                let cy = y + 7.5;
+                self.surface
+                    .fill_triangle((cx, cy - 4.8), (cx - 3.4, cy + 1.0), (cx + 3.4, cy + 1.0), col);
+                self.surface.fill_ellipse(cx, cy + 1.5, 3.3, 3.0, col);
+                self.surface.fill_ellipse(
+                    cx,
+                    cy + 2.0,
+                    1.3,
+                    1.5,
+                    (0.08, 0.09, 0.12, col.3),
+                );
+            }
             RowIcon::Clock => {
                 self.surface
                     .stroke_ellipse(x + 7.5, y + 7.5, 5.2, 5.2, 1.25, col);
@@ -7206,7 +7288,7 @@ fn switcher_tab_geometry() -> SwitcherTabGeometry {
 }
 
 struct WidgetsPreviewLayout {
-    island_r: D2D_RECT_F,
+    island: MiniIsland,
     island_count: usize,
     island_media: Option<D2D_RECT_F>,
     island_ai: Option<(D2D_RECT_F, D2D_RECT_F)>,
@@ -7228,11 +7310,52 @@ struct WidgetsPreviewLayout {
     dock_dnd: Option<D2D_RECT_F>,
 }
 
+/// Miniature Island drawn on a preview stage in the chosen style.
+struct MiniIsland {
+    rect: D2D_RECT_F,
+    /// Glass behind `rect`. A notch runs past the stage's top edge by its corner radius, so the
+    /// stage clip leaves a flat top like the real one.
+    body: D2D_RECT_F,
+    radius: f32,
+}
+
+impl MiniIsland {
+    fn new(style: IslandStyle, x: f32, stage_top: f32, float_gap: f32, w: f32, h: f32) -> Self {
+        let (top, radius, overshoot) = match style {
+            IslandStyle::DynamicIsland => (stage_top + float_gap, h * 0.5, 0.0),
+            IslandStyle::TopNotch => (stage_top, h * 0.4, h * 0.4),
+        };
+        Self {
+            rect: rect_f(x, top, w, h),
+            body: rect_f(x, top - overshoot, w, h + overshoot),
+            radius,
+        }
+    }
+
+    /// Rim line just inside the body.
+    fn rim(&self) -> D2D_RECT_F {
+        rect_f(
+            self.body.left + 0.5,
+            self.body.top + 0.5,
+            self.body.right - self.body.left - 1.0,
+            self.body.bottom - self.body.top - 1.0,
+        )
+    }
+
+    /// Drop shadow, inset at the sides and lowered by `by`.
+    fn shadow(&self, by: f32) -> D2D_RECT_F {
+        rect_f(
+            self.body.left + by,
+            self.body.top + by,
+            self.body.right - self.body.left - by * 2.0,
+            self.body.bottom - self.body.top,
+        )
+    }
+}
+
 fn widgets_preview_layout(stage: D2D_RECT_F, cfg: &AppConfig) -> WidgetsPreviewLayout {
     // 1. Miniature Dynamic Island pill (top of preview)
     let island_h = 20.0;
-    let island_y = stage.top + 8.0;
-    let island_cy = island_y + island_h * 0.5;
     let media_w = 32.0;
     let ai_w = 30.0;
     let timer_w = 39.0;
@@ -7267,7 +7390,9 @@ fn widgets_preview_layout(stage: D2D_RECT_F, cfg: &AppConfig) -> WidgetsPreviewL
         (2.0 * island_pad_x + island_items_w).max(104.0)
     };
     let island_x = stage.left + (stage_w - island_w) * 0.5;
-    let island_r = rect_f(island_x, island_y, island_w, island_h);
+    let island = MiniIsland::new(cfg.island_style, island_x, stage.top, 8.0, island_w, island_h);
+    let island_y = island.rect.top;
+    let island_cy = island_y + island_h * 0.5;
 
     let mut ix = island_x + (island_w - island_items_w) * 0.5;
     let island_media = if cfg.widget_media.on_island() {
@@ -7450,7 +7575,7 @@ fn widgets_preview_layout(stage: D2D_RECT_F, cfg: &AppConfig) -> WidgetsPreviewL
     };
 
     WidgetsPreviewLayout {
-        island_r,
+        island,
         island_count,
         island_media,
         island_ai,
@@ -7554,6 +7679,7 @@ struct IslandTabGeometry {
     behavior_label_y: f32,
     behavior_card_y: f32,
     behavior_card_h: f32,
+    style_row_y: f32,
     visibility_row_y: f32,
     hide_delay_row_y: f32,
     screentime_row_y: f32,
@@ -7571,24 +7697,26 @@ impl IslandTabGeometry {
 }
 
 fn island_tab_geometry() -> IslandTabGeometry {
-    let row_h = 34.0;
+    let row_h = 30.0;
     let preset_row_h = 38.0;
     let behavior_label_y = PREVIEW_Y + PREVIEW_H + 10.0; // 146.0
     let behavior_card_y = behavior_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 166.0
-    let behavior_card_h = 5.0 * row_h; // 170.0 (166..336)
-    let visibility_row_y = behavior_card_y + 2.0 * row_h; // 234.0
-    let hide_delay_row_y = behavior_card_y + 3.0 * row_h; // 268.0
-    let screentime_row_y = behavior_card_y + 4.0 * row_h; // 302.0
-    let size_label_y = behavior_card_y + behavior_card_h + 12.0; // 348.0
-    let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 368.0
-    let size_card_h = row_h + preset_row_h; // 72.0 (368..440)
-    let presets_row_y = size_card_y + row_h; // 402.0
+    let behavior_card_h = 6.0 * row_h; // 180.0 (166..346)
+    let style_row_y = behavior_card_y + 2.0 * row_h; // 226.0
+    let visibility_row_y = behavior_card_y + 3.0 * row_h; // 256.0
+    let hide_delay_row_y = behavior_card_y + 4.0 * row_h; // 286.0
+    let screentime_row_y = behavior_card_y + 5.0 * row_h; // 316.0
+    let size_label_y = behavior_card_y + behavior_card_h + 12.0; // 358.0
+    let size_card_y = size_label_y + SECTION_LABEL_H + LABEL_TO_CARD_GAP; // 378.0
+    let size_card_h = row_h + preset_row_h; // 68.0 (378..446)
+    let presets_row_y = size_card_y + row_h; // 408.0
     IslandTabGeometry {
         row_h,
         preset_row_h,
         behavior_label_y,
         behavior_card_y,
         behavior_card_h,
+        style_row_y,
         visibility_row_y,
         hide_delay_row_y,
         screentime_row_y,
@@ -7610,6 +7738,17 @@ fn island_screentime_control_rects(y: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F, f
         btn_sz,
     );
     (row_hit, reset_r, switch_x)
+}
+
+fn island_style_trough_rect(y: f32, h: f32) -> D2D_RECT_F {
+    let trough_w = 248.0;
+    let trough_h = 24.0;
+    rect_f(
+        CONTENT_X + CONTENT_W - 14.0 - trough_w,
+        y + (h - trough_h) * 0.5,
+        trough_w,
+        trough_h,
+    )
 }
 
 fn island_visibility_trough_rect(y: f32, h: f32) -> D2D_RECT_F {
@@ -8407,7 +8546,7 @@ mod tests {
         assert!(dock_scroll_bottom <= max_bottom);
         assert!(SETTINGS_H as f32 - dock_scroll_bottom >= 8.0);
 
-        // Island tab: Preview (60..136) + BEHAVIOR (5x34) + SIZE (34 + 38)
+        // Island tab: Preview (60..136) + BEHAVIOR (6x30) + SIZE (30 + 38)
         let island_geom = island_tab_geometry();
         assert!(island_geom.behavior_label_y > PREVIEW_Y + PREVIEW_H);
         assert!(island_geom.behavior_card_y + island_geom.behavior_card_h < island_geom.size_label_y);
@@ -9083,12 +9222,13 @@ mod tests {
             }
         }
 
-        let dock_pairs: [(SettingsAction, SettingsAction); 5] = [
+        let dock_pairs: [(SettingsAction, SettingsAction); 6] = [
             (SettingsAction::ToggleDockStats, SettingsAction::ToggleDockClock),
             (SettingsAction::ToggleDockStart, SettingsAction::ToggleDockSearch),
             (SettingsAction::ToggleDockAudio, SettingsAction::ToggleDockTray),
             (SettingsAction::ToggleDockRecycleBin, SettingsAction::ToggleDockBattery),
             (SettingsAction::ToggleDockQuickTools, SettingsAction::ToggleDockDnd),
+            (SettingsAction::ToggleLiquidLens, SettingsAction::ToggleDockPulse),
         ];
         for (row_idx, (left_act, right_act)) in dock_pairs.into_iter().enumerate() {
             let (l_r, r_r) = dock_paired_toggle_rects(
@@ -9103,17 +9243,7 @@ mod tests {
             }
         }
 
-        let lens_r = rect_f(
-            CONTENT_X + 3.0,
-            geom.modules_card_y + 5.0 * geom.modules_row_h + 3.0,
-            CONTENT_W - 6.0,
-            geom.modules_row_h - 6.0,
-        );
-        if point_in_rect(lx, cy, lens_r) {
-            return Some(SettingsAction::ToggleLiquidLens);
-        }
-
-        let island_pairs: [(SettingsAction, SettingsAction); 3] = [
+        let island_pairs: [(SettingsAction, SettingsAction); 4] = [
             (
                 SettingsAction::ToggleIslandModStats,
                 SettingsAction::ToggleIslandModScreenTime,
@@ -9125,6 +9255,10 @@ mod tests {
             (
                 SettingsAction::ToggleIslandModSearch,
                 SettingsAction::ToggleIslandModTicker,
+            ),
+            (
+                SettingsAction::ToggleIslandModBattery,
+                SettingsAction::ToggleIslandModPulse,
             ),
         ];
         for (row_idx, (left_act, right_act)) in island_pairs.into_iter().enumerate() {
@@ -9138,16 +9272,6 @@ mod tests {
             if point_in_rect(lx, cy, r_r) {
                 return Some(right_act);
             }
-        }
-
-        let island_bat_r = rect_f(
-            CONTENT_X + 3.0,
-            geom.island_card_y + 3.0 * geom.island_row_h + 3.0,
-            CONTENT_W - 6.0,
-            geom.island_row_h - 6.0,
-        );
-        if point_in_rect(lx, cy, island_bat_r) {
-            return Some(SettingsAction::ToggleIslandModBattery);
         }
         None
     }
@@ -9199,12 +9323,12 @@ mod tests {
             geom.modules_card_y + 4.0 * geom.modules_row_h,
             geom.modules_row_h,
         );
-        let lens_r = rect_f(
-            CONTENT_X + 3.0,
-            geom.modules_card_y + 5.0 * geom.modules_row_h + 3.0,
-            CONTENT_W - 6.0,
-            geom.modules_row_h - 6.0,
+        let (lens_r, dock_pulse_r) = dock_paired_toggle_rects(
+            geom.modules_card_y + 5.0 * geom.modules_row_h,
+            geom.modules_row_h,
         );
+        assert!(lens_r.right < dock_pulse_r.left);
+        assert!(dock_pulse_r.right <= CONTENT_X + CONTENT_W);
         assert_eq!(
             widgets_tab_action_at(
                 (tools_r.left + tools_r.right) * 0.5,
@@ -9271,6 +9395,14 @@ mod tests {
             ),
             Some(SettingsAction::ToggleLiquidLens)
         );
+        assert_eq!(
+            widgets_tab_action_at(
+                (dock_pulse_r.left + dock_pulse_r.right) * 0.5,
+                (dock_pulse_r.top + dock_pulse_r.bottom) * 0.5 - dock_scroll,
+                dock_scroll,
+            ),
+            Some(SettingsAction::ToggleDockPulse)
+        );
 
         // At scroll = max_scroll, all ISLAND HUB MODULES rows hit cleanly at their scrolled positions
         let (conv_r, alerts_r) = dock_paired_toggle_rects(
@@ -9281,12 +9413,12 @@ mod tests {
             geom.island_card_y + 2.0 * geom.island_row_h,
             geom.island_row_h,
         );
-        let island_bat_r = rect_f(
-            CONTENT_X + 3.0,
-            geom.island_card_y + 3.0 * geom.island_row_h + 3.0,
-            CONTENT_W - 6.0,
-            geom.island_row_h - 6.0,
+        let (island_bat_r, island_pulse_r) = dock_paired_toggle_rects(
+            geom.island_card_y + 3.0 * geom.island_row_h,
+            geom.island_row_h,
         );
+        assert!(island_bat_r.right < island_pulse_r.left);
+        assert!(island_pulse_r.right <= CONTENT_X + CONTENT_W);
         assert_eq!(
             widgets_tab_action_at(
                 (conv_r.left + conv_r.right) * 0.5,
@@ -9326,6 +9458,14 @@ mod tests {
                 max_scroll,
             ),
             Some(SettingsAction::ToggleIslandModBattery)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (island_pulse_r.left + island_pulse_r.right) * 0.5,
+                (island_pulse_r.top + island_pulse_r.bottom) * 0.5 - max_scroll,
+                max_scroll,
+            ),
+            Some(SettingsAction::ToggleIslandModPulse)
         );
 
         // Scrolled-out top live widget rows (Now Playing, Weather) must NOT hit when clipped above scroll_vp
@@ -9401,9 +9541,29 @@ mod tests {
         })
     }
 
+    fn island_style_segment_rects(y: f32, h: f32) -> [D2D_RECT_F; 2] {
+        let trough = island_style_trough_rect(y, h);
+        let (pad, seg_gap) = (2.5, 2.0);
+        let seg_w = (trough.right - trough.left - pad * 2.0 - seg_gap) / 2.0;
+        std::array::from_fn(|idx| {
+            rect_f(
+                trough.left + pad + idx as f32 * (seg_w + seg_gap),
+                trough.top + pad,
+                seg_w,
+                trough.bottom - trough.top - pad * 2.0,
+            )
+        })
+    }
+
     fn island_tab_action_at(cfg: &AppConfig, lx: f32, ly: f32) -> Option<SettingsAction> {
         let geom = island_tab_geometry();
         if cfg.dynamic_island_enabled {
+            let segs = island_style_segment_rects(geom.style_row_y, geom.row_h);
+            for (idx, style) in IslandStyle::ALL.into_iter().enumerate() {
+                if point_in_rect(lx, ly, segs[idx]) {
+                    return Some(SettingsAction::SetIslandStyle(style));
+                }
+            }
             let segs = island_visibility_segment_rects(geom.visibility_row_y, geom.row_h);
             for (idx, mode) in IslandVisibilityMode::ALL.into_iter().enumerate() {
                 if point_in_rect(lx, ly, segs[idx]) {
@@ -9445,15 +9605,64 @@ mod tests {
     }
 
     #[test]
+    fn island_style_selector_layout_and_hit_testing() {
+        let geom = island_tab_geometry();
+        let trough = island_style_trough_rect(geom.style_row_y, geom.row_h);
+        // Clear of the "Island Style" label, the card edge and the rows above and below
+        assert!(trough.left >= CONTENT_X + 38.0 + 110.0);
+        assert!(trough.right <= CONTENT_X + CONTENT_W - 14.0 + 1e-4);
+        assert!(trough.top > geom.style_row_y && trough.bottom < geom.visibility_row_y);
+        assert_eq!(geom.style_row_y, geom.behavior_card_y + 2.0 * geom.row_h);
+
+        let segs = island_style_segment_rects(geom.style_row_y, geom.row_h);
+        assert!(segs[0].right < segs[1].left && segs[1].right <= trough.right);
+        let centre = |r: D2D_RECT_F| ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5);
+        let mut cfg = AppConfig::default();
+        for current in IslandStyle::ALL {
+            cfg.island_style = current;
+            for (seg, style) in segs.into_iter().zip(IslandStyle::ALL) {
+                let (x, y) = centre(seg);
+                assert_eq!(
+                    island_tab_action_at(&cfg, x, y),
+                    Some(SettingsAction::SetIslandStyle(style))
+                );
+            }
+        }
+        // Dimmed and inert while the Island is off
+        cfg.dynamic_island_enabled = false;
+        for seg in segs {
+            let (x, y) = centre(seg);
+            assert_eq!(island_tab_action_at(&cfg, x, y), None);
+        }
+    }
+
+    #[test]
+    fn mini_island_preview_matches_the_chosen_style() {
+        let stage_top = 60.0;
+        let new = |style| MiniIsland::new(style, 100.0, stage_top, 12.0, 156.0, 25.0);
+
+        let pill = new(IslandStyle::DynamicIsland);
+        assert_eq!(pill.rect.top, stage_top + 12.0);
+        assert_eq!((pill.body.top, pill.body.bottom), (pill.rect.top, pill.rect.bottom));
+        assert_eq!(pill.radius, 12.5);
+
+        let notch = new(IslandStyle::TopNotch);
+        assert_eq!(notch.rect.top, stage_top);
+        assert_eq!(notch.body.top + notch.radius, stage_top, "top corners must be clipped");
+        assert_eq!(notch.body.bottom, stage_top + 25.0);
+    }
+
+    #[test]
     fn island_tab_visibility_layout_and_hit_testing() {
         let geom = island_tab_geometry();
         assert_eq!(geom.behavior_card_y, 166.0);
-        assert_eq!(geom.behavior_card_h, 170.0);
-        assert_eq!(geom.visibility_row_y, 234.0);
-        assert_eq!(geom.hide_delay_row_y, 268.0);
-        assert_eq!(geom.screentime_row_y, 302.0);
-        assert_eq!(geom.size_card_y, 368.0);
-        assert_eq!(geom.bottom_y(), 440.0);
+        assert_eq!(geom.behavior_card_h, 180.0);
+        assert_eq!(geom.style_row_y, 226.0);
+        assert_eq!(geom.visibility_row_y, 256.0);
+        assert_eq!(geom.hide_delay_row_y, 286.0);
+        assert_eq!(geom.screentime_row_y, 316.0);
+        assert_eq!(geom.size_card_y, 378.0);
+        assert_eq!(geom.bottom_y(), 446.0);
         assert!(geom.bottom_y() <= 462.0);
         assert!(geom.behavior_card_y + geom.behavior_card_h < geom.size_label_y);
         assert!(geom.size_label_y + SECTION_LABEL_H < geom.size_card_y);
@@ -9613,19 +9822,26 @@ mod tests {
             ("all_off", all_off),
             ("single_island", single_island),
             ("all_dock", all_dock),
-            ("all_both", all_both),
+            ("all_both", all_both.clone()),
+            (
+                "all_both_notch",
+                AppConfig {
+                    island_style: IslandStyle::TopNotch,
+                    ..all_both
+                },
+            ),
         ];
 
         for (label, cfg) in states {
             let p = widgets_preview_layout(stage, &cfg);
 
             // Capsules fit strictly within preview stage, are centered, and stay vertically separated
-            assert!(p.island_r.left >= stage.left + 8.0, "{label}: island overflows left");
-            assert!(p.island_r.right <= stage.right - 8.0, "{label}: island overflows right");
+            assert!(p.island.rect.left >= stage.left + 8.0, "{label}: island overflows left");
+            assert!(p.island.rect.right <= stage.right - 8.0, "{label}: island overflows right");
             assert!(p.dock_r.left >= stage.left + 8.0, "{label}: dock overflows left");
             assert!(p.dock_r.right <= stage.right - 8.0, "{label}: dock overflows right");
             assert!(
-                ((p.island_r.left + p.island_r.right) * 0.5 - stage_cx).abs() < 0.01,
+                ((p.island.rect.left + p.island.rect.right) * 0.5 - stage_cx).abs() < 0.01,
                 "{label}: island pill not centered"
             );
             assert!(
@@ -9633,7 +9849,7 @@ mod tests {
                 "{label}: dock capsule not centered"
             );
             assert!(
-                p.dock_r.top >= p.island_r.bottom + 14.0,
+                p.dock_r.top >= p.island.rect.bottom + 14.0,
                 "{label}: island and dock preview overlap/crowd"
             );
 
@@ -9651,10 +9867,10 @@ mod tests {
             .collect();
             assert_eq!(island_slots.len(), p.island_count);
             if let (Some(first), Some(last)) = (island_slots.first(), island_slots.last()) {
-                assert!(first.left >= p.island_r.left + 9.5, "{label}: island left pad tight");
-                assert!(last.right <= p.island_r.right - 9.5, "{label}: island right pad tight");
-                let left_pad = first.left - p.island_r.left;
-                let right_pad = p.island_r.right - last.right;
+                assert!(first.left >= p.island.rect.left + 9.5, "{label}: island left pad tight");
+                assert!(last.right <= p.island.rect.right - 9.5, "{label}: island right pad tight");
+                let left_pad = first.left - p.island.rect.left;
+                let right_pad = p.island.rect.right - last.right;
                 assert!(
                     (left_pad - right_pad).abs() < 0.01,
                     "{label}: island items off-center (left={left_pad}, right={right_pad})"
