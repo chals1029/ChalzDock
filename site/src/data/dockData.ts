@@ -1,9 +1,9 @@
 export const WINDOWS_RELEASE = {
   version: 'v1.9.7',
-  sizeLabel: '4.60 MiB',
-  sizeBytes: '~4.83 MB',
-  sha256: 'Verify via GitHub SHA256SUMS.txt',
-  sha256Short: 'CI SHA256SUMS',
+  sizeLabel: '4.59 MiB',
+  sizeBytes: '4,815,360 B',
+  sha256: '440EB0D0C80782569785596CACA3FBD1466D56EE39EF48AD6555BD76781B3E73',
+  sha256Short: '440EB0D0...B3E73',
   downloadUrl: 'https://github.com/chals1029/ChalzDock/releases/latest/download/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
@@ -228,7 +228,7 @@ export interface OptimizationPillar {
 export const OPTIMIZATION_PILLARS: OptimizationPillar[] = [
   {
     id: 'single-exe',
-    metric: '4.60 MiB',
+    metric: '4.59 MiB',
     title: 'Single Native Rust EXE',
     detail: 'Standalone binary with zero Electron, WebView2, or .NET.',
     source: 'ChalzDock.exe',
@@ -322,7 +322,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '~4.60 MiB single EXE',
+    chalz: '~4.59 MiB single EXE',
     wpf: 'App + .NET desktop runtime',
     electron: 'App + Chromium + Node bundle',
   },
@@ -379,7 +379,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '4.60 MiB Single EXE',
+    badge: '4.59 MiB Single EXE',
     file: 'src/main.rs',
     role: 'Branches into --watchdog or boots the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',

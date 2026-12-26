@@ -30,7 +30,7 @@
 
 - **Dock:** Direct3D 11 HLSL Liquid Glass with Floating App Exposé. Click an icon with several windows to fan out live previews over your wallpaper.
 - **Island:** a **13-module Dynamic Island** plus QR Drop local Wi-Fi file transfer, shown as a floating pill or a flush **Top Notch**.
-- **Small:** one **~4.60 MiB** Rust executable (`ChalzDock.exe`) with no Electron, Chromium, WebView2, or `.NET` runtime.
+- **Small:** one **~4.59 MiB** Rust executable (`ChalzDock.exe`) with no Electron, Chromium, WebView2, or `.NET` runtime.
 - **Quiet:** frees idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
 - **Yours:** free, open source (`GPL-3.0-only`), and local-first, with no telemetry, cloud accounts, or ads.
 
@@ -247,7 +247,7 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 <summary>Runtime &amp; worker architecture</summary>
 
 ```text
-ChalzDock.exe (~4.60 MiB · Single Native Rust EXE)
+ChalzDock.exe (~4.59 MiB · Single Native Rust EXE)
  ├── --watchdog mode     -> Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
  └── Main UI thread
       ├── Win32 Event Loop  (DwmFlush VSync -> 55ms Visualizers -> 150ms MsgWait idle sleep)
@@ -271,6 +271,6 @@ ChalzDock.exe (~4.60 MiB · Single Native Rust EXE)
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), Creator Pulse (opt-in, when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
 - **Release verification (`v1.9.7`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
-  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** Verify exact size and `SHA256SUMS.txt` published alongside the binary on [GitHub Releases `v1.9.7`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.7).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,815,360` bytes (`4.59 MiB`) · SHA-256: `440EB0D0C80782569785596CACA3FBD1466D56EE39EF48AD6555BD76781B3E73` — cross-check against `SHA256SUMS.txt` on [GitHub Releases `v1.9.7`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.7).
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).
