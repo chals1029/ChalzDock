@@ -15,8 +15,8 @@ use crate::ai::oauth::AuthToastEvent;
 use crate::ai::quota::AiQuotaManager;
 use crate::ai::store::{AiAccountStore, AiProvider, MAX_SLOTS_PER_PROVIDER};
 use crate::config::{
-    AppConfig, DockPosition, DockStackConfig, IslandStyle, SavedWeatherLocation, SpotlightHotkey,
-    StackColor, StackIcon, StartPinnedApp, WallpaperFit, MAX_DOCK_STACKS,
+    AppConfig, DockPosition, DockStackConfig, IslandStyle, RadialSnapHotkey, SavedWeatherLocation,
+    SpotlightHotkey, StackColor, StackIcon, StartPinnedApp, WallpaperFit, MAX_DOCK_STACKS,
 };
 use crate::dock::{
     badge_keys_for_app_item, decode_custom_stack_icon, normalize_badge_app_key, DockAction,
@@ -45,6 +45,10 @@ use crate::overlays::clipboard::{ClipboardAction, ClipboardView, CLIPBOARD_H, CL
 use crate::overlays::clock_popup::{ClockPopupView, CLOCK_H, CLOCK_W};
 use crate::overlays::expose_popup::{ExposeAction, ExposePopup};
 use crate::overlays::preview_popup::{PreviewAction, PreviewWindowInfo, WindowPreviewPopup};
+use crate::overlays::radial_snap::{
+    clamp_wheel_origin, wheel_size_px, RadialInput, RadialOutcome, RadialPreviewView,
+    RadialSnapSession, RadialWheelView,
+};
 use crate::overlays::run_popup::{RunPopupAction, RunPopupView, RUN_H, RUN_W};
 use crate::overlays::screen_tools::{
     capture_cursor_monitor, ScreenToolMode, ScreenToolOverlay, ScreenToolResult,
@@ -59,7 +63,11 @@ use crate::overlays::start_menu::{StartMenuAction, StartMenuView, START_H, START
 use crate::overlays::stats_popup::{StatsAction, StatsPopupView, StatsTab, STATS_H, STATS_W};
 use crate::overlays::tray_popup::{TrayAction, TrayPopupView, TRAY_H, TRAY_W};
 use crate::shell::icons::{extract_icon, RawIcon, RECYCLE_BIN_SHELL};
-use crate::shell::snap::{is_window_elevated_above_self, snap_window, SnapError, SnapZone};
+use crate::shell::snap::{
+    compute_radial_preview, is_radial_target, is_window_elevated_above_self,
+    perform_radial_snap, snap_window_recorded, RadialSnapAction, SnapError, SnapUndoHistory,
+    SnapZone,
+};
 use crate::shell::scanner::{
     merge_scanned_into_pinned, pinned_identity_keys, replace_pinned_with_scanned, AppScannerService,
     ScannedApp, MAX_SCAN_RESULTS,
@@ -181,12 +189,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, IsWindowEnabled,
     RegisterHotKey,
     ReleaseCapture, SendInput, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey, INPUT,
-    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    HOT_KEY_MODIFIERS, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT,
     TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_0, VK_1, VK_2, VK_3, VK_4, VK_A, VK_B, VK_C,
     VK_CAPITAL, VK_CONTROL, VK_D, VK_DOWN, VK_ESCAPE, VK_I, VK_LCONTROL, VK_LEFT, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_NUMLOCK, VK_O, VK_OEM_COMMA, VK_P, VK_RCONTROL,
     VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_S, VK_SHIFT, VK_SPACE, VK_T, VK_TAB,
-    VK_UP, VK_V,
+    VK_LBUTTON, VK_RBUTTON, VK_UP, VK_V, VK_W,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
@@ -206,13 +215,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
     LoadCursorW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
     SwitchToThisWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
     DBT_DEVNODES_CHANGED, DEVICE_NOTIFY_WINDOW_HANDLE, GWL_EXSTYLE, HTCAPTION, HTCLIENT,
-    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_CROSS, MA_ACTIVATE, MA_NOACTIVATE,
+    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE,
     MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, PBT_APMPOWERSTATUSCHANGE,
     PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, RI_KEY_BREAK, SMTO_ABORTIFHUNG,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SPI_SETDESKWALLPAPER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
@@ -221,7 +230,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT,
     WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
     ASFW_ANY,
 };
 
@@ -247,6 +257,9 @@ const HOTKEY_SNAP_BL: i32 = 119;
 const HOTKEY_SNAP_BR: i32 = 120;
 const HOTKEY_SNAP_CENTER: i32 = 121;
 const HOTKEY_SNAP_MAXIMIZE: i32 = 122;
+const HOTKEY_RADIAL_SNAP: i32 = 123;
+/// Plain Esc, registered only while the wheel is open so the app underneath never sees it.
+const HOTKEY_RADIAL_CANCEL: i32 = 124;
 const DOCK_HOST_H: u32 = 136;
 const DOCK_HOST_SIDE_W: u32 = 240;
 const SETTINGS_TOP_CLEARANCE: i32 = 56;
@@ -413,6 +426,8 @@ enum UiEvent {
     HotkeyTextExtract,
     HotkeyClipboard,
     HotkeySnap(SnapZone),
+    HotkeyRadialSnap,
+    RadialSnapCancel,
     ScreenToolMouseMove(f32, f32),
     ScreenToolMouseDown(f32, f32),
     ScreenToolMouseUp(f32, f32),
@@ -497,6 +512,29 @@ thread_local! {
     static TRACKED_HWNDS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static DOCK_CAPTURED: Cell<bool> = const { Cell::new(false) };
     static RELEASING_CAPTURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Events that open something else or move the window themselves. The radial wheel has to go
+/// first: while it is open it owns Esc and watches the mouse buttons.
+fn dismisses_radial_snap(ev: &UiEvent) -> bool {
+    matches!(
+        ev,
+        UiEvent::OpenSettingsWindow
+            | UiEvent::OpenSettingsWidgets(_)
+            | UiEvent::HotkeySpotlight
+            | UiEvent::HotkeyClipboard
+            | UiEvent::HotkeySnap(_)
+            | UiEvent::HotkeyControlCenter
+            | UiEvent::HotkeySystemMonitor
+            | UiEvent::HotkeyClockPopup
+            | UiEvent::HotkeyToggleIsland
+            | UiEvent::HotkeySettings
+            | UiEvent::HotkeyColorPicker
+            | UiEvent::HotkeyRegionSnip
+            | UiEvent::HotkeyTextExtract
+            | UiEvent::WinKeyPressed
+            | UiEvent::WinRunPressed
+    )
 }
 
 fn push_event(ev: UiEvent) {
@@ -1277,6 +1315,8 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 HOTKEY_SNAP_MAXIMIZE => {
                     push_event(UiEvent::HotkeySnap(SnapZone::MaximizeToggle));
                 }
+                HOTKEY_RADIAL_SNAP => push_event(UiEvent::HotkeyRadialSnap),
+                HOTKEY_RADIAL_CANCEL => push_event(UiEvent::RadialSnapCancel),
                 _ => {}
             }
             return LRESULT(0);
@@ -2379,6 +2419,27 @@ unsafe extern "system" fn alt_tab_wnd_proc(
             push_event(UiEvent::AltTabWheel(unpack_wheel(wp)));
             return LRESULT(0);
         }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// Shared by the wheel and its preview. Input is polled while the wheel is open; the window only
+/// has to keep focus and clicks away from the app underneath.
+unsafe extern "system" fn radial_snap_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
@@ -3959,13 +4020,17 @@ fn is_access_denied_error(err: &windows_core::Error) -> bool {
     err.code() == ERROR_ACCESS_DENIED.to_hresult()
 }
 
-fn snap_window_half(hwnd: HWND, left: bool) -> Result<(), SnapError> {
+fn snap_window_half(
+    hwnd: HWND,
+    left: bool,
+    undo: &mut SnapUndoHistory,
+) -> Result<(), SnapError> {
     let zone = if left {
         SnapZone::LeftHalf
     } else {
         SnapZone::RightHalf
     };
-    let res = snap_window(hwnd, zone, &[]);
+    let res = snap_window_recorded(hwnd, zone, &[], undo);
     if res.is_ok() {
         unsafe {
             let _ = SetForegroundWindow(hwnd);
@@ -4374,6 +4439,348 @@ impl ExposePopupHost {
     fn render_now(&mut self, gfx: &GfxContext, cfg: &AppConfig, dt: f32) {
         self.view
             .render(gfx, &mut self.surface, cfg, self.width, self.height, dt);
+    }
+}
+
+struct ActiveRadialSnap {
+    session: RadialSnapSession,
+    target: HWND,
+    hotkey: RadialSnapHotkey,
+    opened_at: Instant,
+    previewed: Option<Option<RadialSnapAction>>,
+}
+
+/// The wheel and preview windows with their lazily created surfaces. Windows are created on first
+/// open; surfaces follow the usual 10s idle reap.
+struct RadialSnapHost {
+    dock_hwnd: HWND,
+    wheel_hwnd: Option<HWND>,
+    preview_hwnd: Option<HWND>,
+    wheel: LazyPopup<RadialWheelView>,
+    preview: LazyPopup<RadialPreviewView>,
+    active: Option<ActiveRadialSnap>,
+}
+
+fn radial_overlay_window(slot: &mut Option<HWND>, click_through: bool) -> Option<HWND> {
+    if let Some(hwnd) = *slot {
+        return Some(hwnd);
+    }
+    let mut ex_style =
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+    if click_through {
+        // Clicks only fall through to other processes when the window is also layered.
+        ex_style |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
+    }
+    let hwnd = unsafe {
+        let hwnd = CreateWindowExW(
+            ex_style,
+            w!("ChalzDockRadialSnap"),
+            w!("ChalzDock Radial Snap"),
+            WS_POPUP,
+            0,
+            0,
+            2,
+            2,
+            None,
+            None,
+            GetModuleHandleW(None).unwrap_or_default(),
+            None,
+        )
+        .ok()?;
+        if click_through {
+            let _ = SetLayeredWindowAttributes(
+                hwnd,
+                windows::Win32::Foundation::COLORREF(0),
+                255,
+                LWA_ALPHA,
+            );
+        }
+        hwnd
+    };
+    *slot = Some(hwnd);
+    Some(hwnd)
+}
+
+fn key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0 }
+}
+
+/// Primary and secondary button state, honouring swapped mouse buttons.
+fn mouse_buttons_down() -> (bool, bool) {
+    let (left, right) = (key_down(VK_LBUTTON), key_down(VK_RBUTTON));
+    if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        (right, left)
+    } else {
+        (left, right)
+    }
+}
+
+impl RadialSnapHost {
+    fn new(dock_hwnd: HWND) -> Self {
+        Self {
+            dock_hwnd,
+            wheel_hwnd: None,
+            preview_hwnd: None,
+            wheel: LazyPopup::default(),
+            preview: LazyPopup::default(),
+            active: None,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn open(
+        &mut self,
+        gfx: &GfxContext,
+        cfg: &AppConfig,
+        target: HWND,
+        hotkey: RadialSnapHotkey,
+        can_undo: bool,
+    ) -> Option<()> {
+        let mut cursor = POINT::default();
+        unsafe { GetCursorPos(&mut cursor) }.ok()?;
+        let monitors = enumerate_monitors();
+        let monitor = monitors
+            .iter()
+            .copied()
+            .find(|m| {
+                (m.bounds.left..m.bounds.right).contains(&cursor.x)
+                    && (m.bounds.top..m.bounds.bottom).contains(&cursor.y)
+            })
+            .unwrap_or_else(primary_monitor);
+        let scale = monitor_dpi_for_rect(monitor.bounds) / 96.0;
+        let origin = clamp_wheel_origin(cursor, monitor.work, scale);
+        let (w, h) = wheel_size_px(scale);
+
+        let hwnd = radial_overlay_window(&mut self.wheel_hwnd, false)?;
+        let view = self
+            .wheel
+            .get_or_init(|| RadialWheelView::new(gfx, hwnd, scale))?;
+        view.open(scale, can_undo, monitors.len() > 1).ok()?;
+        // The first frame is still transparent; it replaces whatever the last session left behind.
+        view.frame(cfg, 0.0);
+        show_transparent_overlay(hwnd, origin.x, origin.y, w, h, cfg, false);
+        unsafe {
+            let _ = RegisterHotKey(
+                self.dock_hwnd,
+                HOTKEY_RADIAL_CANCEL,
+                MOD_NOREPEAT,
+                VK_ESCAPE.0 as u32,
+            );
+        }
+        let (left_down, right_down) = mouse_buttons_down();
+        self.active = Some(ActiveRadialSnap {
+            session: RadialSnapSession::new(origin, cursor, scale, left_down, right_down),
+            target,
+            hotkey,
+            opened_at: Instant::now(),
+            previewed: None,
+        });
+        Some(())
+    }
+
+    /// Reads the cursor and keys once. Returns the window and action to perform on commit.
+    fn poll(
+        &mut self,
+        gfx: &GfxContext,
+        cfg: &AppConfig,
+        own_hwnds: &[HWND],
+        undo: &SnapUndoHistory,
+    ) -> Option<(HWND, RadialSnapAction)> {
+        let active = self.active.as_mut()?;
+        if !is_radial_target(active.target, own_hwnds) {
+            self.end_session();
+            return None;
+        }
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+            self.end_session();
+            return None;
+        }
+        let (left_down, right_down) = mouse_buttons_down();
+        let outcome = active.session.update(RadialInput {
+            cursor,
+            elapsed: active.opened_at.elapsed(),
+            modifiers_down: radial_hotkey_modifiers(active.hotkey)
+                .iter()
+                .all(|(vk, _)| key_down(*vk)),
+            left_down,
+            right_down,
+            escape_down: key_down(VK_ESCAPE),
+        });
+        let target = active.target;
+        match outcome {
+            RadialOutcome::Open => {
+                let hover = active.session.hover();
+                let action = hover.action();
+                if active.previewed != Some(action) {
+                    active.previewed = Some(action);
+                    let destination =
+                        action.and_then(|a| compute_radial_preview(target, a, own_hwnds, undo));
+                    self.show_preview(gfx, cfg, destination);
+                }
+                if let Some(view) = self.wheel.as_mut() {
+                    view.set_hover(hover);
+                }
+                None
+            }
+            RadialOutcome::Commit(action) => {
+                self.end_session();
+                Some((target, action))
+            }
+            RadialOutcome::Cancel => {
+                self.end_session();
+                None
+            }
+        }
+    }
+
+    fn show_preview(
+        &mut self,
+        gfx: &GfxContext,
+        cfg: &AppConfig,
+        destination: Option<(RECT, RECT)>,
+    ) {
+        let Some((bounds, target)) = destination else {
+            if let Some(view) = self.preview.as_mut() {
+                view.visible = false;
+            }
+            return;
+        };
+        let Some(hwnd) = radial_overlay_window(&mut self.preview_hwnd, true) else {
+            return;
+        };
+        let scale = monitor_dpi_for_rect(bounds) / 96.0;
+        let Some(view) = self
+            .preview
+            .get_or_init(|| RadialPreviewView::new(gfx, hwnd, bounds, scale))
+        else {
+            return;
+        };
+        match view.show(cfg, bounds, target, scale) {
+            Ok(true) => {
+                show_transparent_overlay(
+                    hwnd,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    cfg,
+                    false,
+                );
+                if let Some(wheel_hwnd) = self.wheel_hwnd {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            wheel_hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(_) => view.visible = false,
+        }
+    }
+
+    /// Stops reading input and lets both overlays fade out.
+    fn end_session(&mut self) {
+        if self.active.take().is_none() {
+            return;
+        }
+        unsafe {
+            let _ = UnregisterHotKey(self.dock_hwnd, HOTKEY_RADIAL_CANCEL);
+        }
+        if let Some(view) = self.wheel.as_mut() {
+            view.visible = false;
+        }
+        if let Some(view) = self.preview.as_mut() {
+            view.visible = false;
+        }
+    }
+
+    /// Ends the session and hides both windows without the fade, so they stay out of screenshots.
+    /// Returns true if anything was on screen.
+    fn hide_now(&mut self) -> bool {
+        self.end_session();
+        let mut hidden = false;
+        if self.wheel.view.is_some() && self.wheel.closed_at.is_none() {
+            self.wheel
+                .close(self.wheel_hwnd.unwrap_or_default(), |v| v.release_backdrop());
+            hidden = true;
+        }
+        if self.preview.view.is_some() && self.preview.closed_at.is_none() {
+            self.preview
+                .close(self.preview_hwnd.unwrap_or_default(), |v| v.hide_now());
+            hidden = true;
+        }
+        hidden
+    }
+
+    /// The desktop behind the glass changed: redraw the wheel on the next frame.
+    fn refresh_backdrop(&mut self) {
+        if self.is_open() {
+            if let Some(view) = self.wheel.as_mut() {
+                view.mark_dirty();
+            }
+        }
+    }
+
+    /// Advances both overlays, hiding each window once it has faded out.
+    fn frame(&mut self, cfg: &AppConfig, dt: f32) -> bool {
+        let mut animating = false;
+        if self.wheel.closed_at.is_none() {
+            if let Some(view) = self.wheel.view.as_mut() {
+                animating |= view.frame(cfg, dt);
+                if view.faded_out() {
+                    self.wheel.close(self.wheel_hwnd.unwrap_or_default(), |v| {
+                        v.release_backdrop();
+                    });
+                }
+            }
+        }
+        if self.preview.closed_at.is_none() {
+            if let Some(view) = self.preview.view.as_mut() {
+                animating |= view.frame(cfg, dt);
+                if view.faded_out() {
+                    self.preview
+                        .close(self.preview_hwnd.unwrap_or_default(), |_| {});
+                }
+            }
+        }
+        animating
+    }
+
+    /// Hides everything at once and frees the surfaces (display changes, shutdown).
+    fn reset(&mut self) {
+        self.end_session();
+        self.wheel.close(self.wheel_hwnd.unwrap_or_default(), |_| {});
+        self.preview
+            .close(self.preview_hwnd.unwrap_or_default(), |_| {});
+        self.wheel = LazyPopup::default();
+        self.preview = LazyPopup::default();
+    }
+
+    fn reap_if_idle(&mut self, max_idle: Duration) -> bool {
+        self.wheel.reap_if_idle(max_idle) | self.preview.reap_if_idle(max_idle)
+    }
+
+    fn destroy(&mut self) {
+        self.reset();
+        for hwnd in [self.wheel_hwnd.take(), self.preview_hwnd.take()]
+            .into_iter()
+            .flatten()
+        {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
     }
 }
 
@@ -5960,6 +6367,11 @@ fn main() {
         Some(IDC_CROSS),
     );
     register_class(w!("ChalzDockAltTab3D"), alt_tab_wnd_proc);
+    register_class_with_cursor(
+        w!("ChalzDockRadialSnap"),
+        radial_snap_wnd_proc,
+        Some(IDC_ARROW),
+    );
 
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let noact_ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
@@ -6326,11 +6738,21 @@ fn main() {
         );
     }
     let mut global_shortcuts_state = GlobalShortcutState::default();
-    let startup_shortcut_conflicts = sync_global_shortcuts(
+    let mut startup_shortcut_conflicts = sync_global_shortcuts(
         dock_hwnd,
         cfg.global_shortcuts_enabled,
         &mut global_shortcuts_state,
     );
+    let mut registered_radial_hotkey: Option<RadialSnapHotkey> = None;
+    if !sync_radial_hotkey(
+        dock_hwnd,
+        wanted_radial_hotkey(&cfg),
+        &mut registered_radial_hotkey,
+    ) {
+        startup_shortcut_conflicts.push(cfg.radial_snap_hotkey.label());
+    }
+    let mut radial_snap = RadialSnapHost::new(dock_hwnd);
+    let mut snap_undo = SnapUndoHistory::default();
 
     let mut dock_view = match DockView::new(&gfx, dock_hwnd, dock_w_px, dock_h_px, dpi_scale) {
         Ok(v) => v,
@@ -6954,6 +7376,24 @@ fn main() {
                 last_dock_rgn = None;
             }};
         }
+        macro_rules! post_snap_elevated_toast {
+            () => {
+                if island_hud_allowed(&cfg) {
+                    requeue_interrupted_notification(
+                        island_view.has_notification_toast(),
+                        &mut active_notif,
+                        &mut pending_notifs,
+                        &mut resume_pending_notif,
+                    );
+                    island_view.post_toast(
+                        crate::i18n::tr("toast.snap_elevated.title").into(),
+                        crate::i18n::tr("toast.snap_elevated.body").into(),
+                        2400,
+                    );
+                    force_island_render = true;
+                }
+            };
+        }
         macro_rules! screen_tool_ctx {
             () => {
                 ScreenToolCtx {
@@ -6963,6 +7403,7 @@ fn main() {
                     dock_hwnd,
                     screen_tool_hwnd: &mut screen_tool_hwnd,
                     screen_tool_overlay: &mut screen_tool_overlay,
+                    radial_snap: &mut radial_snap,
                     ocr_tx: &ocr_tx,
                     ocr_gen: &mut ocr_gen,
                     awake_ctrl: &mut awake_ctrl,
@@ -7018,6 +7459,9 @@ fn main() {
         }
         let drained: Vec<UiEvent> = EVENTS.with(|q| q.borrow_mut().drain(..).collect());
         for ev in drained {
+            if dismisses_radial_snap(&ev) {
+                radial_snap.end_session();
+            }
             match ev {
                 UiEvent::Quit => running = false,
                 UiEvent::DockMouseMove(x, y, left_down) => {
@@ -9399,6 +9843,7 @@ fn main() {
                             settings_dirty: &'a mut bool,
                             force_island_render: &'a mut bool,
                             force_dock_render: &'a mut bool,
+                            registered_radial_hotkey: &'a mut Option<RadialSnapHotkey>,
                         }
                         impl SettingsTxBackend for LiveSettingsTx<'_> {
                             fn is_win_key_hook_alive(&mut self) -> bool {
@@ -9430,6 +9875,19 @@ fn main() {
                             }
                             fn unregister_spotlight_hotkey(&mut self, hk: SpotlightHotkey) {
                                 unregister_spotlight_hotkey(self.dock_hwnd, hk);
+                            }
+                            fn registered_radial_hotkey(&self) -> Option<RadialSnapHotkey> {
+                                *self.registered_radial_hotkey
+                            }
+                            fn set_radial_hotkey(
+                                &mut self,
+                                wanted: Option<RadialSnapHotkey>,
+                            ) -> bool {
+                                sync_radial_hotkey(
+                                    self.dock_hwnd,
+                                    wanted,
+                                    self.registered_radial_hotkey,
+                                )
                             }
                             fn save_config(&mut self, next_cfg: &AppConfig) -> std::io::Result<()> {
                                 next_cfg.try_save()
@@ -9478,6 +9936,7 @@ fn main() {
                             settings_dirty: &mut settings_dirty,
                             force_island_render: &mut force_island_render,
                             force_dock_render: &mut force_dock_render,
+                            registered_radial_hotkey: &mut registered_radial_hotkey,
                         };
                         begin_and_save_settings_tx(
                             &action,
@@ -9604,15 +10063,28 @@ fn main() {
                             let _ = gfx.poll_live_backdrop();
                         }
                     }
+                    if wanted_radial_hotkey(&cfg).is_none() {
+                        radial_snap.end_session();
+                    }
                     if matches!(
                         action,
                         SettingsAction::SetGlobalShortcuts(_) | SettingsAction::ResetDefaults
                     ) {
-                        let conflicts = sync_global_shortcuts(
+                        let mut conflicts = sync_global_shortcuts(
                             dock_hwnd,
                             cfg.global_shortcuts_enabled,
                             &mut global_shortcuts_state,
                         );
+                        // ResetDefaults already settled the radial hotkey inside its transaction.
+                        if !matches!(action, SettingsAction::ResetDefaults)
+                            && !sync_radial_hotkey(
+                                dock_hwnd,
+                                wanted_radial_hotkey(&cfg),
+                                &mut registered_radial_hotkey,
+                            )
+                        {
+                            conflicts.push(cfg.radial_snap_hotkey.label());
+                        }
                         if cfg.global_shortcuts_enabled && !conflicts.is_empty() {
                             requeue_interrupted_notification(
                                 island_view.has_notification_toast(),
@@ -11574,7 +12046,7 @@ fn main() {
                                             force_island_render = true;
                                         }
                                     } else if let Err(SnapError::AccessDenied) =
-                                        snap_window_half(target, left)
+                                        snap_window_half(target, left, &mut snap_undo)
                                     {
                                         if island_hud_allowed(&cfg) {
                                             requeue_interrupted_notification(
@@ -12165,6 +12637,7 @@ fn main() {
                         win_key_hook.as_ref(),
                     );
                     alt_tab_pop = LazyPopup::default();
+                    radial_snap.reset();
                     taskbar_guard.keep_hidden();
                     gfx.on_display_changed(mon.bounds);
                     last_island_rgn = None;
@@ -12451,23 +12924,68 @@ fn main() {
                         alt_tab_hwnd,
                         screen_tool_hwnd,
                     );
-                    if let Err(SnapError::AccessDenied) = snap_window(fg, zone, &own_hwnds) {
-                        if island_hud_allowed(&cfg) {
-                            requeue_interrupted_notification(
-                                island_view.has_notification_toast(),
-                                &mut active_notif,
-                                &mut pending_notifs,
-                                &mut resume_pending_notif,
-                            );
-                            island_view.post_toast(
-                                crate::i18n::tr("toast.snap_elevated.title").into(),
-                                crate::i18n::tr("toast.snap_elevated.body").into(),
-                                2400,
-                            );
-                            force_island_render = true;
-                        }
+                    if let Err(SnapError::AccessDenied) =
+                        snap_window_recorded(fg, zone, &own_hwnds, &mut snap_undo)
+                    {
+                        post_snap_elevated_toast!();
                     }
                 }
+                UiEvent::HotkeyRadialSnap => {
+                    if radial_snap.is_open() {
+                        radial_snap.end_session();
+                        continue;
+                    }
+                    if suppressed_fullscreen || screen_tool_overlay.is_some() {
+                        continue;
+                    }
+                    let target = unsafe { GetForegroundWindow() };
+                    let own_hwnds = collect_own_hwnds(
+                        dock_hwnd,
+                        island_hwnd,
+                        expose_hwnd,
+                        &popup_hwnds,
+                        alt_tab_hwnd,
+                        screen_tool_hwnd,
+                    );
+                    if !is_radial_target(target, &own_hwnds) {
+                        continue;
+                    }
+                    if is_window_elevated_above_self(target) {
+                        post_snap_elevated_toast!();
+                        continue;
+                    }
+                    close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
+                    close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
+                    close_stack_popup(&mut stack_pop, stack_hwnd);
+                    close_alt_tab_overlay(
+                        &mut alt_tab_pop,
+                        alt_tab_hwnd,
+                        &mut alt_tab_open,
+                        &mut force_alt_tab_render,
+                        &mut alt_tab_gen,
+                        &mut alt_tab_capture_cancel,
+                        win_key_hook.as_ref(),
+                    );
+                    start_pop.close(start_hwnd, |v| v.visible = false);
+                    spot_pop.close(spot_hwnd, |v| v.visible = false);
+                    clip_pop.close(clip_hwnd, |v| v.visible = false);
+                    clip_pending_deactivate = false;
+                    clipboard_prev_fg = None;
+                    close_run_popup(&mut run_pop, run_hwnd, &mut browse_generation);
+                    close_audio_popup(&mut audio_pop, audio_hwnd);
+                    clock_pop.close(clock_hwnd, |v| v.visible = false);
+                    close_stats_popup(&mut stats_pop, stats_hwnd);
+                    close_tray_popup(&mut tray_pop, tray_hwnd);
+                    app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
+                    let _ = radial_snap.open(
+                        &gfx,
+                        &cfg,
+                        target,
+                        registered_radial_hotkey.unwrap_or(cfg.radial_snap_hotkey),
+                        snap_undo.contains(target),
+                    );
+                }
+                UiEvent::RadialSnapCancel => radial_snap.end_session(),
                 UiEvent::HotkeyRevealDock => {
                     dock_view.reveal_temporarily();
                     force_dock_render = true;
@@ -12899,6 +13417,7 @@ fn main() {
                     }
                     if !alt_tab_open {
                         let mut running_windows = enumerate_running_windows();
+                        radial_snap.end_session();
                         if running_windows.is_empty() {
                             if let Some(hook) = win_key_hook.as_ref() {
                                 hook.set_alt_tab_active(false);
@@ -13204,6 +13723,24 @@ fn main() {
                                     &mut alt_tab_capture_cancel,
                     win_key_hook.as_ref(),
                 );
+            }
+        }
+
+        if radial_snap.is_open() {
+            let own_hwnds = collect_own_hwnds(
+                dock_hwnd,
+                island_hwnd,
+                expose_hwnd,
+                &popup_hwnds,
+                alt_tab_hwnd,
+                screen_tool_hwnd,
+            );
+            if let Some((target, action)) = radial_snap.poll(&gfx, &cfg, &own_hwnds, &snap_undo) {
+                if let Err(SnapError::AccessDenied) =
+                    perform_radial_snap(target, action, &own_hwnds, &mut snap_undo)
+                {
+                    post_snap_elevated_toast!();
+                }
             }
         }
 
@@ -13973,6 +14510,7 @@ fn main() {
             freed |= expose_pop.reap_if_idle(idle_limit);
             freed |= stack_pop.reap_if_idle(idle_limit);
             freed |= alt_tab_pop.reap_if_idle(idle_limit);
+            freed |= radial_snap.reap_if_idle(idle_limit);
             if freed {
                 gfx.trim_gpu_memory();
             }
@@ -14104,6 +14642,9 @@ fn main() {
                 last_island_rgn = None;
                 force_dock_render = true;
             }
+            if suppressed_fullscreen {
+                radial_snap.end_session();
+            }
             let dock_fs_now = is_any_true_fullscreen_on_monitor(mon.bounds, &[]);
             if dock_fs_now != dock_suppressed_fullscreen {
                 dock_suppressed_fullscreen = dock_fs_now;
@@ -14124,6 +14665,7 @@ fn main() {
         // Keep Dock & Dynamic Island cleanly above borderless maximized apps (Spotify, Chrome, Zeron)
         if screen_tool_overlay.is_none()
             && !alt_tab_open
+            && !radial_snap.is_open()
             && last_topmost_pulse.elapsed() >= Duration::from_millis(1800)
         {
             last_topmost_pulse = Instant::now();
@@ -14598,6 +15140,7 @@ fn main() {
             || settings_visible
             || screen_tool_overlay.is_some()
             || alt_tab_open
+            || radial_snap.is_open()
             || dock_view.is_hidden
             || dock_view.is_fully_hidden()
             || dock_view.is_dragging();
@@ -14694,11 +15237,13 @@ fn main() {
                 || (island_effectively_visible && !island_view.is_fully_hidden())
                 || settings_visible
                 || popup_open
-                || preview_visible);
+                || preview_visible
+                || radial_snap.is_open());
         if live_glass_active {
             if last_backdrop_poll.elapsed() >= Duration::from_millis(24) {
                 last_backdrop_poll = Instant::now();
                 if gfx.poll_live_backdrop() {
+                    radial_snap.refresh_backdrop();
                     if !dock_view.is_fully_hidden() {
                         force_dock_render = true;
                     }
@@ -15408,6 +15953,7 @@ fn main() {
         } else {
             false
         };
+        let radial_anim = radial_snap.frame(&cfg, dt);
         let preview_timer_pending =
             preview_state.pending_since.is_some() || preview_state.leave_since.is_some();
 
@@ -15430,11 +15976,15 @@ fn main() {
             || stack_anim
             || alt_tab_anim
             || force_alt_tab_render
+            || radial_anim
         {
             unsafe {
                 let _ = DwmFlush();
             }
-        } else if lock_recheck_until.is_some() || screen_tool_overlay.is_some() {
+        } else if lock_recheck_until.is_some()
+            || screen_tool_overlay.is_some()
+            || radial_snap.is_open()
+        {
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, false, 15, QS_ALLINPUT);
             }
@@ -15476,6 +16026,7 @@ fn main() {
     close_preview_popup(&mut preview_pop, preview_hwnd, &mut preview_state);
     close_expose_popup(&mut expose_pop, expose_hwnd, &mut expose_state, false);
     close_stack_popup(&mut stack_pop, stack_hwnd);
+    radial_snap.destroy();
     close_alt_tab_overlay(
         &mut alt_tab_pop,
         alt_tab_hwnd,
@@ -15511,6 +16062,7 @@ fn main() {
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT_CTRL);
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_REVEAL_DOCK);
         let _ = sync_global_shortcuts(dock_hwnd, false, &mut global_shortcuts_state);
+        let _ = sync_radial_hotkey(dock_hwnd, None, &mut registered_radial_hotkey);
         let _ = DestroyWindow(preview_hwnd);
         let _ = DestroyWindow(expose_hwnd);
         let _ = DestroyWindow(stack_hwnd);
@@ -15616,6 +16168,67 @@ fn sync_global_shortcuts(
         },
         |id| unsafe {
             let _ = UnregisterHotKey(dock_hwnd, id);
+        },
+    )
+}
+
+/// Keys that make up the hotkey besides W, with their `RegisterHotKey` flags.
+fn radial_hotkey_modifiers(
+    hotkey: RadialSnapHotkey,
+) -> &'static [(VIRTUAL_KEY, HOT_KEY_MODIFIERS)] {
+    match hotkey {
+        RadialSnapHotkey::CtrlAltW => &[(VK_CONTROL, MOD_CONTROL), (VK_MENU, MOD_ALT)],
+        RadialSnapHotkey::AltW => &[(VK_MENU, MOD_ALT)],
+        RadialSnapHotkey::CtrlShiftW => &[(VK_CONTROL, MOD_CONTROL), (VK_SHIFT, MOD_SHIFT)],
+    }
+}
+
+fn wanted_radial_hotkey(cfg: &AppConfig) -> Option<RadialSnapHotkey> {
+    (cfg.global_shortcuts_enabled && cfg.radial_snap_enabled).then_some(cfg.radial_snap_hotkey)
+}
+
+/// Makes `wanted` the only registered radial hotkey. If it is taken, the previous one is put back
+/// and this returns false.
+fn set_radial_hotkey_with(
+    wanted: Option<RadialSnapHotkey>,
+    registered: &mut Option<RadialSnapHotkey>,
+    mut register_fn: impl FnMut(RadialSnapHotkey) -> bool,
+    mut unregister_fn: impl FnMut(),
+) -> bool {
+    if *registered == wanted {
+        return true;
+    }
+    let previous = registered.take();
+    if previous.is_some() {
+        unregister_fn();
+    }
+    let Some(hotkey) = wanted else {
+        return true;
+    };
+    if register_fn(hotkey) {
+        *registered = Some(hotkey);
+        return true;
+    }
+    *registered = previous.filter(|hk| register_fn(*hk));
+    false
+}
+
+fn sync_radial_hotkey(
+    dock_hwnd: HWND,
+    wanted: Option<RadialSnapHotkey>,
+    registered: &mut Option<RadialSnapHotkey>,
+) -> bool {
+    set_radial_hotkey_with(
+        wanted,
+        registered,
+        |hotkey| {
+            let mods = radial_hotkey_modifiers(hotkey)
+                .iter()
+                .fold(MOD_NOREPEAT, |acc, (_, flag)| acc | *flag);
+            unsafe { RegisterHotKey(dock_hwnd, HOTKEY_RADIAL_SNAP, mods, VK_W.0 as u32).is_ok() }
+        },
+        || unsafe {
+            let _ = UnregisterHotKey(dock_hwnd, HOTKEY_RADIAL_SNAP);
         },
     )
 }
@@ -15851,6 +16464,18 @@ fn spotlight_hotkey_unavailable_body(hotkey: SpotlightHotkey) -> &'static str {
     }
 }
 
+fn radial_hotkey_unavailable_body(hotkey: RadialSnapHotkey) -> &'static str {
+    match hotkey {
+        RadialSnapHotkey::CtrlAltW => {
+            crate::i18n::tr("toast.settings.shortcut_unavailable.ctrl_alt_w")
+        }
+        RadialSnapHotkey::AltW => crate::i18n::tr("toast.settings.shortcut_unavailable.alt_w"),
+        RadialSnapHotkey::CtrlShiftW => {
+            crate::i18n::tr("toast.settings.shortcut_unavailable.ctrl_shift_w")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToastActionEffect {
     Ignored,
@@ -15891,6 +16516,7 @@ fn apply_island_toast_effect(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsFeedback {
     ShortcutUnavailable(SpotlightHotkey),
+    RadialShortcutUnavailable(RadialSnapHotkey),
     WinKeyHookFailed,
     SaveFailed,
 }
@@ -15900,6 +16526,10 @@ fn settings_feedback_message(feedback: SettingsFeedback) -> (&'static str, &'sta
         SettingsFeedback::ShortcutUnavailable(hk) => (
             crate::i18n::tr("toast.settings.shortcut_unavailable.title"),
             spotlight_hotkey_unavailable_body(hk),
+        ),
+        SettingsFeedback::RadialShortcutUnavailable(hk) => (
+            crate::i18n::tr("toast.settings.shortcut_unavailable.title"),
+            radial_hotkey_unavailable_body(hk),
         ),
         SettingsFeedback::WinKeyHookFailed => (
             crate::i18n::tr("toast.settings.win_hook_failed.title"),
@@ -15931,6 +16561,9 @@ trait SettingsTxBackend {
     fn sync_win_key_hook(&mut self, active_cfg: &AppConfig);
     fn register_spotlight_hotkey(&mut self, hk: SpotlightHotkey) -> bool;
     fn unregister_spotlight_hotkey(&mut self, hk: SpotlightHotkey);
+    fn registered_radial_hotkey(&self) -> Option<RadialSnapHotkey>;
+    /// Swaps the radial hotkey, keeping the current one and returning false if `wanted` is taken.
+    fn set_radial_hotkey(&mut self, wanted: Option<RadialSnapHotkey>) -> bool;
     fn save_config(&mut self, next_cfg: &AppConfig) -> std::io::Result<()>;
     #[allow(dead_code)]
     fn apply_committed_effects(
@@ -16005,6 +16638,8 @@ fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> b
         SettingsAction::SetAltTab3DCardScale(v) => cfg.alt_tab_3d_card_scale = *v,
         SettingsAction::SetAltTab3DTiltDeg(v) => cfg.alt_tab_3d_tilt_deg = *v,
         SettingsAction::SetAltTab3DBackdropDim(v) => cfg.alt_tab_3d_backdrop_dim = *v,
+        SettingsAction::ToggleRadialSnap => cfg.radial_snap_enabled = !cfg.radial_snap_enabled,
+        SettingsAction::SetRadialSnapHotkey(hk) => cfg.radial_snap_hotkey = *hk,
         SettingsAction::SetWidgetMedia(placement) => cfg.widget_media = *placement,
         SettingsAction::SetWidgetWeather(placement) => cfg.widget_weather = *placement,
         SettingsAction::ToggleDockStats => cfg.dock_stats_enabled = !cfg.dock_stats_enabled,
@@ -16175,6 +16810,12 @@ fn begin_and_save_settings_tx<B: SettingsTxBackend>(
             return SettingsTxOutcome::NoOp;
         }
     }
+    let previous_radial_hotkey = backend.registered_radial_hotkey();
+    if let SettingsAction::SetRadialSnapHotkey(hk) = action {
+        if previous_radial_hotkey == Some(*hk) && cfg.radial_snap_hotkey == *hk {
+            return SettingsTxOutcome::NoOp;
+        }
+    }
 
     let mut next_cfg = cfg.clone();
     if !apply_settings_config_edit(action, &mut next_cfg) {
@@ -16239,7 +16880,32 @@ fn begin_and_save_settings_tx<B: SettingsTxBackend>(
         }
     }
 
+    let radial_action = matches!(
+        action,
+        SettingsAction::ToggleRadialSnap
+            | SettingsAction::SetRadialSnapHotkey(_)
+            | SettingsAction::ResetDefaults
+    );
+    if radial_action && !backend.set_radial_hotkey(wanted_radial_hotkey(&next_cfg)) {
+        let fb = SettingsFeedback::RadialShortcutUnavailable(next_cfg.radial_snap_hotkey);
+        if !matches!(action, SettingsAction::ResetDefaults) {
+            backend.emit_feedback(fb, cfg);
+            backend.reconcile_ui_after_abort(cfg);
+            return SettingsTxOutcome::Aborted { feedback: fb };
+        }
+        // ResetDefaults: keep the hotkey that works, or go back to the configured one if none was
+        // registered (shortcuts or the wheel were off).
+        next_cfg.radial_snap_hotkey = backend
+            .registered_radial_hotkey()
+            .unwrap_or(cfg.radial_snap_hotkey);
+        backend.set_radial_hotkey(wanted_radial_hotkey(&next_cfg));
+        warnings.push(fb);
+    }
+
     if backend.save_config(&next_cfg).is_err() {
+        if radial_action {
+            backend.set_radial_hotkey(previous_radial_hotkey);
+        }
         if let Some(new_hk) = reserved_new_hotkey {
             backend.unregister_spotlight_hotkey(new_hk);
         }
@@ -17011,6 +17677,7 @@ struct ScreenToolCtx<'a> {
     dock_hwnd: HWND,
     screen_tool_hwnd: &'a mut Option<HWND>,
     screen_tool_overlay: &'a mut Option<ScreenToolOverlay>,
+    radial_snap: &'a mut RadialSnapHost,
     ocr_tx: &'a mpsc::Sender<(u64, Result<String, String>)>,
     ocr_gen: &'a mut u64,
     awake_ctrl: &'a mut AwakeController,
@@ -17398,6 +18065,7 @@ fn finish_screen_tool(result: ScreenToolResult, ctx: &mut ScreenToolCtx<'_>) {
 fn start_screen_tool(mode: ScreenToolMode, just_hid_popup: bool, ctx: &mut ScreenToolCtx<'_>) {
     let _ = next_ocr_generation(ctx.ocr_gen);
     let mut any_popup_was_visible = just_hid_popup;
+    any_popup_was_visible |= ctx.radial_snap.hide_now();
     if ctx.screen_tool_overlay.is_some() || ctx.screen_tool_hwnd.is_some() {
         any_popup_was_visible = true;
         finish_screen_tool(ScreenToolResult::Cancelled, ctx);
@@ -21235,6 +21903,8 @@ mod tests {
         awake_active: bool,
         ai_blur_enabled: bool,
         global_shortcuts_runtime: bool,
+        radial_hotkey: Option<RadialSnapHotkey>,
+        unavailable_radial_hotkeys: Vec<RadialSnapHotkey>,
         events: Vec<FakeTxEvent>,
     }
 
@@ -21256,6 +21926,8 @@ mod tests {
                 awake_active: false,
                 ai_blur_enabled: true,
                 global_shortcuts_runtime: true,
+                radial_hotkey: Some(RadialSnapHotkey::CtrlAltW),
+                unavailable_radial_hotkeys: Vec::new(),
                 events: Vec::new(),
             }
         }
@@ -21296,6 +21968,18 @@ mod tests {
         fn unregister_spotlight_hotkey(&mut self, hk: SpotlightHotkey) {
             self.events.push(FakeTxEvent::UnregisterSpotlight(hk));
             self.os_hotkeys.retain(|k| *k != hk);
+        }
+        fn registered_radial_hotkey(&self) -> Option<RadialSnapHotkey> {
+            self.radial_hotkey
+        }
+        fn set_radial_hotkey(&mut self, wanted: Option<RadialSnapHotkey>) -> bool {
+            let unavailable = &self.unavailable_radial_hotkeys;
+            set_radial_hotkey_with(
+                wanted,
+                &mut self.radial_hotkey,
+                |hk| !unavailable.contains(&hk),
+                || {},
+            )
         }
         fn save_config(&mut self, next_cfg: &AppConfig) -> std::io::Result<()> {
             self.events.push(FakeTxEvent::SaveConfig {
@@ -21353,6 +22037,187 @@ mod tests {
         }
         fn reconcile_ui_after_abort(&mut self, _active_cfg: &AppConfig) {
             self.events.push(FakeTxEvent::ReconcileUiAfterAbort);
+        }
+    }
+
+    #[test]
+    fn radial_snap_settings_swap_the_hotkey_and_roll_back_on_failure() {
+        use RadialSnapHotkey::{AltW, CtrlAltW, CtrlShiftW};
+        let mut cfg = AppConfig::default();
+        let mut reg = Some(SpotlightHotkey::AltSpace);
+        let mut backend = FakeSettingsBackend::new(reg);
+        let mut run = |action, cfg: &mut AppConfig, backend: &mut FakeSettingsBackend| {
+            execute_settings_transaction(&action, cfg, &mut reg, backend)
+        };
+
+        run(SettingsAction::SetRadialSnapHotkey(AltW), &mut cfg, &mut backend);
+        assert_eq!(cfg.radial_snap_hotkey, AltW);
+        assert_eq!(backend.radial_hotkey, Some(AltW));
+
+        // Taken by another app: nothing is saved and the working hotkey stays.
+        backend.unavailable_radial_hotkeys = vec![CtrlShiftW];
+        backend.events.clear();
+        let out = run(
+            SettingsAction::SetRadialSnapHotkey(CtrlShiftW),
+            &mut cfg,
+            &mut backend,
+        );
+        let taken = SettingsFeedback::RadialShortcutUnavailable(CtrlShiftW);
+        assert!(matches!(out, SettingsTxOutcome::Aborted { feedback } if feedback == taken));
+        assert_eq!(
+            backend.events,
+            [
+                FakeTxEvent::Feedback(taken),
+                FakeTxEvent::ReconcileUiAfterAbort
+            ]
+        );
+        assert_eq!(cfg.radial_snap_hotkey, AltW);
+        assert_eq!(backend.radial_hotkey, Some(AltW));
+
+        // A failed save restores both the config and the registration.
+        backend.save_ok = false;
+        run(
+            SettingsAction::SetRadialSnapHotkey(CtrlAltW),
+            &mut cfg,
+            &mut backend,
+        );
+        assert_eq!(cfg.radial_snap_hotkey, AltW);
+        assert_eq!(backend.radial_hotkey, Some(AltW));
+        run(SettingsAction::ToggleRadialSnap, &mut cfg, &mut backend);
+        assert!(cfg.radial_snap_enabled);
+        assert_eq!(backend.radial_hotkey, Some(AltW));
+
+        backend.save_ok = true;
+        run(SettingsAction::ToggleRadialSnap, &mut cfg, &mut backend);
+        assert!(!cfg.radial_snap_enabled);
+        assert_eq!(backend.radial_hotkey, None);
+        // Changing the hotkey while the feature is off registers nothing.
+        run(
+            SettingsAction::SetRadialSnapHotkey(CtrlAltW),
+            &mut cfg,
+            &mut backend,
+        );
+        assert_eq!(backend.radial_hotkey, None);
+        run(SettingsAction::ToggleRadialSnap, &mut cfg, &mut backend);
+        assert_eq!(backend.radial_hotkey, Some(CtrlAltW));
+    }
+
+    #[test]
+    fn reselecting_the_active_radial_hotkey_does_not_touch_the_config() {
+        use RadialSnapHotkey::CtrlAltW;
+        let mut cfg = AppConfig::default();
+        let mut reg = Some(SpotlightHotkey::AltSpace);
+        let mut backend = FakeSettingsBackend::new(reg);
+        let action = SettingsAction::SetRadialSnapHotkey(CtrlAltW);
+        let out = execute_settings_transaction(&action, &mut cfg, &mut reg, &mut backend);
+        assert!(matches!(out, SettingsTxOutcome::NoOp));
+        assert!(backend.events.is_empty());
+
+        // Configured but not registered (it was taken at startup): clicking it tries again.
+        backend.radial_hotkey = None;
+        let out = execute_settings_transaction(&action, &mut cfg, &mut reg, &mut backend);
+        assert!(matches!(out, SettingsTxOutcome::Committed { .. }));
+        assert_eq!(backend.radial_hotkey, Some(CtrlAltW));
+    }
+
+    #[test]
+    fn reset_defaults_keeps_the_radial_config_and_registration_in_step() {
+        use RadialSnapHotkey::{AltW, CtrlAltW};
+        let taken = FakeTxEvent::Feedback(SettingsFeedback::RadialShortcutUnavailable(CtrlAltW));
+        // (Global shortcuts on before the reset, hotkey registered before it)
+        for (shortcuts_on, registered) in [(true, Some(AltW)), (false, None)] {
+            let mut cfg = AppConfig {
+                radial_snap_hotkey: AltW,
+                global_shortcuts_enabled: shortcuts_on,
+                ..AppConfig::default()
+            };
+            let mut reg = Some(SpotlightHotkey::AltSpace);
+            let mut backend = FakeSettingsBackend::new(reg);
+            backend.radial_hotkey = registered;
+            backend.unavailable_radial_hotkeys = vec![CtrlAltW];
+            let mut reset = |cfg: &mut AppConfig, backend: &mut FakeSettingsBackend| {
+                backend.events.clear();
+                execute_settings_transaction(&SettingsAction::ResetDefaults, cfg, &mut reg, backend)
+            };
+
+            // A failed save leaves both as they were.
+            backend.save_ok = false;
+            reset(&mut cfg, &mut backend);
+            assert_eq!(cfg.radial_snap_hotkey, AltW);
+            assert_eq!(cfg.global_shortcuts_enabled, shortcuts_on);
+            assert_eq!(backend.radial_hotkey, registered);
+
+            // Ctrl+Alt+W is taken: the working hotkey stays, with one warning.
+            backend.save_ok = true;
+            let out = reset(&mut cfg, &mut backend);
+            assert!(matches!(out, SettingsTxOutcome::Committed { .. }));
+            assert_eq!(cfg.radial_snap_hotkey, AltW);
+            assert_eq!(backend.radial_hotkey, Some(AltW));
+            assert_eq!(backend.events.iter().filter(|e| **e == taken).count(), 1);
+
+            // Once it is free, the reset really goes back to the default.
+            backend.unavailable_radial_hotkeys.clear();
+            reset(&mut cfg, &mut backend);
+            assert_eq!(cfg.radial_snap_hotkey, CtrlAltW);
+            assert_eq!(backend.radial_hotkey, Some(CtrlAltW));
+            assert!(!backend.events.contains(&taken));
+        }
+    }
+
+    #[test]
+    fn opening_anything_else_dismisses_the_radial_snap_wheel() {
+        for ev in [
+            UiEvent::OpenSettingsWindow,
+            UiEvent::HotkeySpotlight,
+            UiEvent::HotkeyClipboard,
+            UiEvent::HotkeySnap(SnapZone::LeftHalf),
+            UiEvent::HotkeyControlCenter,
+            UiEvent::HotkeySystemMonitor,
+            UiEvent::HotkeyClockPopup,
+            UiEvent::HotkeyToggleIsland,
+            UiEvent::HotkeySettings,
+            UiEvent::HotkeyColorPicker,
+            UiEvent::HotkeyRegionSnip,
+            UiEvent::HotkeyTextExtract,
+            UiEvent::WinKeyPressed,
+            UiEvent::WinRunPressed,
+        ] {
+            assert!(dismisses_radial_snap(&ev));
+        }
+        // The wheel's own hotkey toggles it, and passive events leave it alone.
+        for ev in [
+            UiEvent::HotkeyRadialSnap,
+            UiEvent::DockMouseLeave,
+            UiEvent::HotkeyRevealDock,
+        ] {
+            assert!(!dismisses_radial_snap(&ev));
+        }
+    }
+
+    #[test]
+    fn radial_hotkey_follows_both_toggles_and_never_reuses_an_existing_binding() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            wanted_radial_hotkey(&cfg),
+            Some(RadialSnapHotkey::CtrlAltW)
+        );
+        cfg.global_shortcuts_enabled = false;
+        assert_eq!(wanted_radial_hotkey(&cfg), None);
+        cfg.global_shortcuts_enabled = true;
+        cfg.radial_snap_enabled = false;
+        assert_eq!(wanted_radial_hotkey(&cfg), None);
+
+        for &(id, vk, _) in &GLOBAL_SHORTCUT_SPECS {
+            assert!(id != HOTKEY_RADIAL_SNAP && id != HOTKEY_RADIAL_CANCEL);
+            assert_ne!(vk, VK_W.0 as u32);
+        }
+        assert_ne!(HOTKEY_RADIAL_SNAP, HOTKEY_RADIAL_CANCEL);
+        for id in [
+            HOTKEY_SPOTLIGHT_ALT,
+            HOTKEY_SPOTLIGHT_CTRL,
+            HOTKEY_REVEAL_DOCK,
+        ] {
+            assert!(id != HOTKEY_RADIAL_SNAP && id != HOTKEY_RADIAL_CANCEL);
         }
     }
 

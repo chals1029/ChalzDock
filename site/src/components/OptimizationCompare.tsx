@@ -176,7 +176,7 @@ export function OptimizationCompare() {
         </div>
 
         <p className="mt-10 max-w-3xl text-[13px] leading-relaxed text-[var(--ink-footnote)]">
-          The current v1.9.6 idles at ~49–56 MB plus a ~2.5 MB watchdog. The Windows 11 shell figure
+          The current v1.9.7 idles at ~49–56 MB plus a ~2.5 MB watchdog. The Windows 11 shell figure
           is its measured hosts combined. WPF and Electron figures are typical baselines, not
           measured products.
         </p>

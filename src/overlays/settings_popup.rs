@@ -1,5 +1,6 @@
 use crate::config::{
-    AppConfig, DockPosition, DockStackConfig, IslandStyle, IslandVisibilityMode, LanguagePref, SpotlightHotkey,
+    AppConfig, DockPosition, DockStackConfig, IslandStyle, IslandVisibilityMode, LanguagePref, RadialSnapHotkey,
+    SpotlightHotkey,
     StackColor, StackIcon, ThemePreset, WallpaperFit, WidgetPlacement, MAX_DOCK_STACKS,
 };
 use crate::dock::{draw_glossy_stack_squircle, draw_stack_glyph_preview};
@@ -175,6 +176,8 @@ pub enum SettingsAction {
     SetAltTab3DCardScale(f32),
     SetAltTab3DTiltDeg(f32),
     SetAltTab3DBackdropDim(f32),
+    ToggleRadialSnap,
+    SetRadialSnapHotkey(RadialSnapHotkey),
     ToggleInterceptWinKey,
     ToggleInterceptWinR,
     SetInterceptWinA(bool),
@@ -380,6 +383,7 @@ enum SegmentedKind {
     IslandPreset,
     Language,
     SpotlightHotkey,
+    RadialSnapHotkey,
     ThemePreset,
     WallpaperFit,
     WidgetMedia,
@@ -454,6 +458,7 @@ enum RowIcon {
     Switcher3D,
     Reflections,
     Tilt3D,
+    RadialSnap,
     NowPlaying,
     Weather,
     AiSubs,
@@ -498,6 +503,7 @@ fn toggle_anim_key(action: &SettingsAction) -> &'static str {
         SettingsAction::ToggleAiBlur => "toggle_ai_blur",
         SettingsAction::ToggleAltTab3D => "toggle_alt_tab_3d",
         SettingsAction::ToggleAltTab3DReflections => "toggle_alt_tab_3d_reflections",
+        SettingsAction::ToggleRadialSnap => "toggle_radial_snap",
         SettingsAction::ToggleInterceptWinKey => "toggle_intercept_win_key",
         SettingsAction::ToggleInterceptWinR => "toggle_intercept_win_r",
         SettingsAction::SetInterceptWinA(_) => "set_intercept_win_a",
@@ -3114,6 +3120,65 @@ impl SettingsWindowView {
             cfg.alt_tab_3d_backdrop_dim,
             &format!("{:.0}%", (cfg.alt_tab_3d_backdrop_dim * 100.0).round()),
             interactive,
+            dim,
+        );
+
+        // RADIAL SNAP card (toggle + shortcut); inactive while Global Hotkeys are off
+        self.draw_section_label(cfg, tr("settings.section.radial_snap"), geom.radial_label_y);
+        self.draw_card(
+            cfg,
+            rect_f(CONTENT_X, geom.radial_card_y, CONTENT_W, 2.0 * geom.row_h),
+        );
+        self.draw_toggle_row_state(
+            cfg,
+            geom.radial_card_y,
+            geom.row_h,
+            RowIcon::RadialSnap,
+            tr("settings.switcher.radial_enabled"),
+            cfg.radial_snap_enabled,
+            cfg.global_shortcuts_enabled,
+            SettingsAction::ToggleRadialSnap,
+        );
+        self.draw_row_divider(cfg, geom.radial_card_y + geom.row_h);
+        self.draw_radial_hotkey_row(cfg, geom.radial_card_y + geom.row_h, geom.row_h);
+    }
+
+    fn draw_radial_hotkey_row(&mut self, cfg: &AppConfig, y: f32, h: f32) {
+        let tokens = ThemeTokens::from_config(cfg);
+        let enabled = cfg.global_shortcuts_enabled;
+        let dim = if enabled { 1.0 } else { 0.38 };
+        let icon_col = if tokens.is_liquid {
+            tokens.text_secondary
+        } else {
+            ICON_GLYPH
+        };
+        self.draw_row_icon(
+            RowIcon::Shortcut,
+            CONTENT_X + 14.0,
+            y + h * 0.5 - 7.5,
+            scale_alpha(icon_col, dim),
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            tr("settings.switcher.radial_hotkey"),
+            &self.fmt_label,
+            rect_f(CONTENT_X + 38.0, y, 110.0, h),
+            scale_alpha(tokens.text_primary, dim),
+        );
+        let options =
+            RadialSnapHotkey::ALL.map(|hk| (hk.label(), SettingsAction::SetRadialSnapHotkey(hk)));
+        self.draw_segmented_control(
+            cfg,
+            SegmentedKind::RadialSnapHotkey,
+            radial_hotkey_trough_rect(y, h),
+            7.5,
+            RADIAL_HOTKEY_PAD,
+            RADIAL_HOTKEY_GAP,
+            &options,
+            RadialSnapHotkey::ALL
+                .iter()
+                .position(|hk| *hk == cfg.radial_snap_hotkey),
+            enabled,
             dim,
         );
     }
@@ -6905,6 +6970,22 @@ impl SettingsWindowView {
                     scale_alpha(col, 0.7),
                 );
             }
+            RowIcon::RadialSnap => {
+                // Wheel with a hub and four spokes
+                let (cx, cy) = (x + 7.5, y + 7.5);
+                self.surface.stroke_ellipse(cx, cy, 5.8, 5.8, 1.25, col);
+                self.surface.fill_ellipse(cx, cy, 1.8, 1.8, col);
+                for (dx, dy) in [(0.0_f32, -1.0_f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                    self.surface.draw_line(
+                        cx + dx * 3.4,
+                        cy + dy * 3.4,
+                        cx + dx * 5.8,
+                        cy + dy * 5.8,
+                        1.15,
+                        col,
+                    );
+                }
+            }
             RowIcon::NowPlaying => {
                 // Crisp music note (two stems, top beam, two note heads)
                 self.surface.draw_line(x + 5.2, y + 3.2, x + 12.2, y + 2.0, 1.35, col);
@@ -7265,25 +7346,45 @@ struct SwitcherTabGeometry {
     beh_card_y: f32,
     app_label_y: f32,
     app_card_y: f32,
+    radial_label_y: f32,
+    radial_card_y: f32,
     #[cfg_attr(not(test), allow(dead_code))]
-    app_bottom: f32,
+    radial_bottom: f32,
+}
+
+const RADIAL_HOTKEY_PAD: f32 = 2.5;
+const RADIAL_HOTKEY_GAP: f32 = 2.0;
+
+fn radial_hotkey_trough_rect(y: f32, h: f32) -> D2D_RECT_F {
+    let w = 252.0;
+    let trough_h = 24.0;
+    rect_f(
+        CONTENT_X + CONTENT_W - 14.0 - w,
+        y + (h - trough_h) * 0.5,
+        w,
+        trough_h,
+    )
 }
 
 fn switcher_tab_geometry() -> SwitcherTabGeometry {
-    let row_h = 38.0;
+    let row_h = 36.0;
     let header_span = SECTION_LABEL_H + LABEL_TO_CARD_GAP;
     let beh_label_y = PREVIEW_Y + PREVIEW_H + GROUP_GAP;
     let beh_card_y = beh_label_y + header_span;
     let app_label_y = beh_card_y + row_h + GROUP_GAP;
     let app_card_y = app_label_y + header_span;
-    let app_bottom = app_card_y + 3.0 * row_h;
+    let radial_label_y = app_card_y + 3.0 * row_h + GROUP_GAP;
+    let radial_card_y = radial_label_y + header_span;
+    let radial_bottom = radial_card_y + 2.0 * row_h;
     SwitcherTabGeometry {
         row_h,
         beh_label_y,
         beh_card_y,
         app_label_y,
         app_card_y,
-        app_bottom,
+        radial_label_y,
+        radial_card_y,
+        radial_bottom,
     }
 }
 
@@ -8640,15 +8741,17 @@ mod tests {
         assert!(scroll_bottom <= max_bottom);
         assert!(SETTINGS_H as f32 - scroll_bottom >= 8.0);
 
-        // Switcher tab: Preview (60..136) + SWITCHER (1x38) + APPEARANCE (3x38)
+        // Switcher tab: Preview (60..136) + SWITCHER (1x36) + APPEARANCE (3x36) + RADIAL SNAP (2x36)
         let sw_geom = switcher_tab_geometry();
         assert!(sw_geom.beh_label_y > PREVIEW_Y + PREVIEW_H);
         assert!(sw_geom.beh_card_y > sw_geom.beh_label_y);
         assert!(sw_geom.app_label_y > sw_geom.beh_card_y + sw_geom.row_h);
         assert!(sw_geom.app_card_y > sw_geom.app_label_y);
-        assert!(sw_geom.app_bottom <= 462.0);
-        assert!(sw_geom.app_bottom <= max_bottom);
-        assert!(SETTINGS_H as f32 - sw_geom.app_bottom >= 8.0);
+        assert!(sw_geom.radial_label_y > sw_geom.app_card_y + 3.0 * sw_geom.row_h);
+        assert!(sw_geom.radial_card_y >= sw_geom.radial_label_y + SECTION_LABEL_H);
+        assert!(sw_geom.radial_bottom <= 462.0);
+        assert!(sw_geom.radial_bottom <= max_bottom);
+        assert!(SETTINGS_H as f32 - sw_geom.radial_bottom >= 8.0);
 
         // Right content pane fits inside SETTINGS_W
         let content_right = CONTENT_X + CONTENT_W;
@@ -9121,14 +9224,92 @@ mod tests {
                 }
             }
         }
+        if cfg.global_shortcuts_enabled {
+            let toggle = rect_f(
+                CONTENT_X + 3.0,
+                geom.radial_card_y + 3.0,
+                CONTENT_W - 6.0,
+                geom.row_h - 6.0,
+            );
+            if point_in_rect(lx, ly, toggle) {
+                return Some(SettingsAction::ToggleRadialSnap);
+            }
+            for (rect, hk) in radial_hotkey_segment_rects()
+                .into_iter()
+                .zip(RadialSnapHotkey::ALL)
+            {
+                if point_in_rect(lx, ly, rect) {
+                    return Some(SettingsAction::SetRadialSnapHotkey(hk));
+                }
+            }
+        }
         None
+    }
+
+    fn radial_hotkey_segment_rects() -> [D2D_RECT_F; 3] {
+        let geom = switcher_tab_geometry();
+        let trough = radial_hotkey_trough_rect(geom.radial_card_y + geom.row_h, geom.row_h);
+        let (pad, gap) = (RADIAL_HOTKEY_PAD, RADIAL_HOTKEY_GAP);
+        let seg_w = (trough.right - trough.left - pad * 2.0 - gap * 2.0) / 3.0;
+        std::array::from_fn(|i| {
+            rect_f(
+                trough.left + pad + i as f32 * (seg_w + gap),
+                trough.top + pad,
+                seg_w,
+                trough.bottom - trough.top - pad * 2.0,
+            )
+        })
+    }
+
+    #[test]
+    fn switcher_tab_radial_card_hits_cleanly_without_overlap() {
+        let mut cfg = AppConfig::default();
+        let geom = switcher_tab_geometry();
+        let toggle_y = geom.radial_card_y + geom.row_h * 0.5;
+        let last_slider_hit_bottom = geom.app_card_y + 2.5 * geom.row_h + 14.0;
+        assert!(last_slider_hit_bottom < geom.radial_label_y);
+        for x in [CONTENT_X + 20.0, CONTENT_X + CONTENT_W - 30.0] {
+            assert_eq!(
+                switcher_tab_action_at(&cfg, x, toggle_y),
+                Some(SettingsAction::ToggleRadialSnap)
+            );
+        }
+
+        let segments = radial_hotkey_segment_rects();
+        let row_top = geom.radial_card_y + geom.row_h;
+        // The label column ends before the selector starts.
+        assert!(segments[0].left > CONTENT_X + 38.0 + 110.0);
+        assert!(segments[2].right <= CONTENT_X + CONTENT_W - 14.0);
+        for (i, hk) in RadialSnapHotkey::ALL.into_iter().enumerate() {
+            let r = segments[i];
+            assert!(r.top > row_top && r.bottom < geom.radial_bottom);
+            if i > 0 {
+                assert!(segments[i - 1].right < r.left);
+            }
+            assert_eq!(
+                switcher_tab_action_at(&cfg, (r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5),
+                Some(SettingsAction::SetRadialSnapHotkey(hk))
+            );
+        }
+
+        // Nothing in the card reacts while Global Hotkeys are off.
+        cfg.global_shortcuts_enabled = false;
+        assert_eq!(switcher_tab_action_at(&cfg, CONTENT_X + 20.0, toggle_y), None);
+        assert_eq!(
+            switcher_tab_action_at(
+                &cfg,
+                (segments[1].left + segments[1].right) * 0.5,
+                (segments[1].top + segments[1].bottom) * 0.5
+            ),
+            None
+        );
     }
 
     #[test]
     fn switcher_tab_hit_testing_and_bounds() {
         let mut cfg = AppConfig::default();
         let geom = switcher_tab_geometry();
-        assert!(geom.app_bottom <= 462.0);
+        assert!(geom.radial_bottom <= 462.0);
         assert_eq!(SettingsTab::Switcher.nav_label(), "Switcher");
         assert_eq!(SettingsTab::Switcher.header_title(), "3D Switcher");
 

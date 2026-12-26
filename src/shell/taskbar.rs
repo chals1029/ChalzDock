@@ -88,7 +88,7 @@ pub struct MonitorMetrics {
     pub work: RECT,
 }
 
-fn monitor_info(hmon: HMONITOR) -> Option<MONITORINFO> {
+pub(super) fn monitor_info(hmon: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()

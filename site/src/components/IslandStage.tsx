@@ -16,7 +16,7 @@ const OPEN_AT_MS = 1080;
 
 /**
  * Working model of a desktop: Island on the top edge, dock on the bottom one. Everything is a
- * real v1.9.6 render. Both Island styles are stacked on one plate, whose `clip-path` does the
+ * real ChalzDock render (`v196_*` captures). Both Island styles are stacked on one plate, whose `clip-path` does the
  * pill, hub, and notch shapes (see `.isl` in index.css). CSS transitions retarget from wherever
  * they are, so it can be interrupted.
  */
@@ -179,7 +179,7 @@ export function IslandStage() {
         </button>
       </div>
       <figcaption className="mt-3 text-center text-xs text-[var(--ink-muted)]">
-        Real v1.9.6 interface, sample data
+        Real ChalzDock interface, sample data
       </figcaption>
     </figure>
   );

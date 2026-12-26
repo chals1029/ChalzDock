@@ -34,6 +34,27 @@ pub enum SpotlightHotkey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum RadialSnapHotkey {
+    #[default]
+    CtrlAltW,
+    AltW,
+    CtrlShiftW,
+}
+
+impl RadialSnapHotkey {
+    pub const ALL: [Self; 3] = [Self::CtrlAltW, Self::AltW, Self::CtrlShiftW];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAltW => "Ctrl+Alt+W",
+            Self::AltW => "Alt+W",
+            Self::CtrlShiftW => "Ctrl+Shift+W",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemePreset {
     #[default]
     SmokedObsidian,
@@ -724,6 +745,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub global_shortcuts_enabled: bool,
     pub spotlight_hotkey: SpotlightHotkey,
+    #[serde(default = "default_true")]
+    pub radial_snap_enabled: bool,
+    #[serde(default)]
+    pub radial_snap_hotkey: RadialSnapHotkey,
     #[serde(default)]
     pub theme: ThemePreset,
     #[serde(default = "default_glass_tint")]
@@ -830,6 +855,8 @@ impl Default for AppConfig {
             start_unpinned_apps: Vec::new(),
             global_shortcuts_enabled: true,
             spotlight_hotkey: SpotlightHotkey::AltSpace,
+            radial_snap_enabled: true,
+            radial_snap_hotkey: RadialSnapHotkey::CtrlAltW,
             theme: ThemePreset::SmokedObsidian,
             glass_tint: 1.0,
             glass_refraction: 1.0,
@@ -1177,6 +1204,30 @@ mod tests {
         assert!(!restored.alt_tab_3d_enabled);
         assert!(!restored.global_shortcuts_enabled);
         assert_eq!(restored.spotlight_hotkey, SpotlightHotkey::CtrlSpace);
+    }
+
+    #[test]
+    fn radial_snap_defaults_on_for_legacy_configs_and_round_trips() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert!(legacy.radial_snap_enabled);
+        assert_eq!(legacy.radial_snap_hotkey, RadialSnapHotkey::CtrlAltW);
+
+        for (hotkey, name) in RadialSnapHotkey::ALL.into_iter().zip([
+            "ctrl_alt_w",
+            "alt_w",
+            "ctrl_shift_w",
+        ]) {
+            let config = AppConfig {
+                radial_snap_enabled: false,
+                radial_snap_hotkey: hotkey,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(config).unwrap();
+            assert_eq!(json["radial_snap_hotkey"], name);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert!(!restored.radial_snap_enabled);
+            assert_eq!(restored.radial_snap_hotkey, hotkey);
+        }
     }
 
     #[test]

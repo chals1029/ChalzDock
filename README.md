@@ -13,15 +13,15 @@
 </p>
 
 <p align="center">
-  <img src="site/public/screens/v196_island_hub.png" alt="ChalzDock v1.9.6 Home Hub with media, weather, live stats, AI usage, Creator Pulse, and eight more modules" width="100%" />
+  <img src="site/public/screens/v196_island_hub.png" alt="ChalzDock Home Hub with media, weather, live stats, AI usage, Creator Pulse, and eight more modules" width="100%" />
 </p>
 <p align="center">
-  <img src="site/public/screens/v196_dock_bar.png" alt="ChalzDock v1.9.6 dock with Exposé fanning out three sample windows" width="100%" />
+  <img src="site/public/screens/v196_dock_bar.png" alt="ChalzDock dock with Exposé fanning out three sample windows" width="100%" />
 </p>
 
 <p align="center">
   <a href="https://github.com/chals1029/ChalzDock/releases/latest"><b>Download</b></a> ·
-  <a href="#visual-showcase-v196">Showcase</a> ·
+  <a href="#visual-showcase-v197">Showcase</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#features--keyboard-shortcuts">Features &amp; Shortcuts</a> ·
   <a href="#building-from-source--architecture">Build</a> ·
@@ -30,7 +30,7 @@
 
 - **Dock:** Direct3D 11 HLSL Liquid Glass with Floating App Exposé. Click an icon with several windows to fan out live previews over your wallpaper.
 - **Island:** a **13-module Dynamic Island** plus QR Drop local Wi-Fi file transfer, shown as a floating pill or a flush **Top Notch**.
-- **Small:** one **~4.52 MiB** Rust executable (`ChalzDock.exe`) with no Electron, Chromium, WebView2, or `.NET` runtime.
+- **Small:** one **~4.60 MiB** Rust executable (`ChalzDock.exe`) with no Electron, Chromium, WebView2, or `.NET` runtime.
 - **Quiet:** frees idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
 - **Yours:** free, open source (`GPL-3.0-only`), and local-first, with no telemetry, cloud accounts, or ads.
 
@@ -88,9 +88,9 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ---
 
-## Visual Showcase (v1.9.6)
+## Visual Showcase (v1.9.7)
 
-**New in `v1.9.6`**
+**Introduced in `v1.9.6`**
 
 <p align="center">
   <img src="site/public/screens/v196_island_hub.png" alt="3-tier Bento Home Hub" width="100%" />
@@ -113,7 +113,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
   </tr>
 </table>
 
-<sub>Every image here is <code>v1.9.6</code>, rendered by the app's own drawing code with sample data. The windows inside Exposé are drawn samples.</sub>
+<sub>Every image here is rendered by the app's own drawing code with sample data. The windows inside Exposé are drawn samples.</sub>
 
 **More modules**
 
@@ -172,15 +172,15 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ## Features & Keyboard Shortcuts
 
-**Flagship in `v1.9.6` (3-Tier Dynamic Island Bento Hub, Customizable Island Style &amp; Creator Pulse):**
-- **3-Tier Dynamic Island Bento Home Hub (`318 DIP`):** Redesigned smoked-glass Bento layout with Featured Media &amp; 4-hour Weather row, Live Stats/AI/Creator Pulse mini-heatmap row, and two compact tool rows — dynamically spanning edge-to-edge with zero orphan slots across all visibility combinations.
-- **Customizable `Island Style` (`Dynamic Island` default | `Top Notch`):** Switch live in `Settings → Island` between the classic floating rounded pill (default) and a flush top-bezel MacBook notch (`y = 0`) that smoothly auto-minimizes into a `104×6` top-edge handle when idle so browser tabs stay clickable, with refined `5px` status dots and live Settings previews.
-- **Creator Pulse (Dynamic Island + optional Dock pill):** Full 12-month (52–53×7) GitHub contribution heatmap with localized `Jan–Dec` / `1月–12月` month labels, clickable YouTube (`@handle`) &amp; X (`@handle`) live counter cards, inline 3-field editor with smart profile-URL paste, and opt-in zero-traffic privacy.
+**Flagship in `v1.9.7` (Radial Window Manager &amp; Native Store/MSIX App Launching):**
+- **Radial Window Manager (`Ctrl+Alt+W`):** 2-ring Liquid Glass circular snapping wheel at cursor (Center Maximize, Inner 8 halves/quarters, Outer 8 thirds, Center, Prev/Next Monitor, Undo Snap, Minimize) with live translucent desktop snap-zone preview, hold-and-release or tap-and-click, customizable hotkey (`Ctrl+Alt+W` | `Alt+W` | `Ctrl+Shift+W`) in **Settings → Switcher**, and `0%` idle CPU (`10s` lazy GPU reap).
+- **Native Store/MSIX App Launching &amp; Pin Self-Healing:** Replaces `cmd /c start` with native `ShellExecuteExW` + `IApplicationActivationManager` fallback, self-healing legacy `WindowsApps` / `TaskBar` Store pins (such as Spotify) to `shell:AppsFolder\<AUMID>` and deduplicating Start Menu entries.
 
 **Earlier highlights:**
+- **3-Tier Dynamic Island Bento Home Hub, Island Style &amp; Creator Pulse (`v1.9.6`):** Redesigned `318 DIP` smoked-glass Bento layout with dynamic reflow; live `Island Style` switching (`Dynamic Island` default | `Top Notch` flush bezel with `104×6` idle handle); and opt-in **Creator Pulse** with a 12-month GitHub heatmap plus clickable YouTube &amp; X counter cards.
 - **Simplified Chinese (`zh-CN`) Localization Polish (`v1.9.5` — Issue #4):** Refined opacity labels (`不透明度`), unified Dock terminology (`程序坞`), compact battery pill countdowns (`剩 {h}时{m}分` / `剩 {m} 分`), and half-width Keep Awake parenthesis formatting.
 - **Lossless Static Wallpaper Picker &amp; ChalzWall Bridge (`Settings → Surface`):** Non-blocking WIC image picker with EXIF auto-rotation (`WICBitmapCacheOnLoad`), `32bppPBGRA` alpha compositing, and atomic transcoding to a lossless 24-bpp BMP for Windows without running a background wallpaper renderer — applying `Fill` | `Fit` | `Center` via native `IDesktopWallpaper::SetPosition` (preserving solid-color, slideshow, and multi-monitor setups), instant Liquid Glass refresh, and 1-click **ChalzWall** live-video companion launch (with `chalzwall.vercel.app` fallback).
-- **Embedded UI Localization (i18n) &amp; Simplified Chinese (`v1.9.3`, `zh-CN` — Issue #4):** Compile-time embedded `en.json` and `zh-CN.json` catalogs (**1,015 keys**, exact key &amp; placeholder parity, zero runtime files or network reads, single standalone EXE preserved) with automatic Windows OS language detection (`GetUserDefaultUILanguage()`), instant live switching (**Auto | EN | 中文**) in `Settings → General → SYSTEM` with no restart, authentic `zh-cn` DirectWrite glyph shaping, CJK-aware Ticker width estimation, and full localization across Settings, Dock, App Menu, Start Menu, Spotlight, Dynamic Island (all 8 subviews), Control Center, System Monitor, Clock, Tray, Run, Stack, Exposé, Preview, Clipboard, and toasts.
+- **Embedded UI Localization (i18n) &amp; Simplified Chinese (`v1.9.3`, `zh-CN` — Issue #4):** Compile-time embedded `en.json` and `zh-CN.json` catalogs (**1,040 keys**, exact key &amp; placeholder parity, zero runtime files or network reads, single standalone EXE preserved) with automatic Windows OS language detection (`GetUserDefaultUILanguage()`), instant live switching (**Auto | EN | 中文**) in `Settings → General → SYSTEM` with no restart, authentic `zh-cn` DirectWrite glyph shaping, CJK-aware Ticker width estimation, and full localization across Settings, Dock, App Menu, Start Menu, Spotlight, Dynamic Island (all 8 subviews), Control Center, System Monitor, Clock, Tray, Run, Stack, Exposé, Preview, Clipboard, and toasts.
 - **Hide/Show Dock Elements:** Toggle `System Monitor`, `Clock`, `Start Button`, `Search`, `Control Center`, `System Tray`, and `Recycle Bin` in `Settings → Widgets → DOCK ELEMENTS` (plus right-click shortcut on Dock widgets jumping straight to Widgets), cleanly collapsing width/height across all 4 Dock edges with zero orphan dividers or icon overlap.
 - **Richer App Right-Click Menu (Dock, Start Menu &amp; Spotlight):** Added `Run as Administrator` (preserving `.lnk` arguments &amp; working directory), `Open File Location` (Explorer `/select`), and `Pin to ChalzDock Start` / `Unpin from ChalzDock Start` across Dock icons, Start Menu tiles, and Spotlight app rows — with cursor-anchored high-DPI clamping, target-scoped pin identity, and atomic config save/rollback.
 - **Customizable Dynamic Island Hub &amp; Auto-Reflow:** Per-module visibility toggles in `Settings → Widgets → ISLAND HUB MODULES` (`Stats`, `Screen Time`, `File Converter`, `Alerts`, `Web Search`, `Status Ticker`, `Battery Health`) plus honoring `LIVE WIDGETS` (`Off`/`Dock`) in Hub; auto-reflows into 1–3 compact rows, skips hidden modules on scroll, keeps Dock-only widget clicks working cleanly, and adds an empty-Hub recovery card.
@@ -204,6 +204,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 | **Spotlight Unit Converter &amp; Commands** | `Alt+Space` | Offline unit, data, and CSS conversions, system actions, web search, and verified `kill <app>` |
 | **3D Liquid Glass Alt-Tab Cinema Wall** | `Alt+Tab` | Hardware-accelerated curved D3D11 3D window switcher with live GPU thumbnails and custom tilt/scale/dim/reflections |
 | **Liquid Glass Clipboard Manager** | `Ctrl+Alt+V` | 40-item / 8-image in-memory history honoring Windows clipboard exclusion formats, live search, pin/delete, and auto-paste |
+| **Radial Window Manager** | `Ctrl+Alt+W` | 2-ring Liquid Glass snapping wheel at cursor (halves, quarters, thirds, center, prev/next monitor, undo, minimize) with live translucent desktop snap-zone preview |
 | **DWM Keyboard Window Snapping** | `Ctrl+Alt+Arrows / 1–4 / 0 / Enter` | Flush halves, quadrants, center, and maximize/restore with DWM invisible-border compensation |
 | **Screen OCR / Color Picker / Region Snip** | `Ctrl+Alt+O` · `P` · `S` | Offline WinRT OCR text extraction, pixel-accurate HEX/RGB Color Picker, and Region Snip directly to Island Shelf |
 | **Privacy, Tray &amp; Self-Updater** | Built-in | Live mic privacy alerts + orange indicator dot + 1-click mute all mics, Win10 native tray support, and 1-click self-updater |
@@ -246,7 +247,7 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 <summary>Runtime &amp; worker architecture</summary>
 
 ```text
-ChalzDock.exe (~4.52 MiB · Single Native Rust EXE)
+ChalzDock.exe (~4.60 MiB · Single Native Rust EXE)
  ├── --watchdog mode     -> Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
  └── Main UI thread
       ├── Win32 Event Loop  (DwmFlush VSync -> 55ms Visualizers -> 150ms MsgWait idle sleep)
@@ -269,8 +270,7 @@ ChalzDock.exe (~4.52 MiB · Single Native Rust EXE)
 ## Privacy & License
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), Creator Pulse (opt-in, when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
-- **Release verification (`v1.9.6`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
-  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,742,144` bytes (`4.52 MiB`)
-  - **SHA-256:** `594808D5FA797CA4A4F0F6210F742250909F7FB6A75414C47A22F75BA37F6B71` ([GitHub Releases `v1.9.6`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.6))
+- **Release verification (`v1.9.7`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** Verify exact size and `SHA256SUMS.txt` published alongside the binary on [GitHub Releases `v1.9.7`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.7).
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).

@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod clock_popup;
 pub mod expose_popup;
 pub mod preview_popup;
+pub mod radial_snap;
 pub mod run_popup;
 pub mod screen_tools;
 pub mod settings_popup;
