@@ -1,7 +1,7 @@
 use crate::config::StartPinnedApp;
 use crate::i18n::{tr, tr_fmt};
 use crate::shell::icons::{extract_icon, RawIcon};
-use crate::shell::windows::DockAppItem;
+use crate::shell::windows::{apps_folder_id, extract_package_family, DockAppItem};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -41,6 +41,7 @@ pub struct AppEntry {
     pub is_system: bool,
     name_lower: String,
     subtitle_lower: String,
+    package_family: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -94,6 +95,13 @@ impl Drop for IconWorker {
 struct StartPinRules {
     pinned: Vec<StartPinnedApp>,
     unpinned: Vec<String>,
+    /// Legacy non-AppsFolder Store pins (e.g. TaskBar `.lnk` or `WindowsApps\...`) that were
+    /// unpinned, keyed by `(package_family_lower, name_lower)` so scanned `AppsFolder` entries
+    /// stay unpinned without conflating distinct apps in a multi-app package.
+    unpinned_store_apps: Vec<(String, String)>,
+    /// Pre-heal legacy targets recorded in memory on startup (`pin.id` or canonical healed
+    /// target -> original legacy `launch_target`), never persisted to `pinned.json`.
+    legacy_targets: HashMap<String, String>,
 }
 
 /// Normalizes a launch target path/URI for stable cross-reload Start pin identity.
@@ -132,6 +140,36 @@ fn entry_dedupe_key(id: &str, target: &str, name_lower: &str) -> String {
     stable_start_pin_key(id, target, name_lower)
 }
 
+fn same_store_app_identity(
+    a_target: &str,
+    a_name_lower: &str,
+    a_family: Option<&str>,
+    b_target: &str,
+    b_name_lower: &str,
+    b_family: Option<&str>,
+) -> bool {
+    let fam_a = a_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| extract_package_family(a_target));
+    let fam_b = b_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| extract_package_family(b_target));
+    let (Some(fam_a), Some(fam_b)) = (fam_a, fam_b) else {
+        return false;
+    };
+    if fam_a != fam_b {
+        return false;
+    }
+    if let (Some(id_a), Some(id_b)) = (apps_folder_id(a_target), apps_folder_id(b_target)) {
+        return id_a.eq_ignore_ascii_case(id_b);
+    }
+    !a_name_lower.is_empty() && a_name_lower == b_name_lower
+}
+
 fn same_app_identity(
     a_id: &str,
     a_target: &str,
@@ -143,7 +181,8 @@ fn same_app_identity(
     let at = canonical_target_key(a_target);
     let bt = canonical_target_key(b_target);
     if !at.is_empty() && !bt.is_empty() {
-        return at == bt;
+        return at == bt
+            || same_store_app_identity(a_target, a_name_lower, None, b_target, b_name_lower, None);
     }
     if !a_id.is_empty() && !b_id.is_empty() && a_id.eq_ignore_ascii_case(b_id) {
         return true;
@@ -161,16 +200,104 @@ fn is_legacy_unpin_unambiguous(
     (by_name == 1 && by_id <= 1) || (by_id == 1 && by_name <= 1)
 }
 
+fn legacy_windows_apps_rule_matches_store_app(
+    rule_target: &str,
+    entry_target: &str,
+    entry_name_lower: &str,
+    entry_family: &str,
+) -> bool {
+    if apps_folder_id(rule_target).is_some()
+        || extract_package_family(rule_target).as_deref() != Some(entry_family)
+    {
+        return false;
+    }
+    let stem = Path::new(rule_target)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let app_id_lower = apps_folder_id(entry_target)
+        .and_then(|id| id.split_once('!').map(|(_, app)| app.to_ascii_lowercase()));
+    !stem.is_empty()
+        && (stem == entry_name_lower
+            || app_id_lower.as_deref() == Some(stem.as_str())
+            || (!entry_name_lower.is_empty()
+                && (stem.contains(entry_name_lower) || entry_name_lower.contains(&stem))))
+}
+
+fn unpin_rule_matches_item_with_legacy(
+    raw_rule: &str,
+    item: &DockAppItem,
+    extra_keys: &[String],
+    legacy_targets: &HashMap<String, String>,
+) -> bool {
+    let key = raw_rule.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    let target = canonical_item_target(item);
+    let stable_key = stable_start_pin_key(&item.id, &target, &item.name);
+    if key == stable_key || extra_keys.iter().any(|ek| ek == &key) {
+        return true;
+    }
+    let norm_target = canonical_target_key(&target);
+    let legacy_target = legacy_targets
+        .get(&item.id)
+        .or_else(|| legacy_targets.get(&norm_target))
+        .map(String::as_str);
+    if let Some(lt) = legacy_target {
+        if key == stable_start_pin_key(&item.id, lt, &item.name)
+            || key.strip_prefix("target:") == Some(canonical_target_key(lt).as_str())
+        {
+            return true;
+        }
+    }
+    if let Some(t) = key.strip_prefix("target:") {
+        let item_family = item
+            .package_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .or_else(|| extract_package_family(&target));
+        if let Some(ref fam) = item_family {
+            let name_lower = item.name.to_ascii_lowercase();
+            if legacy_windows_apps_rule_matches_store_app(t, &target, &name_lower, fam) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn matches_unpin_rule(
     id: &str,
     target: &str,
     name_lower: &str,
+    package_family: Option<&str>,
     unpinned: &[String],
+    unpinned_store_apps: &[(String, String)],
     name_counts: &HashMap<String, usize>,
     id_counts: &HashMap<String, usize>,
 ) -> bool {
     let target_norm = canonical_target_key(target);
     let id_lower = id.trim().to_ascii_lowercase();
+    let entry_family = package_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| extract_package_family(target));
+
+    if let Some(ref fam) = entry_family {
+        if !name_lower.is_empty()
+            && unpinned_store_apps
+                .iter()
+                .any(|(u_fam, u_name)| u_fam == fam && u_name == name_lower)
+        {
+            return true;
+        }
+    }
+
     for raw in unpinned {
         let key = raw.trim().to_ascii_lowercase();
         if key.is_empty() {
@@ -179,6 +306,14 @@ fn matches_unpin_rule(
         if let Some(t) = key.strip_prefix("target:") {
             if !target_norm.is_empty() && target_norm == t {
                 return true;
+            }
+            if let Some(ref fam) = entry_family {
+                // Only match legacy non-AppsFolder Store target rules (e.g. WindowsApps\...\App.exe)
+                // by package family; explicit AppsFolder rules require exact AUMID match above so
+                // multi-app packages never conflate.
+                if legacy_windows_apps_rule_matches_store_app(t, target, name_lower, fam) {
+                    return true;
+                }
             }
         } else if let Some(rule_id) = key.strip_prefix("id:") {
             if !id_lower.is_empty() && id_lower == rule_id {
@@ -233,20 +368,41 @@ impl AppCatalog {
         Self::start_with_pins(pinned, &[], &[])
     }
 
+    #[allow(dead_code)]
     pub fn start_with_pins(
         pinned: &[DockAppItem],
         start_pinned: &[StartPinnedApp],
         start_unpinned: &[String],
     ) -> Self {
-        let catalog = Self::build_initial(pinned, start_pinned, start_unpinned);
+        Self::start_with_pins_and_legacy(pinned, start_pinned, start_unpinned, &HashMap::new())
+    }
+
+    pub fn start_with_pins_and_legacy(
+        pinned: &[DockAppItem],
+        start_pinned: &[StartPinnedApp],
+        start_unpinned: &[String],
+        legacy_targets: &HashMap<String, String>,
+    ) -> Self {
+        let catalog =
+            Self::build_initial_with_legacy(pinned, start_pinned, start_unpinned, legacy_targets);
         catalog.spawn_scan(scan_installed_apps);
         catalog
     }
 
+    #[cfg(test)]
     fn build_initial(
         pinned: &[DockAppItem],
         start_pinned: &[StartPinnedApp],
         start_unpinned: &[String],
+    ) -> Self {
+        Self::build_initial_with_legacy(pinned, start_pinned, start_unpinned, &HashMap::new())
+    }
+
+    pub(crate) fn build_initial_with_legacy(
+        pinned: &[DockAppItem],
+        start_pinned: &[StartPinnedApp],
+        start_unpinned: &[String],
+        legacy_targets: &HashMap<String, String>,
     ) -> Self {
         let mut name_counts: HashMap<String, usize> = HashMap::new();
         let mut id_counts: HashMap<String, usize> = HashMap::new();
@@ -269,19 +425,92 @@ impl AppCatalog {
             }
         }
 
+        let mut stored_legacy_targets: HashMap<String, String> = HashMap::new();
         let mut initial = Vec::new();
         let mut seen = HashSet::new();
+        let mut unpinned_store_apps: Vec<(String, String)> = Vec::new();
+        for p in pinned {
+            let name_lower = p.name.to_ascii_lowercase();
+            let target = canonical_item_target(p);
+            let norm_target = canonical_target_key(&target);
+            let legacy_target = legacy_targets
+                .get(&p.id)
+                .or_else(|| legacy_targets.get(&norm_target))
+                .map(String::as_str);
+            if let Some(lt) = legacy_target {
+                stored_legacy_targets.insert(p.id.clone(), lt.to_string());
+                if !norm_target.is_empty() {
+                    stored_legacy_targets.insert(norm_target.clone(), lt.to_string());
+                }
+            }
+            let pkg_family = p
+                .package_family
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .or_else(|| extract_package_family(&target))
+                .or_else(|| legacy_target.and_then(extract_package_family));
+            let matches_current = matches_unpin_rule(
+                &p.id,
+                &target,
+                &name_lower,
+                pkg_family.as_deref(),
+                start_unpinned,
+                &unpinned_store_apps,
+                &name_counts,
+                &id_counts,
+            );
+            let matches_legacy = legacy_target.is_some_and(|lt| {
+                matches_unpin_rule(
+                    &p.id,
+                    lt,
+                    &name_lower,
+                    pkg_family.as_deref(),
+                    start_unpinned,
+                    &unpinned_store_apps,
+                    &name_counts,
+                    &id_counts,
+                )
+            });
+            let is_legacy_non_apps_folder = apps_folder_id(&target).is_none()
+                || legacy_target.is_some_and(|lt| apps_folder_id(lt).is_none());
+            if is_legacy_non_apps_folder && (matches_current || matches_legacy) {
+                if let Some(fam) = pkg_family {
+                    if !name_lower.is_empty()
+                        && !unpinned_store_apps
+                            .iter()
+                            .any(|(f, n)| f == &fam && n == &name_lower)
+                    {
+                        unpinned_store_apps.push((fam, name_lower));
+                    }
+                }
+            }
+        }
 
         for sp in start_pinned {
             let name_lower = sp.name.to_ascii_lowercase();
+            let sp_family = extract_package_family(&sp.target);
             if matches_unpin_rule(
                 &sp.id,
                 &sp.target,
                 &name_lower,
+                sp_family.as_deref(),
                 start_unpinned,
+                &unpinned_store_apps,
                 &name_counts,
                 &id_counts,
             ) {
+                if let Some(fam) = sp_family {
+                    if apps_folder_id(&sp.target).is_none()
+                        && !name_lower.is_empty()
+                        && !unpinned_store_apps
+                            .iter()
+                            .any(|(f, n)| f == &fam && n == &name_lower)
+                    {
+                        unpinned_store_apps.push((fam, name_lower));
+                    }
+                }
                 continue;
             }
             let dedupe = entry_dedupe_key(&sp.id, &sp.target, &name_lower);
@@ -296,6 +525,7 @@ impl AppCatalog {
                     is_system: false,
                     name_lower,
                     subtitle_lower: pinned_subtitle_lower(pinned_sub),
+                    package_family: sp_family,
                 });
             }
         }
@@ -303,18 +533,55 @@ impl AppCatalog {
         for p in pinned {
             let name_lower = p.name.to_ascii_lowercase();
             let target = canonical_item_target(p);
-            if matches_unpin_rule(
+            let norm_target = canonical_target_key(&target);
+            let legacy_target = stored_legacy_targets
+                .get(&p.id)
+                .or_else(|| stored_legacy_targets.get(&norm_target))
+                .map(String::as_str);
+            let pkg_family = p
+                .package_family
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .or_else(|| extract_package_family(&target))
+                .or_else(|| legacy_target.and_then(extract_package_family));
+            let is_unpinned = matches_unpin_rule(
                 &p.id,
                 &target,
                 &name_lower,
+                pkg_family.as_deref(),
                 start_unpinned,
+                &unpinned_store_apps,
                 &name_counts,
                 &id_counts,
-            ) {
+            ) || legacy_target.is_some_and(|lt| {
+                matches_unpin_rule(
+                    &p.id,
+                    lt,
+                    &name_lower,
+                    pkg_family.as_deref(),
+                    start_unpinned,
+                    &unpinned_store_apps,
+                    &name_counts,
+                    &id_counts,
+                )
+            });
+            if is_unpinned {
                 continue;
             }
             let dedupe = entry_dedupe_key(&p.id, &target, &name_lower);
-            if seen.insert(dedupe) {
+            let already_present = initial.iter().any(|e| {
+                same_store_app_identity(
+                    &e.target,
+                    &e.name_lower,
+                    e.package_family.as_deref(),
+                    &target,
+                    &name_lower,
+                    pkg_family.as_deref(),
+                )
+            });
+            if !already_present && seen.insert(dedupe) {
                 let pinned_sub = tr("catalog.pinned_app");
                 initial.push(AppEntry {
                     id: p.id.clone(),
@@ -325,6 +592,7 @@ impl AppCatalog {
                     is_system: false,
                     name_lower,
                     subtitle_lower: pinned_subtitle_lower(pinned_sub),
+                    package_family: pkg_family,
                 });
             }
         }
@@ -341,10 +609,52 @@ impl AppCatalog {
             pin_rules: Arc::new(Mutex::new(StartPinRules {
                 pinned: start_pinned.to_vec(),
                 unpinned: start_unpinned.to_vec(),
+                unpinned_store_apps,
+                legacy_targets: stored_legacy_targets,
             })),
             recent: load_recent(),
             ..Self::default()
         }
+    }
+
+    /// Returns true if a persisted `start_unpinned_apps` rule refers to `item`, including any
+    /// pre-heal legacy target or legacy `WindowsApps\<family>` target for the same Store app.
+    pub fn unpin_rule_matches_item(&self, raw_rule: &str, item: &DockAppItem) -> bool {
+        let Ok(rules) = self.pin_rules.lock() else {
+            return unpin_rule_matches_item_with_legacy(raw_rule, item, &[], &HashMap::new());
+        };
+        unpin_rule_matches_item_with_legacy(raw_rule, item, &[], &rules.legacy_targets)
+    }
+
+    /// Returns true if a persisted `StartPinnedApp` entry refers to `item`, including healed
+    /// Store identities and pre-heal legacy targets.
+    pub fn start_pin_matches_item(&self, sp: &StartPinnedApp, item: &DockAppItem) -> bool {
+        let name_l = item.name.to_ascii_lowercase();
+        let target = canonical_item_target(item);
+        let sp_nl = sp.name.to_ascii_lowercase();
+        if same_app_identity(&sp.id, &sp.target, &sp_nl, &item.id, &target, &name_l)
+            || same_store_app_identity(
+                &sp.target,
+                &sp_nl,
+                None,
+                &target,
+                &name_l,
+                item.package_family.as_deref(),
+            )
+        {
+            return true;
+        }
+        let norm_target = canonical_target_key(&target);
+        if let Ok(rules) = self.pin_rules.lock() {
+            if let Some(lt) = rules
+                .legacy_targets
+                .get(&item.id)
+                .or_else(|| rules.legacy_targets.get(&norm_target))
+            {
+                return same_app_identity(&sp.id, &sp.target, &sp_nl, &item.id, lt, &name_l);
+            }
+        }
+        false
     }
 
     pub fn is_start_pinned(&self, item: &DockAppItem) -> bool {
@@ -354,7 +664,16 @@ impl AppCatalog {
             return false;
         };
         list.iter().any(|e| {
-            e.is_pinned && same_app_identity(&e.id, &e.target, &e.name_lower, &item.id, &target, &name_l)
+            e.is_pinned
+                && (same_app_identity(&e.id, &e.target, &e.name_lower, &item.id, &target, &name_l)
+                    || same_store_app_identity(
+                        &e.target,
+                        &e.name_lower,
+                        e.package_family.as_deref(),
+                        &target,
+                        &name_l,
+                        item.package_family.as_deref(),
+                    ))
         })
     }
 
@@ -362,50 +681,15 @@ impl AppCatalog {
         let name_l = item.name.to_ascii_lowercase();
         let target = canonical_item_target(item);
         let stable_key = stable_start_pin_key(&item.id, &target, &item.name);
+        let item_family = item
+            .package_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .or_else(|| extract_package_family(&target));
 
-        if let Ok(mut rules) = self.pin_rules.lock() {
-            if pinned {
-                rules.unpinned.retain(|k| {
-                    let kl = k.trim().to_ascii_lowercase();
-                    kl != stable_key
-                });
-                if !rules.pinned.iter().any(|sp| {
-                    same_app_identity(
-                        &sp.id,
-                        &sp.target,
-                        &sp.name.to_ascii_lowercase(),
-                        &item.id,
-                        &target,
-                        &name_l,
-                    )
-                }) {
-                    rules.pinned.push(StartPinnedApp {
-                        id: item.id.clone(),
-                        name: item.name.clone(),
-                        target: target.clone(),
-                    });
-                }
-            } else {
-                rules.pinned.retain(|sp| {
-                    !same_app_identity(
-                        &sp.id,
-                        &sp.target,
-                        &sp.name.to_ascii_lowercase(),
-                        &item.id,
-                        &target,
-                        &name_l,
-                    )
-                });
-                if !rules
-                    .unpinned
-                    .iter()
-                    .any(|k| k.trim().eq_ignore_ascii_case(&stable_key))
-                {
-                    rules.unpinned.push(stable_key);
-                }
-            }
-        }
-
+        let mut extra_keys: Vec<String> = Vec::new();
         if let Ok(mut list) = self.entries.lock() {
             let mut matched = false;
             for entry in list.iter_mut() {
@@ -416,7 +700,18 @@ impl AppCatalog {
                     &item.id,
                     &target,
                     &name_l,
+                ) || same_store_app_identity(
+                    &entry.target,
+                    &entry.name_lower,
+                    entry.package_family.as_deref(),
+                    &target,
+                    &name_l,
+                    item_family.as_deref(),
                 ) {
+                    let entry_key = stable_start_pin_key(&entry.id, &entry.target, &entry.name);
+                    if entry_key != stable_key && !extra_keys.contains(&entry_key) {
+                        extra_keys.push(entry_key);
+                    }
                     entry.is_pinned = pinned;
                     if pinned && entry.subtitle.is_empty() {
                         let pinned_sub = tr("catalog.pinned_app");
@@ -432,11 +727,12 @@ impl AppCatalog {
                     id: item.id.clone(),
                     name: item.name.clone(),
                     subtitle: pinned_sub.to_string(),
-                    target,
+                    target: target.clone(),
                     is_pinned: true,
                     is_system: false,
-                    name_lower: name_l,
+                    name_lower: name_l.clone(),
                     subtitle_lower: pinned_subtitle_lower(pinned_sub),
+                    package_family: item_family.clone(),
                 });
             }
             list.sort_by(|a, b| {
@@ -446,8 +742,108 @@ impl AppCatalog {
                     .then_with(|| canonical_target_key(&a.target).cmp(&canonical_target_key(&b.target)))
             });
         }
+
+        if let Ok(mut rules) = self.pin_rules.lock() {
+            let norm_target = canonical_target_key(&target);
+            let legacy_target = rules
+                .legacy_targets
+                .get(&item.id)
+                .or_else(|| rules.legacy_targets.get(&norm_target))
+                .cloned();
+            if pinned {
+                let legacy_snapshot = rules.legacy_targets.clone();
+                rules.unpinned.retain(|k| {
+                    !unpin_rule_matches_item_with_legacy(k, item, &extra_keys, &legacy_snapshot)
+                });
+                if let Some(ref fam) = item_family {
+                    rules
+                        .unpinned_store_apps
+                        .retain(|(f, n)| !(f == fam && n == &name_l));
+                }
+                if !rules.pinned.iter().any(|sp| {
+                    let sp_nl = sp.name.to_ascii_lowercase();
+                    same_app_identity(&sp.id, &sp.target, &sp_nl, &item.id, &target, &name_l)
+                        || same_store_app_identity(
+                            &sp.target,
+                            &sp_nl,
+                            None,
+                            &target,
+                            &name_l,
+                            item_family.as_deref(),
+                        )
+                        || legacy_target.as_deref().is_some_and(|lt| {
+                            same_app_identity(&sp.id, &sp.target, &sp_nl, &item.id, lt, &name_l)
+                        })
+                }) {
+                    rules.pinned.push(StartPinnedApp {
+                        id: item.id.clone(),
+                        name: item.name.clone(),
+                        target: target.clone(),
+                    });
+                }
+            } else {
+                rules.pinned.retain(|sp| {
+                    let sp_nl = sp.name.to_ascii_lowercase();
+                    !(same_app_identity(&sp.id, &sp.target, &sp_nl, &item.id, &target, &name_l)
+                        || same_store_app_identity(
+                            &sp.target,
+                            &sp_nl,
+                            None,
+                            &target,
+                            &name_l,
+                            item_family.as_deref(),
+                        )
+                        || legacy_target.as_deref().is_some_and(|lt| {
+                            same_app_identity(&sp.id, &sp.target, &sp_nl, &item.id, lt, &name_l)
+                        }))
+                });
+                for key in std::iter::once(stable_key).chain(extra_keys) {
+                    if !rules
+                        .unpinned
+                        .iter()
+                        .any(|k| k.trim().eq_ignore_ascii_case(&key))
+                    {
+                        rules.unpinned.push(key);
+                    }
+                }
+                if let Some(fam) = item_family {
+                    if (apps_folder_id(&target).is_none()
+                        || legacy_target
+                            .as_deref()
+                            .is_some_and(|lt| apps_folder_id(lt).is_none()))
+                        && !name_l.is_empty()
+                        && !rules
+                            .unpinned_store_apps
+                            .iter()
+                            .any(|(f, n)| f == &fam && n == &name_l)
+                    {
+                        rules.unpinned_store_apps.push((fam, name_l));
+                    }
+                }
+            }
+        }
+
         self.entries_version
             .store(next_catalog_version(), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scan_apps_folder_entry_for_test(&self, name: &str, aumid: &str) {
+        let target = format!("shell:AppsFolder\\{aumid}");
+        let package_family = extract_package_family(&target);
+        let entry = AppEntry {
+            id: format!("apps:{}", aumid.to_ascii_lowercase()),
+            name: name.to_string(),
+            subtitle: "Microsoft Store app".into(),
+            target,
+            is_pinned: false,
+            is_system: false,
+            name_lower: name.to_ascii_lowercase(),
+            subtitle_lower: "microsoft store app".into(),
+            package_family,
+        };
+        let handle = self.spawn_scan(move || vec![entry]);
+        handle.join().unwrap();
     }
 
     fn spawn_scan(
@@ -478,24 +874,55 @@ impl AppCatalog {
 
                 for mut item in scanned {
                     let dedupe = entry_dedupe_key(&item.id, &item.target, &item.name_lower);
+                    if let Some(existing_entry) = list.iter_mut().find(|e| {
+                        same_store_app_identity(
+                            &e.target,
+                            &e.name_lower,
+                            e.package_family.as_deref(),
+                            &item.target,
+                            &item.name_lower,
+                            item.package_family.as_deref(),
+                        )
+                    }) {
+                        if apps_folder_id(&existing_entry.target).is_none()
+                            && apps_folder_id(&item.target).is_some()
+                        {
+                            existing_entry.target = item.target.clone();
+                        }
+                        if existing_entry.package_family.is_none() {
+                            existing_entry.package_family = item.package_family.clone();
+                        }
+                        existing.insert(dedupe);
+                        continue;
+                    }
                     if existing.insert(dedupe) {
                         let explicitly_unpinned = matches_unpin_rule(
                             &item.id,
                             &item.target,
                             &item.name_lower,
+                            item.package_family.as_deref(),
                             &rules_snap.unpinned,
+                            &rules_snap.unpinned_store_apps,
                             &name_counts,
                             &id_counts,
                         );
                         let explicitly_pinned = !explicitly_unpinned
                             && rules_snap.pinned.iter().any(|sp| {
+                                let sp_nl = sp.name.to_ascii_lowercase();
                                 same_app_identity(
                                     &sp.id,
                                     &sp.target,
-                                    &sp.name.to_ascii_lowercase(),
+                                    &sp_nl,
                                     &item.id,
                                     &item.target,
                                     &item.name_lower,
+                                ) || same_store_app_identity(
+                                    &sp.target,
+                                    &sp_nl,
+                                    None,
+                                    &item.target,
+                                    &item.name_lower,
+                                    item.package_family.as_deref(),
                                 )
                             });
                         item.is_pinned = explicitly_pinned;
@@ -936,6 +1363,7 @@ fn builtin_entries_for_locale(locale: crate::i18n::Locale) -> Vec<AppEntry> {
                 is_system: true,
                 name_lower,
                 subtitle_lower,
+                package_family: None,
             }
         })
         .collect()
@@ -1050,15 +1478,18 @@ fn scan_apps_folder() -> Vec<AppEntry> {
             } else {
                 "Application"
             };
+            let target = format!("shell:AppsFolder\\{aumid}");
+            let package_family = extract_package_family(&target);
             out.push(AppEntry {
                 id: format!("apps:{}", aumid.to_ascii_lowercase()),
                 name,
                 subtitle: subtitle.to_string(),
-                target: format!("shell:AppsFolder\\{aumid}"),
+                target,
                 is_pinned: false,
                 is_system: false,
                 name_lower: lower,
                 subtitle_lower: subtitle.to_ascii_lowercase(),
+                package_family,
             });
         }
     }
@@ -1120,6 +1551,7 @@ fn walk_links(dir: &Path, out: &mut Vec<AppEntry>, depth: usize) {
             }
             let target = path.to_string_lossy().to_string();
             let norm_target = canonical_target_key(&target);
+            let package_family = extract_package_family(&target);
             out.push(AppEntry {
                 id: format!("lnk:{norm_target}"),
                 name,
@@ -1129,6 +1561,7 @@ fn walk_links(dir: &Path, out: &mut Vec<AppEntry>, depth: usize) {
                 is_system: false,
                 name_lower: lower,
                 subtitle_lower: "application".to_string(),
+                package_family,
             });
         }
     }
@@ -2048,6 +2481,7 @@ mod tests {
                 is_system: false,
                 name_lower: "steps recorder".into(),
                 subtitle_lower: "application".into(),
+                package_family: None,
             },
             AppEntry {
                 id: "lnk:install additional".into(),
@@ -2058,6 +2492,7 @@ mod tests {
                 is_system: false,
                 name_lower: "install additional...".into(),
                 subtitle_lower: "application".into(),
+                package_family: None,
             },
             AppEntry {
                 id: "apps:yappity".into(),
@@ -2068,6 +2503,7 @@ mod tests {
                 is_system: false,
                 name_lower: "yappity".into(),
                 subtitle_lower: "microsoft store app".into(),
+                package_family: Some("yappity_example".into()),
             },
             AppEntry {
                 id: "apps:microsoft.windowsstore".into(),
@@ -2078,6 +2514,7 @@ mod tests {
                 is_system: false,
                 name_lower: "microsoft store".into(),
                 subtitle_lower: "microsoft store app".into(),
+                package_family: Some("microsoft.windowsstore_8wekyb3d8bbwe".into()),
             },
         ];
         *catalog.entries.lock().unwrap() = entries;
@@ -2170,6 +2607,7 @@ mod tests {
                     is_system: false,
                     name_lower: "terminal".into(),
                     subtitle_lower: "application".into(),
+                    package_family: None,
                 },
                 AppEntry {
                     id: r"lnk:c:\toolsb\terminal.exe".into(),
@@ -2180,6 +2618,7 @@ mod tests {
                     is_system: false,
                     name_lower: "terminal".into(),
                     subtitle_lower: "application".into(),
+                    package_family: None,
                 },
             ]
         });
@@ -2247,5 +2686,300 @@ mod tests {
         assert_eq!(en_ids, vec!["sys:calculator", "sys:windows settings"]);
         assert_eq!(en_recents[0].name, "Calculator");
         assert_eq!(en_recents[1].name, "Windows Settings");
+    }
+
+    #[test]
+    fn store_pin_deduplicates_against_apps_folder_scan_without_collapsing_multi_app_packages() {
+        let spotify_family = "spotifyab.spotifymusic_zpdnekdrzrea0";
+        let spotify_aumid_target =
+            r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".to_string();
+
+        // Legacy Dock pin using a TaskBar .lnk with package_family + another using WindowsApps exe
+        let pinned_lnk = DockAppItem {
+            id: "pin:spotify".into(),
+            name: "Spotify".into(),
+            launch_target: r"C:\Users\Example\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Spotify.lnk".into(),
+            exe_path: String::new(),
+            package_family: Some(spotify_family.into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let pinned_xbox_home = DockAppItem {
+            id: "pin:xbox_home".into(),
+            name: "Xbox Home".into(),
+            launch_target: r"shell:AppsFolder\Microsoft.Xbox_example!Home".into(),
+            exe_path: String::new(),
+            package_family: Some("microsoft.xbox_example".into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+
+        let cat = AppCatalog::build_initial(&[pinned_lnk.clone(), pinned_xbox_home], &[], &[]);
+        let spotify_target_for_scan = spotify_aumid_target.clone();
+        let handle = cat.spawn_scan(move || {
+            vec![
+                AppEntry {
+                    id: "apps:spotifyab.spotifymusic_zpdnekdrzrea0!spotify".into(),
+                    name: "Spotify".into(),
+                    subtitle: "Microsoft Store app".into(),
+                    target: spotify_target_for_scan,
+                    is_pinned: false,
+                    is_system: false,
+                    name_lower: "spotify".into(),
+                    subtitle_lower: "microsoft store app".into(),
+                    package_family: Some(spotify_family.into()),
+                },
+                AppEntry {
+                    id: "apps:microsoft.xbox_example!companion".into(),
+                    name: "Xbox Companion".into(),
+                    subtitle: "Microsoft Store app".into(),
+                    target: r"shell:AppsFolder\Microsoft.Xbox_example!Companion".into(),
+                    is_pinned: false,
+                    is_system: false,
+                    name_lower: "xbox companion".into(),
+                    subtitle_lower: "microsoft store app".into(),
+                    package_family: Some("microsoft.xbox_example".into()),
+                },
+            ]
+        });
+        handle.join().unwrap();
+
+        let spotify_entries: Vec<_> = cat
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.name.eq_ignore_ascii_case("spotify"))
+            .collect();
+        assert_eq!(
+            spotify_entries.len(),
+            1,
+            "pinned Spotify and scanned AppsFolder Spotify must deduplicate into one entry"
+        );
+        assert_eq!(spotify_entries[0].target, spotify_aumid_target);
+        assert!(spotify_entries[0].is_pinned);
+        assert!(cat.is_start_pinned(&pinned_lnk));
+        let top_search = cat.search("spotify", 10);
+        assert_eq!(top_search[0].name, "Spotify");
+        assert_eq!(top_search[0].target, spotify_aumid_target);
+        assert_eq!(
+            top_search
+                .iter()
+                .filter(|e| e.name.eq_ignore_ascii_case("spotify"))
+                .count(),
+            1
+        );
+
+        let xbox_results: Vec<_> = cat
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.package_family.as_deref() == Some("microsoft.xbox_example"))
+            .collect();
+        assert_eq!(
+            xbox_results.len(),
+            2,
+            "distinct AUMIDs within the same package family must remain separate"
+        );
+    }
+
+    #[test]
+    fn unpinned_legacy_store_lnk_stays_unpinned_across_apps_folder_upgrade_and_toggle() {
+        let spotify_family = "spotifyab.spotifymusic_zpdnekdrzrea0";
+        let legacy_lnk = r"C:\Users\Example\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Spotify.lnk";
+        let apps_target = r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+
+        let pinned_lnk = DockAppItem {
+            id: "pin:spotify".into(),
+            name: "Spotify".into(),
+            launch_target: legacy_lnk.into(),
+            exe_path: String::new(),
+            package_family: Some(spotify_family.into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let upgraded_item = DockAppItem {
+            launch_target: apps_target.into(),
+            ..pinned_lnk.clone()
+        };
+
+        // 1. Legacy Store .lnk explicitly unpinned (even with a stale start_pinned WindowsApps record)
+        let legacy_unpin_key = stable_start_pin_key(&pinned_lnk.id, legacy_lnk, &pinned_lnk.name);
+        let stale_start_pin = StartPinnedApp {
+            id: "pin:spotify".into(),
+            name: "Spotify".into(),
+            target: r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.2.80.1_x64__zpdnekdrzrea0\Spotify.exe".into(),
+        };
+        let cat = AppCatalog::build_initial(
+            std::slice::from_ref(&pinned_lnk),
+            std::slice::from_ref(&stale_start_pin),
+            std::slice::from_ref(&legacy_unpin_key),
+        );
+        let handle = cat.spawn_scan(move || {
+            vec![AppEntry {
+                id: "apps:spotifyab.spotifymusic_zpdnekdrzrea0!spotify".into(),
+                name: "Spotify".into(),
+                subtitle: "Microsoft Store app".into(),
+                target: apps_target.into(),
+                is_pinned: false,
+                is_system: false,
+                name_lower: "spotify".into(),
+                subtitle_lower: "microsoft store app".into(),
+                package_family: Some(spotify_family.into()),
+            }]
+        });
+        handle.join().unwrap();
+
+        assert!(
+            !cat.is_start_pinned(&pinned_lnk),
+            "unpinned legacy Store .lnk must stay unpinned after AppsFolder scan"
+        );
+        assert!(
+            !cat.is_start_pinned(&upgraded_item),
+            "upgraded AppsFolder Store item must also report unpinned"
+        );
+
+        // 2. Starting pinned with legacy .lnk -> scan upgrades to AppsFolder -> set_start_pinned(false) unpins cleanly
+        let cat2 = AppCatalog::build_initial(std::slice::from_ref(&pinned_lnk), &[], &[]);
+        let h2 = cat2.spawn_scan(move || {
+            vec![AppEntry {
+                id: "apps:spotifyab.spotifymusic_zpdnekdrzrea0!spotify".into(),
+                name: "Spotify".into(),
+                subtitle: "Microsoft Store app".into(),
+                target: apps_target.into(),
+                is_pinned: false,
+                is_system: false,
+                name_lower: "spotify".into(),
+                subtitle_lower: "microsoft store app".into(),
+                package_family: Some(spotify_family.into()),
+            }]
+        });
+        h2.join().unwrap();
+        assert!(cat2.is_start_pinned(&pinned_lnk));
+        assert!(cat2.is_start_pinned(&upgraded_item));
+
+        cat2.set_start_pinned(&pinned_lnk, false);
+        assert!(!cat2.is_start_pinned(&pinned_lnk));
+        assert!(!cat2.is_start_pinned(&upgraded_item));
+
+        // 3. Unpinning one app in a multi-app package must NOT unpin sibling AUMID in same package
+        let xbox_home = DockAppItem {
+            id: "pin:xbox_home".into(),
+            name: "Xbox Home".into(),
+            launch_target: r"shell:AppsFolder\Microsoft.Xbox_example!Home".into(),
+            exe_path: String::new(),
+            package_family: Some("microsoft.xbox_example".into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let xbox_companion = DockAppItem {
+            id: "pin:xbox_companion".into(),
+            name: "Xbox Companion".into(),
+            launch_target: r"shell:AppsFolder\Microsoft.Xbox_example!Companion".into(),
+            exe_path: String::new(),
+            package_family: Some("microsoft.xbox_example".into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let unpin_home = stable_start_pin_key(
+            &xbox_home.id,
+            &xbox_home.launch_target,
+            &xbox_home.name,
+        );
+        let cat_multi = AppCatalog::build_initial(
+            &[xbox_home.clone(), xbox_companion.clone()],
+            &[],
+            std::slice::from_ref(&unpin_home),
+        );
+        assert!(!cat_multi.is_start_pinned(&xbox_home));
+        assert!(cat_multi.is_start_pinned(&xbox_companion));
+    }
+
+    #[test]
+    fn healed_store_pin_preserves_legacy_lnk_unpin_state_on_startup_and_scan() {
+        let spotify_family = "spotifyab.spotifymusic_zpdnekdrzrea0";
+        let legacy_lnk = r"C:\Users\Example\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Spotify.lnk";
+        let apps_target = r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+
+        let healed_spotify = DockAppItem {
+            id: "pin:spotify".into(),
+            name: "Spotify".into(),
+            launch_target: apps_target.into(),
+            exe_path: String::new(),
+            package_family: Some(spotify_family.into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let legacy_unpin_key = stable_start_pin_key(&healed_spotify.id, legacy_lnk, "Spotify");
+        let legacy_map = HashMap::from([(healed_spotify.id.clone(), legacy_lnk.to_string())]);
+
+        let cat = AppCatalog::build_initial_with_legacy(
+            std::slice::from_ref(&healed_spotify),
+            &[],
+            std::slice::from_ref(&legacy_unpin_key),
+            &legacy_map,
+        );
+        assert!(
+            !cat.is_start_pinned(&healed_spotify),
+            "already-healed Store pin must respect persisted legacy .lnk unpin key on startup"
+        );
+
+        let handle = cat.spawn_scan(move || {
+            vec![AppEntry {
+                id: "apps:spotifyab.spotifymusic_zpdnekdrzrea0!spotify".into(),
+                name: "Spotify".into(),
+                subtitle: "Microsoft Store app".into(),
+                target: apps_target.into(),
+                is_pinned: false,
+                is_system: false,
+                name_lower: "spotify".into(),
+                subtitle_lower: "microsoft store app".into(),
+                package_family: Some(spotify_family.into()),
+            }]
+        });
+        handle.join().unwrap();
+        assert!(
+            !cat.is_start_pinned(&healed_spotify),
+            "already-healed Store pin must stay unpinned after scan_apps_folder()"
+        );
+        assert!(
+            cat.unpin_rule_matches_item(&legacy_unpin_key, &healed_spotify),
+            "legacy .lnk unpin rule must match healed Store pin for cleanup on re-pin"
+        );
+
+        // Multi-app package: legacy WindowsApps Writer.exe unpin must NOT wildcard-match sibling !App ("Contoso Suite")
+        assert!(!legacy_windows_apps_rule_matches_store_app(
+            r"c:\program files\windowsapps\contoso.suite_1.0.0.0_x64__12345\writer.exe",
+            r"shell:AppsFolder\Contoso.Suite_12345!App",
+            "contoso suite",
+            "contoso.suite_12345",
+        ));
+        assert!(legacy_windows_apps_rule_matches_store_app(
+            r"c:\program files\windowsapps\contoso.suite_1.0.0.0_x64__12345\writer.exe",
+            r"shell:AppsFolder\Contoso.Suite_12345!Writer",
+            "contoso writer",
+            "contoso.suite_12345",
+        ));
     }
 }

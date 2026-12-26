@@ -6,11 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use windows::core::{Interface, BSTR, GUID, PCWSTR, PWSTR};
+use windows::core::{w, Interface, BSTR, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -18,7 +18,12 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
+    IApplicationActivationManager, IEnumShellItems, IShellItem, IShellLinkW, SHGetKnownFolderItem,
+    ShellExecuteExW, ShellExecuteW, ShellLink, AO_NONE, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
+    SHELLEXECUTEINFOW, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
@@ -244,44 +249,372 @@ pub fn extract_package_family(path_or_aumid: &str) -> Option<String> {
     None
 }
 
-pub fn load_pinned_apps() -> Vec<DockAppItem> {
-    load_pinned_apps_from(&pinned_store_path(), import_taskbar_pins)
+// PKEY_AppUserModel_ID.
+const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppsFolderEntry {
+    aumid: String,
+    display_name: String,
 }
 
+fn wide_null(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Validates an `AppsFolder` AUMID string so control characters, quotes, shell metacharacters,
+/// and path traversal segments are rejected before passing to Windows Shell APIs.
+pub(crate) fn is_valid_apps_folder_aumid(aumid: &str) -> bool {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty() || trimmed != aumid || trimmed.contains("..") {
+        return false;
+    }
+    !trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '&' | '|' | '^' | '%' | '<' | '>' | ';' | '"' | '\'' | '`'
+            )
+    })
+}
+
+fn is_packaged_aumid(aumid: &str) -> bool {
+    let Some((family, app_id)) = aumid.split_once('!') else {
+        return false;
+    };
+    family.contains('_') && !app_id.is_empty() && is_valid_apps_folder_aumid(aumid)
+}
+
+fn shell_item_display_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> {
+    unsafe {
+        let raw = item.GetDisplayName(sigdn).ok()?;
+        let text = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        text
+    }
+}
+
+fn enumerate_apps_folder_entries() -> Vec<AppsFolderEntry> {
+    let _com = ComStaGuard::enter();
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(folder): windows::core::Result<IShellItem> =
+            SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, HANDLE::default())
+        else {
+            return out;
+        };
+        let Ok(items): windows::core::Result<IEnumShellItems> =
+            folder.BindToHandler(None, &BHID_EnumItems)
+        else {
+            return out;
+        };
+        loop {
+            let mut slot = [None];
+            let mut fetched = 0;
+            if items.Next(&mut slot, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = slot[0].take() else {
+                break;
+            };
+            let Some(aumid) = shell_item_display_name(&item, SIGDN_PARENTRELATIVEPARSING) else {
+                continue;
+            };
+            let aumid = aumid.trim();
+            if !is_valid_apps_folder_aumid(aumid) {
+                continue;
+            }
+            let display_name = shell_item_display_name(&item, SIGDN_NORMALDISPLAY)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            out.push(AppsFolderEntry {
+                aumid: aumid.to_string(),
+                display_name,
+            });
+        }
+    }
+    out
+}
+
+fn normalize_store_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".lnk"))
+        .unwrap_or(&lower)
+        .trim();
+    (!stripped.is_empty()).then(|| stripped.to_string())
+}
+
+fn select_apps_folder_target_for_family(
+    entries: &[AppsFolderEntry],
+    family: &str,
+    preferred_name_or_stem: Option<&str>,
+) -> Option<String> {
+    let family_lower = family.trim().to_ascii_lowercase();
+    if family_lower.is_empty() {
+        return None;
+    }
+    let pref = preferred_name_or_stem.and_then(normalize_store_hint);
+
+    let mut best: Option<(u32, usize, String, &str)> = None;
+    for entry in entries {
+        if !is_valid_apps_folder_aumid(&entry.aumid) {
+            continue;
+        }
+        let Some((entry_family, app_id)) = entry.aumid.split_once('!') else {
+            continue;
+        };
+        if app_id.is_empty() || !entry_family.eq_ignore_ascii_case(&family_lower) {
+            continue;
+        }
+        let app_id_lower = app_id.to_ascii_lowercase();
+        let display_lower = entry.display_name.trim().to_ascii_lowercase();
+        let mut score = 1u32;
+        if let Some(ref pref) = pref {
+            let last_seg = app_id_lower.rsplit('.').next().unwrap_or(&app_id_lower);
+            if app_id_lower == *pref {
+                score = 60;
+            } else if !display_lower.is_empty() && display_lower == *pref {
+                score = 55;
+            } else if last_seg == *pref {
+                score = 50;
+            } else if app_id_lower != "app"
+                && (app_id_lower.contains(pref.as_str()) || pref.contains(app_id_lower.as_str()))
+            {
+                score = 40;
+            } else if !display_lower.is_empty()
+                && (display_lower.contains(pref.as_str()) || pref.contains(display_lower.as_str()))
+            {
+                score = 35;
+            }
+        }
+        if app_id_lower == "app" {
+            score += 10;
+        }
+        let key_len = app_id.len();
+        let key_lower = entry.aumid.to_ascii_lowercase();
+        let replace = match best {
+            None => true,
+            Some((best_score, best_len, ref best_lower, _)) => {
+                score > best_score
+                    || (score == best_score
+                        && (key_len < best_len
+                            || (key_len == best_len && key_lower < *best_lower)))
+            }
+        };
+        if replace {
+            best = Some((score, key_len, key_lower, entry.aumid.as_str()));
+        }
+    }
+
+    best.map(|(_, _, _, aumid)| format!("shell:AppsFolder\\{aumid}"))
+}
+
+fn resolve_apps_folder_target_cached(
+    cache: &mut Option<Vec<AppsFolderEntry>>,
+    family: &str,
+    preferred_name_or_stem: Option<&str>,
+) -> Option<String> {
+    let entries = cache.get_or_insert_with(enumerate_apps_folder_entries);
+    select_apps_folder_target_for_family(entries, family, preferred_name_or_stem)
+}
+
+pub(crate) fn resolve_apps_folder_target_for_family(
+    family: &str,
+    preferred_name_or_stem: Option<&str>,
+) -> Option<String> {
+    let entries = enumerate_apps_folder_entries();
+    select_apps_folder_target_for_family(&entries, family, preferred_name_or_stem)
+}
+
+fn heal_pinned_store_target<R, A, F>(
+    record: &PinnedRecord,
+    resolve_lnk_target_fn: R,
+    resolve_lnk_aumid_fn: A,
+    mut resolve_family: F,
+) -> (String, Option<String>)
+where
+    R: Fn(&Path) -> Option<String>,
+    A: Fn(&Path) -> Option<String>,
+    F: FnMut(&str, Option<&str>) -> Option<String>,
+{
+    let trimmed = record.launch_target.trim();
+    let mut family = record
+        .package_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| extract_package_family(trimmed))
+        .or_else(|| extract_package_family(&record.exe_path));
+
+    if apps_folder_id(trimmed).is_some_and(is_valid_apps_folder_aumid) {
+        return (record.launch_target.clone(), family);
+    }
+
+    let target_path = Path::new(trimmed);
+    let is_win_apps = is_windows_apps_path(target_path);
+    let is_lnk = is_lnk_path(target_path);
+    let lnk_exists = is_lnk && target_path.exists();
+    let lnk_missing = is_lnk && !lnk_exists;
+    let lnk_resolved = if lnk_exists {
+        resolve_lnk_target_fn(target_path)
+    } else {
+        None
+    };
+    let lnk_points_to_win_apps = lnk_resolved
+        .as_deref()
+        .is_some_and(|p| is_windows_apps_path(Path::new(p)));
+    let lnk_aumid = if lnk_exists && (lnk_resolved.is_none() || lnk_points_to_win_apps) {
+        resolve_lnk_aumid_fn(target_path)
+    } else {
+        None
+    };
+
+    if family.is_none() {
+        family = lnk_aumid
+            .as_deref()
+            .and_then(|id| id.split_once('!'))
+            .map(|(f, _)| f.to_ascii_lowercase())
+            .or_else(|| lnk_resolved.as_deref().and_then(extract_package_family));
+    }
+
+    let should_heal = is_win_apps
+        || lnk_missing
+        || lnk_points_to_win_apps
+        || (is_lnk && lnk_resolved.is_none() && (family.is_some() || lnk_aumid.is_some()));
+
+    if should_heal {
+        if let Some(aumid) = lnk_aumid {
+            return (format!("shell:AppsFolder\\{aumid}"), family);
+        }
+        if let Some(ref fam) = family {
+            let preferred = if is_win_apps {
+                target_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .or_else(|| (!record.name.trim().is_empty()).then_some(record.name.trim()))
+            } else {
+                (!record.name.trim().is_empty())
+                    .then_some(record.name.trim())
+                    .or_else(|| {
+                        lnk_resolved
+                            .as_deref()
+                            .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
+                    })
+                    .or_else(|| target_path.file_stem().and_then(|s| s.to_str()))
+            };
+            if let Some(healed) = resolve_family(fam, preferred) {
+                return (healed, family);
+            }
+        }
+    }
+
+    (record.launch_target.clone(), family)
+}
+
+#[allow(dead_code)]
+pub fn load_pinned_apps() -> Vec<DockAppItem> {
+    load_pinned_apps_with_legacy().0
+}
+
+/// Loads pinned apps and returns an in-memory map of `pin.id -> pre-heal launch_target`
+/// for any Store pins healed on load (never persisted back to `pinned.json`).
+pub fn load_pinned_apps_with_legacy() -> (Vec<DockAppItem>, HashMap<String, String>) {
+    load_pinned_apps_from_with_legacy(&pinned_store_path(), import_taskbar_pins)
+}
+
+#[cfg(test)]
 fn load_pinned_apps_from(
     store: &Path,
     import: impl FnOnce() -> Vec<DockAppItem>,
 ) -> Vec<DockAppItem> {
+    load_pinned_apps_from_with_legacy(store, import).0
+}
+
+fn load_pinned_apps_from_with_legacy(
+    store: &Path,
+    import: impl FnOnce() -> Vec<DockAppItem>,
+) -> (Vec<DockAppItem>, HashMap<String, String>) {
+    let mut apps_cache: Option<Vec<AppsFolderEntry>> = None;
+    load_pinned_apps_from_with(
+        store,
+        import,
+        resolve_lnk_target_path,
+        resolve_lnk_packaged_aumid,
+        |family, preferred| resolve_apps_folder_target_cached(&mut apps_cache, family, preferred),
+    )
+}
+
+fn load_pinned_apps_from_with<R, A, F>(
+    store: &Path,
+    import: impl FnOnce() -> Vec<DockAppItem>,
+    resolve_lnk_target_fn: R,
+    resolve_lnk_aumid_fn: A,
+    mut resolve_family: F,
+) -> (Vec<DockAppItem>, HashMap<String, String>)
+where
+    R: Fn(&Path) -> Option<String>,
+    A: Fn(&Path) -> Option<String>,
+    F: FnMut(&str, Option<&str>) -> Option<String>,
+{
     let records = std::fs::read_to_string(store)
         .and_then(|raw| serde_json::from_str::<Vec<PinnedRecord>>(&raw).map_err(io::Error::other));
     match records {
-        Ok(records) => records
-            .into_iter()
-            .map(|record| {
-                let icon = extract_icon(&record.launch_target, 64).or_else(|| {
-                    (!record.exe_path.is_empty())
-                        .then(|| extract_icon(&record.exe_path, 64))
-                        .flatten()
-                });
-                DockAppItem {
-                    id: record.id,
-                    name: record.name,
-                    launch_target: record.launch_target,
-                    exe_path: record.exe_path,
-                    package_family: record.package_family,
-                    is_pinned: true,
-                    is_running: false,
-                    is_active: false,
-                    hwnds: Vec::new(),
-                    window_titles: Vec::new(),
-                    icon,
-                }
-            })
-            .collect(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => import(),
+        Ok(records) => {
+            let mut legacy_targets = HashMap::new();
+            let items = records
+                .into_iter()
+                .map(|record| {
+                    let (launch_target, package_family) = heal_pinned_store_target(
+                        &record,
+                        &resolve_lnk_target_fn,
+                        &resolve_lnk_aumid_fn,
+                        &mut resolve_family,
+                    );
+                    if !launch_target.eq_ignore_ascii_case(&record.launch_target) {
+                        legacy_targets.insert(record.id.clone(), record.launch_target.clone());
+                    }
+                    let icon = extract_icon(&launch_target, 64)
+                        .or_else(|| {
+                            (launch_target != record.launch_target)
+                                .then(|| extract_icon(&record.launch_target, 64))
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            (!record.exe_path.is_empty())
+                                .then(|| extract_icon(&record.exe_path, 64))
+                                .flatten()
+                        });
+                    DockAppItem {
+                        id: record.id,
+                        name: record.name,
+                        launch_target,
+                        exe_path: record.exe_path,
+                        package_family,
+                        is_pinned: true,
+                        is_running: false,
+                        is_active: false,
+                        hwnds: Vec::new(),
+                        window_titles: Vec::new(),
+                        icon,
+                    }
+                })
+                .collect();
+            (items, legacy_targets)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (import(), HashMap::new()),
         Err(error) => {
             eprintln!("Could not load pinned apps: {error}");
-            Vec::new()
+            (Vec::new(), HashMap::new())
         }
     }
 }
@@ -310,6 +643,7 @@ fn import_taskbar_pins() -> Vec<DockAppItem> {
         "spotify",
     ];
 
+    let mut apps_cache: Option<Vec<AppsFolderEntry>> = None;
     let mut items = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&pinned_dir) {
         for entry in entries.flatten() {
@@ -328,15 +662,42 @@ fn import_taskbar_pins() -> Vec<DockAppItem> {
                 .unwrap_or("App")
                 .to_string();
             let path_str = path.to_string_lossy().to_string();
-            let resolved = resolve_lnk_target(&path).unwrap_or_default();
-            let family = extract_package_family(&resolved)
-                .or_else(|| infer_known_family(&name));
-            let icon = extract_icon(&path_str, 64)
-                .or_else(|| if !resolved.is_empty() { extract_icon(&resolved, 64) } else { None });
+            let resolved = resolve_lnk_target_path(&path).unwrap_or_default();
+            let lnk_aumid = resolve_lnk_packaged_aumid(&path);
+            let store_shaped =
+                resolved.is_empty() || is_windows_apps_path(Path::new(&resolved));
+            let family = lnk_aumid
+                .as_deref()
+                .and_then(|id| id.split_once('!'))
+                .map(|(f, _)| f.to_ascii_lowercase())
+                .or_else(|| extract_package_family(&resolved));
+            let launch_target = if store_shaped {
+                if let Some(aumid) = lnk_aumid {
+                    format!("shell:AppsFolder\\{aumid}")
+                } else if let Some(ref fam) = family {
+                    resolve_apps_folder_target_cached(&mut apps_cache, fam, Some(&name))
+                        .unwrap_or_else(|| path_str.clone())
+                } else {
+                    path_str.clone()
+                }
+            } else {
+                path_str.clone()
+            };
+            let icon = extract_icon(&launch_target, 64)
+                .or_else(|| {
+                    (launch_target != path_str)
+                        .then(|| extract_icon(&path_str, 64))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!resolved.is_empty())
+                        .then(|| extract_icon(&resolved, 64))
+                        .flatten()
+                });
             items.push(DockAppItem {
                 id: format!("pin:{}", name.to_ascii_lowercase()),
                 name,
-                launch_target: path_str,
+                launch_target,
                 exe_path: resolved.to_ascii_lowercase(),
                 package_family: family,
                 is_pinned: true,
@@ -362,22 +723,24 @@ fn import_taskbar_pins() -> Vec<DockAppItem> {
     items
 }
 
-fn infer_known_family(name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("spotify") {
-        Some("spotifyab.spotifymusic_zpdnekdrzrea0".to_string())
-    } else if lower.contains("chatgpt") || lower.contains("codex") {
-        Some("openai.codex_2p2nqsd0c76g0".to_string())
-    } else if lower.contains("terminal") {
-        Some("microsoft.windowsterminal_8wekyb3d8bbwe".to_string())
-    } else {
-        None
-    }
-}
-
 pub(crate) fn resolve_lnk_target_path(path: &Path) -> Option<String> {
     let _com = ComStaGuard::enter();
     resolve_lnk_target(path)
+}
+
+fn resolve_lnk_packaged_aumid(path: &Path) -> Option<String> {
+    let _com = ComStaGuard::enter();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pf: IPersistFile = link.cast().ok()?;
+        let wide = wide_null(&path.to_string_lossy());
+        pf.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let store: IPropertyStore = link.cast().ok()?;
+        let value = store.GetValue(&APP_USER_MODEL_ID).ok()?;
+        let id = BSTR::try_from(&value).ok()?.to_string();
+        let trimmed = id.trim();
+        is_packaged_aumid(trimmed).then(|| trimmed.to_string())
+    }
 }
 
 fn resolve_lnk_target(path: &Path) -> Option<String> {
@@ -572,11 +935,6 @@ fn window_identity(hwnd: HWND, pid: u32, window_class: &str) -> Option<(String, 
 }
 
 fn window_aumid(hwnd: HWND) -> Option<String> {
-    // PKEY_AppUserModel_ID.
-    const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
-        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
-        pid: 5,
-    };
     unsafe {
         let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
         let value = store.GetValue(&APP_USER_MODEL_ID).ok()?;
@@ -611,11 +969,36 @@ pub(crate) fn apps_folder_id(target: &str) -> Option<&str> {
     prefix.eq_ignore_ascii_case("shell:AppsFolder").then_some(id)
 }
 
-fn running_window_launch_target(win: &RunningWindow) -> String {
+fn running_window_launch_target_with<F>(win: &RunningWindow, resolve_family: F) -> String
+where
+    F: FnOnce(&str, Option<&str>) -> Option<String>,
+{
     if let Some(aumid) = win.aumid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return format!("shell:AppsFolder\\{aumid}");
     }
+    if is_windows_apps_path(Path::new(&win.exe_path)) {
+        let family = win
+            .package_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .or_else(|| extract_package_family(&win.exe_path));
+        if let Some(family) = family {
+            let preferred = Path::new(&win.exe_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .or_else(|| (!win.title.trim().is_empty()).then_some(win.title.trim()));
+            if let Some(target) = resolve_family(&family, preferred) {
+                return target;
+            }
+        }
+    }
     win.exe_path.clone()
+}
+
+fn running_window_launch_target(win: &RunningWindow) -> String {
+    running_window_launch_target_with(win, resolve_apps_folder_target_for_family)
 }
 
 fn running_window_icon_cache_key(win: &RunningWindow) -> String {
@@ -663,7 +1046,9 @@ fn running_window_group_key(win: &RunningWindow) -> String {
 }
 
 fn extract_running_window_icon(win: &RunningWindow, launch_target: &str) -> Option<RawIcon> {
-    if win.aumid.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+    if apps_folder_id(launch_target).is_some()
+        || win.aumid.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    {
         if let Some(icon) = extract_icon(launch_target, 64) {
             return Some(icon);
         }
@@ -922,12 +1307,12 @@ pub fn activate_or_launch(item: &DockAppItem) {
             let still_iconic = was_iconic && IsIconic(hwnd).as_bool();
             let uipi_blocked_fg = is_single_instance_tool && GetForegroundWindow() != hwnd;
             if (still_iconic || uipi_blocked_fg) && !item.launch_target.is_empty() {
-                launch_target(&item.launch_target);
+                let _ = launch_dock_item(item);
             }
         }
         return;
     }
-    launch_target(&item.launch_target);
+    let _ = launch_dock_item(item);
 }
 
 pub fn focus_window(hwnd: HWND) {
@@ -952,14 +1337,281 @@ pub fn close_app_windows(item: &DockAppItem) {
     }
 }
 
-pub fn launch_target(target: &str) {
-    if target.is_empty() {
-        return;
+fn is_uri_or_shell_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("shell:")
+        || lower.starts_with("ms-")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+}
+
+fn working_dir_for_target(target: &str) -> Option<PathBuf> {
+    if is_uri_or_shell_target(target) {
+        return None;
     }
-    let _ = Command::new("cmd")
-        .args(["/c", "start", "", target])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .spawn();
+    let path = Path::new(target);
+    if !path.is_absolute() || is_lnk_path(path) || !path.is_file() {
+        return None;
+    }
+    path.parent()
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+}
+
+fn sanitize_windows_apps_alias_name(exe_name: &str) -> Option<&str> {
+    let trimmed = exe_name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['\\', '/', ':'])
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut components = Path::new(trimmed).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(trimmed),
+        _ => None,
+    }
+}
+
+fn resolve_windows_apps_execution_alias_in(base_dir: &Path, exe_name: &str) -> Option<PathBuf> {
+    let safe_name = sanitize_windows_apps_alias_name(exe_name)?;
+    let candidate = base_dir.join(safe_name);
+    if candidate.parent() != Some(base_dir) {
+        return None;
+    }
+    // Execution aliases use IO_REPARSE_TAG_APPEXECLINK where symlink_metadata succeeds reliably.
+    let exists = candidate.is_file()
+        || std::fs::symlink_metadata(&candidate).is_ok_and(|meta| !meta.is_dir());
+    exists.then_some(candidate)
+}
+
+fn resolve_windows_apps_execution_alias(exe_name: &str) -> Option<PathBuf> {
+    let base_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)?
+        .join("Microsoft")
+        .join("WindowsApps");
+    resolve_windows_apps_execution_alias_in(&base_dir, exe_name)
+}
+
+fn activate_apps_folder_aumid(aumid: &str) -> bool {
+    if !is_valid_apps_folder_aumid(aumid) {
+        return false;
+    }
+    let _com = ComStaGuard::enter();
+    let wide = wide_null(aumid);
+    unsafe {
+        let Ok(manager): windows::core::Result<IApplicationActivationManager> =
+            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+        else {
+            return false;
+        };
+        manager
+            .ActivateApplication(PCWSTR(wide.as_ptr()), PCWSTR::null(), AO_NONE)
+            .is_ok()
+    }
+}
+
+fn shell_execute_open(target: &str, working_dir: Option<&Path>) -> bool {
+    let _com = ComStaGuard::enter();
+    let file_wide = wide_null(target);
+    let dir_wide = working_dir
+        .filter(|d| d.is_dir())
+        .map(|d| wide_null(&d.to_string_lossy()));
+    let lp_directory = dir_wide
+        .as_ref()
+        .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file_wide.as_ptr()),
+        lpParameters: PCWSTR::null(),
+        lpDirectory: lp_directory,
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    let ok = unsafe { ShellExecuteExW(&mut info) }.is_ok() && (info.hInstApp.0 as isize) > 32;
+    if ok {
+        return true;
+    }
+    if let Some(aumid) = apps_folder_id(target) {
+        return activate_apps_folder_aumid(aumid);
+    }
+    false
+}
+
+fn launch_target_with<F, A, E>(
+    target: &str,
+    mut resolve_family: F,
+    resolve_alias: A,
+    mut execute: E,
+) -> bool
+where
+    F: FnMut(&str, Option<&str>) -> Option<String>,
+    A: Fn(&str) -> Option<PathBuf>,
+    E: FnMut(&str, Option<&Path>) -> bool,
+{
+    let trimmed = target.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+
+    if let Some(aumid) = apps_folder_id(trimmed) {
+        if !is_valid_apps_folder_aumid(aumid) {
+            return false;
+        }
+        let normalized = format!("shell:AppsFolder\\{aumid}");
+        return execute(&normalized, None);
+    }
+
+    let path = Path::new(trimmed);
+    if is_windows_apps_path(path) {
+        let stem = path.file_stem().and_then(|s| s.to_str());
+        if let Some(family) = extract_package_family(trimmed) {
+            if let Some(apps_target) = resolve_family(&family, stem) {
+                if apps_folder_id(&apps_target).is_some_and(is_valid_apps_folder_aumid)
+                    && execute(&apps_target, None)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(exe_name) = path.file_name().and_then(|s| s.to_str()) {
+            if let Some(alias) = resolve_alias(exe_name) {
+                let alias_str = alias.to_string_lossy();
+                if execute(&alias_str, alias.parent()) {
+                    return true;
+                }
+                if alias_str.eq_ignore_ascii_case(trimmed) {
+                    return false;
+                }
+            }
+        }
+        let wd = working_dir_for_target(trimmed);
+        return execute(trimmed, wd.as_deref());
+    }
+
+    if is_lnk_path(path) && path.is_file() {
+        let resolved = resolve_lnk_target_path(path);
+        let points_to_win_apps = resolved
+            .as_deref()
+            .is_some_and(|p| is_windows_apps_path(Path::new(p)));
+        if points_to_win_apps || resolved.is_none() {
+            if let Some(aumid) = resolve_lnk_packaged_aumid(path) {
+                let apps_target = format!("shell:AppsFolder\\{aumid}");
+                if execute(&apps_target, None) {
+                    return true;
+                }
+            }
+            if points_to_win_apps {
+                if let Some(ref resolved_path) = resolved {
+                    if let Some(family) = extract_package_family(resolved_path) {
+                        let stem = Path::new(resolved_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .or_else(|| path.file_stem().and_then(|s| s.to_str()));
+                        if let Some(apps_target) = resolve_family(&family, stem) {
+                            if apps_folder_id(&apps_target)
+                                .is_some_and(is_valid_apps_folder_aumid)
+                                && execute(&apps_target, None)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let wd = working_dir_for_target(trimmed);
+    execute(trimmed, wd.as_deref())
+}
+
+pub fn launch_target(target: &str) -> bool {
+    launch_target_with(
+        target,
+        resolve_apps_folder_target_for_family,
+        resolve_windows_apps_execution_alias,
+        shell_execute_open,
+    )
+}
+
+fn launch_dock_item_with<F, A, E>(
+    item: &DockAppItem,
+    mut resolve_family: F,
+    resolve_alias: A,
+    mut execute: E,
+) -> bool
+where
+    F: FnMut(&str, Option<&str>) -> Option<String>,
+    A: Fn(&str) -> Option<PathBuf>,
+    E: FnMut(&str, Option<&Path>) -> bool,
+{
+    let primary = item.launch_target.trim();
+    if !primary.is_empty()
+        && launch_target_with(primary, &mut resolve_family, &resolve_alias, &mut execute)
+    {
+        return true;
+    }
+
+    let preferred = (!item.name.trim().is_empty())
+        .then_some(item.name.trim())
+        .or_else(|| {
+            Path::new(&item.exe_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+        })
+        .or_else(|| Path::new(primary).file_stem().and_then(|s| s.to_str()));
+
+    let explicit_family = item
+        .package_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| extract_package_family(primary))
+        .or_else(|| extract_package_family(&item.exe_path));
+
+    if let Some(ref family) = explicit_family {
+        if let Some(apps_target) = resolve_family(family, preferred) {
+            if !apps_target.eq_ignore_ascii_case(primary)
+                && launch_target_with(
+                    &apps_target,
+                    &mut resolve_family,
+                    &resolve_alias,
+                    &mut execute,
+                )
+            {
+                return true;
+            }
+        }
+    }
+
+    if explicit_family.is_none() {
+        let exe = item.exe_path.trim();
+        if !exe.is_empty()
+            && !is_application_frame_host(exe)
+            && !is_windows_apps_path(Path::new(exe))
+            && !exe.eq_ignore_ascii_case(primary)
+            && Path::new(exe).exists()
+            && launch_target_with(exe, &mut resolve_family, &resolve_alias, &mut execute)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub fn launch_dock_item(item: &DockAppItem) -> bool {
+    launch_dock_item_with(
+        item,
+        resolve_apps_folder_target_for_family,
+        resolve_windows_apps_execution_alias,
+        shell_execute_open,
+    )
 }
 
 /// Resolved elevation launch descriptor preserving shortcut arguments and working directory.
@@ -1779,5 +2431,543 @@ mod tests {
         );
         assert_eq!(friendly_window_name("ApplicationFrameHost", "   "), "App");
         assert_eq!(friendly_window_name("SystemSettings", "Settings"), "Settings");
+    }
+
+    #[test]
+    fn windows_apps_exe_routes_to_store_aumid_instead_of_direct_execution() {
+        let win_apps_exe = r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.2.80.1_x64__zpdnekdrzrea0\Spotify.exe";
+        let mut executed: Vec<(String, Option<PathBuf>)> = Vec::new();
+        let mut resolved_queries: Vec<(String, Option<String>)> = Vec::new();
+
+        let ok = launch_target_with(
+            win_apps_exe,
+            |family, pref| {
+                resolved_queries.push((family.to_string(), pref.map(str::to_string)));
+                Some(r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into())
+            },
+            |_| panic!("execution alias should not be needed when AppsFolder resolves"),
+            |target, dir| {
+                executed.push((target.to_string(), dir.map(Path::to_path_buf)));
+                true
+            },
+        );
+
+        assert!(ok);
+        assert_eq!(
+            resolved_queries,
+            vec![(
+                "spotifyab.spotifymusic_zpdnekdrzrea0".to_string(),
+                Some("Spotify".to_string())
+            )]
+        );
+        assert_eq!(
+            executed,
+            vec![(
+                r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".to_string(),
+                None
+            )]
+        );
+
+        // Falls back to LocalAppData WindowsApps execution alias if AppsFolder lookup returns None
+        let mut alias_executed: Vec<String> = Vec::new();
+        let alias_path = PathBuf::from(r"C:\Users\Test\AppData\Local\Microsoft\WindowsApps\Spotify.exe");
+        let ok_alias = launch_target_with(
+            win_apps_exe,
+            |_, _| None,
+            |exe_name| {
+                assert_eq!(exe_name, "Spotify.exe");
+                Some(alias_path.clone())
+            },
+            |target, _| {
+                alias_executed.push(target.to_string());
+                true
+            },
+        );
+        assert!(ok_alias);
+        assert_eq!(alias_executed, vec![alias_path.to_string_lossy().to_string()]);
+    }
+
+    #[test]
+    fn stale_store_lnk_and_windows_apps_pins_self_heal_on_load_and_fallback_on_launch() {
+        let store = std::env::temp_dir().join(format!(
+            "chalzdock_store_heal_test_{}.json",
+            std::process::id()
+        ));
+        let missing_lnk = std::env::temp_dir()
+            .join(format!("chalzdock_missing_tb_{}", std::process::id()))
+            .join("User Pinned")
+            .join("TaskBar")
+            .join("Spotify.lnk");
+        assert!(!missing_lnk.exists());
+        let missing_lnk_str = missing_lnk.to_string_lossy().to_string();
+        let win_apps_exe = r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.2.80.1_x64__zpdnekdrzrea0\Spotify.exe";
+
+        let records = vec![
+            PinnedRecord {
+                id: "pin:spotify_lnk".into(),
+                name: "Spotify".into(),
+                launch_target: missing_lnk_str.clone(),
+                exe_path: String::new(),
+                package_family: Some("spotifyab.spotifymusic_zpdnekdrzrea0".into()),
+            },
+            PinnedRecord {
+                id: "pin:spotify_exe".into(),
+                name: "Spotify".into(),
+                launch_target: win_apps_exe.into(),
+                exe_path: win_apps_exe.to_ascii_lowercase(),
+                package_family: None,
+            },
+        ];
+        save_pinned_records_atomic(&store, &records).unwrap();
+
+        let (loaded, legacy_targets) = load_pinned_apps_from_with(
+            &store,
+            || panic!("should load saved records"),
+            |_| None,
+            |_| None,
+            |family, pref| {
+                assert_eq!(family, "spotifyab.spotifymusic_zpdnekdrzrea0");
+                assert_eq!(pref, Some("Spotify"));
+                Some(r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into())
+            },
+        );
+        let _ = std::fs::remove_file(&store);
+
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded[0].launch_target,
+            r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+        );
+        assert_eq!(
+            legacy_targets.get("pin:spotify_lnk").map(String::as_str),
+            Some(missing_lnk_str.as_str())
+        );
+        assert_eq!(
+            loaded[1].launch_target,
+            r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+        );
+        assert_eq!(
+            legacy_targets.get("pin:spotify_exe").map(String::as_str),
+            Some(win_apps_exe)
+        );
+        assert_eq!(
+            loaded[1].package_family.as_deref(),
+            Some("spotifyab.spotifymusic_zpdnekdrzrea0")
+        );
+
+        // Even if an unhealed DockAppItem with a deleted TaskBar\Spotify.lnk is launched,
+        // launch_dock_item_with falls back cleanly to shell:AppsFolder\<AUMID>
+        let broken_item = DockAppItem {
+            id: "pin:spotify".into(),
+            name: "Spotify".into(),
+            launch_target: missing_lnk_str.clone(),
+            exe_path: String::new(),
+            package_family: Some("spotifyab.spotifymusic_zpdnekdrzrea0".into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let mut attempts = Vec::new();
+        let launched = launch_dock_item_with(
+            &broken_item,
+            |family, _| {
+                assert_eq!(family, "spotifyab.spotifymusic_zpdnekdrzrea0");
+                Some(r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into())
+            },
+            |_| None,
+            |target, _| {
+                attempts.push(target.to_string());
+                target.starts_with("shell:AppsFolder\\")
+            },
+        );
+        assert!(launched);
+        assert_eq!(
+            attempts,
+            vec![
+                missing_lnk_str,
+                r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".to_string()
+            ]
+        );
+
+        // Running Store window with aumid: None resolves WindowsApps exe to shell:AppsFolder\<AUMID>
+        let win_no_aumid = test_window(
+            win_apps_exe,
+            Some("spotifyab.spotifymusic_zpdnekdrzrea0"),
+            None,
+        );
+        let resolved_win_target = running_window_launch_target_with(&win_no_aumid, |fam, pref| {
+            assert_eq!(fam, "spotifyab.spotifymusic_zpdnekdrzrea0");
+            assert_eq!(pref, Some("Spotify"));
+            Some(r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into())
+        });
+        assert_eq!(
+            resolved_win_target,
+            r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+        );
+    }
+
+    #[test]
+    fn multi_entry_package_family_selects_preferred_app_id_and_rejects_unsafe_aumids() {
+        let entries = vec![
+            AppsFolderEntry {
+                aumid: "Contoso.Suite_12345abcde!App".into(),
+                display_name: "Contoso Suite".into(),
+            },
+            AppsFolderEntry {
+                aumid: "Contoso.Suite_12345abcde!Writer".into(),
+                display_name: "Contoso Writer".into(),
+            },
+            AppsFolderEntry {
+                aumid: "Contoso.Suite_12345abcde!Calc".into(),
+                display_name: "Contoso Calculator".into(),
+            },
+            AppsFolderEntry {
+                aumid: "Contoso.Suite_12345abcde!Bad&Inject".into(),
+                display_name: "Bad".into(),
+            },
+        ];
+
+        assert_eq!(
+            select_apps_folder_target_for_family(&entries, "contoso.suite_12345abcde", Some("Calc.exe"))
+                .as_deref(),
+            Some(r"shell:AppsFolder\Contoso.Suite_12345abcde!Calc")
+        );
+        assert_eq!(
+            select_apps_folder_target_for_family(
+                &entries,
+                "contoso.suite_12345abcde",
+                Some("Contoso Writer")
+            )
+            .as_deref(),
+            Some(r"shell:AppsFolder\Contoso.Suite_12345abcde!Writer")
+        );
+        assert_eq!(
+            select_apps_folder_target_for_family(&entries, "contoso.suite_12345abcde", None)
+                .as_deref(),
+            Some(r"shell:AppsFolder\Contoso.Suite_12345abcde!App")
+        );
+
+        assert!(is_valid_apps_folder_aumid(
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+        ));
+        assert!(is_valid_apps_folder_aumid(
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\WSL\wslsettings\wslsettings.exe"
+        ));
+        for bad in [
+            "",
+            "   ",
+            "App&calc",
+            "App|dir",
+            "App^1",
+            "App%TEMP%",
+            "App\"quote",
+            "App\ncalc",
+            "App\0null",
+            "..\\escape",
+        ] {
+            assert!(!is_valid_apps_folder_aumid(bad), "should reject {bad:?}");
+            let mut called = false;
+            assert!(!launch_target_with(
+                &format!("shell:AppsFolder\\{bad}"),
+                |_, _| None,
+                |_| None,
+                |_, _| {
+                    called = true;
+                    true
+                },
+            ));
+            assert!(!called, "unsafe AUMID must never reach execute: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn execution_alias_resolver_rejects_drive_prefix_and_path_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "chalzdock_alias_guard_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let alias_dir = root.join("WindowsApps");
+        std::fs::create_dir_all(&alias_dir).unwrap();
+        let valid_alias = alias_dir.join("Spotify.exe");
+        std::fs::write(&valid_alias, b"MZ").unwrap();
+        let outside = root.join("foo.exe");
+        std::fs::write(&outside, b"MZ").unwrap();
+
+        assert_eq!(
+            resolve_windows_apps_execution_alias_in(&alias_dir, "Spotify.exe"),
+            Some(valid_alias)
+        );
+        for bad in [
+            "",
+            "   ",
+            "C:foo.exe",
+            r"C:\Windows\notepad.exe",
+            r"..\foo.exe",
+            "../foo.exe",
+            r"\Spotify.exe",
+            "/Spotify.exe",
+            r"sub\Spotify.exe",
+            ".",
+            "..",
+            "Spotify\0.exe",
+        ] {
+            assert_eq!(
+                resolve_windows_apps_execution_alias_in(&alias_dir, bad),
+                None,
+                "must reject unsafe alias filename {bad:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_store_targets_with_special_chars_launch_cleanly_and_never_get_hijacked() {
+        let root = std::env::temp_dir().join(format!(
+            "chalzdock_special_launch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Tools & Apps (x64)");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Deterministic launch of a real .lnk containing '&', '(', spaces passes exact path to native executor
+        let custom_exe = dir.join("Terminal.exe");
+        std::fs::write(&custom_exe, b"MZ").unwrap();
+        let lnk = dir.join("Run & Verify (Test).lnk");
+        create_test_lnk(&lnk, &custom_exe, Some("--profile default"), Some(&dir));
+        let lnk_str = lnk.to_string_lossy().to_string();
+        let mut lnk_executed = Vec::new();
+        assert!(launch_target_with(
+            &lnk_str,
+            |_, _| panic!("non-Store .lnk must never query Store AppsFolder"),
+            |_| panic!("non-Store .lnk must never query execution alias"),
+            |target, wd| {
+                lnk_executed.push((target.to_string(), wd.map(Path::to_path_buf)));
+                true
+            },
+        ));
+        assert_eq!(lnk_executed, vec![(lnk_str, None)]);
+
+        // 2. Working non-Store item named "Terminal" never triggers Store fallback
+        let custom_item = DockAppItem {
+            id: "pin:custom_terminal".into(),
+            name: "Terminal".into(),
+            launch_target: custom_exe.to_string_lossy().to_string(),
+            exe_path: custom_exe.to_string_lossy().to_string(),
+            package_family: None,
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let mut executed = Vec::new();
+        let ok = launch_dock_item_with(
+            &custom_item,
+            |_, _| panic!("working non-Store app must never query Store AppsFolder"),
+            |_| None,
+            |target, wd| {
+                executed.push((target.to_string(), wd.map(Path::to_path_buf)));
+                true
+            },
+        );
+        assert!(ok);
+        assert_eq!(executed.len(), 1);
+        assert_eq!(executed[0].0, custom_exe.to_string_lossy());
+        assert_eq!(executed[0].1.as_deref(), Some(dir.as_path()));
+
+        // 3. Broken non-Store .lnk with existing on-disk exe_path falls back to exe_path, NOT Store Terminal
+        let broken_lnk_item = DockAppItem {
+            launch_target: dir.join("Missing.lnk").to_string_lossy().to_string(),
+            ..custom_item.clone()
+        };
+        let mut fallback_targets = Vec::new();
+        let ok_fb = launch_dock_item_with(
+            &broken_lnk_item,
+            |_, _| panic!("existing non-Store exe_path must take priority over inferred Store family"),
+            |_| None,
+            |target, _| {
+                fallback_targets.push(target.to_string());
+                target.eq_ignore_ascii_case(&custom_exe.to_string_lossy())
+            },
+        );
+        assert!(ok_fb);
+        assert_eq!(
+            fallback_targets,
+            vec![
+                dir.join("Missing.lnk").to_string_lossy().to_string(),
+                custom_exe.to_string_lossy().to_string(),
+            ]
+        );
+
+        // 4. Missing non-Store .exe named "Terminal" or "Spotify" must NEVER be hijacked to Store apps
+        for (name, missing_exe) in [
+            ("Terminal", r"C:\Custom\Terminal.exe"),
+            ("Spotify", r"D:\Tools\SpotifyClone.exe"),
+        ] {
+            let missing_item = DockAppItem {
+                id: format!("pin:missing_{name}"),
+                name: name.into(),
+                launch_target: missing_exe.into(),
+                exe_path: missing_exe.into(),
+                package_family: None,
+                is_pinned: true,
+                is_running: false,
+                is_active: false,
+                hwnds: Vec::new(),
+                window_titles: Vec::new(),
+                icon: None,
+            };
+            let mut attempted = Vec::new();
+            let launched = launch_dock_item_with(
+                &missing_item,
+                |fam, _| panic!("non-Store .exe '{missing_exe}' must never infer Store family '{fam}'"),
+                |_| None,
+                |target, _| {
+                    attempted.push(target.to_string());
+                    false
+                },
+            );
+            assert!(!launched);
+            assert_eq!(attempted, vec![missing_exe.to_string()]);
+
+            // Missing non-Store .lnk with an explicit non-Store exe_path OR empty exe_path
+            // and package_family: None must never be inferred or hijacked to Store apps.
+            for exe_path in [missing_exe, ""] {
+                let missing_lnk_str = dir.join(format!("{name}.lnk")).to_string_lossy().to_string();
+                let missing_lnk_record = PinnedRecord {
+                    id: format!("pin:missing_lnk_{name}"),
+                    name: name.into(),
+                    launch_target: missing_lnk_str.clone(),
+                    exe_path: exe_path.into(),
+                    package_family: None,
+                };
+                let (healed_target, healed_family) = heal_pinned_store_target(
+                    &missing_lnk_record,
+                    |_| None,
+                    |_| None,
+                    |fam, _| panic!("non-Store .lnk must not heal via inferred Store family '{fam}'"),
+                );
+                assert_eq!(healed_target, missing_lnk_str);
+                assert_eq!(healed_family, None);
+
+                let missing_lnk_item = DockAppItem {
+                    id: format!("pin:missing_lnk_{name}"),
+                    name: name.into(),
+                    launch_target: missing_lnk_str.clone(),
+                    exe_path: exe_path.into(),
+                    package_family: None,
+                    is_pinned: true,
+                    is_running: false,
+                    is_active: false,
+                    hwnds: Vec::new(),
+                    window_titles: Vec::new(),
+                    icon: None,
+                };
+                let mut lnk_attempts = Vec::new();
+                let lnk_launched = launch_dock_item_with(
+                    &missing_lnk_item,
+                    |fam, _| panic!("non-Store .lnk must never infer Store family '{fam}' on launch"),
+                    |_| None,
+                    |target, _| {
+                        lnk_attempts.push(target.to_string());
+                        false
+                    },
+                );
+                assert!(!lnk_launched);
+                assert_eq!(lnk_attempts, vec![missing_lnk_str]);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_windows_store_resolution_and_invalid_apps_folder_return_false() {
+        // Invalid AppsFolder AUMID must return false cleanly without launching Explorer
+        assert!(!launch_target(
+            r"shell:AppsFolder\NonExistentChalzDockFakePkg_00000!App"
+        ));
+
+        let entries = enumerate_apps_folder_entries();
+        assert!(!entries.is_empty(), "FOLDERID_AppsFolder should enumerate installed apps");
+
+        // Verify Spotify resolution when Spotify Store app is installed on this machine
+        if entries.iter().any(|e| {
+            e.aumid
+                .to_ascii_lowercase()
+                .starts_with("spotifyab.spotifymusic_zpdnekdrzrea0!")
+        }) {
+            assert_eq!(
+                resolve_apps_folder_target_for_family(
+                    "spotifyab.spotifymusic_zpdnekdrzrea0",
+                    Some("Spotify")
+                )
+                .as_deref(),
+                Some(r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify")
+            );
+        }
+
+        // Verify Calculator resolution (read-only) when Windows Calculator is installed
+        if entries.iter().any(|e| {
+            e.aumid
+                .to_ascii_lowercase()
+                .starts_with("microsoft.windowscalculator_8wekyb3d8bbwe!")
+        }) {
+            assert_eq!(
+                resolve_apps_folder_target_for_family(
+                    "microsoft.windowscalculator_8wekyb3d8bbwe",
+                    Some("Calculator")
+                )
+                .as_deref(),
+                Some(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "launches real Windows Calculator GUI window"]
+    fn live_launch_target_activates_windows_calculator_and_cleans_up() {
+        let calc_target = resolve_apps_folder_target_for_family(
+            "microsoft.windowscalculator_8wekyb3d8bbwe",
+            Some("Calculator"),
+        )
+        .expect("Windows Calculator must be installed to run this ignored smoke test");
+        assert!(
+            launch_target(&calc_target),
+            "launch_target should activate Microsoft Store Calculator cleanly"
+        );
+        let mut launched_hwnds = Vec::new();
+        for _ in 0..40 {
+            launched_hwnds = enumerate_running_windows()
+                .into_iter()
+                .filter(|w| {
+                    Path::new(&w.exe_path)
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .is_some_and(|f| f.eq_ignore_ascii_case("calculatorapp.exe"))
+                })
+                .map(|w| w.hwnd)
+                .collect();
+            if !launched_hwnds.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !launched_hwnds.is_empty(),
+            "Calculator window should appear after launch_target"
+        );
+        for hwnd in launched_hwnds {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 }

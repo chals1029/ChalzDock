@@ -78,8 +78,9 @@ use crate::shell::win_key::{
 };
 use crate::shell::windows::{
     activate_or_launch, apps_folder_id, close_app_windows, enumerate_running_windows,
-    extract_package_family, focus_window, is_application_frame_host, launch_target,
-    load_pinned_apps, merge_dock_items, open_file_location, pin_app_in_memory,
+    extract_package_family, focus_window, is_application_frame_host, launch_dock_item,
+    launch_target,
+    load_pinned_apps_with_legacy, merge_dock_items, open_file_location, pin_app_in_memory,
     reorder_pinned_in_memory, resolve_lnk_target_path, run_as_administrator, save_pinned_apps,
     try_save_pinned_apps, unpin_app_in_memory, CachedIcon, DockAppItem,
 };
@@ -2704,11 +2705,24 @@ fn launch_ms_settings_uri(uri: &str) -> bool {
         > 32
 }
 
-fn launch_catalog_target(target: &str) {
+fn launch_catalog_target(target: &str, name: &str) {
     if is_ms_settings_uri(target) {
         let _ = launch_ms_settings_uri(target);
     } else {
-        launch_target(target);
+        let item = DockAppItem {
+            id: String::new(),
+            name: name.to_string(),
+            launch_target: target.to_string(),
+            exe_path: String::new(),
+            package_family: extract_package_family(target),
+            is_pinned: false,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let _ = launch_dock_item(&item);
     }
 }
 
@@ -5021,6 +5035,94 @@ fn monitor_and_dpi_for_point(pt: POINT, fallback_mon: MonitorMetrics) -> (Monito
     (target_mon, target_dpi)
 }
 
+fn migrate_start_pin_rules_for_healed_pins(
+    cfg: &mut AppConfig,
+    pinned: &[DockAppItem],
+    legacy_targets: &HashMap<String, String>,
+) -> bool {
+    if legacy_targets.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for pin in pinned {
+        let healed_target = canonical_item_target(pin);
+        if healed_target.is_empty() {
+            continue;
+        }
+        let healed_norm = canonical_target_key(&healed_target);
+        let Some(legacy_target) = legacy_targets
+            .get(&pin.id)
+            .or_else(|| legacy_targets.get(&healed_norm))
+        else {
+            continue;
+        };
+        let legacy_norm = canonical_target_key(legacy_target);
+        if legacy_norm.is_empty() || legacy_norm == healed_norm {
+            continue;
+        }
+        let legacy_key = stable_start_pin_key(&pin.id, legacy_target, &pin.name);
+        let healed_key = stable_start_pin_key(&pin.id, &healed_target, &pin.name);
+
+        let mut next_unpinned: Vec<String> = Vec::with_capacity(cfg.start_unpinned_apps.len());
+        let mut unpinned_changed = false;
+        for raw in &cfg.start_unpinned_apps {
+            let kl = raw.trim().to_ascii_lowercase();
+            let matches_legacy =
+                kl == legacy_key || kl.strip_prefix("target:") == Some(legacy_norm.as_str());
+            let candidate = if matches_legacy {
+                unpinned_changed = true;
+                healed_key.clone()
+            } else {
+                raw.clone()
+            };
+            if !next_unpinned
+                .iter()
+                .any(|existing| existing.trim().eq_ignore_ascii_case(candidate.trim()))
+            {
+                next_unpinned.push(candidate);
+            } else if matches_legacy {
+                unpinned_changed = true;
+            }
+        }
+        if unpinned_changed {
+            cfg.start_unpinned_apps = next_unpinned;
+            changed = true;
+        }
+
+        let mut next_pinned: Vec<StartPinnedApp> = Vec::with_capacity(cfg.start_pinned_apps.len());
+        let mut pinned_changed = false;
+        for sp in &cfg.start_pinned_apps {
+            let sp_norm = canonical_target_key(&sp.target);
+            let matches_legacy = !sp_norm.is_empty() && sp_norm == legacy_norm;
+            let candidate = if matches_legacy {
+                pinned_changed = true;
+                StartPinnedApp {
+                    id: sp.id.clone(),
+                    name: sp.name.clone(),
+                    target: healed_target.clone(),
+                }
+            } else {
+                sp.clone()
+            };
+            let cand_norm = canonical_target_key(&candidate.target);
+            let dup = next_pinned.iter().any(|existing| {
+                let ex_norm = canonical_target_key(&existing.target);
+                !cand_norm.is_empty() && ex_norm == cand_norm
+            });
+            if !dup {
+                next_pinned.push(candidate);
+            } else if matches_legacy {
+                pinned_changed = true;
+            }
+        }
+        if pinned_changed {
+            cfg.start_pinned_apps = next_pinned;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn apply_start_pin_toggle_with_saver<F>(
     cfg: &mut AppConfig,
     catalog: &AppCatalog,
@@ -5033,25 +5135,22 @@ where
     let was_pinned = catalog.is_start_pinned(item);
     let next_pinned = !was_pinned;
     let target = canonical_item_target(item);
-    let norm_target = canonical_target_key(&target);
     let stable_key = stable_start_pin_key(&item.id, &target, &item.name);
 
     let mut candidate = cfg.clone();
     if next_pinned {
-        candidate.start_unpinned_apps.retain(|k| {
-            let kl = k.trim().to_ascii_lowercase();
-            kl != stable_key
-        });
-        let already_pinned = candidate.start_pinned_apps.iter().any(|sp| {
-            let sp_t = canonical_target_key(&sp.target);
-            if !norm_target.is_empty() && !sp_t.is_empty() {
-                sp_t == norm_target
-            } else {
-                sp.id.eq_ignore_ascii_case(&item.id)
-                    && sp.name.eq_ignore_ascii_case(&item.name)
+        candidate
+            .start_unpinned_apps
+            .retain(|k| !catalog.unpin_rule_matches_item(k, item));
+        if let Some(existing) = candidate
+            .start_pinned_apps
+            .iter_mut()
+            .find(|sp| catalog.start_pin_matches_item(sp, item))
+        {
+            if !target.is_empty() {
+                existing.target = target;
             }
-        });
-        if !already_pinned {
+        } else {
             candidate.start_pinned_apps.push(StartPinnedApp {
                 id: item.id.clone(),
                 name: item.name.clone(),
@@ -5059,15 +5158,9 @@ where
             });
         }
     } else {
-        candidate.start_pinned_apps.retain(|sp| {
-            let sp_t = canonical_target_key(&sp.target);
-            if !norm_target.is_empty() && !sp_t.is_empty() {
-                sp_t != norm_target
-            } else {
-                !(sp.id.eq_ignore_ascii_case(&item.id)
-                    && sp.name.eq_ignore_ascii_case(&item.name))
-            }
-        });
+        candidate
+            .start_pinned_apps
+            .retain(|sp| !catalog.start_pin_matches_item(sp, item));
         if !candidate
             .start_unpinned_apps
             .iter()
@@ -6363,11 +6456,15 @@ fn main() {
     });
 
     // Core services
-    let mut pinned_apps = load_pinned_apps();
-    let mut catalog = AppCatalog::start_with_pins(
+    let (mut pinned_apps, legacy_pin_targets) = load_pinned_apps_with_legacy();
+    if migrate_start_pin_rules_for_healed_pins(&mut cfg, &pinned_apps, &legacy_pin_targets) {
+        let _ = cfg.try_save();
+    }
+    let mut catalog = AppCatalog::start_with_pins_and_legacy(
         &pinned_apps,
         &cfg.start_pinned_apps,
         &cfg.start_unpinned_apps,
+        &legacy_pin_targets,
     );
     let mut last_catalog_entries_ver = catalog.entries_version();
     let mut last_catalog_icons_ver = catalog.icons_version();
@@ -9404,10 +9501,11 @@ fn main() {
                         settings_dirty = true;
                     }
                     if language_changed && !matches!(action, SettingsAction::ResetDefaults) {
-                        catalog = AppCatalog::start_with_pins(
+                        catalog = AppCatalog::start_with_pins_and_legacy(
                             &pinned_apps,
                             &cfg.start_pinned_apps,
                             &cfg.start_unpinned_apps,
+                            &legacy_pin_targets,
                         );
                         last_catalog_entries_ver = catalog.entries_version();
                         last_catalog_icons_ver = catalog.icons_version();
@@ -9531,10 +9629,11 @@ fn main() {
                     }
                     if matches!(action, SettingsAction::ResetDefaults) {
                         let had_custom_weather = prev_cfg.weather_location.is_some();
-                        catalog = AppCatalog::start_with_pins(
+                        catalog = AppCatalog::start_with_pins_and_legacy(
                             &pinned_apps,
                             &cfg.start_pinned_apps,
                             &cfg.start_unpinned_apps,
+                            &legacy_pin_targets,
                         );
                         last_catalog_entries_ver = catalog.entries_version();
                         last_catalog_icons_ver = catalog.icons_version();
@@ -11102,7 +11201,15 @@ fn main() {
                                 focus_window(target_hwnd);
                             }
                             AppMenuAction::LaunchNew(target) => {
-                                launch_target(&target);
+                                if let Some(ref item) = active_menu_item {
+                                    if item.launch_target == target {
+                                        let _ = launch_dock_item(item);
+                                    } else {
+                                        let _ = launch_target(&target);
+                                    }
+                                } else {
+                                    let _ = launch_target(&target);
+                                }
                             }
                             AppMenuAction::RunAsAdmin(path) => {
                                 if !run_as_administrator(&path) {
@@ -13183,10 +13290,11 @@ fn main() {
             let running_wins = enumerate_running_windows();
             dock_items = merge_dock_items(&pinned_apps, &running_wins, &mut icon_cache);
             last_dock_sig = dock_items_signature(&dock_items);
-            catalog = AppCatalog::start_with_pins(
+            catalog = AppCatalog::start_with_pins_and_legacy(
                 &pinned_apps,
                 &cfg.start_pinned_apps,
                 &cfg.start_unpinned_apps,
+                &legacy_pin_targets,
             );
             last_catalog_entries_ver = catalog.entries_version();
             last_catalog_icons_ver = catalog.icons_version();
@@ -17487,7 +17595,7 @@ fn handle_start_action(
                 return Some(QuickToolAction::CheckUpdates);
             } else {
                 catalog.record_launch(&name);
-                launch_catalog_target(&target);
+                launch_catalog_target(&target, &name);
             }
         }
         StartMenuAction::LockPc => lock_pc(),
@@ -17848,7 +17956,7 @@ fn handle_spotlight_action(
                 return Some(QuickToolAction::CheckUpdates);
             } else {
                 catalog.record_launch(&name);
-                launch_catalog_target(&target);
+                launch_catalog_target(&target, &name);
             }
         }
         SpotlightAction::CopyMath(ans) => {
@@ -20574,6 +20682,165 @@ mod tests {
         assert!(good_cfg_path.is_file());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repinning_healed_store_app_clears_legacy_unpin_keys_and_persists_across_reload() {
+        let spotify_family = "spotifyab.spotifymusic_zpdnekdrzrea0";
+        let legacy_lnk = r"C:\Users\Example\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Spotify.lnk";
+        let legacy_winapps = r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.2.80.1_x64__zpdnekdrzrea0\Spotify.exe";
+        let apps_target = r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+
+        let healed_spotify = DockAppItem {
+            id: "pin:spotify".into(),
+            name: "Spotify".into(),
+            launch_target: apps_target.into(),
+            exe_path: String::new(),
+            package_family: Some(spotify_family.into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let legacy_lnk_unpin = stable_start_pin_key(&healed_spotify.id, legacy_lnk, "Spotify");
+        let legacy_exe_unpin =
+            stable_start_pin_key(&healed_spotify.id, legacy_winapps, "Spotify");
+        let legacy_map = HashMap::from([(healed_spotify.id.clone(), legacy_lnk.to_string())]);
+
+        let mut cfg = AppConfig::default();
+        cfg.start_unpinned_apps = vec![legacy_lnk_unpin, legacy_exe_unpin];
+
+        let catalog = AppCatalog::build_initial_with_legacy(
+            std::slice::from_ref(&healed_spotify),
+            &cfg.start_pinned_apps,
+            &cfg.start_unpinned_apps,
+            &legacy_map,
+        );
+        assert!(
+            !catalog.is_start_pinned(&healed_spotify),
+            "healed Store pin starts unpinned when legacy unpin keys are present"
+        );
+
+        let (now_pinned, _, _) =
+            apply_start_pin_toggle_with_saver(&mut cfg, &catalog, &healed_spotify, |_| Ok(()))
+                .expect("re-pinning healed Store item should succeed");
+        assert!(now_pinned);
+        assert!(catalog.is_start_pinned(&healed_spotify));
+        assert!(
+            cfg.start_unpinned_apps.is_empty(),
+            "re-pinning must clear both legacy .lnk and legacy WindowsApps unpin keys, got: {:?}",
+            cfg.start_unpinned_apps
+        );
+
+        // Reloading with persisted cfg + healed pin + legacy map must remain pinned
+        let reloaded = AppCatalog::build_initial_with_legacy(
+            std::slice::from_ref(&healed_spotify),
+            &cfg.start_pinned_apps,
+            &cfg.start_unpinned_apps,
+            &legacy_map,
+        );
+        assert!(
+            reloaded.is_start_pinned(&healed_spotify),
+            "re-pinned Store item must stay pinned after app restart"
+        );
+    }
+
+    #[test]
+    fn migrating_healed_store_pin_rules_survives_pinned_json_rewrite_and_empty_legacy_map() {
+        let spotify_family = "spotifyab.spotifymusic_zpdnekdrzrea0";
+        let legacy_lnk = r"C:\Users\Example\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Spotify.lnk";
+        let apps_target = r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+        let terminal_family = "microsoft.windowsterminal_8wekyb3d8bbwe";
+        let terminal_legacy_lnk = r"C:\Users\Example\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Terminal.lnk";
+        let terminal_apps_target = r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+
+        let healed_spotify = DockAppItem {
+            id: "pin:spotify".into(),
+            name: "Spotify".into(),
+            launch_target: apps_target.into(),
+            exe_path: String::new(),
+            package_family: Some(spotify_family.into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let healed_terminal = DockAppItem {
+            id: "pin:terminal".into(),
+            name: "Terminal".into(),
+            launch_target: terminal_apps_target.into(),
+            exe_path: String::new(),
+            package_family: Some(terminal_family.into()),
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+        let legacy_map = HashMap::from([
+            (healed_spotify.id.clone(), legacy_lnk.to_string()),
+            (healed_terminal.id.clone(), terminal_legacy_lnk.to_string()),
+        ]);
+
+        let mut cfg = AppConfig::default();
+        cfg.start_unpinned_apps = vec![stable_start_pin_key(
+            &healed_spotify.id,
+            legacy_lnk,
+            "Spotify",
+        )];
+        cfg.start_pinned_apps = vec![StartPinnedApp {
+            id: healed_terminal.id.clone(),
+            name: "Terminal".into(),
+            target: terminal_legacy_lnk.into(),
+        }];
+
+        let migrated = migrate_start_pin_rules_for_healed_pins(
+            &mut cfg,
+            &[healed_spotify.clone(), healed_terminal.clone()],
+            &legacy_map,
+        );
+        assert!(migrated);
+        assert_eq!(
+            cfg.start_unpinned_apps,
+            vec![stable_start_pin_key(
+                &healed_spotify.id,
+                apps_target,
+                "Spotify"
+            )]
+        );
+        assert_eq!(cfg.start_pinned_apps.len(), 1);
+        assert_eq!(cfg.start_pinned_apps[0].target, terminal_apps_target);
+
+        // Simulate next startup after pinned.json was saved with healed targets (legacy_map is now EMPTY)
+        let empty_legacy: HashMap<String, String> = HashMap::new();
+        let reloaded = AppCatalog::build_initial_with_legacy(
+            &[healed_spotify.clone(), healed_terminal.clone()],
+            &cfg.start_pinned_apps,
+            &cfg.start_unpinned_apps,
+            &empty_legacy,
+        );
+        reloaded.scan_apps_folder_entry_for_test(
+            "Spotify",
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+        );
+        reloaded.scan_apps_folder_entry_for_test(
+            "Terminal",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+        );
+
+        assert!(
+            !reloaded.is_start_pinned(&healed_spotify),
+            "migrated Start unpin rule must keep Spotify unpinned after pinned.json rewrite with empty legacy_map"
+        );
+        assert!(
+            reloaded.is_start_pinned(&healed_terminal),
+            "migrated Start pin rule must keep Terminal pinned cleanly after restart"
+        );
     }
 
     #[test]
