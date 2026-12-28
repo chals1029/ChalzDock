@@ -7189,6 +7189,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         }
     }

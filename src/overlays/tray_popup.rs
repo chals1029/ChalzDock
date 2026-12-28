@@ -316,6 +316,14 @@ impl TrayPopupView {
         self.state.set_apps(enumerate_running_tray_apps());
     }
 
+    pub fn native_target_for_exe(&self, exe_path: &str) -> Option<NativeTrayTarget> {
+        self.state
+            .apps
+            .iter()
+            .find(|app| app.exe_path.eq_ignore_ascii_case(exe_path))
+            .and_then(|app| app.native_target.clone())
+    }
+
     pub fn open_context_menu(&mut self, app_idx: usize) {
         if self.state.open_context_menu(app_idx) {
             self.mouse_pos = None;

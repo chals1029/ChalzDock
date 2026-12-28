@@ -1,6 +1,10 @@
 use crate::shell::icons::{extract_icon, RawIcon};
-use crate::shell::taskbar::find_explorer_shell_tray_wnd;
-use crate::shell::windows::launch_target;
+use crate::shell::taskbar::{find_explorer_shell_tray_wnd, is_window_cloaked};
+use crate::shell::windows::{
+    foreground_window_matches_exe, is_hwnd_eligible_hidden_main_window,
+    is_hwnd_eligible_visible_tray_window, launch_target, resolve_post_tray_activate_fallback,
+    restore_hidden_window_for_exe, spawn_post_tray_wake_check,
+};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
@@ -43,11 +47,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetPropW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
     RemovePropW, SendMessageTimeoutW, SetForegroundWindow, SetPropW, SetTimer, SetWindowPos,
-    ShowWindow, UnregisterClassW, HWND_BROADCAST, HWND_TOPMOST, MSG, MSGFLT_ALLOW,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, SwitchToThisWindow, UnregisterClassW, HWND_BROADCAST, HWND_TOPMOST, MSG,
+    MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+const NIN_SELECT: u32 = WM_USER;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTrayTarget {
@@ -94,6 +101,26 @@ fn callback_messages_for_context_menu(
         }
     }
     messages.into_iter().chain(extra)
+}
+
+fn callback_messages_for_activate(
+    target: &NativeTrayTarget,
+    screen_x: i32,
+    screen_y: i32,
+) -> [(WPARAM, LPARAM); 3] {
+    let coords = (screen_x as u16 as usize) | ((screen_y as u16 as usize) << 16);
+    let id_word = target.u_id << 16;
+    let v4 = |event: u32| (WPARAM(coords), LPARAM((id_word | event) as isize));
+    let legacy = |event: u32| (WPARAM(target.u_id as usize), LPARAM(event as isize));
+    if target.version >= NOTIFYICON_VERSION_4 {
+        [v4(WM_LBUTTONDOWN), v4(WM_LBUTTONUP), v4(NIN_SELECT)]
+    } else if target.version == 0 {
+        // Unknown protocol: send legacy left-click plus strictly ONE v4 NIN_SELECT
+        // (never both legacy and v4 NIN_SELECT, which can double-toggle Qt 5.15 apps).
+        [legacy(WM_LBUTTONDOWN), legacy(WM_LBUTTONUP), v4(NIN_SELECT)]
+    } else {
+        [legacy(WM_LBUTTONDOWN), legacy(WM_LBUTTONUP), legacy(NIN_SELECT)]
+    }
 }
 
 #[derive(Clone)]
@@ -281,16 +308,110 @@ fn apply_tray_update(
     }
 }
 
+fn snapshot_live_proxy_icons() -> Vec<CapturedIcon> {
+    let mut icons = PROXY_ICONS.lock().unwrap_or_else(|e| e.into_inner());
+    icons.retain(|_, icon| {
+        let hwnd = icon.target.hwnd;
+        (unsafe { IsWindow(HWND(hwnd as *mut c_void)).as_bool() }) && window_pid(hwnd) == icon.pid
+    });
+    icons.values().cloned().collect()
+}
+
+fn best_proxy_icons_by_exe(snapshot: &[CapturedIcon]) -> HashMap<String, CapturedIcon> {
+    let mut best = HashMap::<String, CapturedIcon>::new();
+    for icon in snapshot {
+        let id = icon.exe_path.to_ascii_lowercase();
+        let Some(name) = Path::new(&id).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if is_excluded_tray_exe(name) {
+            continue;
+        }
+        let rank = |i: &CapturedIcon| {
+            (
+                i.target.is_valid_for(&id),
+                !i.hidden,
+                i.target.version,
+                std::cmp::Reverse(i.target.u_id),
+                std::cmp::Reverse(i.target.hwnd),
+            )
+        };
+        if best.get(&id).is_none_or(|prev| rank(icon) > rank(prev)) {
+            best.insert(id, icon.clone());
+        }
+    }
+    best
+}
+
+fn collect_live_tray_targets(snapshot: &[CapturedIcon]) -> Vec<(String, NativeTrayTarget)> {
+    let mut out: Vec<(String, NativeTrayTarget)> = best_proxy_icons_by_exe(snapshot)
+        .into_values()
+        .filter(|icon| !icon.hidden && icon.target.is_valid_for(&icon.exe_path))
+        .map(|icon| (icon.exe_path, icon.target))
+        .collect();
+    out.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+    });
+    out
+}
+
+fn collect_live_tray_exe_paths(snapshot: &[CapturedIcon]) -> HashSet<String> {
+    best_proxy_icons_by_exe(snapshot)
+        .into_iter()
+        .filter_map(|(id, icon)| (!icon.hidden).then_some(id))
+        .collect()
+}
+
+/// Returns lowercase executable paths for all currently live, visible tray icons
+/// captured by the in-process tray proxy (fast in-memory query for Dock polling).
+pub fn live_tray_exe_paths() -> HashSet<String> {
+    let snapshot = snapshot_live_proxy_icons();
+    collect_live_tray_exe_paths(&snapshot)
+}
+
+/// Returns live, visible `(exe_path, NativeTrayTarget)` pairs from the tray proxy.
+pub fn live_tray_targets() -> Vec<(String, NativeTrayTarget)> {
+    let snapshot = snapshot_live_proxy_icons();
+    collect_live_tray_targets(&snapshot)
+}
+
+/// Finds a live `NativeTrayTarget` for `exe_path`, preferring the live tray proxy
+/// and falling back to Windows 10 Explorer toolbar inspection on demand.
+pub fn find_live_native_tray_target(exe_path: &str) -> Option<NativeTrayTarget> {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((_, target)) = live_tray_targets()
+        .into_iter()
+        .find(|(path, _)| path.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(target);
+    }
+    let mut probe = vec![TrayAppItem {
+        id: trimmed.to_ascii_lowercase(),
+        name: String::new(),
+        exe_path: trimmed.to_string(),
+        icon_png: None,
+        icon_raw: None,
+        native_target: None,
+    }];
+    let (primary, overflow) =
+        unsafe { (find_primary_tray_toolbar(), find_overflow_tray_toolbar()) };
+    if let Some(toolbar) = primary {
+        collect_toolbar_tray_apps(toolbar, true, true, &mut probe);
+    }
+    if probe[0].native_target.is_none() {
+        if let Some(toolbar) = overflow {
+            collect_toolbar_tray_apps(toolbar, false, true, &mut probe);
+        }
+    }
+    probe.pop().and_then(|item| item.native_target)
+}
+
 fn attach_proxy_targets(apps: &mut Vec<TrayAppItem>) {
-    let snapshot = {
-        let mut icons = PROXY_ICONS.lock().unwrap_or_else(|e| e.into_inner());
-        icons.retain(|_, icon| {
-            let hwnd = icon.target.hwnd;
-            (unsafe { IsWindow(HWND(hwnd as *mut c_void)).as_bool() })
-                && window_pid(hwnd) == icon.pid
-        });
-        icons.values().cloned().collect::<Vec<_>>()
-    };
+    let snapshot = snapshot_live_proxy_icons();
     merge_proxy_targets(apps, snapshot);
 }
 
@@ -839,54 +960,240 @@ pub fn invoke_native_tray_context_menu(
     true
 }
 
-/// Focuses an existing window owned by the tray app's process, or launches its executable.
-pub fn open_tray_app(exe_path: &str) {
+/// Wakes a tray-resident app by posting the standard Shell left-click callback sequence
+/// to its notification icon window. Returns true when all callbacks were queued.
+pub fn invoke_native_tray_activate(
+    target: &NativeTrayTarget,
+    expected_exe_path: &str,
+    screen_x: i32,
+    screen_y: i32,
+) -> bool {
+    if !target.is_valid_for(expected_exe_path) {
+        return false;
+    }
+    let hwnd = HWND(target.hwnd as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0;
+        let thread_id = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if thread_id == 0 || pid == 0 {
+            return false;
+        }
+        let Some(path) = query_exe_for_pid(pid) else {
+            return false;
+        };
+        if !path.eq_ignore_ascii_case(expected_exe_path) {
+            return false;
+        }
+
+        let _ = AllowSetForegroundWindow(pid);
+        for (wp, lp) in callback_messages_for_activate(target, screen_x, screen_y) {
+            let mut current_pid = 0;
+            if GetWindowThreadProcessId(hwnd, Some(&mut current_pid)) != thread_id
+                || current_pid != pid
+                || PostMessageW(hwnd, target.callback_msg, wp, lp).is_err()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrayOpenPlan {
+    FocusVisibleWindow(isize),
+    WakeNativeTray {
+        target: NativeTrayTarget,
+        fallback_hidden_hwnd: Option<isize>,
+    },
+    RestoreHiddenWindow(isize),
+    LaunchExecutable,
+}
+
+pub(crate) fn decide_tray_open(
+    visible_hwnd: Option<isize>,
+    native_target: Option<NativeTrayTarget>,
+    hidden_hwnd: Option<isize>,
+) -> TrayOpenPlan {
+    if let Some(hwnd) = visible_hwnd {
+        return TrayOpenPlan::FocusVisibleWindow(hwnd);
+    }
+    if let Some(target) = native_target {
+        return TrayOpenPlan::WakeNativeTray {
+            target,
+            fallback_hidden_hwnd: hidden_hwnd,
+        };
+    }
+    if let Some(hwnd) = hidden_hwnd {
+        return TrayOpenPlan::RestoreHiddenWindow(hwnd);
+    }
+    TrayOpenPlan::LaunchExecutable
+}
+
+fn find_windows_for_tray_exe(exe_path: &str) -> (Option<HWND>, Option<HWND>) {
     let target_lower = exe_path.to_ascii_lowercase();
 
     struct SearchCtx {
         target_lower: String,
-        found: HWND,
+        visible_main: HWND,
+        hidden_main: HWND,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
         let ctx = &mut *(lp.0 as *mut SearchCtx);
-        if !ctx.found.0.is_null() {
-            return BOOL(0);
+        if is_window_cloaked(hwnd) {
+            return BOOL(1);
         }
-        if !IsWindowVisible(hwnd).as_bool() {
+        let is_visible = IsWindowVisible(hwnd).as_bool();
+        if !is_visible && !ctx.hidden_main.0.is_null() {
+            return BOOL(1);
+        }
+        if is_visible && !ctx.visible_main.0.is_null() {
             return BOOL(1);
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
+        if pid == 0 || pid == std::process::id() {
             return BOOL(1);
         }
-        if let Some(path) = query_exe_for_pid(pid) {
-            if path.eq_ignore_ascii_case(&ctx.target_lower) {
-                ctx.found = hwnd;
-                return BOOL(0);
+        if is_visible {
+            if !is_hwnd_eligible_visible_tray_window(hwnd) {
+                return BOOL(1);
             }
+        } else if !is_hwnd_eligible_hidden_main_window(hwnd) {
+            return BOOL(1);
+        }
+        let Some(path) = query_exe_for_pid(pid) else {
+            return BOOL(1);
+        };
+        if !path.eq_ignore_ascii_case(&ctx.target_lower) {
+            return BOOL(1);
+        }
+        if is_visible {
+            ctx.visible_main = hwnd;
+            return BOOL(0);
+        } else if ctx.hidden_main.0.is_null() {
+            ctx.hidden_main = hwnd;
         }
         BOOL(1)
     }
 
     let mut ctx = SearchCtx {
         target_lower,
-        found: HWND::default(),
+        visible_main: HWND::default(),
+        hidden_main: HWND::default(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
-        let found_hwnd = ctx.found;
-        if !found_hwnd.0.is_null() {
-            if IsIconic(found_hwnd).as_bool() {
-                let _ = ShowWindow(found_hwnd, SW_RESTORE);
+    }
+    let visible = (!ctx.visible_main.0.is_null()).then_some(ctx.visible_main);
+    let hidden = (!ctx.hidden_main.0.is_null()).then_some(ctx.hidden_main);
+    (visible, hidden)
+}
+
+/// Focuses an existing window owned by the tray app's process, wakes it via its native
+/// tray icon callback or eligible hidden main window, or launches its executable only if
+/// no running instance can be woken.
+pub fn open_tray_app(
+    exe_path: &str,
+    native_target: Option<&NativeTrayTarget>,
+    screen_x: i32,
+    screen_y: i32,
+) {
+    let (visible_hwnd, hidden_hwnd) = find_windows_for_tray_exe(exe_path);
+    let resolved_target = if visible_hwnd.is_some() {
+        None
+    } else {
+        native_target
+            .filter(|t| t.is_valid_for(exe_path))
+            .cloned()
+            .or_else(|| find_live_native_tray_target(exe_path))
+    };
+
+    match decide_tray_open(
+        visible_hwnd.map(|h| h.0 as isize),
+        resolved_target,
+        hidden_hwnd.map(|h| h.0 as isize),
+    ) {
+        TrayOpenPlan::FocusVisibleWindow(raw) => {
+            let hwnd = HWND(raw as *mut c_void);
+            unsafe {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                SwitchToThisWindow(hwnd, true);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
             }
-            let _ = SetForegroundWindow(found_hwnd);
-            return;
+        }
+        TrayOpenPlan::WakeNativeTray {
+            target,
+            fallback_hidden_hwnd,
+        } => {
+            let mut queued = invoke_native_tray_activate(&target, exe_path, screen_x, screen_y);
+            if !queued {
+                if let Some(fresh_target) = find_live_native_tray_target(exe_path) {
+                    if fresh_target != target {
+                        queued = invoke_native_tray_activate(
+                            &fresh_target,
+                            exe_path,
+                            screen_x,
+                            screen_y,
+                        );
+                    }
+                }
+            }
+            if queued {
+                let exe_owned = exe_path.to_string();
+                spawn_post_tray_wake_check(exe_path, move || {
+                    let _ = resolve_post_tray_activate_fallback(
+                        || find_windows_for_tray_exe(&exe_owned).0.is_some(),
+                        || foreground_window_matches_exe(&exe_owned),
+                        || {
+                            fallback_hidden_hwnd
+                                .or_else(|| {
+                                    find_windows_for_tray_exe(&exe_owned)
+                                        .1
+                                        .map(|h| h.0 as isize)
+                                })
+                                .is_some_and(|raw| {
+                                    restore_hidden_window_for_exe(
+                                        HWND(raw as *mut c_void),
+                                        &exe_owned,
+                                    )
+                                })
+                        },
+                        || {
+                            let _ = launch_target(&exe_owned);
+                        },
+                    );
+                });
+                return;
+            }
+            if let Some(raw) = fallback_hidden_hwnd {
+                if restore_hidden_window_for_exe(HWND(raw as *mut c_void), exe_path) {
+                    return;
+                }
+            }
+            let _ = launch_target(exe_path);
+        }
+        TrayOpenPlan::RestoreHiddenWindow(raw) => {
+            if restore_hidden_window_for_exe(HWND(raw as *mut c_void), exe_path) {
+                return;
+            }
+            let _ = launch_target(exe_path);
+        }
+        TrayOpenPlan::LaunchExecutable => {
+            let _ = launch_target(exe_path);
         }
     }
-
-    launch_target(exe_path);
 }
 
 /// Force-stops every running process matching `exe_path` (handles multi-process apps like Discord/Spotify).
@@ -2165,5 +2472,151 @@ mod tests {
         assert_eq!(msgs[0], (WPARAM(65536), LPARAM(WM_RBUTTONDOWN as isize)));
         assert_eq!(msgs[1], (WPARAM(65536), LPARAM(WM_RBUTTONUP as isize)));
         assert_eq!(msgs[2], (WPARAM(1 << 16), LPARAM(WM_CONTEXTMENU as isize)));
+    }
+
+    #[test]
+    fn activate_callbacks_encode_v4_nin_select_and_legacy_left_click_sequences() {
+        let mut v4 = BUTTON.native_target(APP_PATH).unwrap();
+        for version in [NOTIFYICON_VERSION_4, NOTIFYICON_VERSION_4 + 1] {
+            v4.version = version;
+            let msgs = callback_messages_for_activate(&v4, -1, -2);
+            assert_eq!(
+                msgs,
+                [
+                    (WPARAM(0xFFFE_FFFF), LPARAM(0x4567_0201)),
+                    (WPARAM(0xFFFE_FFFF), LPARAM(0x4567_0202)),
+                    (WPARAM(0xFFFE_FFFF), LPARAM(0x4567_0400)),
+                ]
+            );
+        }
+
+        // Legacy version 3 sends only legacy events with full u_id
+        let mut v3 = BUTTON.native_target(APP_PATH).unwrap();
+        v3.version = 3;
+        let v3_msgs = callback_messages_for_activate(&v3, -1920, 100);
+        assert_eq!(
+            v3_msgs,
+            [
+                (WPARAM(0xF123_4567), LPARAM(WM_LBUTTONDOWN as isize)),
+                (WPARAM(0xF123_4567), LPARAM(WM_LBUTTONUP as isize)),
+                (WPARAM(0xF123_4567), LPARAM(NIN_SELECT as isize)),
+            ]
+        );
+
+        // Unknown version 0 sends legacy left-click + strictly ONE v4 NIN_SELECT (never two)
+        let v0 = BUTTON.native_target(APP_PATH).unwrap();
+        assert_eq!(v0.version, 0);
+        let v0_msgs = callback_messages_for_activate(&v0, -1920, 100);
+        assert_eq!(
+            v0_msgs,
+            [
+                (WPARAM(0xF123_4567), LPARAM(WM_LBUTTONDOWN as isize)),
+                (WPARAM(0xF123_4567), LPARAM(WM_LBUTTONUP as isize)),
+                (WPARAM(0x0064_F880), LPARAM(0x4567_0400)),
+            ]
+        );
+        assert_eq!(
+            v0_msgs
+                .iter()
+                .filter(|(_, lp)| ((lp.0 as u32) & 0xFFFF) == NIN_SELECT)
+                .count(),
+            1
+        );
+
+        // Unknown version 0 with zero low-16 bits of u_id also sends strictly ONE NIN_SELECT
+        let v0_dedup = NativeTrayTarget {
+            hwnd: 0x1234,
+            u_id: 65536,
+            callback_msg: WM_USER + 7,
+            version: 0,
+        };
+        let dedup_msgs = callback_messages_for_activate(&v0_dedup, 0, 1);
+        assert_eq!(
+            dedup_msgs,
+            [
+                (WPARAM(65536), LPARAM(WM_LBUTTONDOWN as isize)),
+                (WPARAM(65536), LPARAM(WM_LBUTTONUP as isize)),
+                (WPARAM(1 << 16), LPARAM(NIN_SELECT as isize)),
+            ]
+        );
+        assert_eq!(
+            dedup_msgs
+                .iter()
+                .filter(|(_, lp)| ((lp.0 as u32) & 0xFFFF) == NIN_SELECT)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn live_tray_target_collection_skips_hidden_invalid_and_excluded_icons() {
+        let capture = |path: &str, msg: u32, version: u32, hidden: bool| CapturedIcon {
+            target: NativeTrayTarget {
+                hwnd: 0x222,
+                u_id: 1,
+                callback_msg: msg,
+                version,
+            },
+            pid: 9,
+            exe_path: path.into(),
+            tooltip: "WeChat".into(),
+            hidden,
+        };
+        let weixin = r"C:\Program Files\Tencent\Weixin\Weixin.exe";
+        let snapshot = vec![
+            capture(weixin, WM_USER + 1, 0, false),
+            capture(weixin, WM_USER + 2, 4, false),
+            capture(r"C:\Program Files\Tencent\QQNT\QQ.exe", WM_CLOSE, 4, false),
+            capture(r"C:\Apps\HiddenTray.exe", WM_USER + 3, 4, true),
+            capture(r"C:\Windows\explorer.exe", WM_USER + 4, 4, false),
+        ];
+
+        let targets = collect_live_tray_targets(&snapshot);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0, weixin);
+        assert_eq!(targets[0].1.version, 4);
+        assert_eq!(targets[0].1.callback_msg, WM_USER + 2);
+
+        let exes = collect_live_tray_exe_paths(&snapshot);
+        assert!(exes.contains(&weixin.to_ascii_lowercase()));
+        assert!(!exes.contains(r"c:\apps\hiddentray.exe"));
+        assert!(!exes.contains(r"c:\windows\explorer.exe"));
+    }
+
+    #[test]
+    fn decide_tray_open_prefers_visible_then_native_tray_then_hidden_main_before_launch() {
+        let target = NativeTrayTarget {
+            hwnd: 0x999,
+            u_id: 1,
+            callback_msg: WM_USER + 5,
+            version: NOTIFYICON_VERSION_4,
+        };
+
+        assert_eq!(
+            decide_tray_open(Some(0x100), Some(target.clone()), Some(0x200)),
+            TrayOpenPlan::FocusVisibleWindow(0x100)
+        );
+        assert_eq!(
+            decide_tray_open(None, Some(target.clone()), Some(0x200)),
+            TrayOpenPlan::WakeNativeTray {
+                target: target.clone(),
+                fallback_hidden_hwnd: Some(0x200),
+            }
+        );
+        assert_eq!(
+            decide_tray_open(None, Some(target.clone()), None),
+            TrayOpenPlan::WakeNativeTray {
+                target,
+                fallback_hidden_hwnd: None,
+            }
+        );
+        assert_eq!(
+            decide_tray_open(None, None, Some(0x200)),
+            TrayOpenPlan::RestoreHiddenWindow(0x200)
+        );
+        assert_eq!(
+            decide_tray_open(None, None, None),
+            TrayOpenPlan::LaunchExecutable
+        );
     }
 }

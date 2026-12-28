@@ -746,6 +746,8 @@ pub fn build_dock_item_from_scan(app: &ScannedApp) -> DockAppItem {
         is_active: false,
         hwnds: Vec::new(),
         window_titles: Vec::new(),
+        hidden_hwnds: Vec::new(),
+        is_tray_resident: false,
         icon: app.icon.clone(),
     }
 }

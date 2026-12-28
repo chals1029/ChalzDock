@@ -1,13 +1,19 @@
 use crate::shell::icons::{extract_icon, extract_window_icon, RawIcon};
 use crate::shell::taskbar::{is_window_cloaked, window_class_name};
+use crate::shell::tray::{
+    find_live_native_tray_target, invoke_native_tray_activate, live_tray_targets, NativeTrayTarget,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, BSTR, GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
@@ -25,10 +31,13 @@ use windows::Win32::UI::Shell::{
     SHELLEXECUTEINFOW, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, ShowWindow, SwitchToThisWindow, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, EnumChildWindows, EnumWindows, GetCursorPos, GetForegroundWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, ShowWindow, SwitchToThisWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WS_CAPTION,
+    WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 #[derive(Clone)]
@@ -43,6 +52,8 @@ pub struct DockAppItem {
     pub is_active: bool,
     pub hwnds: Vec<HWND>,
     pub window_titles: Vec<(HWND, String)>,
+    pub hidden_hwnds: Vec<HWND>,
+    pub is_tray_resident: bool,
     pub icon: Option<RawIcon>,
 }
 
@@ -605,6 +616,8 @@ where
                         is_active: false,
                         hwnds: Vec::new(),
                         window_titles: Vec::new(),
+                        hidden_hwnds: Vec::new(),
+                        is_tray_resident: false,
                         icon,
                     }
                 })
@@ -705,6 +718,8 @@ fn import_taskbar_pins() -> Vec<DockAppItem> {
                 is_active: false,
                 hwnds: Vec::new(),
                 window_titles: Vec::new(),
+                hidden_hwnds: Vec::new(),
+                is_tray_resident: false,
                 icon,
             });
         }
@@ -764,56 +779,309 @@ fn resolve_lnk_target(path: &Path) -> Option<String> {
     }
 }
 
-pub fn enumerate_running_windows() -> Vec<RunningWindow> {
+const MIN_HIDDEN_MAIN_WINDOW_DIM: i32 = 100;
+
+/// Strict predicate that separates real hidden top-level app main windows (e.g. WeChat 4.x
+/// `Qt51514QWindowIcon` titled `"微信"`, QQ NT `Chrome_WidgetWin_1`) from invisible helper,
+/// IME, tray-message, COM, GDI+, tool, or zero-sized background windows.
+pub(crate) fn is_eligible_hidden_main_window(
+    class_name: &str,
+    title: &str,
+    style: u32,
+    ex_style: u32,
+    has_owner: bool,
+    width: i32,
+    height: i32,
+) -> bool {
+    let title = title.trim();
+    if title.is_empty() {
+        return false;
+    }
+    if width < MIN_HIDDEN_MAIN_WINDOW_DIM || height < MIN_HIDDEN_MAIN_WINDOW_DIM {
+        return false;
+    }
+    if (style & WS_CHILD.0) != 0 {
+        return false;
+    }
+
+    let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+    let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+    let is_no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+    if is_tool_window {
+        return false;
+    }
+    if has_owner && !is_app_window {
+        return false;
+    }
+    if is_no_activate && !is_app_window {
+        return false;
+    }
+
+    let app_style_mask = WS_CAPTION.0
+        | WS_THICKFRAME.0
+        | WS_SYSMENU.0
+        | WS_MINIMIZEBOX.0
+        | WS_MAXIMIZEBOX.0;
+    if (style & app_style_mask) == 0 && !is_app_window {
+        return false;
+    }
+
+    let cls = class_name.trim();
+    if cls.is_empty() {
+        return false;
+    }
+    let cls_lower = cls.to_ascii_lowercase();
+    if matches!(
+        cls_lower.as_str(),
+        "progman"
+            | "workerw"
+            | "shell_traywnd"
+            | "shell_secondarytraywnd"
+            | "windows.ui.core.corewindow"
+            | "msctfime ui"
+            | "ime"
+            | "gdi+ hook window class"
+            | "olemainthreadwndclass"
+            | "cicmarshalwndclass"
+            | "cicloaderwndclass"
+            | "cicerouiwndframe"
+            | "taskhostwindow"
+            | "chrome_widgetwin_0"
+            | "dummydwmlistenerwindow"
+            | "applicationmanager_desktopshellwindow"
+            | "ms_webcheckmonitor"
+            | "consolewindowclass"
+    ) {
+        return false;
+    }
+    if cls_lower.contains("messagewindow")
+        || cls_lower.contains("trayicon")
+        || cls_lower.contains("hook window")
+        || cls_lower.ends_with("messagewnd")
+        || cls_lower.ends_with("messageonly")
+        || cls_lower.ends_with("msgwnd")
+    {
+        return false;
+    }
+
+    let title_lower = title.to_ascii_lowercase();
+    if matches!(
+        title_lower.as_str(),
+        "default ime"
+            | "msctfime ui"
+            | "gdi+ window"
+            | "cicerouiwndframe"
+            | "olechannelwnd"
+    ) {
+        return false;
+    }
+
+    true
+}
+
+unsafe fn hidden_window_dimensions(hwnd: HWND) -> (i32, i32) {
+    let mut best_w = 0i32;
+    let mut best_h = 0i32;
+
+    let mut wp = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+        best_w = best_w.max(wp.rcNormalPosition.right - wp.rcNormalPosition.left);
+        best_h = best_h.max(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top);
+    }
+
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_ok() {
+        best_w = best_w.max(rc.right - rc.left);
+        best_h = best_h.max(rc.bottom - rc.top);
+    }
+
+    (best_w, best_h)
+}
+
+unsafe fn hidden_main_window_metadata(hwnd: HWND) -> Option<(String, String)> {
+    if is_window_cloaked(hwnd) {
+        return None;
+    }
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let has_owner = !GetWindow(hwnd, GW_OWNER).unwrap_or_default().0.is_null();
+    let (width, height) = hidden_window_dimensions(hwnd);
+    let mut title_buf = [0u16; 256];
+    let tlen = GetWindowTextW(hwnd, &mut title_buf);
+    if tlen <= 0 {
+        return None;
+    }
+    let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+    let cls = window_class_name(hwnd);
+    if !is_eligible_hidden_main_window(&cls, &title, style, ex, has_owner, width, height) {
+        return None;
+    }
+    Some((cls, title))
+}
+
+pub(crate) unsafe fn is_hwnd_eligible_hidden_main_window(hwnd: HWND) -> bool {
+    hidden_main_window_metadata(hwnd).is_some()
+}
+
+/// Strict visible-window predicate for tray wake/focus checks so floating widgets,
+/// untitled/owned/tool helpers, or tiny overlays never mask a tray-resident main window.
+pub(crate) fn is_eligible_visible_tray_window(
+    class_name: &str,
+    title: &str,
+    ex_style: u32,
+    has_owner: bool,
+    width: i32,
+    height: i32,
+) -> bool {
+    let title = title.trim();
+    if title.is_empty() {
+        return false;
+    }
+    if width < MIN_HIDDEN_MAIN_WINDOW_DIM || height < MIN_HIDDEN_MAIN_WINDOW_DIM {
+        return false;
+    }
+    let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+    let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+    let is_no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+    if is_tool_window {
+        return false;
+    }
+    if has_owner && !is_app_window {
+        return false;
+    }
+    if is_no_activate && !is_app_window {
+        return false;
+    }
+    let cls = class_name.trim();
+    if cls.is_empty() {
+        return false;
+    }
+    let cls_lower = cls.to_ascii_lowercase();
+    if matches!(
+        cls_lower.as_str(),
+        "progman"
+            | "workerw"
+            | "shell_traywnd"
+            | "shell_secondarytraywnd"
+            | "windows.ui.core.corewindow"
+            | "msctfime ui"
+            | "ime"
+            | "gdi+ hook window class"
+            | "olemainthreadwndclass"
+            | "cicmarshalwndclass"
+            | "cicloaderwndclass"
+            | "cicerouiwndframe"
+            | "taskhostwindow"
+            | "chrome_widgetwin_0"
+            | "dummydwmlistenerwindow"
+            | "applicationmanager_desktopshellwindow"
+            | "ms_webcheckmonitor"
+    ) {
+        return false;
+    }
+    if cls_lower.contains("messagewindow")
+        || cls_lower.contains("trayicon")
+        || cls_lower.contains("hook window")
+        || cls_lower.ends_with("messagewnd")
+        || cls_lower.ends_with("messageonly")
+        || cls_lower.ends_with("msgwnd")
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) unsafe fn is_hwnd_eligible_visible_tray_window(hwnd: HWND) -> bool {
+    if !IsWindowVisible(hwnd).as_bool() || is_window_cloaked(hwnd) {
+        return false;
+    }
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let has_owner = !GetWindow(hwnd, GW_OWNER).unwrap_or_default().0.is_null();
+    let (width, height) = hidden_window_dimensions(hwnd);
+    let mut title_buf = [0u16; 256];
+    let tlen = GetWindowTextW(hwnd, &mut title_buf);
+    if tlen <= 0 {
+        return false;
+    }
+    let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+    let cls = window_class_name(hwnd);
+    is_eligible_visible_tray_window(&cls, &title, ex, has_owner, width, height)
+}
+
+pub struct RunningWindowSnapshot {
+    pub visible: Vec<RunningWindow>,
+    pub hidden: Vec<RunningWindow>,
+}
+
+fn enumerate_windows_internal(include_hidden: bool) -> RunningWindowSnapshot {
     struct Ctx {
         own_pid: u32,
         fg: HWND,
-        out: Vec<RunningWindow>,
+        include_hidden: bool,
+        visible: Vec<RunningWindow>,
+        hidden: Vec<RunningWindow>,
     }
     unsafe extern "system" fn proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
-        if !IsWindowVisible(hwnd).as_bool() || is_window_cloaked(hwnd) {
+        if is_window_cloaked(hwnd) {
             return BOOL(1);
         }
+        let is_visible = IsWindowVisible(hwnd).as_bool();
+        if !is_visible && !ctx.include_hidden {
+            return BOOL(1);
+        }
+
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 || pid == ctx.own_pid {
             return BOOL(1);
         }
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let app = (ex & WS_EX_APPWINDOW.0) != 0;
-        let no_act = (ex & WS_EX_NOACTIVATE.0) != 0;
-        let tool = (ex & WS_EX_TOOLWINDOW.0) != 0;
-        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
-        let eligible = if owner.0.is_null() {
-            (!no_act || app) && !tool
-        } else {
-            app
-        };
-        if !eligible {
-            return BOOL(1);
-        }
-        let cls = window_class_name(hwnd);
-        if matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "Windows.UI.Core.CoreWindow"
-                | "ApplicationFrameWindow"
-        ) {
-            // Allow ApplicationFrameWindow only if titled (real UWP window)
-            if cls != "ApplicationFrameWindow" {
+
+        let (cls, title) = if is_visible {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let app = (ex & WS_EX_APPWINDOW.0) != 0;
+            let no_act = (ex & WS_EX_NOACTIVATE.0) != 0;
+            let tool = (ex & WS_EX_TOOLWINDOW.0) != 0;
+            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+            let eligible = if owner.0.is_null() {
+                (!no_act || app) && !tool
+            } else {
+                app
+            };
+            if !eligible {
                 return BOOL(1);
             }
-        }
-        let mut title_buf = [0u16; 256];
-        let tlen = GetWindowTextW(hwnd, &mut title_buf);
-        if tlen <= 0 {
-            return BOOL(1);
-        }
-        let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+            let cls = window_class_name(hwnd);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "ApplicationFrameWindow"
+            ) {
+                // Allow ApplicationFrameWindow only if titled (real UWP window)
+                if cls != "ApplicationFrameWindow" {
+                    return BOOL(1);
+                }
+            }
+            let mut title_buf = [0u16; 256];
+            let tlen = GetWindowTextW(hwnd, &mut title_buf);
+            if tlen <= 0 {
+                return BOOL(1);
+            }
+            (cls, String::from_utf16_lossy(&title_buf[..tlen as usize]))
+        } else {
+            let Some(meta) = hidden_main_window_metadata(hwnd) else {
+                return BOOL(1);
+            };
+            meta
+        };
+
         let Some((exe_path, aumid)) = window_identity(hwnd, pid, &cls) else {
             return BOOL(1);
         };
@@ -822,26 +1090,48 @@ pub fn enumerate_running_windows() -> Vec<RunningWindow> {
             .and_then(|id| id.split_once('!'))
             .map(|(family, _)| family.to_ascii_lowercase())
             .or_else(|| extract_package_family(&exe_path));
-        ctx.out.push(RunningWindow {
+        let entry = RunningWindow {
             hwnd,
             title,
             exe_path: exe_path.to_ascii_lowercase(),
             package_family: family,
             aumid,
-            is_active: hwnd == ctx.fg,
-        });
+            is_active: is_visible && hwnd == ctx.fg,
+        };
+        if is_visible {
+            ctx.visible.push(entry);
+        } else {
+            ctx.hidden.push(entry);
+        }
         BOOL(1)
     }
 
     let mut ctx = Ctx {
         own_pid: std::process::id(),
         fg: unsafe { GetForegroundWindow() },
-        out: Vec::new(),
+        include_hidden,
+        visible: Vec::new(),
+        hidden: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(proc), LPARAM(&mut ctx as *mut _ as isize));
     }
-    ctx.out
+    RunningWindowSnapshot {
+        visible: ctx.visible,
+        hidden: ctx.hidden,
+    }
+}
+
+/// Enumerates visible top-level application windows (used by Alt-Tab and callers that
+/// must never list hidden/tray-resident windows).
+pub fn enumerate_running_windows() -> Vec<RunningWindow> {
+    enumerate_windows_internal(false).visible
+}
+
+/// Single-pass enumeration of both visible windows and eligible hidden main windows
+/// (such as tray-resident WeChat/QQ main windows).
+pub fn enumerate_window_snapshot() -> RunningWindowSnapshot {
+    enumerate_windows_internal(true)
 }
 
 pub(crate) fn is_application_frame_host(path: &str) -> bool {
@@ -1067,6 +1357,78 @@ fn extract_running_window_icon(win: &RunningWindow, launch_target: &str) -> Opti
     None
 }
 
+fn effective_pin_exe_path(pin: &DockAppItem) -> &str {
+    let exe = pin.exe_path.trim();
+    if !exe.is_empty() {
+        return exe;
+    }
+    let target = pin.launch_target.trim().trim_matches('"').trim();
+    if target
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return target;
+    }
+    ""
+}
+
+fn is_hidden_window_excluded_exe(win_file: &str) -> bool {
+    matches!(
+        win_file,
+        "explorer.exe"
+            | "applicationframehost.exe"
+            | "textinputhost.exe"
+            | "searchhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+    )
+}
+
+/// Strict matcher for hidden windows: requires an exact AUMID or exact executable path
+/// match (never `package_family` or filename/name-prefix fallback, so helper processes
+/// like `SpotifyLauncher.exe` or `explorer.exe` never attach to a pinned app).
+fn matching_pin_index_strict_hidden(
+    pinned: &[DockAppItem],
+    window: &RunningWindow,
+    win_file: &str,
+) -> Option<usize> {
+    if is_hidden_window_excluded_exe(win_file) || is_application_frame_host(&window.exe_path) {
+        return None;
+    }
+    let mut best_score = 0;
+    let mut best_index = None;
+    for (index, pin) in pinned.iter().enumerate() {
+        let score = if let (Some(pin_id), Some(window_id)) =
+            (apps_folder_id(&pin.launch_target), &window.aumid)
+        {
+            if !pin_id.eq_ignore_ascii_case(window_id) {
+                continue;
+            }
+            2
+        } else {
+            let pin_exe = effective_pin_exe_path(pin);
+            if pin_exe.is_empty()
+                || is_application_frame_host(pin_exe)
+                || window.exe_path.is_empty()
+                || !pin_exe.eq_ignore_ascii_case(&window.exe_path)
+            {
+                continue;
+            }
+            1
+        };
+        match score.cmp(&best_score) {
+            std::cmp::Ordering::Greater => {
+                best_score = score;
+                best_index = Some(index);
+            }
+            std::cmp::Ordering::Equal => best_index = None,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    best_index
+}
+
 fn matching_pin_index(
     pinned: &[DockAppItem],
     window: &RunningWindow,
@@ -1086,11 +1448,13 @@ fn matching_pin_index(
             }
             5
         } else {
-            let pin_is_frame_host = is_application_frame_host(&pin.exe_path);
+            let pin_exe = effective_pin_exe_path(pin);
+            let pin_is_frame_host = is_application_frame_host(pin_exe);
             let exe = !window.exe_path.is_empty()
                 && !window_is_frame_host
                 && !pin_is_frame_host
-                && pin.exe_path.eq_ignore_ascii_case(&window.exe_path);
+                && !pin_exe.is_empty()
+                && pin_exe.eq_ignore_ascii_case(&window.exe_path);
             let family = pin
                 .package_family
                 .as_deref()
@@ -1123,13 +1487,14 @@ fn matching_pin_index(
 }
 
 fn matches_running_app_fallback(pin: &DockAppItem, win_file: &str) -> bool {
+    let pin_exe = effective_pin_exe_path(pin);
     if win_file.is_empty()
         || win_file.eq_ignore_ascii_case("applicationframehost.exe")
-        || is_application_frame_host(&pin.exe_path)
+        || is_application_frame_host(pin_exe)
     {
         return false;
     }
-    let pin_file = Path::new(&pin.exe_path)
+    let pin_file = Path::new(pin_exe)
         .file_name()
         .and_then(|s| s.to_str());
     let name = pin.name.to_ascii_lowercase();
@@ -1165,9 +1530,23 @@ where
 }
 
 /// Assigns running windows to uniquely matching pins and appends unmatched running apps.
+#[cfg(test)]
 pub fn merge_dock_items(
     pinned: &[DockAppItem],
     running: &[RunningWindow],
+    icon_cache: &mut HashMap<String, CachedIcon>,
+) -> Vec<DockAppItem> {
+    merge_dock_items_with_tray_state(pinned, running, &[], &HashSet::new(), icon_cache)
+}
+
+/// Assigns visible windows to pins/unpinned items and attaches hidden main windows and
+/// live tray-resident state strictly to already-pinned Dock items so Exposé/previews
+/// never list hidden windows and background tray apps never clutter the Dock.
+pub fn merge_dock_items_with_tray_state(
+    pinned: &[DockAppItem],
+    running: &[RunningWindow],
+    hidden: &[RunningWindow],
+    tray_exe_paths: &HashSet<String>,
     icon_cache: &mut HashMap<String, CachedIcon>,
 ) -> Vec<DockAppItem> {
     let mut items: Vec<DockAppItem> = pinned.to_vec();
@@ -1176,6 +1555,8 @@ pub fn merge_dock_items(
         item.is_active = false;
         item.hwnds.clear();
         item.window_titles.clear();
+        item.hidden_hwnds.clear();
+        item.is_tray_resident = false;
     }
 
     let mut unpinned: HashMap<String, DockAppItem> = HashMap::new();
@@ -1237,10 +1618,67 @@ pub fn merge_dock_items(
                         is_active: win.is_active,
                         hwnds: vec![win.hwnd],
                         window_titles: vec![(win.hwnd, win.title.clone())],
+                        hidden_hwnds: Vec::new(),
+                        is_tray_resident: false,
                         icon,
                     },
                 );
             }
+        }
+    }
+
+    // Attach eligible hidden main windows only to pinned Dock items via strict exact
+    // exe_path/AUMID matching (never create unpinned tiles, never match explorer.exe or
+    // package_family/name-prefix siblings like SpotifyLauncher.exe).
+    for win in hidden {
+        let win_file = Path::new(&win.exe_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if is_hidden_window_excluded_exe(&win_file) {
+            continue;
+        }
+        if let Some(index) = matching_pin_index_strict_hidden(&items, win, &win_file) {
+            let pin = &mut items[index];
+            pin.is_running = true;
+            if !pin.hidden_hwnds.contains(&win.hwnd) {
+                pin.hidden_hwnds.push(win.hwnd);
+            }
+            if pin.hwnds.is_empty() {
+                pin.is_tray_resident = true;
+            }
+        }
+    }
+
+    // Attach live tray-resident state only to pinned Dock items (covers apps that destroy
+    // their main HWND while sitting in the notification area).
+    for exe_path in tray_exe_paths {
+        let trimmed = exe_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let win_file = Path::new(&lower)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if win_file.is_empty() {
+            continue;
+        }
+        let synthetic = RunningWindow {
+            hwnd: HWND::default(),
+            title: String::new(),
+            exe_path: lower.clone(),
+            package_family: extract_package_family(&lower),
+            aumid: None,
+            is_active: false,
+        };
+        if let Some(index) = matching_pin_index(&items, &synthetic, &win_file) {
+            let pin = &mut items[index];
+            pin.is_running = true;
+            pin.is_tray_resident = true;
         }
     }
 
@@ -1285,34 +1723,483 @@ fn friendly_window_name(stem: &str, title: &str) -> String {
     }
 }
 
-pub fn activate_or_launch(item: &DockAppItem) {
-    if let Some(&hwnd) = item.hwnds.first() {
-        unsafe {
-            let was_iconic = IsIconic(hwnd).as_bool();
-            if item.is_active && !was_iconic {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                return;
-            }
-            // SwitchToThisWindow reliably un-minimizes and activates across shell/non-activating dock clicks
-            SwitchToThisWindow(hwnd, true);
-            if was_iconic {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DockActivationPlan {
+    FocusOrToggleVisible(isize),
+    WakeTrayThenFallbackHidden {
+        tray_exe_path: String,
+        target: NativeTrayTarget,
+        fallback_hidden_hwnd: Option<isize>,
+    },
+    RestoreHiddenWindow(isize),
+    LaunchNew,
+}
 
-            // If UIPI blocked restoring or foregrounding an elevated single-instance window (e.g. Task Manager),
-            // re-invoking its executable through Shell wakes & brings the existing elevated window cleanly to front.
-            let is_single_instance_tool = item.exe_path.ends_with("taskmgr.exe")
-                || item.exe_path.ends_with("perfmon.exe");
-            let still_iconic = was_iconic && IsIconic(hwnd).as_bool();
-            let uipi_blocked_fg = is_single_instance_tool && GetForegroundWindow() != hwnd;
-            if (still_iconic || uipi_blocked_fg) && !item.launch_target.is_empty() {
-                let _ = launch_dock_item(item);
+pub(crate) fn decide_dock_activation(
+    visible_hwnd: Option<isize>,
+    tray_target: Option<(String, NativeTrayTarget)>,
+    hidden_hwnd: Option<isize>,
+) -> DockActivationPlan {
+    if let Some(hwnd) = visible_hwnd {
+        return DockActivationPlan::FocusOrToggleVisible(hwnd);
+    }
+    if let Some((tray_exe_path, target)) = tray_target {
+        return DockActivationPlan::WakeTrayThenFallbackHidden {
+            tray_exe_path,
+            target,
+            fallback_hidden_hwnd: hidden_hwnd,
+        };
+    }
+    if let Some(hwnd) = hidden_hwnd {
+        return DockActivationPlan::RestoreHiddenWindow(hwnd);
+    }
+    DockActivationPlan::LaunchNew
+}
+
+fn find_live_tray_target_for_dock_item(item: &DockAppItem) -> Option<(String, NativeTrayTarget)> {
+    let pin_exe = effective_pin_exe_path(item);
+    if !pin_exe.is_empty() {
+        if let Some(target) = find_live_native_tray_target(pin_exe) {
+            return Some((pin_exe.to_string(), target));
+        }
+    }
+
+    let targets = live_tray_targets();
+    if targets.is_empty() {
+        return None;
+    }
+
+    // Check exact match against the process owning a tracked hidden main window.
+    for &hwnd in &item.hidden_hwnds {
+        if let Some(exe) = exe_path_for_live_hwnd(hwnd) {
+            if let Some((path, target)) = targets
+                .iter()
+                .find(|(path, _)| path.eq_ignore_ascii_case(&exe))
+            {
+                return Some((path.clone(), target.clone()));
             }
         }
-        return;
     }
-    let _ = launch_dock_item(item);
+
+    // Fallback: unambiguous filename/app match (e.g. Discord pinned via Update.exe or
+    // versioned WeChat/QQ folders after an auto-update).
+    let mut matched: Option<(String, NativeTrayTarget)> = None;
+    for (path, target) in targets {
+        let win_file = Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let synthetic = RunningWindow {
+            hwnd: HWND::default(),
+            title: String::new(),
+            exe_path: path.to_ascii_lowercase(),
+            package_family: extract_package_family(&path),
+            aumid: None,
+            is_active: false,
+        };
+        if matching_pin_index(std::slice::from_ref(item), &synthetic, &win_file) == Some(0) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some((path, target));
+        }
+    }
+    matched
+}
+
+fn exe_path_for_live_hwnd(hwnd: HWND) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let cls = window_class_name(hwnd);
+        window_identity(hwnd, pid, &cls).map(|(exe, _)| exe)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostTrayWakeAction {
+    AlreadyWoken,
+    RestoredHiddenWindow,
+    LaunchedFallback,
+}
+
+/// Pure decision seam for the delayed post-tray-activate verification step.
+/// If the target app opened a visible window or took foreground (e.g. popup menu),
+/// nothing further is done; otherwise tries hidden-window restore, then launch fallback.
+pub(crate) fn resolve_post_tray_activate_fallback<FHasVisible, FTookFg, FRestore, FLaunch>(
+    has_visible_window: FHasVisible,
+    took_foreground: FTookFg,
+    restore_hidden: FRestore,
+    launch_fallback: FLaunch,
+) -> PostTrayWakeAction
+where
+    FHasVisible: FnOnce() -> bool,
+    FTookFg: FnOnce() -> bool,
+    FRestore: FnOnce() -> bool,
+    FLaunch: FnOnce(),
+{
+    if has_visible_window() || took_foreground() {
+        return PostTrayWakeAction::AlreadyWoken;
+    }
+    if restore_hidden() {
+        return PostTrayWakeAction::RestoredHiddenWindow;
+    }
+    launch_fallback();
+    PostTrayWakeAction::LaunchedFallback
+}
+
+pub(crate) const TRAY_WAKE_VERIFY_DELAY: Duration = Duration::from_millis(450);
+
+static IN_FLIGHT_TRAY_WAKES: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+struct TrayWakeSlotGuard(String);
+
+impl TrayWakeSlotGuard {
+    fn try_acquire(key: &str) -> Option<Self> {
+        let lower = key.trim().to_ascii_lowercase();
+        let mut set = IN_FLIGHT_TRAY_WAKES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.insert(lower.clone()).then_some(Self(lower))
+    }
+}
+
+impl Drop for TrayWakeSlotGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_TRAY_WAKES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+pub(crate) fn spawn_post_tray_wake_check(
+    dedup_key: &str,
+    work: impl FnOnce() + Send + 'static,
+) {
+    let Some(guard) = TrayWakeSlotGuard::try_acquire(dedup_key) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("chalzdock-tray-wake".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _com = ComStaGuard::enter();
+            std::thread::sleep(TRAY_WAKE_VERIFY_DELAY);
+            work();
+        });
+}
+
+pub(crate) fn foreground_window_matches_exe(expected_exe_path: &str) -> bool {
+    let expected = expected_exe_path.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    exe_path_for_live_hwnd(fg).is_some_and(|exe| exe.eq_ignore_ascii_case(expected))
+}
+
+fn foreground_window_matches_item_or_exe(item: &DockAppItem, tray_exe_path: &str) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    let Some(exe) = exe_path_for_live_hwnd(fg) else {
+        return false;
+    };
+    if !tray_exe_path.trim().is_empty() && exe.eq_ignore_ascii_case(tray_exe_path.trim()) {
+        return true;
+    }
+    let lower = exe.to_ascii_lowercase();
+    let win_file = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let candidate = RunningWindow {
+        hwnd: fg,
+        title: String::new(),
+        exe_path: lower,
+        package_family: extract_package_family(&exe),
+        aumid: None,
+        is_active: true,
+    };
+    matching_pin_index(std::slice::from_ref(item), &candidate, &win_file) == Some(0)
+}
+
+fn has_visible_window_for_item_or_exe(item: &DockAppItem, tray_exe_path: &str) -> bool {
+    let visible = enumerate_running_windows();
+    let tray_trimmed = tray_exe_path.trim();
+    visible.iter().any(|win| {
+        if !tray_trimmed.is_empty() && win.exe_path.eq_ignore_ascii_case(tray_trimmed) {
+            return true;
+        }
+        let win_file = Path::new(&win.exe_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matching_pin_index(std::slice::from_ref(item), win, &win_file) == Some(0)
+    })
+}
+
+fn restore_hidden_window_with<FMatch, FElig, FShow, FVerify>(
+    is_valid_window: bool,
+    pid: u32,
+    own_pid: u32,
+    identity: Option<(String, Option<String>, Option<String>)>,
+    was_visible: bool,
+    matches_expected: FMatch,
+    is_eligible_hidden: FElig,
+    show_and_focus: FShow,
+    verify_restored: FVerify,
+) -> bool
+where
+    FMatch: FnOnce(&str, Option<&str>, Option<&str>) -> bool,
+    FElig: FnOnce() -> bool,
+    FShow: FnOnce(u32),
+    FVerify: FnOnce() -> bool,
+{
+    if !is_valid_window || pid == 0 || pid == own_pid {
+        return false;
+    }
+    let Some((exe_path, family, aumid)) = identity else {
+        return false;
+    };
+    if !matches_expected(&exe_path, family.as_deref(), aumid.as_deref()) {
+        return false;
+    }
+    if !was_visible && !is_eligible_hidden() {
+        return false;
+    }
+    show_and_focus(pid);
+    verify_restored()
+}
+
+fn restore_hidden_window_validated(
+    hwnd: HWND,
+    matches_expected: impl FnOnce(&str, Option<&str>, Option<&str>) -> bool,
+) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let is_valid = IsWindow(hwnd).as_bool();
+        let mut pid = 0u32;
+        if is_valid {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        let own_pid = std::process::id();
+        let identity = if is_valid && pid != 0 && pid != own_pid {
+            let cls = window_class_name(hwnd);
+            window_identity(hwnd, pid, &cls).map(|(exe_path, aumid)| {
+                let family = aumid
+                    .as_deref()
+                    .and_then(|id| id.split_once('!'))
+                    .map(|(f, _)| f.to_ascii_lowercase())
+                    .or_else(|| extract_package_family(&exe_path));
+                (exe_path, family, aumid)
+            })
+        } else {
+            None
+        };
+        let was_visible = is_valid && IsWindowVisible(hwnd).as_bool();
+
+        restore_hidden_window_with(
+            is_valid,
+            pid,
+            own_pid,
+            identity,
+            was_visible,
+            matches_expected,
+            || is_hwnd_eligible_hidden_main_window(hwnd),
+            |target_pid| {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = AllowSetForegroundWindow(target_pid);
+                SwitchToThisWindow(hwnd, true);
+                let _ = SetForegroundWindow(hwnd);
+            },
+            || IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool(),
+        )
+    }
+}
+
+pub(crate) fn restore_hidden_window_for_exe(hwnd: HWND, expected_exe_path: &str) -> bool {
+    let expected = expected_exe_path.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    restore_hidden_window_validated(hwnd, |exe_path, _, _| {
+        exe_path.eq_ignore_ascii_case(expected)
+    })
+}
+
+fn restore_hidden_main_window(hwnd: HWND, item: &DockAppItem) -> bool {
+    restore_hidden_window_validated(hwnd, |exe_path, family, aumid| {
+        let lower_exe = exe_path.to_ascii_lowercase();
+        let win_file = Path::new(&lower_exe)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let candidate = RunningWindow {
+            hwnd,
+            title: String::new(),
+            exe_path: lower_exe,
+            package_family: family.map(str::to_owned),
+            aumid: aumid.map(str::to_owned),
+            is_active: false,
+        };
+        matching_pin_index_strict_hidden(std::slice::from_ref(item), &candidate, &win_file)
+            == Some(0)
+    })
+}
+
+pub fn activate_or_launch(item: &DockAppItem) {
+    let live_visible = item
+        .hwnds
+        .iter()
+        .copied()
+        .find(|&h| unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() });
+
+    let mut candidate_hidden: Vec<HWND> = Vec::new();
+    if live_visible.is_none() {
+        for &h in &item.hidden_hwnds {
+            if unsafe { IsWindow(h).as_bool() } && !candidate_hidden.contains(&h) {
+                candidate_hidden.push(h);
+            }
+        }
+        // Handle sub-second close-to-tray race before the periodic dock poll refreshes.
+        for &h in &item.hwnds {
+            if unsafe { IsWindow(h).as_bool() && !IsWindowVisible(h).as_bool() }
+                && !candidate_hidden.contains(&h)
+            {
+                candidate_hidden.push(h);
+            }
+        }
+    }
+
+    let tray_target = if live_visible.is_none() {
+        find_live_tray_target_for_dock_item(item)
+    } else {
+        None
+    };
+
+    match decide_dock_activation(
+        live_visible.map(|h| h.0 as isize),
+        tray_target,
+        candidate_hidden.first().map(|h| h.0 as isize),
+    ) {
+        DockActivationPlan::FocusOrToggleVisible(raw) => {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            unsafe {
+                let was_iconic = IsIconic(hwnd).as_bool();
+                if item.is_active && !was_iconic {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    return;
+                }
+                // SwitchToThisWindow reliably un-minimizes and activates across shell/non-activating dock clicks
+                SwitchToThisWindow(hwnd, true);
+                if was_iconic {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+
+                // If UIPI blocked restoring or foregrounding an elevated single-instance window (e.g. Task Manager),
+                // re-invoking its executable through Shell wakes & brings the existing elevated window cleanly to front.
+                let is_single_instance_tool = item.exe_path.ends_with("taskmgr.exe")
+                    || item.exe_path.ends_with("perfmon.exe");
+                let still_iconic = was_iconic && IsIconic(hwnd).as_bool();
+                let uipi_blocked_fg = is_single_instance_tool && GetForegroundWindow() != hwnd;
+                if (still_iconic || uipi_blocked_fg) && !item.launch_target.is_empty() {
+                    let _ = launch_dock_item(item);
+                }
+            }
+        }
+        DockActivationPlan::WakeTrayThenFallbackHidden {
+            tray_exe_path,
+            target,
+            ..
+        } => {
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            if invoke_native_tray_activate(&target, &tray_exe_path, pt.x, pt.y) {
+                let candidate_raw: Vec<isize> =
+                    candidate_hidden.iter().map(|h| h.0 as isize).collect();
+                let item_id = item.id.clone();
+                let item_name = item.name.clone();
+                let item_launch = item.launch_target.clone();
+                let item_exe = item.exe_path.clone();
+                let item_pkg = item.package_family.clone();
+                let dedup_key = if !tray_exe_path.is_empty() {
+                    tray_exe_path.clone()
+                } else {
+                    item_id.clone()
+                };
+                spawn_post_tray_wake_check(&dedup_key, move || {
+                    let shadow_item = DockAppItem {
+                        id: item_id,
+                        name: item_name,
+                        launch_target: item_launch,
+                        exe_path: item_exe,
+                        package_family: item_pkg,
+                        is_pinned: true,
+                        is_running: true,
+                        is_active: false,
+                        hwnds: Vec::new(),
+                        window_titles: Vec::new(),
+                        hidden_hwnds: Vec::new(),
+                        is_tray_resident: true,
+                        icon: None,
+                    };
+                    let _ = resolve_post_tray_activate_fallback(
+                        || has_visible_window_for_item_or_exe(&shadow_item, &tray_exe_path),
+                        || foreground_window_matches_item_or_exe(&shadow_item, &tray_exe_path),
+                        || {
+                            candidate_raw.iter().copied().any(|raw| {
+                                let h = HWND(raw as *mut std::ffi::c_void);
+                                restore_hidden_main_window(h, &shadow_item)
+                                    || restore_hidden_window_for_exe(h, &tray_exe_path)
+                            })
+                        },
+                        || {
+                            let _ = launch_dock_item(&shadow_item);
+                        },
+                    );
+                });
+                return;
+            }
+            for hwnd in candidate_hidden {
+                if restore_hidden_main_window(hwnd, item) {
+                    return;
+                }
+            }
+            let _ = launch_dock_item(item);
+        }
+        DockActivationPlan::RestoreHiddenWindow(_) => {
+            for hwnd in candidate_hidden {
+                if restore_hidden_main_window(hwnd, item) {
+                    return;
+                }
+            }
+            let _ = launch_dock_item(item);
+        }
+        DockActivationPlan::LaunchNew => {
+            let _ = launch_dock_item(item);
+        }
+    }
 }
 
 pub fn focus_window(hwnd: HWND) {
@@ -1939,6 +2826,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         }
     }
@@ -2043,6 +2932,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         }
     }
@@ -2568,6 +3459,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let mut attempts = Vec::new();
@@ -2765,6 +3658,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let mut executed = Vec::new();
@@ -2822,6 +3717,8 @@ mod tests {
                 is_active: false,
                 hwnds: Vec::new(),
                 window_titles: Vec::new(),
+                hidden_hwnds: Vec::new(),
+                is_tray_resident: false,
                 icon: None,
             };
             let mut attempted = Vec::new();
@@ -2868,6 +3765,8 @@ mod tests {
                     is_active: false,
                     hwnds: Vec::new(),
                     window_titles: Vec::new(),
+                    hidden_hwnds: Vec::new(),
+                    is_tray_resident: false,
                     icon: None,
                 };
                 let mut lnk_attempts = Vec::new();
@@ -2969,5 +3868,488 @@ mod tests {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
+    }
+
+    #[test]
+    fn hidden_main_window_filter_accepts_wechat_qq_and_rejects_helper_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_OVERLAPPEDWINDOW, WS_POPUP};
+
+        // Real WeChat 4.x hidden main window (Issue #5)
+        assert!(is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "微信",
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            false,
+            920,
+            680,
+        ));
+        // Frameless Qt / Electron (QQ NT) main window with standard frame/minimize styles
+        assert!(is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "微信",
+            WS_POPUP.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0,
+            0,
+            false,
+            800,
+            600,
+        ));
+        assert!(is_eligible_hidden_main_window(
+            "Chrome_WidgetWin_1",
+            "QQ",
+            WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0,
+            0,
+            false,
+            1024,
+            720,
+        ));
+
+        // Exact garbage/helper windows from Issue #5 Weixin.exe dump must ALL be rejected
+        let helper_classes = [
+            "Qt51514WxTrayIconMessageWindowClass",
+            "WxTrayIconMessageWindowClass",
+            "DisplayICC_SystemMessageWindow",
+            "Base_PowerMessageWindow",
+            "Chrome_SystemMessageWindow",
+            "MSCTFIME UI",
+            "IME",
+            "GDI+ Hook Window Class",
+            "OleMainThreadWndClass",
+            "CicMarshalWndClass",
+            "TaskHostWindow",
+            "Chrome_WidgetWin_0",
+            "MS_WebcheckMonitor",
+            "ConsoleWindowClass",
+        ];
+        for cls in helper_classes {
+            assert!(
+                !is_eligible_hidden_main_window(
+                    cls,
+                    "微信",
+                    WS_OVERLAPPEDWINDOW.0,
+                    0,
+                    false,
+                    920,
+                    680,
+                ),
+                "helper class {cls:?} must never be unhidden"
+            );
+        }
+
+        // Helper titles, untitled, tool windows, owned dialogs, plain WS_POPUP, and tiny/0x0 rects
+        assert!(!is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "Default IME",
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            false,
+            920,
+            680,
+        ));
+        assert!(!is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "",
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            false,
+            920,
+            680,
+        ));
+        assert!(!is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "   ",
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            false,
+            920,
+            680,
+        ));
+        assert!(!is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "微信",
+            WS_OVERLAPPEDWINDOW.0,
+            WS_EX_TOOLWINDOW.0,
+            false,
+            920,
+            680,
+        ));
+        assert!(!is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "微信",
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            true,
+            920,
+            680,
+        ));
+        assert!(!is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "微信",
+            WS_POPUP.0,
+            0,
+            false,
+            920,
+            680,
+        ));
+        assert!(!is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "微信",
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            false,
+            0,
+            0,
+        ));
+        assert!(!is_eligible_hidden_main_window(
+            "Qt51514QWindowIcon",
+            "微信",
+            WS_OVERLAPPEDWINDOW.0,
+            0,
+            false,
+            32,
+            32,
+        ));
+    }
+
+    #[test]
+    fn merge_dock_items_tracks_hidden_and_tray_resident_pinned_apps_without_cluttering_dock() {
+        let weixin_exe = r"c:\program files\tencent\weixin\weixin.exe";
+        let qq_exe = r"c:\program files\tencent\qqnt\qq.exe";
+        let unpinned_bg_exe = r"c:\program files\background\helper.exe";
+
+        let mut pinned_wechat = dummy_pinned("pin:wechat");
+        pinned_wechat.name = "WeChat".into();
+        pinned_wechat.launch_target = weixin_exe.into();
+        pinned_wechat.exe_path = weixin_exe.into();
+
+        let mut pinned_qq = dummy_pinned("pin:qq");
+        pinned_qq.name = "QQ".into();
+        pinned_qq.launch_target = qq_exe.into();
+        pinned_qq.exe_path = qq_exe.into();
+
+        let wechat_hidden_hwnd = HWND(0x5555 as *mut std::ffi::c_void);
+        let hidden_windows = vec![
+            RunningWindow {
+                hwnd: wechat_hidden_hwnd,
+                title: "微信".into(),
+                exe_path: weixin_exe.into(),
+                package_family: None,
+                aumid: None,
+                is_active: false,
+            },
+            RunningWindow {
+                hwnd: HWND(0x7777 as *mut std::ffi::c_void),
+                title: "Background Helper".into(),
+                exe_path: unpinned_bg_exe.into(),
+                package_family: None,
+                aumid: None,
+                is_active: false,
+            },
+        ];
+
+        // QQ has destroyed its main HWND while tray-resident, leaving only its live tray icon.
+        let tray_exes = HashSet::from([
+            qq_exe.to_string(),
+            unpinned_bg_exe.to_string(),
+        ]);
+        let mut cache = HashMap::new();
+
+        let merged = merge_dock_items_with_tray_state(
+            &[pinned_wechat, pinned_qq],
+            &[],
+            &hidden_windows,
+            &tray_exes,
+            &mut cache,
+        );
+
+        // Unpinned hidden/tray processes must NOT appear as new Dock tiles
+        assert_eq!(merged.len(), 2);
+
+        // Pinned WeChat keeps running indicator & hidden HWND while hwnds/window_titles stay empty (Exposé/preview safe)
+        assert!(merged[0].is_running);
+        assert!(!merged[0].is_active);
+        assert!(merged[0].hwnds.is_empty());
+        assert!(merged[0].window_titles.is_empty());
+        assert_eq!(merged[0].hidden_hwnds, vec![wechat_hidden_hwnd]);
+        assert!(merged[0].is_tray_resident);
+
+        // Pinned QQ (tray-only, destroyed main HWND) keeps running indicator & tray-resident state
+        assert!(merged[1].is_running);
+        assert!(!merged[1].is_active);
+        assert!(merged[1].hwnds.is_empty());
+        assert!(merged[1].window_titles.is_empty());
+        assert!(merged[1].hidden_hwnds.is_empty());
+        assert!(merged[1].is_tray_resident);
+    }
+
+    #[test]
+    fn decide_dock_activation_prioritizes_visible_then_tray_wake_then_hidden_restore_before_launch() {
+        let tray_exe = r"C:\Program Files\Tencent\Weixin\Weixin.exe".to_string();
+        let tray_target = NativeTrayTarget {
+            hwnd: 0x3333,
+            u_id: 1,
+            callback_msg: 0x0401,
+            version: 4,
+        };
+
+        // 1. Visible HWND takes top priority (focus/minimize toggle)
+        assert_eq!(
+            decide_dock_activation(
+                Some(0x1111),
+                Some((tray_exe.clone(), tray_target.clone())),
+                Some(0x2222),
+            ),
+            DockActivationPlan::FocusOrToggleVisible(0x1111)
+        );
+
+        // 2. No visible HWND + live NativeTrayTarget -> wake tray icon FIRST (with hidden fallback, no duplicate launch)
+        assert_eq!(
+            decide_dock_activation(
+                None,
+                Some((tray_exe.clone(), tray_target.clone())),
+                Some(0x2222),
+            ),
+            DockActivationPlan::WakeTrayThenFallbackHidden {
+                tray_exe_path: tray_exe.clone(),
+                target: tray_target.clone(),
+                fallback_hidden_hwnd: Some(0x2222),
+            }
+        );
+        assert_eq!(
+            decide_dock_activation(None, Some((tray_exe.clone(), tray_target.clone())), None),
+            DockActivationPlan::WakeTrayThenFallbackHidden {
+                tray_exe_path: tray_exe,
+                target: tray_target,
+                fallback_hidden_hwnd: None,
+            }
+        );
+
+        // 3. No visible HWND + no tray target + hidden main HWND -> unhide/restore (no duplicate launch)
+        assert_eq!(
+            decide_dock_activation(None, None, Some(0x2222)),
+            DockActivationPlan::RestoreHiddenWindow(0x2222)
+        );
+
+        // 4. Not running at all -> launch new instance
+        assert_eq!(
+            decide_dock_activation(None, None, None),
+            DockActivationPlan::LaunchNew
+        );
+    }
+
+    #[test]
+    fn hidden_window_attachment_rejects_explorer_and_package_or_prefix_siblings_like_spotify_launcher() {
+        let explorer_exe = r"c:\windows\explorer.exe";
+        let spotify_exe =
+            r"c:\program files\windowsapps\spotifyab.spotifymusic_1.2.80.1_x64__zpdnekdrzrea0\spotify.exe";
+        let spotify_launcher_exe =
+            r"c:\program files\windowsapps\spotifyab.spotifymusic_1.2.80.1_x64__zpdnekdrzrea0\spotifylauncher.exe";
+        let spotify_family = "spotifyab.spotifymusic_zpdnekdrzrea0";
+
+        let mut pinned_explorer = dummy_pinned("pin:explorer");
+        pinned_explorer.name = "File Explorer".into();
+        pinned_explorer.launch_target = explorer_exe.into();
+        pinned_explorer.exe_path = explorer_exe.into();
+
+        let mut pinned_spotify = dummy_pinned("pin:spotify");
+        pinned_spotify.name = "Spotify".into();
+        pinned_spotify.launch_target =
+            r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into();
+        pinned_spotify.exe_path = spotify_exe.into();
+        pinned_spotify.package_family = Some(spotify_family.into());
+
+        let hidden_windows = vec![
+            RunningWindow {
+                hwnd: HWND(0xA001 as *mut std::ffi::c_void),
+                title: "MS_WebcheckMonitor".into(),
+                exe_path: explorer_exe.into(),
+                package_family: None,
+                aumid: None,
+                is_active: false,
+            },
+            RunningWindow {
+                hwnd: HWND(0xA002 as *mut std::ffi::c_void),
+                title: "Spotify Launcher".into(),
+                exe_path: spotify_launcher_exe.into(),
+                package_family: Some(spotify_family.into()),
+                aumid: None,
+                is_active: false,
+            },
+        ];
+        let mut cache = HashMap::new();
+        let merged = merge_dock_items_with_tray_state(
+            &[pinned_explorer, pinned_spotify],
+            &[],
+            &hidden_windows,
+            &HashSet::new(),
+            &mut cache,
+        );
+
+        assert_eq!(merged.len(), 2);
+        assert!(
+            !merged[0].is_running && merged[0].hidden_hwnds.is_empty(),
+            "explorer.exe hidden windows must never attach to pinned File Explorer"
+        );
+        assert!(
+            !merged[1].is_running && merged[1].hidden_hwnds.is_empty(),
+            "SpotifyLauncher.exe must never attach to pinned Spotify via package_family or name prefix"
+        );
+    }
+
+    #[test]
+    fn visible_tray_window_filter_rejects_untitled_owned_tool_tiny_and_helper_windows() {
+        // Real visible main window passes
+        assert!(is_eligible_visible_tray_window(
+            "Qt51514QWindowIcon",
+            "微信",
+            0,
+            false,
+            920,
+            680,
+        ));
+        // Owned window WITH WS_EX_APPWINDOW passes
+        assert!(is_eligible_visible_tray_window(
+            "Chrome_WidgetWin_1",
+            "QQ",
+            WS_EX_APPWINDOW.0,
+            true,
+            1000,
+            700,
+        ));
+        // Untitled, owned (no APPWINDOW), tool window, tiny floating widget, and helper classes fail
+        assert!(!is_eligible_visible_tray_window("Chrome_WidgetWin_1", "", 0, false, 900, 600));
+        assert!(!is_eligible_visible_tray_window("Chrome_WidgetWin_1", "Popup", 0, true, 900, 600));
+        assert!(!is_eligible_visible_tray_window(
+            "Chrome_WidgetWin_1",
+            "Mini Widget",
+            WS_EX_TOOLWINDOW.0,
+            false,
+            300,
+            200,
+        ));
+        assert!(!is_eligible_visible_tray_window("Chrome_WidgetWin_1", "Badge", 0, false, 48, 48));
+        assert!(!is_eligible_visible_tray_window("Chrome_WidgetWin_0", "Helper", 0, false, 900, 600));
+        assert!(!is_eligible_visible_tray_window("MS_WebcheckMonitor", "Monitor", 0, false, 900, 600));
+    }
+
+    #[test]
+    fn restore_hidden_window_with_rejects_identity_mismatch_and_uipi_failed_restore() {
+        let weixin = r"c:\program files\tencent\weixin\weixin.exe".to_string();
+        let other = r"c:\windows\notepad.exe".to_string();
+
+        // 1. Recycled HWND belonging to another executable must be rejected before ShowWindow
+        let mut shown = false;
+        let ok_mismatch = restore_hidden_window_with(
+            true,
+            42,
+            1,
+            Some((other, None, None)),
+            false,
+            |exe, _, _| exe.eq_ignore_ascii_case(&weixin),
+            || true,
+            |_| shown = true,
+            || true,
+        );
+        assert!(!ok_mismatch);
+        assert!(!shown, "mismatched recycled HWND must never call ShowWindow");
+
+        // 2. UIPI-blocked elevated window (still not visible/iconic after ShowWindow) returns false
+        let mut shown_uipi = false;
+        let ok_uipi = restore_hidden_window_with(
+            true,
+            42,
+            1,
+            Some((weixin.clone(), None, None)),
+            false,
+            |exe, _, _| exe.eq_ignore_ascii_case(&weixin),
+            || true,
+            |_| shown_uipi = true,
+            || false,
+        );
+        assert!(shown_uipi);
+        assert!(
+            !ok_uipi,
+            "failed post-ShowWindow visibility verification must return false"
+        );
+
+        // 3. Valid matching eligible hidden window that becomes visible & non-iconic returns true
+        let ok_good = restore_hidden_window_with(
+            true,
+            42,
+            1,
+            Some((weixin.clone(), None, None)),
+            false,
+            |exe, _, _| exe.eq_ignore_ascii_case(&weixin),
+            || true,
+            |_| {},
+            || true,
+        );
+        assert!(ok_good);
+    }
+
+    #[test]
+    fn post_tray_activate_fallback_handles_woken_foreground_hidden_restore_and_launch() {
+        // (a) App woke a visible window -> no restore, no launch
+        let mut restored = false;
+        let mut launched = false;
+        assert_eq!(
+            resolve_post_tray_activate_fallback(
+                || true,
+                || false,
+                || {
+                    restored = true;
+                    true
+                },
+                || launched = true,
+            ),
+            PostTrayWakeAction::AlreadyWoken
+        );
+        assert!(!restored && !launched);
+
+        // (b) App opened a popup menu / took foreground -> no restore, no launch
+        assert_eq!(
+            resolve_post_tray_activate_fallback(
+                || false,
+                || true,
+                || {
+                    restored = true;
+                    true
+                },
+                || launched = true,
+            ),
+            PostTrayWakeAction::AlreadyWoken
+        );
+        assert!(!restored && !launched);
+
+        // (c) App ignored tray click -> restores hidden main window, no duplicate launch
+        assert_eq!(
+            resolve_post_tray_activate_fallback(
+                || false,
+                || false,
+                || {
+                    restored = true;
+                    true
+                },
+                || launched = true,
+            ),
+            PostTrayWakeAction::RestoredHiddenWindow
+        );
+        assert!(restored && !launched);
+
+        // (d) App ignored tray click & hidden restore fails -> falls back to launch
+        restored = false;
+        assert_eq!(
+            resolve_post_tray_activate_fallback(
+                || false,
+                || false,
+                || {
+                    restored = true;
+                    false
+                },
+                || launched = true,
+            ),
+            PostTrayWakeAction::LaunchedFallback
+        );
+        assert!(restored && launched);
     }
 }

@@ -125,7 +125,7 @@ impl AppMenuPopupView {
             item.window_titles.len(),
             self.elevation_target.is_some(),
             self.file_location.is_some(),
-            item.is_running,
+            should_show_quit_action(item),
         )
     }
 
@@ -349,8 +349,8 @@ impl AppMenuPopupView {
         );
         y += 34.0;
 
-        // Quit App (calm at rest, crimson wash on hover)
-        if item.is_running {
+        // Quit App (calm at rest, crimson wash on hover; only shown when visible windows exist)
+        if should_show_quit_action(&item) {
             self.surface.draw_line(
                 12.0,
                 y + 1.0,
@@ -535,11 +535,15 @@ impl AppMenuPopupView {
     }
 }
 
+pub(crate) fn should_show_quit_action(item: &DockAppItem) -> bool {
+    item.is_running && !item.hwnds.is_empty()
+}
+
 pub(crate) fn compute_app_menu_card_height(
     window_count: usize,
     can_run_admin: bool,
     has_file_location: bool,
-    is_running: bool,
+    show_quit: bool,
 ) -> f32 {
     let win_count = window_count.min(4);
     let has_windows = win_count > 0;
@@ -556,7 +560,7 @@ pub(crate) fn compute_app_menu_card_height(
     }
     card_h += 34.0; // Pin / Unpin from ChalzDock Start
     card_h += 34.0; // Pin / Unpin from Dock
-    if is_running {
+    if show_quit {
         card_h += 38.0; // hairline + Quit
     }
     card_h.min(APP_MENU_H as f32)
@@ -576,6 +580,41 @@ mod tests {
         let uwp_idle = compute_app_menu_card_height(0, false, false, false);
         // 48 + 3*34 = 150
         assert_eq!(uwp_idle, 150.0);
+    }
+
+    #[test]
+    fn tray_resident_app_with_empty_hwnds_hides_quit_and_omits_quit_height() {
+        let mut app = DockAppItem {
+            id: "pin:wechat".into(),
+            name: "WeChat".into(),
+            launch_target: r"C:\Program Files\Tencent\Weixin\Weixin.exe".into(),
+            exe_path: r"c:\program files\tencent\weixin\weixin.exe".into(),
+            package_family: None,
+            is_pinned: true,
+            is_running: true,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            hidden_hwnds: vec![HWND(0x5555 as *mut std::ffi::c_void)],
+            is_tray_resident: true,
+            icon: None,
+        };
+
+        assert!(!should_show_quit_action(&app));
+        // 48 + 5*34 = 218 (no 38px Quit section)
+        assert_eq!(
+            compute_app_menu_card_height(0, true, true, should_show_quit_action(&app)),
+            218.0
+        );
+
+        // Once a visible window exists, Quit is shown and reserves the 38px section
+        app.hwnds.push(HWND(0x5555 as *mut std::ffi::c_void));
+        assert!(should_show_quit_action(&app));
+        // 48 + (1*30 + 10) + 5*34 + 38 = 296
+        assert_eq!(
+            compute_app_menu_card_height(1, true, true, should_show_quit_action(&app)),
+            296.0
+        );
     }
 
     #[test]

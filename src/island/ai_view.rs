@@ -4,12 +4,14 @@ use super::{
     DETAIL_HEADER_TOP,
 };
 use crate::ai::analytics::{AiActivityRange, ProviderAnalyticsSnapshot};
-use crate::ai::quota::{AiQuotaManager, ProviderUsageState};
+use crate::ai::quota::{AiQuotaManager, ProviderUsageState, QuotaWindow, UsageFailure};
+use crate::ai::reset_time;
 use crate::ai::store::{AiProvider, MAX_SLOTS_PER_PROVIDER};
 use crate::config::AppConfig;
 use crate::gfx::dcomp::{point_in_rect, rect_f, GlassButtonStyle};
 use crate::i18n::{tr, tr_fmt};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION;
 
 pub(super) const AI_EXPANDED_H: f32 = 428.0;
 
@@ -70,12 +72,12 @@ pub(super) fn format_delta_badge(delta: Option<i32>) -> Option<(String, (f32, f3
     if pct >= 0 {
         Some((
             format!("\u{2197} {pct}%"),
-            (34.0 / 255.0, 197.0 / 255.0, 94.0 / 255.0), // Green #22C55E
+            (228.0 / 255.0, 228.0 / 255.0, 231.0 / 255.0), // Platinum #E4E4E7
         ))
     } else {
         Some((
             format!("\u{2198} {}%", pct.saturating_abs()),
-            (244.0 / 255.0, 63.0 / 255.0, 94.0 / 255.0), // Rose #F43F5E
+            (158.0 / 255.0, 163.0 / 255.0, 176.0 / 255.0), // Muted ink #9EA3B0
         ))
     }
 }
@@ -137,11 +139,8 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-pub(super) fn primary_quota_header_label(state: &ProviderUsageState) -> String {
-    let Some(win) = state.windows.first() else {
-        return tr("island.ai.quota").to_string();
-    };
-    let trimmed = win.label.trim();
+fn quota_window_title(label: &str) -> String {
+    let trimmed = label.trim();
     let lower = trimmed.to_ascii_lowercase();
     let tokens: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -163,6 +162,96 @@ pub(super) fn primary_quota_header_label(state: &ProviderUsageState) -> String {
     } else {
         tr("island.ai.quota").to_string()
     }
+}
+
+/// When a limit resets, as shown.
+#[derive(Debug, Clone, PartialEq)]
+enum LimitReset {
+    /// The provider gave no usable time.
+    Unknown,
+    /// The deadline passed and no newer reading has arrived, so the percentage is still the old one.
+    Passed { due: String },
+    In { left: String, at: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LimitRow {
+    title: String,
+    used: f32,
+    reset: LimitReset,
+}
+
+/// Everything time-dependent in the limits section, already formatted for the local clock.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct AiLimits {
+    rows: Vec<LimitRow>,
+    stale: bool,
+    freshness: String,
+}
+
+impl AiLimits {
+    fn new(
+        state: &ProviderUsageState,
+        now: i64,
+        zone: Option<&DYNAMIC_TIME_ZONE_INFORMATION>,
+    ) -> Self {
+        let row = |win: &QuotaWindow| {
+            let at = win
+                .resets_at
+                .and_then(|t| Some((t, reset_time::format_local_moment(t, now, zone)?)));
+            LimitRow {
+                title: quota_window_title(&win.label),
+                used: win.used.clamp(0.0, 1.0),
+                reset: match at {
+                    None => LimitReset::Unknown,
+                    Some((t, due)) if t <= now => LimitReset::Passed { due },
+                    Some((t, at)) => LimitReset::In {
+                        left: reset_time::format_remaining(t - now),
+                        at,
+                    },
+                },
+            }
+        };
+        let stale = state.is_stale_at(now);
+        let seen = state.observed_at.and_then(|t| {
+            if stale {
+                reset_time::format_local_moment(t, now, zone)
+            } else {
+                reset_time::format_local_clock(t, zone)
+            }
+        });
+        let freshness = match seen {
+            Some(time) if stale => tr_fmt("island.ai.cached_at", &[("time", &time)]),
+            Some(time) => tr_fmt("island.ai.updated_at", &[("time", &time)]),
+            None => tr("island.ai.cached").to_string(),
+        };
+        Self {
+            rows: state.windows.iter().take(MAX_LIMIT_PANELS).map(row).collect(),
+            stale,
+            freshness,
+        }
+    }
+}
+
+/// Text for the limits area when there is nothing to show in it.
+fn no_reading_text(state: &ProviderUsageState, provider: AiProvider) -> String {
+    let name = [("provider", provider_tab_label(provider))];
+    match state.failure {
+        _ if state.loading => {
+            tr_fmt("island.ai.syncing_quota", &[("provider", provider.display_name())])
+        }
+        Some(UsageFailure::Offline) => tr_fmt("island.ai.fail_offline", &name),
+        Some(UsageFailure::Unavailable) => tr_fmt("island.ai.fail_unavailable", &name),
+        None => tr("island.ai.quota_unavail").to_string(),
+    }
+}
+
+fn plan_label(plan: &str) -> String {
+    let mut chars = plan.trim().chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -249,17 +338,44 @@ pub(super) fn ai_header_layout(
     }
 }
 
+const MAX_LIMIT_PANELS: usize = 2;
+const PANEL_GAP: f32 = 8.0;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AiBentoLayout {
     pub account_bar_r: Option<D2D_RECT_F>,
-    pub kpi_cards: [D2D_RECT_F; 4],
+    /// Plan and freshness on the left, Banked resets on the right.
+    pub status_r: D2D_RECT_F,
+    pub limits_r: D2D_RECT_F,
     pub activity_card: D2D_RECT_F,
     pub range_trough_r: D2D_RECT_F,
     pub range_segs: [D2D_RECT_F; 4],
     pub plot_rect: D2D_RECT_F,
-    pub quota_card: D2D_RECT_F,
     pub today_card: D2D_RECT_F,
     pub timeline_track: D2D_RECT_F,
+    pub totals_card: D2D_RECT_F,
+}
+
+/// One limit fills the row; two share it.
+fn limit_panels(limits_r: D2D_RECT_F, count: usize) -> Vec<D2D_RECT_F> {
+    let n = count.clamp(1, MAX_LIMIT_PANELS);
+    let gaps = PANEL_GAP * (n - 1) as f32;
+    let w = (limits_r.right - limits_r.left - gaps) / n as f32;
+    (0..n)
+        .map(|i| {
+            rect_f(
+                limits_r.left + i as f32 * (w + PANEL_GAP),
+                limits_r.top,
+                w,
+                limits_r.bottom - limits_r.top,
+            )
+        })
+        .collect()
+}
+
+fn banked_resets_rect(status_r: D2D_RECT_F) -> D2D_RECT_F {
+    let w = 112.0;
+    rect_f(status_r.right - w, status_r.top, w, status_r.bottom - status_r.top)
 }
 
 pub(super) fn ai_bento_layout(
@@ -269,25 +385,28 @@ pub(super) fn ai_bento_layout(
     account_bar_open: bool,
 ) -> AiBentoLayout {
     let pad = 14.0;
-    let gap = 8.0;
+    let gap = PANEL_GAP;
     let inner_x = x0 + pad;
     let inner_w = (w - pad * 2.0).max(320.0);
 
-    let (account_bar_r, row1_y, activity_h) = if account_bar_open {
+    // The account bar borrows its height from the chart, so the limits never shrink.
+    let (account_bar_r, status_y, activity_h) = if account_bar_open {
         let bar = rect_f(inner_x, content_y + 2.0, inner_w, 30.0);
-        (Some(bar), bar.bottom + 6.0, 130.0)
+        (Some(bar), bar.bottom + 6.0, 110.0)
     } else {
-        (None, content_y + 2.0, 166.0)
+        (None, content_y + 2.0, 146.0)
     };
 
-    let kpi_h = 78.0;
-    let kpi_w = (inner_w - gap * 3.0) / 4.0;
-    let kpi_cards = std::array::from_fn(|i| {
-        rect_f(inner_x + i as f32 * (kpi_w + gap), row1_y, kpi_w, kpi_h)
-    });
+    let status_r = rect_f(inner_x, status_y, inner_w, 24.0);
+    let limits_r = rect_f(inner_x, status_r.bottom + 6.0, inner_w, 106.0);
 
-    let act_y = row1_y + kpi_h + gap;
-    let activity_card = rect_f(inner_x, act_y, inner_w, activity_h);
+    let act_y = limits_r.bottom + gap;
+    let today_w = 208.0;
+    let activity_w = (inner_w - gap - today_w).max(100.0);
+    let activity_card = rect_f(inner_x, act_y, activity_w, activity_h);
+    let today_card = rect_f(activity_card.right + gap, act_y, today_w, activity_h);
+    let totals_card = rect_f(inner_x, activity_card.bottom + gap, inner_w, 64.0);
+
     let range_w = 132.0;
     let range_h = 22.0;
     let range_trough_r = rect_f(
@@ -312,34 +431,30 @@ pub(super) fn ai_bento_layout(
     let plot_rect = rect_f(
         activity_card.left + 12.0,
         activity_card.top + 36.0,
-        (inner_w - 24.0).max(120.0),
+        (activity_w - 24.0).max(76.0),
         (activity_h - 58.0).max(40.0),
     );
 
-    let bot_y = activity_card.bottom + gap;
-    let bot_h = 104.0;
-    let quota_w = ((inner_w - gap) * 0.44).round();
-    let today_w = (inner_w - gap - quota_w).max(140.0);
-    let quota_card = rect_f(inner_x, bot_y, quota_w, bot_h);
-    let today_card = rect_f(quota_card.right + gap, bot_y, today_w, bot_h);
-
+    // Center the timeline with its labels in the space under the card header.
+    let track_h = 22.0;
     let timeline_track = rect_f(
         today_card.left + 12.0,
-        today_card.top + 46.0,
-        (today_w - 24.0).max(80.0),
-        18.0,
+        today_card.top + 26.0 + (activity_h - 26.0 - track_h) * 0.5,
+        today_w - 24.0,
+        track_h,
     );
 
     AiBentoLayout {
         account_bar_r,
-        kpi_cards,
+        status_r,
+        limits_r,
         activity_card,
         range_trough_r,
         range_segs,
         plot_rect,
-        quota_card,
         today_card,
         timeline_track,
+        totals_card,
     }
 }
 
@@ -409,6 +524,16 @@ impl DynamicIslandView {
             } else if hov {
                 self.surface
                     .fill_rounded_rect(pr, 11.0, (1.0, 1.0, 1.0, 0.09 * a));
+            }
+            if is_sel && prov == AiProvider::Codex {
+                // The ChatGPT mark is white, so it needs a dark disc on the light selected pill.
+                self.surface.fill_ellipse(
+                    pr.left + 14.0,
+                    pr.top + 11.0,
+                    8.5,
+                    8.5,
+                    (20.0 / 255.0, 22.0 / 255.0, 27.0 / 255.0, a),
+                );
             }
             if let Some(bmp) = self.ai_logos.get(&prov) {
                 self.surface
@@ -566,15 +691,24 @@ impl DynamicIslandView {
             self.draw_ai_inline_account_bar(cfg, bar_r, provider, a);
         }
 
-        // Row 1: 4 KPI Cards
-        self.draw_ai_kpi_row(cfg, &layout.kpi_cards, a);
-
-        // Row 2: Activity Dual-Bar Chart Card
+        self.draw_ai_limits(cfg, &layout, provider, ai, a);
         self.draw_ai_activity_card(cfg, &layout, provider, a);
-
-        // Row 3: Session 5H Quota Card (Left) + TODAY Timeline Card (Right)
-        self.draw_ai_quota_card(cfg, layout.quota_card, provider, ai, a);
         self.draw_ai_today_card(cfg, layout.today_card, layout.timeline_track, provider, a);
+        self.draw_ai_totals(cfg, layout.totals_card, a);
+    }
+
+    fn current_ai_limits(&self, state: &ProviderUsageState) -> AiLimits {
+        AiLimits::new(state, reset_time::now_unix(), None)
+    }
+
+    /// True when the open AI page shows an outdated countdown, reset time or freshness label.
+    /// Reads only the clock and the readings already held, so it never causes a request.
+    pub fn ai_limits_changed(&self, ai: &AiQuotaManager) -> bool {
+        let provider = self.active_ai_provider();
+        let state = ai.get_state(provider, self.cached_active_slot_id(provider));
+        self.ai_limits_shown
+            .as_ref()
+            .is_some_and(|shown| *shown != self.current_ai_limits(&state))
     }
 
     fn draw_ai_inline_account_bar(
@@ -810,26 +944,39 @@ impl DynamicIslandView {
             0.0,
             a,
         );
-        let dcx = dash_r.left + 12.0;
-        let dcy = dash_r.top + 12.0;
-        let dc_col = (0.90, 0.92, 0.97, a);
-        self.surface
-            .draw_line(dcx - 4.0, dcy - 2.0, dcx - 4.0, dcy + 4.0, 1.3, dc_col);
-        self.surface
-            .draw_line(dcx - 4.0, dcy + 4.0, dcx + 2.0, dcy + 4.0, 1.3, dc_col);
-        self.surface
-            .draw_line(dcx - 1.0, dcy + 1.0, dcx + 4.0, dcy - 4.0, 1.35, dc_col);
-        self.surface
-            .draw_line(dcx + 0.6, dcy - 4.0, dcx + 4.0, dcy - 4.0, 1.3, dc_col);
-        self.surface
-            .draw_line(dcx + 4.0, dcy - 4.0, dcx + 4.0, dcy - 0.6, 1.3, dc_col);
+        self.draw_external_link_icon(
+            dash_r.left + 12.0,
+            dash_r.top + 12.0,
+            1.0,
+            (0.90, 0.92, 0.97, a),
+        );
         self.hits.push(HitBox {
             rect: dash_r,
             target: HitTarget::External(IslandAction::OpenAiDashboard(provider)),
         });
     }
 
-    fn draw_ai_kpi_row(&self, cfg: &AppConfig, cards: &[D2D_RECT_F; 4], a: f32) {
+    fn draw_external_link_icon(&self, cx: f32, cy: f32, scale: f32, col: (f32, f32, f32, f32)) {
+        for (x0, y0, x1, y1) in [
+            (-4.0, -2.0, -4.0, 4.0),
+            (-4.0, 4.0, 2.0, 4.0),
+            (-1.0, 1.0, 4.0, -4.0),
+            (0.6, -4.0, 4.0, -4.0),
+            (4.0, -4.0, 4.0, -0.6),
+        ] {
+            self.surface.draw_line(
+                cx + x0 * scale,
+                cy + y0 * scale,
+                cx + x1 * scale,
+                cy + y1 * scale,
+                1.3,
+                col,
+            );
+        }
+    }
+
+    fn draw_ai_totals(&self, cfg: &AppConfig, card: D2D_RECT_F, a: f32) {
+        self.draw_glass_plate(card, 14.0, a, 0.36);
         let s = &self.ai_analytics_snap;
         let sessions_sub = if s.sessions == 1 {
             tr("island.ai.one_session").to_string()
@@ -866,22 +1013,33 @@ impl DynamicIslandView {
             ),
         ];
 
-        for (card_r, (title, value, delta, sub)) in cards.iter().zip(specs.iter()) {
-            self.draw_glass_plate(*card_r, 13.0, a, 0.36);
-            let cw = card_r.right - card_r.left;
+        let col_w = (card.right - card.left) / specs.len() as f32;
+        for (i, (title, value, delta, sub)) in specs.iter().enumerate() {
+            let left = card.left + i as f32 * col_w;
+            if i > 0 {
+                self.surface.draw_line(
+                    left,
+                    card.top + 12.0,
+                    left,
+                    card.bottom - 12.0,
+                    0.8,
+                    (1.0, 1.0, 1.0, 0.09 * a),
+                );
+            }
+            let text_w = (col_w - 24.0).max(40.0);
             self.surface.draw_text_themed(
                 cfg,
                 title,
                 &self.fmt_tiny,
-                rect_f(card_r.left + 11.0, card_r.top + 9.0, 74.0, 14.0),
-                (0.64, 0.68, 0.76, 0.92 * a),
+                rect_f(left + 12.0, card.top + 7.0, text_w - 46.0, 14.0),
+                (0.70, 0.74, 0.82, 0.94 * a),
             );
             if let Some((badge, col)) = format_delta_badge(*delta) {
                 self.surface.draw_text_themed(
                     cfg,
                     &badge,
                     &self.fmt_tiny_right,
-                    rect_f(card_r.right - 66.0, card_r.top + 9.0, 55.0, 14.0),
+                    rect_f(left + col_w - 66.0, card.top + 7.0, 54.0, 14.0),
                     (col.0, col.1, col.2, 0.96 * a),
                 );
             }
@@ -889,15 +1047,15 @@ impl DynamicIslandView {
                 cfg,
                 value,
                 &self.fmt_kpi,
-                rect_f(card_r.left + 11.0, card_r.top + 26.0, cw - 22.0, 28.0),
+                rect_f(left + 12.0, card.top + 20.0, text_w, 26.0),
                 (0.97, 0.98, 1.0, 0.98 * a),
             );
             self.surface.draw_text_themed(
                 cfg,
                 sub,
                 &self.fmt_tiny,
-                rect_f(card_r.left + 11.0, card_r.bottom - 19.0, cw - 22.0, 14.0),
-                (0.60, 0.65, 0.74, 0.86 * a),
+                rect_f(left + 12.0, card.bottom - 18.0, text_w, 13.0),
+                (0.66, 0.70, 0.78, 0.92 * a),
             );
         }
     }
@@ -949,62 +1107,44 @@ impl DynamicIslandView {
             (0.96, 0.97, 0.99, 0.96 * a),
         );
 
-        // Legend dots
+        // Legend, or the hovered bucket's numbers in its place
         let leg_x = gx + 82.0;
-        self.surface.fill_ellipse(
-            leg_x,
-            card.top + 19.0,
-            2.8,
-            2.8,
-            (msg_col.0, msg_col.1, msg_col.2, 0.92 * a),
-        );
-        self.surface.draw_text_themed(
-            cfg,
-            tr("island.ai.messages"),
-            &self.fmt_tiny,
-            rect_f(leg_x + 7.0, card.top + 12.0, 58.0, 14.0),
-            (0.72, 0.76, 0.84, 0.88 * a),
-        );
-        let leg2_x = leg_x + 70.0;
-        self.surface.fill_ellipse(
-            leg2_x,
-            card.top + 19.0,
-            2.8,
-            2.8,
-            (accent.0, accent.1, accent.2, 0.96 * a),
-        );
-        self.surface.draw_text_themed(
-            cfg,
-            tr("island.ai.tool_calls_legend"),
-            &self.fmt_tiny,
-            rect_f(leg2_x + 7.0, card.top + 12.0, 60.0, 14.0),
-            (0.72, 0.76, 0.84, 0.88 * a),
-        );
-
-        if let Some(idx) = hovered {
-            if let Some(b) = snap.activity_bars.get(idx) {
-                let lbl = if range == AiActivityRange::OneDay {
-                    format!("{}:00", b.label)
-                } else {
-                    b.label.clone()
-                };
-                let msgs_s = b.messages.to_string();
-                let tools_s = b.tool_calls.to_string();
-                let tip = tr_fmt(
+        if let Some(b) = hovered.and_then(|idx| snap.activity_bars.get(idx)) {
+            let lbl = if range == AiActivityRange::OneDay {
+                format!("{}:00", b.label)
+            } else {
+                b.label.clone()
+            };
+            let msgs_s = b.messages.to_string();
+            let tools_s = b.tool_calls.to_string();
+            self.surface.draw_text_themed(
+                cfg,
+                &tr_fmt(
                     "island.ai.hover_tip",
                     &[("label", &lbl), ("msgs", &msgs_s), ("tools", &tools_s)],
-                );
+                ),
+                &self.fmt_tiny,
+                rect_f(
+                    leg_x - 3.0,
+                    card.top + 12.0,
+                    (layout.range_trough_r.left - leg_x - 3.0).max(40.0),
+                    14.0,
+                ),
+                (0.95, 0.96, 0.99, 0.94 * a),
+            );
+        } else {
+            for (x, label_w, dot, key) in [
+                (leg_x, 58.0, msg_col, "island.ai.messages"),
+                (leg_x + 70.0, 60.0, accent, "island.ai.tool_calls_legend"),
+            ] {
+                self.surface
+                    .fill_ellipse(x, card.top + 19.0, 2.8, 2.8, (dot.0, dot.1, dot.2, 0.94 * a));
                 self.surface.draw_text_themed(
                     cfg,
-                    &tip,
-                    &self.fmt_tiny_right,
-                    rect_f(
-                        layout.range_trough_r.left - 190.0,
-                        card.top + 12.0,
-                        182.0,
-                        14.0,
-                    ),
-                    (0.95, 0.96, 0.99, 0.94 * a),
+                    tr(key),
+                    &self.fmt_tiny,
+                    rect_f(x + 7.0, card.top + 12.0, label_w, 14.0),
+                    (0.72, 0.76, 0.84, 0.88 * a),
                 );
             }
         }
@@ -1185,55 +1325,50 @@ impl DynamicIslandView {
         }
     }
 
-    fn draw_ai_quota_card(
+    fn draw_ai_limits(
         &mut self,
         cfg: &AppConfig,
-        card: D2D_RECT_F,
+        layout: &AiBentoLayout,
         provider: AiProvider,
         ai: &AiQuotaManager,
         a: f32,
     ) {
-        self.draw_glass_plate(card, 14.0, a, 0.36);
-
         let active = self.cached_ai_active_slot(provider);
         let blur_on = self.cached_ai_blur();
         let state = ai.get_state(provider, &active.id);
-        let inner_x = card.left + 12.0;
-        let inner_w = (card.right - card.left - 24.0).max(80.0);
+        let limits = self.current_ai_limits(&state);
 
-        let quota_hdr = primary_quota_header_label(&state);
-        self.surface.draw_text_themed(
-            cfg,
-            &quota_hdr,
-            &self.fmt_tiny,
-            rect_f(inner_x, card.top + 10.0, 136.0, 14.0),
-            (0.64, 0.68, 0.76, 0.92 * a),
-        );
+        self.draw_ai_status_row(cfg, layout.status_r, provider, &state, &limits, a);
 
-        if let Some(plan) = &state.plan {
-            self.surface.draw_text_themed(
-                cfg,
-                plan,
-                &self.fmt_tiny_right,
-                rect_f(card.right - 112.0, card.top + 10.0, 100.0, 14.0),
-                (0.72, 0.76, 0.84, 0.86 * a),
-            );
+        let panels = limit_panels(layout.limits_r, limits.rows.len());
+        for (panel, row) in panels.iter().zip(&limits.rows) {
+            self.draw_ai_limit_panel(cfg, *panel, row, limits.stale, a);
         }
+        let has_rows = !limits.rows.is_empty();
+        self.ai_limits_shown = Some(limits);
+        if has_rows {
+            return;
+        }
+
+        let card = layout.limits_r;
+        self.draw_glass_plate(card, 14.0, a, 0.36);
+        let inner_x = card.left + 14.0;
+        let inner_w = (card.right - card.left - 28.0).max(80.0);
 
         if state.needs_sign_in {
             self.surface.draw_text_themed(
                 cfg,
                 tr("island.ai.sign_in_prompt"),
-                &self.fmt_sub,
-                rect_f(inner_x, card.top + 30.0, inner_w, 18.0),
-                (0.74, 0.78, 0.84, 0.90 * a),
+                &self.fmt_title,
+                rect_f(inner_x, card.top + 20.0, inner_w, 20.0),
+                (0.90, 0.92, 0.96, 0.96 * a),
             );
             let safe_lbl = if blur_on && active.is_sensitive_label() {
                 tr("island.ai.account")
             } else {
                 active.label.as_str()
             };
-            let btn = rect_f(inner_x, card.bottom - 38.0, 134.0, 28.0);
+            let btn = rect_f(inner_x, card.top + 54.0, 134.0, 28.0);
             let hov = self
                 .mouse_pos
                 .is_some_and(|(mx, my)| point_in_rect(mx, my, btn));
@@ -1259,105 +1394,195 @@ impl DynamicIslandView {
             return;
         }
 
-        if state.windows.is_empty() {
-            let msg = if state.loading {
-                tr_fmt("island.ai.syncing_quota", &[("provider", provider.display_name())])
-            } else {
-                state
-                    .error_message
-                    .clone()
-                    .unwrap_or_else(|| tr("island.ai.quota_unavail").to_string())
-            };
-            self.surface.draw_text_themed(
-                cfg,
-                &msg,
-                &self.fmt_sub,
-                rect_f(inner_x, card.top + 38.0, inner_w, 20.0),
-                (0.72, 0.76, 0.84, 0.86 * a),
-            );
-            return;
-        }
-
-        // Primary 5H window
-        let win0 = &state.windows[0];
-        let pct0 = (win0.used.clamp(0.0, 1.0) * 100.0).round() as i32;
-        let col0 = usage_color(win0.used);
+        let msg = no_reading_text(&state, provider);
         self.surface.draw_text_themed(
             cfg,
-            &format!("{pct0}%"),
-            &self.fmt_kpi,
-            rect_f(inner_x, card.top + 25.0, 74.0, 26.0),
-            (0.97, 0.98, 1.0, 0.98 * a),
+            &msg,
+            &self.fmt_sub_center,
+            rect_f(inner_x, (card.top + card.bottom) * 0.5 - 10.0, inner_w, 20.0),
+            (0.80, 0.84, 0.90, 0.92 * a),
         );
-        let reset_lbl = if win0.reset_text.is_empty() {
-            tr("island.ai.new_window")
-        } else {
-            win0.reset_text.as_str()
-        };
-        self.surface.draw_text_themed(
-            cfg,
-            reset_lbl,
-            &self.fmt_tiny_right,
-            rect_f(inner_x + 70.0, card.top + 33.0, (inner_w - 70.0).max(50.0), 15.0),
-            (0.66, 0.70, 0.78, 0.88 * a),
-        );
-        let bar0_y = card.top + 56.0;
-        self.surface.fill_rounded_rect(
-            rect_f(inner_x, bar0_y, inner_w, 5.0),
-            2.5,
-            (1.0, 1.0, 1.0, 0.12 * a),
-        );
-        if win0.used > 0.005 {
-            self.surface.fill_rounded_rect(
-                rect_f(inner_x, bar0_y, (inner_w * win0.used.clamp(0.0, 1.0)).max(3.0), 5.0),
-                2.5,
-                (col0.0, col0.1, col0.2, 0.96 * a),
-            );
-        }
+    }
 
-        // Optional secondary (Weekly) window
-        if let Some(win1) = state.windows.get(1) {
-            let pct1 = (win1.used.clamp(0.0, 1.0) * 100.0).round() as i32;
-            let col1 = usage_color(win1.used);
-            self.surface.draw_text_themed(
+    /// Plan and reading age, plus the Claude-only shortcut for reviewing banked resets by hand.
+    fn draw_ai_status_row(
+        &mut self,
+        cfg: &AppConfig,
+        row_r: D2D_RECT_F,
+        provider: AiProvider,
+        state: &ProviderUsageState,
+        limits: &AiLimits,
+        a: f32,
+    ) {
+        let row_h = row_r.bottom - row_r.top;
+        let mut text_right = row_r.right;
+        if provider == AiProvider::Claude {
+            let btn = banked_resets_rect(row_r);
+            let hov = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| point_in_rect(mx, my, btn));
+            self.surface.draw_glass_button_capsule(
                 cfg,
-                &win1.label,
-                &self.fmt_tiny,
-                rect_f(inner_x, card.top + 68.0, inner_w - 46.0, 14.0),
-                (0.70, 0.74, 0.82, 0.88 * a),
+                btn,
+                12.0,
+                GlassButtonStyle::DarkGlass,
+                if hov { 1.0 } else { 0.0 },
+                0.0,
+                a,
             );
-            self.surface.draw_text_themed(
-                cfg,
-                &format!("{pct1}%"),
-                &self.fmt_tiny_right,
-                rect_f(inner_x + inner_w - 44.0, card.top + 68.0, 44.0, 14.0),
-                (0.86, 0.90, 0.96, 0.94 * a),
+            let ink = (0.92, 0.94, 0.98, if hov { 1.0 } else { 0.94 } * a);
+            self.surface.draw_text(
+                tr("island.ai.banked_resets"),
+                &self.fmt_tiny_center,
+                rect_f(btn.left + 10.0, btn.top, btn.right - btn.left - 34.0, row_h),
+                ink,
             );
-            let bar1_y = card.bottom - 14.0;
-            self.surface.fill_rounded_rect(
-                rect_f(inner_x, bar1_y, inner_w, 3.5),
-                1.75,
-                (1.0, 1.0, 1.0, 0.11 * a),
-            );
-            if win1.used > 0.005 {
-                self.surface.fill_rounded_rect(
-                    rect_f(inner_x, bar1_y, (inner_w * win1.used.clamp(0.0, 1.0)).max(3.0), 3.5),
-                    1.75,
-                    (col1.0, col1.1, col1.2, 0.92 * a),
+            self.draw_external_link_icon(btn.right - 15.0, btn.top + row_h * 0.5, 0.8, ink);
+            self.hits.push(HitBox {
+                rect: btn,
+                target: HitTarget::External(IslandAction::OpenAiDashboard(provider)),
+            });
+            text_right = btn.left - 10.0;
+            if hov {
+                let hint_w = 230.0;
+                text_right -= hint_w;
+                self.surface.draw_text_themed(
+                    cfg,
+                    tr("island.ai.banked_hint"),
+                    &self.fmt_tiny_right,
+                    rect_f(text_right, row_r.top, hint_w, row_h),
+                    (0.80, 0.84, 0.90, 0.94 * a),
                 );
             }
+        }
+
+        let plan = state.plan.as_deref().map(plan_label).unwrap_or_default();
+        let mut text = plan;
+        if !limits.rows.is_empty() {
+            if !text.is_empty() {
+                text.push_str(" \u{00B7} ");
+            }
+            text.push_str(&limits.freshness);
+        }
+        if text.is_empty() {
+            return;
+        }
+        let (dot, ink) = if limits.stale && !limits.rows.is_empty() {
+            ((0.95, 0.72, 0.26), (0.97, 0.82, 0.52))
         } else {
-            let sub = if state.stale {
-                tr_fmt("island.ai.cached_at", &[("time", &state.updated_label)])
-            } else {
-                tr_fmt("island.ai.updated_at", &[("time", &state.updated_label)])
-            };
-            self.surface.draw_text_themed(
+            ((0.89, 0.89, 0.91), (0.82, 0.85, 0.91))
+        };
+        let mid = row_r.top + row_h * 0.5;
+        self.surface
+            .fill_ellipse(row_r.left + 6.0, mid, 2.8, 2.8, (dot.0, dot.1, dot.2, 0.96 * a));
+        self.surface.draw_text_themed(
+            cfg,
+            &text,
+            &self.fmt_sub,
+            rect_f(
+                row_r.left + 15.0,
+                row_r.top,
+                (text_right - row_r.left - 15.0).max(40.0),
+                row_h,
+            ),
+            (ink.0, ink.1, ink.2, 0.96 * a),
+        );
+    }
+
+    fn draw_ai_limit_panel(
+        &self,
+        cfg: &AppConfig,
+        card: D2D_RECT_F,
+        row: &LimitRow,
+        stale: bool,
+        a: f32,
+    ) {
+        self.draw_glass_plate(card, 14.0, a, 0.36);
+        let x = card.left + 14.0;
+        let w = (card.right - card.left - 28.0).max(80.0);
+        let pct_w = 92.0;
+        let reset_r = |y: f32, h: f32| rect_f(x + pct_w, card.top + y, (w - pct_w).max(40.0), h);
+        // An old percentage steps back; the bar and number keep the last known value.
+        let used_a = if stale { 0.70 } else { 1.0 } * a;
+        let primary = (0.97, 0.98, 1.0, 0.98 * a);
+        let secondary = (0.80, 0.84, 0.90, 0.94 * a);
+        let label = (0.72, 0.76, 0.84, 0.94 * a);
+
+        self.surface.draw_text_themed(
+            cfg,
+            &row.title,
+            &self.fmt_tiny,
+            rect_f(x, card.top + 11.0, pct_w + 30.0, 14.0),
+            label,
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            &format!("{}%", (row.used * 100.0).round() as i32),
+            &self.fmt_ai_limit,
+            rect_f(x, card.top + 26.0, pct_w, 34.0),
+            (0.97, 0.98, 1.0, 0.98 * used_a),
+        );
+        self.surface.draw_text_themed(
+            cfg,
+            tr("island.ai.used"),
+            &self.fmt_sub,
+            rect_f(x, card.top + 62.0, pct_w, 16.0),
+            secondary,
+        );
+
+        match &row.reset {
+            LimitReset::In { left, at } => {
+                self.surface.draw_text_themed(
+                    cfg,
+                    tr("island.ai.resets_in"),
+                    &self.fmt_tiny_right,
+                    rect_f(x + pct_w + 30.0, card.top + 11.0, (w - pct_w - 30.0).max(40.0), 14.0),
+                    label,
+                );
+                self.surface.draw_text_themed(
+                    cfg,
+                    left,
+                    &self.fmt_ai_limit_right,
+                    reset_r(26.0, 34.0),
+                    primary,
+                );
+                self.surface
+                    .draw_text_themed(cfg, at, &self.fmt_sub_right, reset_r(62.0, 16.0), secondary);
+            }
+            LimitReset::Passed { due } => {
+                self.surface.draw_text_themed(
+                    cfg,
+                    tr("island.ai.awaiting_update"),
+                    &self.fmt_right,
+                    reset_r(35.0, 20.0),
+                    (0.97, 0.82, 0.52, 0.98 * a),
+                );
+                self.surface.draw_text_themed(
+                    cfg,
+                    &tr_fmt("island.ai.was_due", &[("time", due)]),
+                    &self.fmt_sub_right,
+                    reset_r(62.0, 16.0),
+                    secondary,
+                );
+            }
+            LimitReset::Unknown => self.surface.draw_text_themed(
                 cfg,
-                &sub,
-                &self.fmt_tiny,
-                rect_f(inner_x, card.bottom - 20.0, inner_w, 14.0),
-                (0.58, 0.63, 0.72, 0.82 * a),
+                tr("island.ai.reset_unknown"),
+                &self.fmt_right,
+                reset_r(35.0, 20.0),
+                secondary,
+            ),
+        }
+
+        let bar = rect_f(x, card.bottom - 18.0, w, 6.0);
+        self.surface
+            .fill_rounded_rect(bar, 3.0, (1.0, 1.0, 1.0, 0.13 * a));
+        if row.used > 0.005 {
+            let col = usage_color(row.used);
+            self.surface.fill_rounded_rect(
+                rect_f(bar.left, bar.top, (w * row.used).max(6.0), 6.0),
+                3.0,
+                (col.0, col.1, col.2, 0.96 * used_a),
             );
         }
     }
@@ -1450,29 +1675,26 @@ impl DynamicIslandView {
             (accent.0, accent.1, accent.2, 0.98 * a),
         );
 
-        // Axis labels below track
-        let lbl_y = track.bottom + 10.0;
-        self.surface.draw_text_themed(
-            cfg,
-            "12:00 AM",
-            &self.fmt_tiny,
-            rect_f(track.left, lbl_y, 70.0, 14.0),
-            (0.60, 0.65, 0.74, 0.84 * a),
-        );
-        self.surface.draw_text_themed(
-            cfg,
-            "12:00 PM",
-            &self.fmt_tiny_center,
-            rect_f(track.left + tw * 0.5 - 35.0, lbl_y, 70.0, 14.0),
-            (0.60, 0.65, 0.74, 0.80 * a),
-        );
+        let now_label_x = now_x.clamp(track.left + 16.0, (track.right - 16.0).max(track.left + 16.0));
         self.surface.draw_text_themed(
             cfg,
             tr("island.ai.now"),
-            &self.fmt_tiny_right,
-            rect_f(track.right - 48.0, lbl_y, 48.0, 14.0),
-            (0.86, 0.90, 0.96, 0.92 * a),
+            &self.fmt_tiny_center,
+            rect_f(now_label_x - 20.0, track.top - 21.0, 40.0, 14.0),
+            (0.90, 0.92, 0.97, 0.94 * a),
         );
+
+        // Local midnight, noon and midnight
+        let lbl_y = track.bottom + 7.0;
+        let axis = (0.66, 0.70, 0.78, 0.90 * a);
+        for (text, fmt, x) in [
+            ("12 AM", &self.fmt_tiny, track.left),
+            ("12 PM", &self.fmt_tiny_center, track.left + tw * 0.5 - 25.0),
+            ("12 AM", &self.fmt_tiny_right, track.right - 50.0),
+        ] {
+            self.surface
+                .draw_text_themed(cfg, text, fmt, rect_f(x, lbl_y, 50.0, 14.0), axis);
+        }
     }
 
     fn draw_flame_icon(&self, cx: f32, cy: f32, col: (f32, f32, f32, f32)) {
@@ -1542,20 +1764,29 @@ mod tests {
             assert_eq!(layout.account_bar_r.is_some(), account_open);
             if let Some(bar) = layout.account_bar_r {
                 assert!(bar.top >= content_y);
-                assert!(bar.bottom < layout.kpi_cards[0].top);
+                assert!(bar.bottom < layout.status_r.top);
             }
-            for i in 0..4 {
-                assert!(layout.kpi_cards[i].left >= x0 + 12.0);
-                assert!(layout.kpi_cards[i].right <= x0 + DETAIL_W - 12.0 + 0.5);
-                if i < 3 {
-                    assert!(layout.kpi_cards[i].right < layout.kpi_cards[i + 1].left);
-                }
+            // Limits come first, then activity, then totals; nothing overlaps or leaves the glass.
+            assert!(layout.status_r.top >= content_y);
+            assert!(layout.status_r.bottom < layout.limits_r.top);
+            assert!(layout.limits_r.bottom < layout.activity_card.top);
+            assert!(layout.activity_card.right < layout.today_card.left);
+            assert!(layout.activity_card.bottom < layout.totals_card.top);
+            assert!(layout.totals_card.bottom <= pill.bottom - 12.0);
+            for r in [layout.limits_r, layout.today_card, layout.totals_card] {
+                assert!(r.left >= x0 + 12.0 && r.right <= x0 + DETAIL_W - 12.0 + 0.5);
             }
-            assert!(layout.kpi_cards[0].bottom < layout.activity_card.top);
-            assert!(layout.activity_card.bottom < layout.quota_card.top);
-            assert!(layout.quota_card.right < layout.today_card.left);
-            assert!(layout.quota_card.bottom <= pill.bottom - 8.0);
-            assert!(layout.today_card.bottom <= pill.bottom - 8.0);
+            assert!(layout.plot_rect.right <= layout.activity_card.right);
+            assert!(layout.plot_rect.bottom + 16.0 <= layout.activity_card.bottom);
+            assert!(layout.timeline_track.top - 21.0 >= layout.today_card.top + 24.0);
+            assert!(layout.timeline_track.bottom + 21.0 <= layout.today_card.bottom);
+
+            let one = limit_panels(layout.limits_r, 1);
+            assert_eq!(one.len(), 1);
+            assert_eq!(one[0].right, layout.limits_r.right);
+            let two = limit_panels(layout.limits_r, 2);
+            assert!(two[0].right < two[1].left);
+            assert!((two[1].right - layout.limits_r.right).abs() < 0.01);
             for i in 0..3 {
                 assert!(layout.range_segs[i].right < layout.range_segs[i + 1].left);
             }
@@ -1620,6 +1851,26 @@ mod tests {
             ),
             Some(HitTarget::AiToggleAccountBar)
         ));
+        // Banked resets opens the plain Claude usage page and nothing else.
+        let banked = banked_resets_rect(layout.status_r);
+        hits.push(HitBox {
+            rect: banked,
+            target: HitTarget::External(IslandAction::OpenAiDashboard(AiProvider::Claude)),
+        });
+        assert!(banked.left > layout.status_r.left && banked.bottom < layout.limits_r.top);
+        assert!(matches!(
+            resolve_island_click(
+                (banked.left + banked.right) * 0.5,
+                (banked.top + banked.bottom) * 0.5,
+                true,
+                false,
+                false,
+                pill,
+                &hits
+            ),
+            Some(HitTarget::External(IslandAction::OpenAiDashboard(AiProvider::Claude)))
+        ));
+        assert_eq!(AiProvider::Claude.dashboard_url(), "https://claude.ai/settings/usage");
         for (i, expected) in AiActivityRange::ALL.into_iter().enumerate() {
             let sr = layout.range_segs[i];
             assert!(matches!(
@@ -1689,78 +1940,133 @@ mod tests {
     }
 
     #[test]
-    fn quota_header_label_matches_actual_window_and_never_mislabels_weekly_as_5h() {
-        use crate::ai::quota::QuotaWindow;
+    fn limit_titles_match_the_actual_window_and_never_mislabel_weekly_as_5h() {
+        for (label, title) in [
+            ("5-hour session", "SESSION \u{00B7} 5H"),
+            ("Session (5 h)", "SESSION \u{00B7} 5H"),
+            ("5h", "SESSION \u{00B7} 5H"),
+            ("Weekly limit", "WEEKLY QUOTA"),
+            ("7-day all models", "WEEKLY QUOTA"),
+            ("15h", "15H"),
+            ("14d", "14D"),
+            ("Monthly credits", "MONTHLY CREDITS"),
+            ("", "QUOTA"),
+        ] {
+            assert_eq!(quota_window_title(label), title);
+        }
+    }
 
-        let empty = ProviderUsageState::default();
-        assert_eq!(primary_quota_header_label(&empty), "QUOTA");
+    // 2026-12-28T12:00:00Z, 7:00 AM US Eastern.
+    const NOW: i64 = 1_798_459_200;
 
-        let session_5h = ProviderUsageState {
-            windows: vec![QuotaWindow {
-                group: None,
-                label: "5-hour session".into(),
-                used: 0.4,
-                reset_text: "2h left".into(),
-            }],
+    fn reading(deadlines: &[(&str, Option<i64>)]) -> ProviderUsageState {
+        ProviderUsageState {
+            windows: deadlines
+                .iter()
+                .map(|&(label, resets_at)| QuotaWindow {
+                    group: None,
+                    label: label.into(),
+                    used: 0.42,
+                    resets_at,
+                })
+                .collect(),
+            observed_at: Some(NOW),
             ..Default::default()
-        };
-        assert_eq!(primary_quota_header_label(&session_5h), "SESSION \u{00B7} 5H");
+        }
+    }
 
-        let weekly_only = ProviderUsageState {
-            windows: vec![QuotaWindow {
-                group: None,
-                label: "Weekly limit".into(),
-                used: 0.25,
-                reset_text: "4d left".into(),
-            }],
-            ..Default::default()
-        };
-        let weekly_lbl = primary_quota_header_label(&weekly_only);
-        assert_eq!(weekly_lbl, "WEEKLY QUOTA");
-        assert!(!weekly_lbl.contains("5H"));
+    fn limits_at(state: &ProviderUsageState, now: i64) -> AiLimits {
+        AiLimits::new(state, now, Some(&reset_time::us_eastern()))
+    }
 
-        let seven_day_only = ProviderUsageState {
-            windows: vec![QuotaWindow {
-                group: None,
-                label: "7-day all models".into(),
-                used: 0.5,
-                reset_text: "".into(),
-            }],
-            ..Default::default()
-        };
-        assert_eq!(primary_quota_header_label(&seven_day_only), "WEEKLY QUOTA");
+    #[test]
+    fn both_limits_show_their_own_countdown_and_local_time() {
+        let state = reading(&[("5h", Some(NOW + 15_120)), ("Weekly", Some(NOW + 3 * 86_400))]);
+        let limits = limits_at(&state, NOW);
+        assert_eq!(
+            limits.rows[0].reset,
+            LimitReset::In { left: "4h 12m".into(), at: "Today, 11:12 AM".into() }
+        );
+        assert_eq!(
+            limits.rows[1].reset,
+            LimitReset::In { left: "3d 0h".into(), at: "Thu, Dec 31, 7:00 AM".into() }
+        );
+        assert!(!limits.stale);
+        assert_eq!(limits.freshness, "Updated 7:00 AM");
 
-        let fifteen_h = ProviderUsageState {
-            windows: vec![QuotaWindow {
-                group: None,
-                label: "15h".into(),
-                used: 0.2,
-                reset_text: "".into(),
-            }],
-            ..Default::default()
-        };
-        assert_eq!(primary_quota_header_label(&fifteen_h), "15H");
+        let weekly_only = limits_at(&reading(&[("Weekly", Some(NOW + 60))]), NOW);
+        assert_eq!(weekly_only.rows.len(), 1);
+        assert_eq!(weekly_only.rows[0].title, "WEEKLY QUOTA");
+    }
 
-        let fourteen_d = ProviderUsageState {
-            windows: vec![QuotaWindow {
-                group: None,
-                label: "14d".into(),
-                used: 0.3,
-                reset_text: "".into(),
-            }],
-            ..Default::default()
-        };
-        assert_eq!(primary_quota_header_label(&fourteen_d), "14D");
+    #[test]
+    fn countdown_moves_with_the_clock_and_resumes_correctly_after_sleep() {
+        let state = reading(&[("5h", Some(NOW + 15_120)), ("Weekly", None)]);
+        let shown = limits_at(&state, NOW);
+        // Nothing to redraw within the same minute; one second past it the text differs.
+        assert_eq!(limits_at(&state, NOW), shown);
+        assert_ne!(limits_at(&state, NOW + 1), shown);
+        assert_eq!(limits_at(&state, NOW + 1), limits_at(&state, NOW + 60));
 
-        let custom = ProviderUsageState {
-            windows: vec![QuotaWindow {
-                group: None,
-                label: "Monthly credits".into(),
-                used: 0.1,
-                reset_text: "".into(),
-            }],
-            ..Default::default()
-        };
-        assert_eq!(primary_quota_header_label(&custom), "MONTHLY CREDITS");
+        // Three hours asleep, no new data: the deadline holds and the reading is marked cached.
+        let woke = limits_at(&state, NOW + 3 * 3600);
+        assert_eq!(
+            woke.rows[0].reset,
+            LimitReset::In { left: "1h 12m".into(), at: "Today, 11:12 AM".into() }
+        );
+        assert!(woke.stale);
+        assert_eq!(woke.freshness, "Cached \u{00B7} Today, 7:00 AM");
+    }
+
+    #[test]
+    fn missing_and_passed_deadlines_never_look_like_a_refill() {
+        let limits = limits_at(&reading(&[("5h", None), ("Weekly", Some(NOW))]), NOW);
+        assert_eq!(limits.rows[0].reset, LimitReset::Unknown);
+        assert_eq!(limits.rows[1].reset, LimitReset::Passed { due: "Today, 7:00 AM".into() });
+        assert!((limits.rows[1].used - 0.42).abs() < 1e-4);
+        assert!(limits.stale);
+        assert_eq!(limits.freshness, "Cached \u{00B7} Today, 7:00 AM");
+    }
+
+    #[test]
+    fn a_deadline_just_before_midnight_stays_on_its_own_day() {
+        // 11:59:40 PM US Eastern, read ten seconds later.
+        let due = NOW + 16 * 3600 + 3580;
+        let limits = limits_at(&reading(&[("Weekly", Some(due))]), due + 10);
+        assert_eq!(limits.rows[0].reset, LimitReset::Passed { due: "Today, 11:59 PM".into() });
+    }
+
+    #[test]
+    fn failures_use_localized_text_for_each_provider() {
+        use crate::i18n::{tr_fmt_for, Locale};
+        let failed = |failure| ProviderUsageState { failure: Some(failure), ..Default::default() };
+        assert_eq!(
+            no_reading_text(&failed(UsageFailure::Offline), AiProvider::Claude),
+            "Can't reach Claude. Retrying."
+        );
+        assert_eq!(
+            no_reading_text(&failed(UsageFailure::Unavailable), AiProvider::Codex),
+            "ChatGPT usage is unavailable right now"
+        );
+        for key in ["island.ai.fail_offline", "island.ai.fail_unavailable"] {
+            let args = [("provider", "Claude")];
+            assert_ne!(tr_fmt_for(Locale::ZhCn, key, &args), tr_fmt_for(Locale::En, key, &args));
+        }
+    }
+
+    #[test]
+    fn a_reading_without_an_observation_time_reads_as_cached() {
+        let mut state = reading(&[("Weekly", None)]);
+        state.observed_at = None;
+        let limits = limits_at(&state, NOW);
+        assert!(limits.stale);
+        assert_eq!(limits.freshness, "Cached");
+    }
+
+    #[test]
+    fn plan_labels_are_capitalized_without_changing_the_rest() {
+        assert_eq!(plan_label("pro"), "Pro");
+        assert_eq!(plan_label(" max_20x "), "Max_20x");
+        assert_eq!(plan_label(""), "");
     }
 }

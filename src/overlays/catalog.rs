@@ -2572,6 +2572,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
 
@@ -2706,6 +2708,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let pinned_xbox_home = DockAppItem {
@@ -2719,6 +2723,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
 
@@ -2805,6 +2811,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let upgraded_item = DockAppItem {
@@ -2883,6 +2891,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let xbox_companion = DockAppItem {
@@ -2896,6 +2906,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let unpin_home = stable_start_pin_key(
@@ -2929,6 +2941,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let legacy_unpin_key = stable_start_pin_key(&healed_spotify.id, legacy_lnk, "Spotify");

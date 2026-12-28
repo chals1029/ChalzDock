@@ -77,7 +77,8 @@ use crate::shell::taskbar::{
     monitor_at_dock_edge, monitor_dpi_for_rect, primary_monitor, MonitorMetrics, NativeTaskbarGuard,
 };
 use crate::shell::tray::{
-    force_stop_tray_app, invoke_native_tray_context_menu, open_tray_app, TrayProxyService,
+    force_stop_tray_app, invoke_native_tray_context_menu, live_tray_exe_paths, open_tray_app,
+    TrayProxyService,
 };
 use crate::shell::win_key::{
     WinKeyHook, WM_CHALZDOCK_ALT_TAB_CANCEL, WM_CHALZDOCK_ALT_TAB_COMMIT,
@@ -86,9 +87,9 @@ use crate::shell::win_key::{
 };
 use crate::shell::windows::{
     activate_or_launch, apps_folder_id, close_app_windows, enumerate_running_windows,
-    extract_package_family, focus_window, is_application_frame_host, launch_dock_item,
-    launch_target,
-    load_pinned_apps_with_legacy, merge_dock_items, open_file_location, pin_app_in_memory,
+    enumerate_window_snapshot, extract_package_family, focus_window, is_application_frame_host,
+    launch_dock_item, launch_target, load_pinned_apps_with_legacy,
+    merge_dock_items_with_tray_state, open_file_location, pin_app_in_memory,
     reorder_pinned_in_memory, resolve_lnk_target_path, run_as_administrator, save_pinned_apps,
     try_save_pinned_apps, unpin_app_in_memory, CachedIcon, DockAppItem,
 };
@@ -2781,6 +2782,8 @@ fn launch_catalog_target(target: &str, name: &str) {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let _ = launch_dock_item(&item);
@@ -4061,7 +4064,8 @@ fn is_valid_preview_target(
 }
 
 fn should_trigger_launch_anim(item: &DockAppItem) -> bool {
-    !item.is_running || item.hwnds.is_empty()
+    !item.is_running
+        || (item.hwnds.is_empty() && item.hidden_hwnds.is_empty() && !item.is_tray_resident)
 }
 
 fn poll_folder_picker_rx(
@@ -5405,6 +5409,8 @@ fn build_context_menu_item(
         is_active: false,
         hwnds: Vec::new(),
         window_titles: Vec::new(),
+        hidden_hwnds: Vec::new(),
+        is_tray_resident: false,
         icon,
     }
 }
@@ -7007,6 +7013,7 @@ fn main() {
     let mut last_ai_analytics_version: u64 = 0;
     let mut last_ai_analytics_query: Option<(AiProvider, AiActivityRange)> = None;
     let mut last_ai_analytics_poll: Option<Instant> = None;
+    let mut last_ai_surfaces = AiSurfaces::default();
     let mut was_ai_page_open = false;
     let mut last_shelf_version: u64 = shelf_store.version();
     let mut weather_started = should_start_weather_service(
@@ -7128,7 +7135,7 @@ fn main() {
             );
             island_view.post_toast(ev.title, ev.subtitle, 3200);
             island_view.refresh_ai_accounts_cache();
-            ai_mgr.request_refresh(ev.provider);
+            ai_mgr.account_changed(ev.provider);
             force_island_render = true;
         }
 
@@ -8620,16 +8627,17 @@ fn main() {
                             IslandAction::SelectAiAccount(prov, id) => {
                                 AiAccountStore::set_active_slot(prov, &id);
                                 island_view.refresh_ai_accounts_cache();
-                                ai_mgr.request_refresh(prov);
+                                ai_mgr.account_changed(prov);
                             }
                             IslandAction::RemoveAiAccount(prov, id) => {
                                 AiAccountStore::remove_slot(prov, &id);
                                 island_view.refresh_ai_accounts_cache();
-                                ai_mgr.request_refresh(prov);
+                                ai_mgr.account_changed(prov);
                             }
                             IslandAction::AddAiAccount(prov) => {
                                 if let Some(slot) = AiAccountStore::create_slot(prov) {
                                     island_view.refresh_ai_accounts_cache();
+                                    ai_mgr.account_changed(prov);
                                     DynamicIslandView::trigger_ai_signin(prov, slot, auth_tx.clone());
                                 } else {
                                     requeue_interrupted_notification(
@@ -10963,8 +10971,14 @@ fn main() {
                     if let Some(act) = act {
                         match act {
                             TrayAction::OpenApp(path) => {
+                                let native_target = tray_pop
+                                    .view
+                                    .as_ref()
+                                    .and_then(|tv| tv.native_target_for_exe(&path));
+                                let pt =
+                                    cursor_screen_point_or_fallback(tray_hwnd, x, y, dpi_scale);
                                 close_tray_popup(&mut tray_pop, tray_hwnd);
-                                open_tray_app(&path);
+                                open_tray_app(&path, native_target.as_ref(), pt.x, pt.y);
                             }
                             TrayAction::InvokeNativeContextMenu { .. } => {}
                             TrayAction::ForceStopApp(path, name) => {
@@ -11773,10 +11787,13 @@ fn main() {
                                     ) {
                                         Ok(Some((_pinned, title, body))) => {
                                             island_view.post_toast(title, body, 2000);
-                                            let running_wins = enumerate_running_windows();
-                                            dock_items = merge_dock_items(
+                                            let snapshot = enumerate_window_snapshot();
+                                            let tray_exes = live_tray_exe_paths();
+                                            dock_items = merge_dock_items_with_tray_state(
                                                 &pinned_apps,
-                                                &running_wins,
+                                                &snapshot.visible,
+                                                &snapshot.hidden,
+                                                &tray_exes,
                                                 &mut icon_cache,
                                             );
                                             last_dock_sig = dock_items_signature(&dock_items);
@@ -12260,9 +12277,15 @@ fn main() {
                             ExposeAction::CloseWindow(raw_hwnd) => {
                                 // Revalidate against freshly enumerated running windows so a recycled
                                 // HWND belonging to another process/app can never receive WM_CLOSE.
-                                let fresh_running = enumerate_running_windows();
-                                let fresh_items =
-                                    merge_dock_items(&pinned_apps, &fresh_running, &mut icon_cache);
+                                let fresh_snapshot = enumerate_window_snapshot();
+                                let fresh_tray_exes = live_tray_exe_paths();
+                                let fresh_items = merge_dock_items_with_tray_state(
+                                    &pinned_apps,
+                                    &fresh_snapshot.visible,
+                                    &fresh_snapshot.hidden,
+                                    &fresh_tray_exes,
+                                    &mut icon_cache,
+                                );
                                 let next_sig = dock_items_signature(&fresh_items);
                                 dock_items = fresh_items;
                                 if next_sig != last_dock_sig {
@@ -13824,8 +13847,15 @@ fn main() {
             }
         }
         if scan_pins_changed {
-            let running_wins = enumerate_running_windows();
-            dock_items = merge_dock_items(&pinned_apps, &running_wins, &mut icon_cache);
+            let snapshot = enumerate_window_snapshot();
+            let tray_exes = live_tray_exe_paths();
+            dock_items = merge_dock_items_with_tray_state(
+                &pinned_apps,
+                &snapshot.visible,
+                &snapshot.hidden,
+                &tray_exes,
+                &mut icon_cache,
+            );
             last_dock_sig = dock_items_signature(&dock_items);
             catalog = AppCatalog::start_with_pins_and_legacy(
                 &pinned_apps,
@@ -14129,8 +14159,15 @@ fn main() {
         };
         if last_win_poll.elapsed() >= win_poll_interval && !dock_view.is_fully_hidden() {
             last_win_poll = Instant::now();
-            let running_wins = enumerate_running_windows();
-            let next_items = merge_dock_items(&pinned_apps, &running_wins, &mut icon_cache);
+            let snapshot = enumerate_window_snapshot();
+            let tray_exes = live_tray_exe_paths();
+            let next_items = merge_dock_items_with_tray_state(
+                &pinned_apps,
+                &snapshot.visible,
+                &snapshot.hidden,
+                &tray_exes,
+                &mut icon_cache,
+            );
             let next_sig = dock_items_signature(&next_items);
             dock_items = next_items;
             if next_sig != last_dock_sig {
@@ -15447,6 +15484,10 @@ fn main() {
                 last_island_clock_min = cur_island_clock_min;
                 force_island_render = true;
             }
+            // Reset countdowns turn over on their own minute, not on the wall clock's.
+            if ai_page_open && island_view.ai_limits_changed(&ai_mgr) {
+                force_island_render = true;
+            }
         }
         let weather_ver = weather_svc.version();
         if weather_ver != last_weather_version {
@@ -15610,6 +15651,20 @@ fn main() {
         if want_notif_suppress != last_notif_suppress {
             notif_svc.set_suppress_native(want_notif_suppress);
             last_notif_suppress = want_notif_suppress;
+        }
+
+        // Before anything is drawn: another view must not open with readings of an account that a
+        // CLI has replaced since the last check.
+        let ai_surfaces = AiSurfaces::new(
+            &cfg,
+            island_effectively_vis.then(|| (island_view.current_page(), island_view.expanded)),
+            island_view.ai_analytics_query_key().0,
+            !dock_view.is_fully_hidden(),
+        );
+        if ai_surfaces != last_ai_surfaces {
+            let opened = ai_surfaces.opened_since(&last_ai_surfaces);
+            ai_mgr.surfaces_changed(opened, ai_surfaces.any());
+            last_ai_surfaces = ai_surfaces;
         }
 
         if dock_anim || force_dock_render {
@@ -17816,6 +17871,46 @@ fn dispatch_quick_tool_action(
     }
 }
 
+/// Where AI quotas are on screen right now.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AiSurfaces {
+    /// The expanded AI page, or the Hub with its AI tile.
+    view: Option<(IslandPage, AiProvider)>,
+    /// The collapsed island resting on the AI page.
+    notch: bool,
+    dock_widget: bool,
+}
+
+impl AiSurfaces {
+    /// `island` is the current page and whether it is expanded, if the island is visible at all.
+    fn new(
+        cfg: &AppConfig,
+        island: Option<(IslandPage, bool)>,
+        provider: AiProvider,
+        dock_visible: bool,
+    ) -> Self {
+        Self {
+            view: island
+                .filter(|&(page, expanded)| {
+                    let hub_tile = page == IslandPage::Hub && cfg.widget_ai.on_island();
+                    expanded && (page == IslandPage::Ai || hub_tile)
+                })
+                .map(|(page, _)| (page, provider)),
+            notch: island == Some((IslandPage::Ai, false)),
+            dock_widget: dock_visible && cfg.widget_ai.on_dock(),
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.view.is_some() || self.notch || self.dock_widget
+    }
+
+    /// Whether quotas appear somewhere they were not already kept up to date.
+    fn opened_since(&self, last: &Self) -> bool {
+        (self.view.is_some() && self.view != last.view) || (self.any() && !last.any())
+    }
+}
+
 fn summarize_dock_ai_widget<'a>(
     ai_mgr: &AiQuotaManager,
     active_slot_id: impl Fn(AiProvider) -> &'a str,
@@ -19707,6 +19802,8 @@ mod tests {
             is_active: true,
             hwnds: vec![h2],
             window_titles: vec![(h2, "Doc A".into())],
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         }];
 
@@ -19822,6 +19919,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         assert!(should_trigger_launch_anim(&app));
@@ -19829,6 +19928,15 @@ mod tests {
         // Running but empty hwnds (e.g. background process with no window) -> launches
         app.is_running = true;
         assert!(should_trigger_launch_anim(&app));
+
+        // Running and tray-resident (hidden main window or live tray icon) -> wakes existing app, no bounce
+        app.is_tray_resident = true;
+        assert!(!should_trigger_launch_anim(&app));
+        app.is_tray_resident = false;
+        app.hidden_hwnds
+            .push(HWND(0x5678 as *mut std::ffi::c_void));
+        assert!(!should_trigger_launch_anim(&app));
+        app.hidden_hwnds.clear();
 
         // Running with open window (inactive -> focus/restore) -> must NOT trigger launch anim
         app.hwnds.push(HWND(0x1234 as *mut std::ffi::c_void));
@@ -21019,6 +21127,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         assert!(tracker.clear_for_item(&item));
@@ -21321,6 +21431,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let mut cfg = AppConfig::default();
@@ -21370,6 +21482,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let legacy_lnk_unpin = stable_start_pin_key(&healed_spotify.id, legacy_lnk, "Spotify");
@@ -21435,6 +21549,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let healed_terminal = DockAppItem {
@@ -21448,6 +21564,8 @@ mod tests {
             is_active: false,
             hwnds: Vec::new(),
             window_titles: Vec::new(),
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let legacy_map = HashMap::from([
@@ -22813,6 +22931,8 @@ mod tests {
             is_active: true,
             hwnds: vec![HWND(0x1234 as *mut std::ffi::c_void)],
             window_titles: vec![(HWND(0x1234 as *mut std::ffi::c_void), "Settings".into())],
+            hidden_hwnds: Vec::new(),
+            is_tray_resident: false,
             icon: None,
         };
         let sig_before = dock_items_signature(&[item.clone()]);
@@ -22956,6 +23076,45 @@ mod tests {
                 "expected URL rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn ai_quotas_are_rechecked_when_they_open_and_watched_only_while_shown() {
+        use crate::config::WidgetPlacement;
+        let (claude, codex) = (AiProvider::Claude, AiProvider::Codex);
+        let mut cfg = AppConfig::default();
+        let hub = |expanded| Some((IslandPage::Hub, expanded));
+        let ai = |expanded| Some((IslandPage::Ai, expanded));
+
+        cfg.widget_ai = WidgetPlacement::Off;
+        for island in [None, hub(false), hub(true), Some((IslandPage::Media, true))] {
+            assert!(!AiSurfaces::new(&cfg, island, claude, true).any(), "{island:?}");
+        }
+
+        cfg.widget_ai = WidgetPlacement::Island;
+        let at = |island, provider| AiSurfaces::new(&cfg, island, provider, true);
+        let hidden = AiSurfaces::default();
+        assert!(!at(None, claude).any() && !at(hub(false), claude).any());
+        // Opening, Hub to AI, AI to Hub and the other provider all start from a fresh check.
+        for (from, to) in [
+            (at(hub(false), claude), at(hub(true), claude)),
+            (at(hub(true), claude), at(ai(true), claude)),
+            (at(ai(true), claude), at(hub(true), claude)),
+            (at(ai(true), claude), at(ai(true), codex)),
+            (at(ai(false), claude), at(ai(true), claude)),
+            (hidden.clone(), at(ai(false), claude)),
+        ] {
+            assert!(to.any() && to.opened_since(&from), "{from:?} -> {to:?}");
+        }
+        // Collapsing onto the AI page keeps what was already being watched.
+        let collapsed = at(ai(false), claude);
+        assert!(collapsed.any() && !collapsed.opened_since(&at(ai(true), claude)));
+        assert!(!hidden.any() && !hidden.opened_since(&collapsed));
+
+        cfg.widget_ai = WidgetPlacement::Dock;
+        let dock = AiSurfaces::new(&cfg, None, claude, true);
+        assert!(dock.any() && dock.opened_since(&hidden));
+        assert!(!AiSurfaces::new(&cfg, None, claude, false).any(), "the Dock is hidden");
     }
 
     #[test]
