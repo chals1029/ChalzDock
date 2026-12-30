@@ -3,19 +3,33 @@ cbuffer CardCB : register(b0)
     row_major float4x4 mvp;
     // x: card_aspect (w/h), y: brightness, z: focus (0..1), w: alpha
     float4 params0;
-    // x: has_texture (>0.5), y: pass_mode (0.0 = main, 1.0 = reflection, 2.0 = drop shadow), z: card_w_px, w: corner_radius_uv
+    // x: has_texture (>0.5), y: pass_mode (0.0 = main, 1.0 = reflection, 2.0 = drop shadow), z: hairline_px, w: corner_radius
     float4 params1;
-    // x: is_liquid (>0.5), y: glass_frost (0..1), z: glass_dispersion (0..1.5), w: is_fallback (>0.5)
+    // x: is_liquid (>0.5), y: hover (0..1), z: glass_dispersion (0..1.5), w: placeholder_mix (0..1)
     float4 params2;
+    // x: shadow_margin, yz: visible fraction of card_tex (cover crop), w: unused
+    float4 params3;
 };
 
+// Lengths without a unit suffix are in card heights: p.y spans -0.5 (top) .. 0.5 (bottom).
+
 Texture2D<float4> card_tex : register(t0);
+Texture2D<float4> placeholder_tex : register(t1);
 SamplerState card_samp : register(s0);
 
 struct VSOut
 {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
+};
+
+// Dual-source output: `cover` is how much of the destination this pixel hides. It equals the
+// colour alpha except for reflections, where a faint reflection still fully hides whatever is
+// reflected behind it.
+struct PSOut
+{
+    float4 color : SV_TARGET0;
+    float4 cover : SV_TARGET1;
 };
 
 VSOut VSMain(uint vid : SV_VertexID)
@@ -43,141 +57,153 @@ float rounded_box_sdf(float2 p, float2 half_ext, float radius)
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
 }
 
-float4 PSMain(VSOut i) : SV_TARGET
+// 1 at the shape, easing to exactly 0 at `range` so the shadow quad never shows its own edge.
+float shadow_falloff(float dist, float range)
+{
+    float t = saturate(1.0 - max(dist, 0.0) / range);
+    return t * t * t;
+}
+
+// Four rotated-grid taps over the pixel footprint keep receding text from shimmering. The taps
+// collapse onto one sample when the texture is not minified, so the focused card stays crisp.
+float3 sample_filtered(Texture2D<float4> tex, float2 uv, float2 dx, float2 dy)
+{
+    float2 size;
+    tex.GetDimensions(size.x, size.y);
+    float texels = max(length(dx * size), length(dy * size));
+    float spread = saturate((texels - 1.0) * 2.0);
+    dx *= spread;
+    dy *= spread;
+    float3 sum = tex.SampleLevel(card_samp, uv + dx * 0.125 + dy * 0.375, 0).rgb;
+    sum += tex.SampleLevel(card_samp, uv - dx * 0.125 - dy * 0.375, 0).rgb;
+    sum += tex.SampleLevel(card_samp, uv + dx * 0.375 - dy * 0.125, 0).rgb;
+    sum += tex.SampleLevel(card_samp, uv - dx * 0.375 + dy * 0.125, 0).rgb;
+    return sum * 0.25;
+}
+
+PSOut make_output(float3 rgb, float alpha, float cover)
+{
+    PSOut o;
+    o.color = float4(saturate(rgb) * alpha, alpha);
+    o.cover = cover.xxxx;
+    return o;
+}
+
+PSOut PSMain(VSOut i)
 {
     float aspect = max(params0.x, 0.1);
     float brightness = params0.y;
-    float focus = params0.z;
+    float focus = saturate(params0.z);
     float card_alpha = params0.w;
 
-    float has_tex = params1.x;
-    float is_refl = params1.y;
-    float card_w_px = max(params1.z, 64.0);
+    bool has_tex = params1.x > 0.5;
+    bool is_shadow = params1.y > 1.5;
+    bool is_refl = !is_shadow && params1.y > 0.5;
+    float hairline_px = params1.z;
     float radius = params1.w;
 
     bool is_liquid = params2.x > 0.5;
-    float glass_frost = saturate(params2.y);
-    float glass_dispersion = clamp(params2.z, 0.0, 1.5);
-    bool is_fallback = params2.w > 0.5;
+    float hover = saturate(params2.y);
+    float dispersion = clamp(params2.z, 0.0, 1.5);
+    float placeholder_mix = saturate(params2.w);
 
-    // Aspect-normalized rounded-rectangle SDF clipping in UV space
-    float2 p = (i.uv - 0.5) * float2(aspect, 1.0);
+    float shadow_margin = is_shadow ? params3.x : 0.0;
     float2 half_ext = float2(0.5 * aspect, 0.5);
+    float2 p = (i.uv - 0.5) * 2.0 * (half_ext + shadow_margin);
     float sdf = rounded_box_sdf(p, half_ext, radius);
+    float px = clamp(length(float2(ddx(sdf), ddy(sdf))), 0.0003, 0.02);
+    float2 uv_dx = ddx(i.uv);
+    float2 uv_dy = ddy(i.uv);
 
-    // Drop shadow pass (params1.y > 1.5): soft dark rounded-rect ambient shadow, zero texture sampling
-    if (is_refl > 1.5)
+    if (is_shadow)
     {
-        float shadow_a = saturate(smoothstep(0.08, -0.04, sdf) * 0.58 * card_alpha);
-        return float4(0.0, 0.0, 0.0, shadow_a);
+        // Wide ambient elevation plus a tight contact shadow, both dropped slightly downward.
+        // The card body is masked out so its antialiased edge never darkens twice.
+        float ambient = shadow_falloff(rounded_box_sdf(p - float2(0.0, 0.030), half_ext, radius), shadow_margin - 0.032);
+        float contact = shadow_falloff(rounded_box_sdf(p - float2(0.0, 0.008), half_ext, radius), 0.040);
+        float a = 1.0 - (1.0 - 0.44 * ambient) * (1.0 - 0.30 * contact);
+        a *= lerp(0.62, 1.0, focus) * card_alpha * smoothstep(-2.0 * px, -px, sdf);
+        return make_output(float3(0.0, 0.0, 0.0), a, a);
     }
 
-    float aa = max(fwidth(sdf), 0.0014);
-    float shape_alpha = 1.0 - smoothstep(-aa, aa, sdf);
-    if (shape_alpha <= 0.001 || card_alpha <= 0.001)
+    // One-pixel ramp that ends at the quad edge, so tilted straight edges antialias fully.
+    float cover = saturate(-sdf / px) * card_alpha;
+    float alpha = cover;
+    float2 uv = i.uv;
+    if (is_refl)
     {
-        return float4(0.0, 0.0, 0.0, 0.0);
+        // The floor reflection decays exponentially and reaches zero before the quad ends.
+        float remain = 1.0 - i.uv.y;
+        alpha *= 0.25 * exp(-4.4 * i.uv.y) * remain * remain;
+        uv.y = remain;
+        // Gloss: the reflection softens with distance from the contact line.
+        float gloss = 0.022 * i.uv.y;
+        uv_dx += float2(gloss / aspect, 0.0);
+        uv_dy += float2(0.0, gloss);
+    }
+    if (cover <= 0.001)
+    {
+        return make_output(float3(0.0, 0.0, 0.0), 0.0, 0.0);
+    }
+    if (alpha <= 0.002)
+    {
+        return make_output(float3(0.0, 0.0, 0.0), 0.0, cover);
     }
 
-    float2 sample_uv = (is_refl > 0.5) ? float2(i.uv.x, 1.0 - i.uv.y) : i.uv;
-
-    float3 surface_rgb;
-    if (has_tex > 0.5)
+    float3 rgb;
+    if (has_tex)
     {
-        surface_rgb = card_tex.Sample(card_samp, sample_uv).rgb;
-    }
-    else if (is_liquid)
-    {
-        // Translucent crystal-slate gradient card for Liquid Glass fallback
-        float grad = 1.0 - sample_uv.y;
-        float3 top_glass = float3(0.110, 0.133, 0.188);
-        float3 bot_glass = float3(0.071, 0.086, 0.125);
-        surface_rgb = lerp(bot_glass, top_glass, grad);
-        float center_sheen = exp(-dot(sample_uv - float2(0.5, 0.36), sample_uv - float2(0.5, 0.36)) * 4.5);
-        surface_rgb += float3(0.032, 0.040, 0.056) * center_sheen;
+        float2 crop = params3.yz;
+        float2 card_uv = float2((uv.x - 0.5) * crop.x + 0.5, uv.y * crop.y);
+        rgb = sample_filtered(card_tex, card_uv, uv_dx * crop, uv_dy * crop);
+        if (placeholder_mix > 0.002)
+        {
+            rgb = lerp(rgb, sample_filtered(placeholder_tex, uv, uv_dx, uv_dy), placeholder_mix);
+        }
     }
     else
     {
-        // Sleek smoked-obsidian gradient card (0.09, 0.095, 0.11) for minimized/protected windows
-        float grad = 1.0 - sample_uv.y;
-        float3 top_obsidian = float3(0.115, 0.120, 0.138);
-        float3 bot_obsidian = float3(0.068, 0.072, 0.085);
-        surface_rgb = lerp(bot_obsidian, top_obsidian, grad);
-        float center_sheen = exp(-dot(sample_uv - float2(0.5, 0.38), sample_uv - float2(0.5, 0.38)) * 5.0);
-        surface_rgb += float3(0.022, 0.024, 0.028) * center_sheen;
+        rgb = is_liquid
+            ? lerp(float3(0.150, 0.175, 0.235), float3(0.078, 0.094, 0.135), uv.y)
+            : lerp(float3(0.098, 0.102, 0.118), float3(0.055, 0.058, 0.068), uv.y);
     }
 
-    // Subtle dark inner vignette + soft bottom grounding
-    float2 centered = i.uv - 0.5;
-    float vig = 1.0 - (is_liquid ? 0.09 : 0.14) * dot(centered, centered) * 2.0;
-    float bottom_ground = (is_refl < 0.5) ? (1.0 - (is_liquid ? 0.06 : 0.10) * smoothstep(0.86, 1.0, i.uv.y)) : 1.0;
-    surface_rgb *= saturate(vig) * bottom_ground * brightness;
+    // Aerial perspective: receding cards lose light, then saturation, then contrast.
+    float recede = 1.0 - brightness;
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float3 haze = is_liquid ? float3(0.070, 0.085, 0.120) : float3(0.045, 0.048, 0.056);
+    rgb = lerp(rgb, luma.xxx, 0.30 * recede) * brightness;
+    rgb = lerp(rgb, haze, 0.24 * recede);
 
-    // Apple / ChalzDock specular edge (Liquid Glass vs Smoked Obsidian)
-    if (is_refl < 0.5)
+    if (is_refl)
     {
-        float px_uv = max(fwidth(sdf), aspect / card_w_px);
-        if (is_liquid)
-        {
-            float rim_px = (focus > 0.5) ? 1.6 : 1.0;
-            float rim_w = max(rim_px * px_uv, 0.0024);
-            float inner = smoothstep(-rim_w - aa, -rim_w + aa, sdf);
-            float rim_mask = shape_alpha * inner;
-
-            float top_sheen = smoothstep(0.18, 0.0, i.uv.y);
-            float top_highlight = smoothstep(0.68, 0.0, i.uv.y);
-            float3 pearl = float3(0.95, 0.965, 0.99);
-
-            // Subtle monochrome-first pearlescent chromatic dispersion glint along rounded corners
-            float2 corner_dist = abs(p) - (half_ext - radius);
-            float corner_weight = smoothstep(0.0, max(radius * 0.65, 0.004), min(max(corner_dist.x, 0.0), max(corner_dist.y, 0.0)));
-            float disp_phase = sin(p.x * 18.0 + p.y * 14.0);
-            float3 disp_tint = float3(0.035 * disp_phase, 0.015 * cos(p.x * 14.0), -0.040 * disp_phase) * (glass_dispersion * corner_weight);
-
-            if (focus > 0.5)
-            {
-                surface_rgb += pearl * (0.075 * top_sheen * saturate(focus));
-                float3 focused_rim = saturate(lerp(float3(0.93, 0.95, 0.99), float3(1.0, 1.0, 1.0), top_highlight) + disp_tint);
-                surface_rgb = lerp(surface_rgb, focused_rim, rim_mask * (0.72 + 0.22 * top_highlight) * saturate(focus));
-            }
-            else
-            {
-                surface_rgb += pearl * (0.025 * top_sheen * brightness);
-                float3 side_rim = saturate(float3(0.87, 0.90, 0.95) + disp_tint * 0.65) * (0.58 + 0.42 * brightness);
-                surface_rgb = lerp(surface_rgb, side_rim, rim_mask * 0.18);
-            }
-        }
-        else
-        {
-            float rim_px = (focus > 0.5) ? 1.6 : 1.0;
-            float rim_w = max(rim_px * px_uv, 0.0024);
-            float inner = smoothstep(-rim_w - aa, -rim_w + aa, sdf);
-            float rim_mask = shape_alpha * inner;
-            float3 platinum = float3(0.894, 0.894, 0.906);
-
-            if (focus > 0.5)
-            {
-                surface_rgb += platinum * (0.06 * smoothstep(0.14, 0.0, i.uv.y) * saturate(focus));
-                surface_rgb = lerp(surface_rgb, float3(0.97, 0.98, 1.0), rim_mask * 0.92 * saturate(focus));
-            }
-            else
-            {
-                float3 subtle_rim = platinum * brightness;
-                surface_rgb = lerp(surface_rgb, subtle_rim, rim_mask * 0.18);
-            }
-        }
+        // Contact occlusion where the card meets the floor
+        rgb *= 1.0 - 0.55 * exp(-34.0 * i.uv.y);
+        return make_output(rgb, alpha, cover);
     }
 
-    // Soft ambient contact shadow + mirror floor reflection fade (0.30 * exp(-3.4 * uv.y))
-    float refl_fade = 1.0;
-    if (is_refl > 0.5)
+    // Hairline rim lit from above, with the catchlight strongest left of center.
+    float2 q = max(abs(p) - (half_ext - radius), 1e-5);
+    float2 normal = normalize(q) * sign(p);
+    float lit = saturate(-normal.y);
+    float along = (i.uv.x - 0.38) * 1.9;
+    float catchlight = pow(lit, 1.5) * lerp(0.45, 1.0, exp(-along * along));
+    float rim_w = hairline_px * lerp(1.0, 1.35, focus);
+    float rim_band = saturate(1.0 + rim_w + sdf / px);
+    float rim_a = lerp(0.13, 0.30, focus) + 0.20 * hover * (1.0 - focus);
+    rim_a *= 1.0 - 0.35 * saturate(normal.y);
+    rim_a += catchlight * lerp(0.16, 0.50, focus);
+
+    float3 rim_rgb = float3(0.945, 0.948, 0.960);
+    if (is_liquid)
     {
-        float contact_shadow = 1.0 - 0.35 * exp(-i.uv.y * 45.0);
-        surface_rgb *= contact_shadow;
-        refl_fade = 0.30 * exp(-3.4 * i.uv.y) * saturate(1.0 - i.uv.y * 1.12);
+        // Pearlescent glint: a slow hue drift confined to the lit part of the hairline
+        float3 pearl = cos(i.uv.x * 7.0 + i.uv.y * 5.0 + float3(0.0, 2.1, 4.2));
+        rim_rgb = float3(0.955, 0.972, 1.0) + pearl * (0.085 * dispersion * catchlight);
+        // Thin inner bevel so the glass edge reads as having thickness
+        rgb += float3(0.90, 0.95, 1.0) * (0.11 * lit * exp(sdf / 0.012) * lerp(0.45, 1.0, focus));
     }
+    rgb = lerp(rgb, saturate(rim_rgb), saturate(rim_a) * rim_band);
 
-    float fallback_alpha = (is_liquid && is_fallback) ? (0.84 + 0.12 * glass_frost) : 1.0;
-    float final_alpha = saturate(shape_alpha * card_alpha * refl_fade * fallback_alpha);
-    return float4(saturate(surface_rgb) * final_alpha, final_alpha);
+    return make_output(rgb, alpha, cover);
 }

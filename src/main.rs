@@ -31,7 +31,8 @@ use crate::island::{
     IslandPage, LockKeyKind, ISLAND_HOST_H, ISLAND_HOST_W, PEEK_W,
 };
 use crate::overlays::alt_tab_3d::{
-    capture_window_bgra, AltTab3DView, AltTabWindowEntry, MAX_ALT_TAB_CARDS,
+    run_alt_tab_capture, AltTab3DView, AltTabCapture, AltTabThumb, AltTabThumbCache,
+    AltTabWindowEntry, MAX_ALT_TAB_CARDS,
 };
 use crate::overlays::app_menu::{AppMenuAction, AppMenuPopupView, APP_MENU_H, APP_MENU_W};
 use crate::overlays::audio_popup::{
@@ -276,6 +277,7 @@ static ALT_TAB_DPI: AtomicU32 = AtomicU32::new(0x3F80_0000);
 const CF_UNICODETEXT: u32 = 13;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_SESSION_LOCK: usize = 0x7;
 const WTS_SESSION_UNLOCK: usize = 0x8;
 
 #[derive(Debug, Clone)]
@@ -415,6 +417,7 @@ enum UiEvent {
     PowerResumeAutomatic,
     PowerResumeSuspend,
     ConsoleDisplayStateChanged(u32),
+    SessionLocked,
     SessionUnlocked,
     BrightnessChanged(u8),
     DeviceTopologyChanged,
@@ -1356,8 +1359,8 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             return LRESULT(1);
         }
         WM_WTSSESSION_CHANGE => {
-            if wp.0 == WTS_SESSION_UNLOCK {
-                push_event(UiEvent::SessionUnlocked);
+            if let Some(ev) = session_change_event(wp.0) {
+                push_event(ev);
             }
             return LRESULT(0);
         }
@@ -3686,6 +3689,11 @@ fn sync_all_popup_backdrops(cfg: &AppConfig, popup_hwnds: &[HWND]) {
 
 /// Applies or clears `WDA_EXCLUDEFROMCAPTURE` on the Dock, Dynamic Island, and all popups.
 /// Returns `true` when capture exclusion is safe for live DXGI Desktop Duplication (or disabled).
+///
+/// This only keeps live refraction from sampling our own windows. It is no privacy feature:
+/// otherwise everything, the 3D Alt+Tab switcher included, stays visible to OBS and screen sharing
+/// like the Windows switcher does. Windows that opted out of capture never get a screenshot there
+/// (see `alt_tab_3d::is_capture_protected`).
 fn sync_all_capture_affinities(
     cfg: &AppConfig,
     dock_hwnd: HWND,
@@ -6874,7 +6882,9 @@ fn main() {
     let mut alt_tab_gen: u64 = 0;
     let mut alt_tab_capture_cancel: Option<AltTabCaptureTask> = None;
     let mut pending_alt_tab_activation: Option<PendingAltTabActivation> = None;
-    let (alt_tab_cap_tx, alt_tab_cap_rx) = mpsc::channel::<(u64, usize, u32, u32, Vec<u8>)>();
+    let (alt_tab_cap_tx, alt_tab_cap_rx) = mpsc::channel::<AltTabCapture>();
+    // Lives outside the view, which is dropped after 10s idle.
+    let mut alt_tab_thumb_cache = AltTabThumbCache::default();
     let mut screen_tool_hwnd: Option<HWND> = None;
     let mut screen_tool_overlay: Option<ScreenToolOverlay> = None;
     let mut folder_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>> = None;
@@ -10078,8 +10088,9 @@ fn main() {
                             close_stack_popup(&mut stack_pop, stack_hwnd);
                         }
                     }
-                    if !cfg.alt_tab_3d_enabled && alt_tab_open {
-                        close_alt_tab_overlay(
+                    if !cfg.alt_tab_3d_enabled {
+                        forget_alt_tab_screenshots(
+                            &mut alt_tab_thumb_cache,
                             &mut alt_tab_pop,
                             alt_tab_hwnd,
                             &mut alt_tab_open,
@@ -12817,7 +12828,29 @@ fn main() {
                         }
                     }
                 }
+                UiEvent::SessionLocked => {
+                    forget_alt_tab_screenshots(
+                        &mut alt_tab_thumb_cache,
+                        &mut alt_tab_pop,
+                        alt_tab_hwnd,
+                        &mut alt_tab_open,
+                        &mut force_alt_tab_render,
+                        &mut alt_tab_gen,
+                        &mut alt_tab_capture_cancel,
+                        win_key_hook.as_ref(),
+                    );
+                }
                 UiEvent::PowerSuspended => {
+                    forget_alt_tab_screenshots(
+                        &mut alt_tab_thumb_cache,
+                        &mut alt_tab_pop,
+                        alt_tab_hwnd,
+                        &mut alt_tab_open,
+                        &mut force_alt_tab_render,
+                        &mut alt_tab_gen,
+                        &mut alt_tab_capture_cancel,
+                        win_key_hook.as_ref(),
+                    );
                     let eff = apply_display_power_event(
                         &mut display_off,
                         DisplayPowerEvent::Suspend,
@@ -13574,7 +13607,7 @@ fn main() {
                         close_tray_popup(&mut tray_pop, tray_hwnd);
                         app_menu_pop.close(app_menu_hwnd, |v| v.visible = false);
 
-                        let entries: Vec<AltTabWindowEntry> = running_windows
+                        let mut entries: Vec<AltTabWindowEntry> = running_windows
                             .into_iter()
                             .map(|w| {
                                 let app_name = Path::new(&w.exe_path)
@@ -13592,6 +13625,7 @@ fn main() {
                                     exe_path: w.exe_path,
                                     icon,
                                     is_iconic,
+                                    cached_size: None,
                                 }
                             })
                             .collect();
@@ -13643,11 +13677,24 @@ fn main() {
                             })
                             .map(|(idx, e)| (idx, e.hwnd.0 as isize))
                             .collect();
-                        capture_targets.sort_by_key(|(idx, _)| {
+                        // Minimized windows show their last screenshot, if one was kept.
+                        alt_tab_thumb_cache.prune();
+                        let mut kept_shots: Vec<(usize, AltTabThumb)> = Vec::new();
+                        for (idx, e) in entries.iter_mut().take(MAX_ALT_TAB_CARDS).enumerate() {
+                            if let Some(thumb) =
+                                e.is_iconic.then(|| alt_tab_thumb_cache.get(e.hwnd)).flatten()
+                            {
+                                e.cached_size = Some(thumb.size());
+                                kept_shots.push((idx, thumb));
+                            }
+                        }
+                        let nearest_first = |idx: usize| {
                             let d = idx.abs_diff(initial_select);
                             let wrap_d = count.saturating_sub(d);
-                            (d.min(wrap_d), *idx)
-                        });
+                            (d.min(wrap_d), idx)
+                        };
+                        capture_targets.sort_by_key(|(idx, _)| nearest_first(*idx));
+                        kept_shots.sort_by_key(|(idx, _)| nearest_first(*idx));
                         if let Some(view) = alt_tab_pop.get_or_init(|| {
                             AltTab3DView::new(&gfx, hwnd, mon_w, mon_h, mon_dpi)
                         }) {
@@ -13689,12 +13736,13 @@ fn main() {
                                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                                     );
                                 }
-                                view.render(&gfx, &cfg);
+                                // The frame step below renders, so the opening tick presents once.
+                                // Until then the swapchain is blank (see `release_session`).
                                 alt_tab_open = true;
-                                force_alt_tab_render = false;
+                                force_alt_tab_render = true;
                                 alt_tab_gen = alt_tab_gen.wrapping_add(1);
                                 pending_alt_tab_activation = None;
-                                if !capture_targets.is_empty() {
+                                if !capture_targets.is_empty() || !kept_shots.is_empty() {
                                     let cap_gen = alt_tab_gen;
                                     let cap_tx = alt_tab_cap_tx.clone();
                                     let dock_hwnd_raw = dock_hwnd.0 as isize;
@@ -13704,21 +13752,14 @@ fn main() {
                                         "alt-tab-capture",
                                         Some(dock_hwnd_raw),
                                         move |cancel| {
-                                            for (idx, hwnd_raw) in capture_targets {
-                                                if cancel.load(Ordering::Acquire) {
-                                                    break;
-                                                }
-                                                if let Some((w, h, bgra)) =
-                                                    capture_window_bgra(hwnd_raw, &cancel)
-                                                {
-                                                    if cancel.load(Ordering::Acquire) {
-                                                        break;
-                                                    }
-                                                    if cap_tx
-                                                        .send((cap_gen, idx, w, h, bgra))
-                                                        .is_err()
-                                                    {
-                                                        break;
+                                            run_alt_tab_capture(
+                                                cap_gen,
+                                                kept_shots,
+                                                capture_targets,
+                                                &cancel,
+                                                |shot| {
+                                                    if cap_tx.send(shot).is_err() {
+                                                        return false;
                                                     }
                                                     unsafe {
                                                         let _ = PostMessageW(
@@ -13728,8 +13769,9 @@ fn main() {
                                                             LPARAM(0),
                                                         );
                                                     }
-                                                }
-                                            }
+                                                    true
+                                                },
+                                            );
                                         },
                                     );
                                     if !spawned {
@@ -13749,8 +13791,7 @@ fn main() {
                         }
                     } else if let Some(view) = alt_tab_pop.as_mut() {
                         view.step_selection(if reverse { -1 } else { 1 });
-                        view.render(&gfx, &cfg);
-                        force_alt_tab_render = false;
+                        force_alt_tab_render = true;
                     }
                 }
                 UiEvent::AltTabMouseMove(x, y) => {
@@ -13829,12 +13870,14 @@ fn main() {
                 }
             }
         }
-        while let Ok((cap_gen, idx, w, h, bgra)) = alt_tab_cap_rx.try_recv() {
-            if alt_tab_open && cap_gen == alt_tab_gen {
-                if let Some(view) = alt_tab_pop.as_mut() {
-                    if view.upload_card_bgra(&gfx, idx, w, h, &bgra) {
-                        force_alt_tab_render = true;
-                    }
+        while let Ok(shot) = alt_tab_cap_rx.try_recv() {
+            let session = (cfg.alt_tab_3d_enabled && alt_tab_open).then_some(alt_tab_gen);
+            let Some(shot) = alt_tab_thumb_cache.admit(shot, session) else {
+                continue;
+            };
+            if let Some(view) = alt_tab_pop.as_mut() {
+                if view.upload_card_bgra(&gfx, shot.idx, shot.width, shot.height, &shot.bgra) {
+                    force_alt_tab_render = true;
                 }
             }
         }
@@ -14692,6 +14735,14 @@ fn main() {
             freed |= expose_pop.reap_if_idle(idle_limit);
             freed |= stack_pop.reap_if_idle(idle_limit);
             freed |= alt_tab_pop.reap_if_idle(idle_limit);
+            alt_tab_thumb_cache.prune();
+            if alt_tab_open {
+                if let Some(av) = alt_tab_pop.as_mut() {
+                    if av.drop_protected_captures(&gfx, cfg.is_liquid_glass()) {
+                        force_alt_tab_render = true;
+                    }
+                }
+            }
             freed |= radial_snap.reap_if_idle(idle_limit);
             if freed {
                 gfx.trim_gpu_memory();
@@ -16736,6 +16787,7 @@ fn should_cancel_pending_alt_tab_activation(ev: &UiEvent) -> bool {
             | UiEvent::OpenSettingsWidgets(_)
             | UiEvent::DisplayChanged
             | UiEvent::PowerSuspended
+            | UiEvent::SessionLocked
             | UiEvent::ConsoleDisplayStateChanged(0)
             | UiEvent::Quit
     )
@@ -16940,6 +16992,43 @@ fn close_alt_tab_overlay(
         win_key_hook,
         ALT_TAB_CAPTURE_TEARDOWN_TIMEOUT,
     );
+}
+
+fn session_change_event(code: usize) -> Option<UiEvent> {
+    match code {
+        WTS_SESSION_LOCK => Some(UiEvent::SessionLocked),
+        WTS_SESSION_UNLOCK => Some(UiEvent::SessionUnlocked),
+        _ => None,
+    }
+}
+
+/// Drops every Alt+Tab screenshot at once: when the switcher is turned off, the session is locked
+/// or the PC goes to sleep. The new generation makes results that are still on their way worthless.
+#[allow(clippy::too_many_arguments)]
+fn forget_alt_tab_screenshots(
+    thumb_cache: &mut AltTabThumbCache,
+    alt_tab_pop: &mut LazyPopup<AltTab3DView>,
+    alt_tab_hwnd: Option<HWND>,
+    alt_tab_open: &mut bool,
+    force_alt_tab_render: &mut bool,
+    alt_tab_gen: &mut u64,
+    alt_tab_capture_cancel: &mut Option<AltTabCaptureTask>,
+    win_key_hook: Option<&WinKeyHook>,
+) {
+    if *alt_tab_open {
+        close_alt_tab_overlay(
+            alt_tab_pop,
+            alt_tab_hwnd,
+            alt_tab_open,
+            force_alt_tab_render,
+            alt_tab_gen,
+            alt_tab_capture_cancel,
+            win_key_hook,
+        );
+    }
+    let _ = cancel_and_drain_alt_tab_capture(alt_tab_capture_cancel, Duration::ZERO);
+    *alt_tab_gen = alt_tab_gen.wrapping_add(1);
+    thumb_cache.clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19685,6 +19774,66 @@ mod tests {
     }
 
     #[test]
+    fn session_lock_and_unlock_reach_the_event_loop() {
+        assert!(matches!(session_change_event(WTS_SESSION_LOCK), Some(UiEvent::SessionLocked)));
+        assert!(matches!(session_change_event(WTS_SESSION_UNLOCK), Some(UiEvent::SessionUnlocked)));
+        assert!(session_change_event(0x5).is_none());
+    }
+
+    /// Turning the switcher off and straight back on, locking and suspending all go through here.
+    #[test]
+    fn forgetting_alt_tab_screenshots_is_immediate_and_rejects_late_results() {
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                2,
+                2,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        for was_open in [true, false] {
+            let mut cache = AltTabThumbCache::default();
+            let mut pop: LazyPopup<AltTab3DView> = LazyPopup::default();
+            let (mut open, mut force, mut gen) = (was_open, was_open, 7u64);
+            let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+            let seen = cancelled.clone();
+            let mut task = AltTabCaptureTask::spawn("test-alt-tab-forget", None, move |cancel| {
+                let started = Instant::now();
+                while !cancel.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                seen.store(cancel.load(Ordering::Acquire), Ordering::Release);
+            });
+            let shot = || AltTabCapture::live_for_test(7, window);
+            assert!(cache.admit(shot(), Some(gen)).is_some());
+            assert_eq!(cache.len(), 1);
+
+            forget_alt_tab_screenshots(
+                &mut cache, &mut pop, None, &mut open, &mut force, &mut gen, &mut task, None,
+            );
+            assert_eq!(cache.len(), 0, "cleared without waiting for the reaper");
+            assert!(!open && !force);
+            assert_ne!(gen, 7);
+
+            // Enabled again at once: what the old worker still sends is not let in.
+            assert!(cache.admit(shot(), Some(gen)).is_none());
+            assert_eq!(cache.len(), 0);
+            assert!(cancel_and_drain_alt_tab_capture(&mut task, Duration::from_secs(5)));
+            assert!(cancelled.load(Ordering::Acquire), "the worker was told to stop");
+        }
+        unsafe { DestroyWindow(window).unwrap() };
+    }
+
+    #[test]
     fn failed_scan_saves_preserve_current_pins_and_undo_snapshot() {
         let mut pinned = replace_pinned_with_scanned(&[scanned_app("Current")]);
         let mut backup = Some(replace_pinned_with_scanned(&[scanned_app("Previous")]));
@@ -21475,6 +21624,7 @@ mod tests {
         assert!(should_cancel_pending_alt_tab_activation(&UiEvent::DockMouseDown(10.0, 10.0)));
         assert!(should_cancel_pending_alt_tab_activation(&UiEvent::HotkeySpotlight));
         assert!(should_cancel_pending_alt_tab_activation(&UiEvent::WinKeyPressed));
+        assert!(should_cancel_pending_alt_tab_activation(&UiEvent::SessionLocked));
         assert!(!should_cancel_pending_alt_tab_activation(&UiEvent::PowerStatusChanged));
 
         let fresh_ran = Arc::new(AtomicBool::new(false));

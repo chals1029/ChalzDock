@@ -456,6 +456,20 @@ struct GlassScratch {
     bitmap: ID2D1Bitmap1,
 }
 
+/// Liquid Glass already rendered into the surface's scratch texture. Valid until the next glass
+/// draw on the same surface.
+pub struct GlassComposite {
+    src_px: D2D_RECT_F,
+    dest: D2D_RECT_F,
+}
+
+enum GlassRender {
+    /// Drawn straight onto the swapchain backbuffer.
+    Direct,
+    /// Waiting in the scratch texture for a Direct2D composite.
+    Scratch(GlassComposite),
+}
+
 /// Hardware-accelerated DirectComposition surface bound to a `WS_EX_NOREDIRECTIONBITMAP` HWND.
 pub struct CompositionSurface {
     pub hwnd: HWND,
@@ -988,11 +1002,7 @@ impl CompositionSurface {
         }
     }
 
-    /// Renders optical HLSL Liquid Glass for `rect`.
-    /// When `prefer_direct` is true and no D2D clip/transform is active, executes a direct
-    /// `dc.EndDraw()` -> D3D11 draw to cached swapchain RTV -> `dc.BeginDraw()` handoff.
-    /// Otherwise renders the exact same HLSL shader into a cached offscreen D3D11 texture and
-    /// composites via `dc.DrawBitmap` + `dc.Flush` so active D2D layers/clips/transforms stay valid.
+    /// Renders optical HLSL Liquid Glass for `rect` and composites it into the active D2D batch.
     #[allow(clippy::too_many_arguments)]
     fn try_draw_hlsl_glass_ext(
         &self,
@@ -1010,11 +1020,133 @@ impl CompositionSurface {
         accent_strength: f32,
         prefer_direct: bool,
     ) -> bool {
-        if rect.right <= rect.left + 0.5 || rect.bottom <= rect.top + 0.5 || opacity <= 0.002 {
+        match self.render_hlsl_glass(
+            cfg,
+            rect,
+            radius,
+            role_id,
+            hovered_or_sheer,
+            bulge_axis_dip,
+            bulge_sigma_dip,
+            bulge_amp_dip,
+            bulge_vertical,
+            opacity,
+            accent_rgb,
+            accent_strength,
+            prefer_direct,
+        ) {
+            Some(GlassRender::Direct) => true,
+            Some(GlassRender::Scratch(glass)) => {
+                let drew = self.composite_glass(&glass);
+                unsafe {
+                    let _ = self.dc.Flush(None, None);
+                }
+                drew
+            }
+            None => false,
+        }
+    }
+
+    fn composite_glass(&self, glass: &GlassComposite) -> bool {
+        let guard = self.card_scratch.borrow();
+        let Some(scratch) = guard.as_ref() else {
             return false;
+        };
+        unsafe {
+            self.dc.DrawBitmap(
+                &scratch.bitmap,
+                Some(&glass.dest),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&glass.src_px),
+                None,
+            );
+        }
+        true
+    }
+
+    /// Renders the Liquid Glass body for `rect` into the scratch texture. Call before `BeginDraw`,
+    /// then pass the result to [`Self::draw_prerendered_glass`], so the frame stays one
+    /// uninterrupted Direct2D batch.
+    pub fn prerender_glass(
+        &self,
+        cfg: &AppConfig,
+        role: SurfaceRole,
+        rect: D2D_RECT_F,
+        radius: f32,
+        fade: f32,
+    ) -> Option<GlassComposite> {
+        if !cfg.is_liquid_glass() {
+            return None;
+        }
+        let (_, role_id) = liquid_role_params(role);
+        match self.render_hlsl_glass(
+            cfg,
+            rect,
+            radius,
+            role_id,
+            0.0,
+            0.0,
+            32.0,
+            0.0,
+            false,
+            fade,
+            [1.0, 1.0, 1.0],
+            0.0,
+            false,
+        )? {
+            GlassRender::Scratch(glass) => Some(glass),
+            GlassRender::Direct => None,
+        }
+    }
+
+    /// Draws the soft shadow and the glass from [`Self::prerender_glass`] without touching D3D11.
+    /// Falls back to the Direct2D gradient glass when `glass` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_prerendered_glass(
+        &self,
+        cfg: &AppConfig,
+        role: SurfaceRole,
+        rect: D2D_RECT_F,
+        radius: f32,
+        opacity: f32,
+        fade: f32,
+        glass: Option<&GlassComposite>,
+    ) {
+        let (shadow_alpha, _) = liquid_role_params(role);
+        self.draw_soft_shadow(rect, radius, shadow_alpha * fade);
+        if !glass.is_some_and(|g| self.composite_glass(g)) {
+            self.draw_gradient_glass_fallback(cfg, role, rect, radius, opacity, 0.0, 0.0, false);
+        }
+    }
+
+    /// Renders optical HLSL Liquid Glass for `rect`.
+    /// When `prefer_direct` is true and no D2D clip/transform is active, executes a direct
+    /// `dc.EndDraw()` -> D3D11 draw to cached swapchain RTV -> `dc.BeginDraw()` handoff.
+    /// Otherwise renders the exact same HLSL shader into a cached offscreen D3D11 texture for the
+    /// caller to composite, so active D2D layers/clips/transforms stay valid.
+    #[allow(clippy::too_many_arguments)]
+    fn render_hlsl_glass(
+        &self,
+        cfg: &AppConfig,
+        rect: D2D_RECT_F,
+        radius: f32,
+        role_id: f32,
+        hovered_or_sheer: f32,
+        bulge_axis_dip: f32,
+        bulge_sigma_dip: f32,
+        bulge_amp_dip: f32,
+        bulge_vertical: bool,
+        opacity: f32,
+        accent_rgb: [f32; 3],
+        accent_strength: f32,
+        prefer_direct: bool,
+    ) -> Option<GlassRender> {
+        if rect.right <= rect.left + 0.5 || rect.bottom <= rect.top + 0.5 || opacity <= 0.002 {
+            return None;
         }
         let Some(lg_rc) = &self.liquid_glass else {
-            return false;
+            return None;
         };
         let lg = lg_rc.borrow();
 
@@ -1050,7 +1182,7 @@ impl CompositionSurface {
 
         if can_direct {
             let Some(rtv) = &self.rtv else {
-                return false;
+                return None;
             };
             let params = GlassDrawParams {
                 rect_px,
@@ -1080,14 +1212,14 @@ impl CompositionSurface {
                 if self.dc.EndDraw(None, None).is_err() {
                     self.dc.BeginDraw();
                     self.dc.SetTransform(&saved_transform);
-                    return false;
+                    return None;
                 }
                 lg.renderer
                     .draw(&self.d3d_context, rtv, backdrop_srv, &params);
                 self.dc.BeginDraw();
                 self.dc.SetTransform(&saved_transform);
             }
-            return true;
+            return Some(GlassRender::Direct);
         }
 
         // Safe clipped/transformed/card/droplet path: render HLSL into cached GPU scratch texture,
@@ -1105,12 +1237,10 @@ impl CompositionSurface {
         let px_w = px_w.clamp(2, 2048) as u32;
         let px_h = px_h.clamp(2, 2048) as u32;
         if !self.ensure_card_scratch(px_w, px_h) {
-            return false;
+            return None;
         }
         let guard = self.card_scratch.borrow();
-        let Some(scratch) = guard.as_ref() else {
-            return false;
-        };
+        let scratch = guard.as_ref()?;
         let local_params = GlassDrawParams {
             rect_px: [
                 rect_px[0] - x0,
@@ -1147,30 +1277,21 @@ impl CompositionSurface {
                 .ClearRenderTargetView(&scratch.rtv, &[0.0, 0.0, 0.0, 0.0]);
             lg.renderer
                 .draw(&self.d3d_context, &scratch.rtv, backdrop_srv, &local_params);
-
-            let src_rect = D2D_RECT_F {
+        }
+        Some(GlassRender::Scratch(GlassComposite {
+            src_px: D2D_RECT_F {
                 left: 0.0,
                 top: 0.0,
                 right: px_w as f32,
                 bottom: px_h as f32,
-            };
-            let dest_rect = D2D_RECT_F {
+            },
+            dest: D2D_RECT_F {
                 left: x0 / dpi,
                 top: y0 / dpi,
                 right: (x0 + px_w as f32) / dpi,
                 bottom: (y0 + px_h as f32) / dpi,
-            };
-            self.dc.DrawBitmap(
-                &scratch.bitmap,
-                Some(&dest_rect),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                Some(&src_rect),
-                None,
-            );
-            let _ = self.dc.Flush(None, None);
-        }
-        true
+            },
+        }))
     }
 
     fn try_draw_hlsl_glass(
@@ -1766,12 +1887,7 @@ impl CompositionSurface {
             return;
         }
 
-        let (shadow_alpha, role_id) = match role {
-            SurfaceRole::DockCapsule => (0.060, 0.0),
-            SurfaceRole::IslandPill => (0.070, 1.0),
-            SurfaceRole::ControlCenterTray => (0.055, 2.0),
-            SurfaceRole::DenseOverlay => (0.055, 3.0),
-        };
+        let (shadow_alpha, role_id) = liquid_role_params(role);
         if draw_shadow {
             self.draw_soft_shadow(rect, radius, shadow_alpha * fade);
         }
@@ -1799,7 +1915,31 @@ impl CompositionSurface {
             return;
         }
 
-        // Automatic fallback to Direct2D gradient Liquid Glass if HLSL/backdrop is unavailable
+        self.draw_gradient_glass_fallback(
+            cfg,
+            role,
+            rect,
+            radius,
+            opacity,
+            bulge_axis,
+            bulge_amp,
+            bulge_vertical,
+        );
+    }
+
+    /// Direct2D gradient Liquid Glass used when the HLSL renderer or backdrop is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gradient_glass_fallback(
+        &self,
+        cfg: &AppConfig,
+        role: SurfaceRole,
+        rect: D2D_RECT_F,
+        radius: f32,
+        opacity: f32,
+        bulge_axis: f32,
+        bulge_amp: f32,
+        bulge_vertical: bool,
+    ) {
         match role {
             SurfaceRole::DockCapsule => {
                 if let Some(geom) = (bulge_amp > 0.05)
@@ -3073,6 +3213,16 @@ impl CompositionSurface {
                 self.dc.DrawGeometry(&path, &b, stroke, style.as_ref());
             }
         }
+    }
+}
+
+/// `(soft shadow alpha, HLSL role_id)` for a Liquid Glass surface.
+fn liquid_role_params(role: SurfaceRole) -> (f32, f32) {
+    match role {
+        SurfaceRole::DockCapsule => (0.060, 0.0),
+        SurfaceRole::IslandPill => (0.070, 1.0),
+        SurfaceRole::ControlCenterTray => (0.055, 2.0),
+        SurfaceRole::DenseOverlay => (0.055, 3.0),
     }
 }
 
