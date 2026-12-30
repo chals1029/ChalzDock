@@ -1,9 +1,9 @@
 export const WINDOWS_RELEASE = {
   version: 'v1.9.9',
   sizeLabel: '4.67 MiB',
-  sizeBytes: '~4.90 MB',
-  sha256: 'Verify via GitHub SHA256SUMS.txt',
-  sha256Short: 'CI SHA256SUMS',
+  sizeBytes: '4,891,648 B',
+  sha256: 'CC09DC8311C8879CD7F4781E18D3B831BB4C4E749BFB61C092BD0BC4A111A990',
+  sha256Short: 'CC09DC83...1A990',
   downloadUrl: 'https://github.com/chals1029/ChalzDock/releases/latest/download/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
