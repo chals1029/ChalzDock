@@ -8135,8 +8135,14 @@ fn main() {
                                 );
                             }
                             DockAction::AdjustVolume(delta) => {
-                                audio.set_volume(audio_state.volume + delta as f32 / 100.0);
+                                let write_ok =
+                                    audio.set_volume(audio_state.volume + delta as f32 / 100.0);
                                 audio_state = audio.poll().0;
+                                if write_ok {
+                                    audio.play_output_volume_feedback(
+                                        crate::sys::audio::VolumeFeedbackTrigger::OutputWheel,
+                                    );
+                                }
                                 requeue_interrupted_notification(
                                     island_view.has_notification_toast(),
                                     &mut active_notif,
@@ -8425,8 +8431,14 @@ fn main() {
                 },
                 UiEvent::DockWheel(x, y, delta) => {
                     if let Some(DockAction::AdjustVolume(step)) = dock_view.wheel(x, y, delta) {
-                        audio.set_volume(audio_state.volume + step as f32 / 100.0);
+                        let write_ok =
+                            audio.set_volume(audio_state.volume + step as f32 / 100.0);
                         audio_state = audio.poll().0;
+                        if write_ok {
+                            audio.play_output_volume_feedback(
+                                crate::sys::audio::VolumeFeedbackTrigger::OutputWheel,
+                            );
+                        }
                         requeue_interrupted_notification(
                             island_view.has_notification_toast(),
                             &mut active_notif,
@@ -11037,19 +11049,35 @@ fn main() {
                     let act = tray_pop.as_mut().and_then(|tv| tv.on_click(x, y));
                     if let Some(act) = act {
                         match act {
-                            TrayAction::OpenApp(path) => {
-                                let native_target = tray_pop
-                                    .view
-                                    .as_ref()
-                                    .and_then(|tv| tv.native_target_for_exe(&path));
+                            TrayAction::OpenApp {
+                                exe_path: path,
+                                native_target,
+                                target_pid,
+                            } => {
+                                let native_target = if target_pid.is_some() {
+                                    native_target
+                                } else {
+                                    native_target.or_else(|| {
+                                        tray_pop
+                                            .view
+                                            .as_ref()
+                                            .and_then(|tv| tv.native_target_for_exe(&path))
+                                    })
+                                };
                                 let pt =
                                     cursor_screen_point_or_fallback(tray_hwnd, x, y, dpi_scale);
                                 close_tray_popup(&mut tray_pop, tray_hwnd);
-                                open_tray_app(&path, native_target.as_ref(), pt.x, pt.y);
+                                open_tray_app(&path, native_target.as_ref(), target_pid, pt.x, pt.y);
                             }
                             TrayAction::InvokeNativeContextMenu { .. } => {}
-                            TrayAction::ForceStopApp(path, name) => {
-                                let count = force_stop_tray_app(&path);
+                            TrayAction::ForceStopApp {
+                                exe_path: path,
+                                name,
+                                native_target,
+                                target_pid,
+                            } => {
+                                let count =
+                                    force_stop_tray_app(&path, native_target.as_ref(), target_pid);
                                 std::thread::sleep(Duration::from_millis(120));
                                 if let Some(tv) = tray_pop.as_mut() {
                                     tv.refresh();
@@ -11433,7 +11461,14 @@ fn main() {
                 }
                 UiEvent::AudioWheel(delta) => {
                     if let Some(av) = audio_pop.as_mut().filter(|v| v.visible) {
-                        if av.on_scroll(delta as f32) {
+                        let (dirty, audio_changed) =
+                            av.on_scroll_with_audio(delta as f32, &mut audio);
+                        if audio_changed {
+                            audio_state = audio.poll().0;
+                            mic_mon.request_refresh();
+                            force_dock_render = true;
+                        }
+                        if dirty {
                             audio_dirty = true;
                         }
                     }
@@ -12703,6 +12738,7 @@ fn main() {
                 }
                 UiEvent::DisplayChanged => {
                     monitors_ctrl.refresh();
+                    brightness.request_refresh();
                     cached_monitors = enumerate_monitors();
                     primary_mon = primary_monitor();
                     let next_mon = resolve_dock_monitor_after_display_change(
@@ -14247,6 +14283,15 @@ fn main() {
                     || qc_ver != last_qc_version
                     || mon_ver != last_monitors_version
                 {
+                    if mon_ver != last_monitors_version && brightness.supported() {
+                        let snap = monitors_ctrl.snapshot();
+                        if !snap.scanning
+                            && snap.topology
+                                == Some(crate::sys::monitors::DisplayTopology::ExternalOnly)
+                        {
+                            brightness.request_refresh();
+                        }
+                    }
                     last_audio_brightness = current_brightness;
                     last_qc_version = qc_ver;
                     last_monitors_version = mon_ver;
@@ -19642,6 +19687,7 @@ fn handle_audio_actions(
             }
             AudioAction::RefreshDisplays => {
                 monitors_ctrl.refresh();
+                brightness.request_refresh();
                 *audio_dirty = true;
             }
         }

@@ -1,3 +1,4 @@
+use crate::sys::monitors::has_active_internal_display;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
@@ -253,9 +254,92 @@ impl BrightnessController {
     }
 }
 
+fn probe_internal_lcd(active_internal: Option<bool>) -> Option<(Lcd, u8)> {
+    if active_internal == Some(false) {
+        return None;
+    }
+    Lcd::probe()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_internal_brightness<D, Pending, Probe, Read, Write, WmiSet, WmiRead>(
+    target: Option<u8>,
+    active_internal: Option<bool>,
+    lcd: &mut Option<D>,
+    confirmed: &mut Option<u8>,
+    pending_write: Pending,
+    mut probe_lcd: Probe,
+    mut read_lcd: Read,
+    mut write_lcd: Write,
+    wmi_set: WmiSet,
+    wmi_read: WmiRead,
+) -> Result<Option<u8>, ()>
+where
+    Pending: Fn() -> bool,
+    Probe: FnMut() -> Option<(D, u8)>,
+    Read: FnMut(&D) -> Option<u8>,
+    Write: FnMut(&D, u8) -> Option<u8>,
+    WmiSet: FnOnce(u8) -> bool,
+    WmiRead: FnOnce() -> Result<Option<u8>, ()>,
+{
+    // On laptops in "Second screen only" / lid-closed docked mode, \\.\LCD and WMI
+    // WmiMonitorBrightness can still report and accept writes for the disabled built-in panel.
+    // Suppress internal panel access when DisplayConfig confirms only external monitor(s) are active
+    // so Control Center routes brightness cleanly to active external DDC/CI display(s).
+    if active_internal == Some(false) {
+        drop(lcd.take());
+        *confirmed = None;
+        return Ok(None);
+    }
+
+    let result = if let Some(pct) = target {
+        let applied = lcd.as_ref().and_then(|device| write_lcd(device, pct));
+        let applied = if applied.is_none() && lcd.is_some() {
+            drop(lcd.take());
+            probe_lcd().and_then(|(device, actual)| {
+                *confirmed = Some(actual);
+                let applied = write_lcd(&device, pct);
+                *lcd = Some(device);
+                applied
+            })
+        } else {
+            applied
+        };
+        if applied.is_none() && pending_write() {
+            // The queued wake will pick up the newer target before any WMI write.
+            return Err(());
+        }
+
+        finish_write(pct, applied, wmi_set, || {
+            lcd.as_ref()
+                .and_then(&mut read_lcd)
+                .map_or_else(wmi_read, |pct| Ok(Some(pct)))
+        })
+    } else {
+        let native = lcd.as_ref().and_then(&mut read_lcd).or_else(|| {
+            drop(lcd.take());
+            probe_lcd().map(|(device, pct)| {
+                *lcd = Some(device);
+                pct
+            })
+        });
+        native.map_or_else(wmi_read, |pct| Ok(Some(pct)))
+    };
+    if let Ok(actual) = result {
+        *confirmed = actual;
+    }
+    // A transient read failure after a failed write still needs to
+    // roll back the optimistic value. A refresh can simply try again.
+    if target.is_some() {
+        Ok(*confirmed)
+    } else {
+        result
+    }
+}
+
 fn run_worker(requests: &Receiver<()>, state: &State) {
     let mut confirmed = None;
-    let mut lcd = Lcd::probe().map(|(lcd, pct)| {
+    let mut lcd = probe_internal_lcd(has_active_internal_display()).map(|(lcd, pct)| {
         confirmed = Some(pct);
         state.publish(0, Some(pct));
         lcd
@@ -267,49 +351,18 @@ fn run_worker(requests: &Receiver<()>, state: &State) {
             APPLY_DEBOUNCE
         };
         let result = service_wake(requests, state, debounce, |target| {
-            let result = if let Some(pct) = target {
-                let applied = lcd.as_ref().and_then(|device| device.set(pct));
-                let applied = if applied.is_none() && lcd.is_some() {
-                    drop(lcd.take());
-                    Lcd::probe().and_then(|(device, actual)| {
-                        confirmed = Some(actual);
-                        let applied = device.set(pct);
-                        lcd = Some(device);
-                        applied
-                    })
-                } else {
-                    applied
-                };
-                if applied.is_none() && state.brightness.load(Ordering::Acquire) & PENDING != 0 {
-                    // The queued wake will pick up the newer target before any WMI write.
-                    return Err(());
-                }
-
-                finish_write(pct, applied, apply_brightness, || {
-                    lcd.as_ref()
-                        .and_then(Lcd::read)
-                        .map_or_else(read_brightness, |pct| Ok(Some(pct)))
-                })
-            } else {
-                let native = lcd.as_ref().and_then(Lcd::read).or_else(|| {
-                    drop(lcd.take());
-                    Lcd::probe().map(|(device, pct)| {
-                        lcd = Some(device);
-                        pct
-                    })
-                });
-                native.map_or_else(read_brightness, |pct| Ok(Some(pct)))
-            };
-            if let Ok(actual) = result {
-                confirmed = actual;
-            }
-            // A transient read failure after a failed write still needs to
-            // roll back the optimistic value. A refresh can simply try again.
-            if target.is_some() {
-                Ok(confirmed)
-            } else {
-                result
-            }
+            execute_internal_brightness(
+                target,
+                has_active_internal_display(),
+                &mut lcd,
+                &mut confirmed,
+                || state.brightness.load(Ordering::Acquire) & PENDING != 0,
+                Lcd::probe,
+                Lcd::read,
+                Lcd::set,
+                apply_brightness,
+                read_brightness,
+            )
         });
         if result.is_err() {
             return;
@@ -769,5 +822,145 @@ mod tests {
         state.publish(snapshot, Some(10));
 
         assert_eq!(state.percent(), Some(40));
+    }
+
+    #[test]
+    fn external_only_laptop_suppresses_inactive_lcd_and_wmi_and_recovers_when_internal_returns() {
+        let (wake, requests) = mpsc::sync_channel(1);
+        let state = State::default();
+        let mut lcd: Option<u8> = Some(65);
+        let mut confirmed: Option<u8> = Some(65);
+        state.publish(0, Some(65));
+        assert_eq!(state.percent(), Some(65));
+
+        // 1. Laptop switched to "Second screen only" (active_internal = Some(false)):
+        // Even though \\.\LCD and WMI would still report/accept the disabled internal panel,
+        // neither may be called and supported brightness must become None.
+        state.refresh.store(true, Ordering::Release);
+        let _ = wake.try_send(());
+        service_wake(&requests, &state, Duration::ZERO, |target| {
+            execute_internal_brightness(
+                target,
+                Some(false),
+                &mut lcd,
+                &mut confirmed,
+                || false,
+                || panic!("must not probe \\\\.\\LCD when only external display is active"),
+                |_| panic!("must not read \\\\.\\LCD when only external display is active"),
+                |_, _| panic!("must not write \\\\.\\LCD when only external display is active"),
+                |_| panic!("must not call WMI write when only external display is active"),
+                || panic!("must not call WMI read when only external display is active"),
+            )
+        })
+        .unwrap();
+        assert_eq!(lcd, None);
+        assert_eq!(confirmed, None);
+        assert_eq!(state.percent(), None);
+
+        // 2. A stale write arriving while external-only also never touches LCD/WMI
+        state.set_percent(82);
+        let _ = wake.try_send(());
+        service_wake(&requests, &state, Duration::ZERO, |target| {
+            execute_internal_brightness(
+                target,
+                Some(false),
+                &mut lcd,
+                &mut confirmed,
+                || false,
+                || panic!("must not probe LCD on write while external-only"),
+                |_| panic!("must not read LCD on write while external-only"),
+                |_, _| panic!("must not write LCD while external-only"),
+                |_| panic!("must not call WMI write while external-only"),
+                || panic!("must not call WMI read while external-only"),
+            )
+        })
+        .unwrap();
+        assert_eq!(state.percent(), None);
+
+        // 3. Laptop returns to dual/internal-only (active_internal = Some(true)):
+        // Refresh re-probes LCD and restores internal panel control.
+        state.refresh.store(true, Ordering::Release);
+        let _ = wake.try_send(());
+        service_wake(&requests, &state, Duration::ZERO, |target| {
+            execute_internal_brightness(
+                target,
+                Some(true),
+                &mut lcd,
+                &mut confirmed,
+                || false,
+                || Some((70, 70)),
+                |val| Some(*val),
+                |_, pct| Some(pct),
+                |_| panic!("LCD probe succeeded; WMI write should not run"),
+                || panic!("LCD probe succeeded; WMI read should not run"),
+            )
+        })
+        .unwrap();
+        assert_eq!(lcd, Some(70));
+        assert_eq!(state.percent(), Some(70));
+
+        // 4. Subsequent write in internal/dual mode applies via internal panel normally
+        state.set_percent(44);
+        let _ = wake.try_send(());
+        service_wake(&requests, &state, Duration::ZERO, |target| {
+            execute_internal_brightness(
+                target,
+                Some(true),
+                &mut lcd,
+                &mut confirmed,
+                || false,
+                || Some((70, 70)),
+                |val| Some(*val),
+                |_, pct| Some(pct),
+                |_| panic!("LCD write succeeded; WMI write should not run"),
+                || panic!("LCD write succeeded; WMI read should not run"),
+            )
+        })
+        .unwrap();
+        assert_eq!(state.percent(), Some(44));
+    }
+
+    #[test]
+    fn internal_and_dual_wmi_fallback_work_when_internal_panel_is_active_or_indeterminate() {
+        for active_internal in [Some(true), None] {
+            let mut lcd: Option<u8> = None;
+            let mut confirmed: Option<u8> = None;
+            let mut wmi_written = None;
+
+            let read = execute_internal_brightness(
+                None,
+                active_internal,
+                &mut lcd,
+                &mut confirmed,
+                || false,
+                || None,
+                |_| None,
+                |_, _| None,
+                |_| false,
+                || Ok(Some(58)),
+            )
+            .unwrap();
+            assert_eq!(read, Some(58));
+            assert_eq!(confirmed, Some(58));
+
+            let written = execute_internal_brightness(
+                Some(83),
+                active_internal,
+                &mut lcd,
+                &mut confirmed,
+                || false,
+                || None,
+                |_| None,
+                |_, _| None,
+                |pct| {
+                    wmi_written = Some(pct);
+                    true
+                },
+                || Ok(Some(58)),
+            )
+            .unwrap();
+            assert_eq!(wmi_written, Some(83));
+            assert_eq!(written, Some(83));
+        }
     }
 }

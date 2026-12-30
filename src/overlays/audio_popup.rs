@@ -7,6 +7,7 @@ use crate::gfx::spring::Spring;
 use crate::i18n::{tr, tr_fmt};
 use crate::sys::audio::{
     AppAudioSession, AudioController, AudioDeviceInfo, AudioState, MicUsageState,
+    VolumeFeedbackTrigger,
 };
 use crate::sys::brightness::BrightnessController;
 use crate::sys::monitors::{DisplayTopology, MonitorSnapshot, MonitorsState};
@@ -518,6 +519,7 @@ pub struct AudioPopupView {
     dragging_monitor_id: Option<String>,
     drag_start_pos: Option<(f32, f32)>,
     drag_moved: bool,
+    output_drag_write_succeeded: bool,
     live_captions_pulse_until: Option<Instant>,
     awake_badge: Option<String>,
     mic_usage: MicUsageState,
@@ -602,6 +604,7 @@ impl AudioPopupView {
             dragging_monitor_id: None,
             drag_start_pos: None,
             drag_moved: false,
+            output_drag_write_succeeded: false,
             live_captions_pulse_until: None,
             awake_badge: None,
             mic_usage: MicUsageState::default(),
@@ -754,6 +757,70 @@ impl AudioPopupView {
         } else {
             false
         }
+    }
+
+    /// Handles mouse-wheel input inside Control Center.
+    /// Returns `(ui_dirty, audio_changed)`. When hovering the Output or Input volume slider,
+    /// adjusts that slider smoothly instead of scrolling the mixer list; plays the throttled
+    /// system volume feedback chime for Output steps only (never for Input/Mic or at 0%/muted).
+    pub fn on_scroll_with_audio(&mut self, delta: f32, audio: &mut AudioController) -> (bool, bool) {
+        if let Some((target, rect, thumb_inset)) = hovered_audio_slider(
+            self.tab,
+            self.page,
+            self.logical_mouse_pos(),
+            &self.sliders,
+        ) {
+            let (min_x, max_x) = slider_travel_bounds(rect, thumb_inset);
+            let travel_w = (max_x - min_x).max(1.0);
+            match target {
+                DragTarget::Output => {
+                    let prev_vol = audio.volume();
+                    let prev_muted = audio.is_muted();
+                    let next = step_volume_from_wheel(prev_vol, delta);
+                    let fully_ok = audio.set_volume(next);
+                    let current_vol = audio.volume();
+                    let changed = fully_ok
+                        || (current_vol - prev_vol).abs() > 1e-6
+                        || audio.is_muted() != prev_muted;
+                    if !changed {
+                        return (false, false);
+                    }
+                    if fully_ok {
+                        audio.play_output_volume_feedback(VolumeFeedbackTrigger::OutputWheel);
+                    }
+                    let anim = self
+                        .slider_anims
+                        .entry(DragTarget::Output)
+                        .or_insert_with(|| SliderAnimState::new(current_vol, travel_w));
+                    anim.last_track_w = travel_w;
+                    anim.thumb_pos.target = current_vol;
+                    return (true, true);
+                }
+                DragTarget::Mic => {
+                    let prev_vol = audio.mic_volume();
+                    let prev_muted = audio.is_mic_muted();
+                    let next = step_volume_from_wheel(prev_vol, delta);
+                    let fully_ok = audio.set_mic_volume(next);
+                    let current_vol = audio.mic_volume();
+                    let changed = fully_ok
+                        || (current_vol - prev_vol).abs() > 1e-6
+                        || audio.is_mic_muted() != prev_muted;
+                    if !changed {
+                        return (false, false);
+                    }
+                    self.mic_usage.muted = audio.are_all_mics_muted();
+                    let anim = self
+                        .slider_anims
+                        .entry(DragTarget::Mic)
+                        .or_insert_with(|| SliderAnimState::new(current_vol, travel_w));
+                    anim.last_track_w = travel_w;
+                    anim.thumb_pos.target = current_vol;
+                    return (true, true);
+                }
+                _ => {}
+            }
+        }
+        (self.on_scroll(delta), false)
     }
 
     fn live_captions_pulse_active(&self) -> bool {
@@ -936,6 +1003,7 @@ impl AudioPopupView {
         self.dragging_monitor_id = None;
         self.drag_start_pos = None;
         self.drag_moved = false;
+        self.output_drag_write_succeeded = false;
         for anim in self.slider_anims.values_mut() {
             anim.lens_open.target = 0.0;
         }
@@ -1029,6 +1097,7 @@ impl AudioPopupView {
         self.dragging_monitor_id = None;
         self.drag_start_pos = None;
         self.drag_moved = false;
+        self.output_drag_write_succeeded = false;
         for anim in self.slider_anims.values_mut() {
             anim.lens_open.target = 0.0;
         }
@@ -1070,6 +1139,7 @@ impl AudioPopupView {
                     };
                     self.drag_start_pos = Some((lx, ly));
                     self.drag_moved = true;
+                    self.output_drag_write_succeeded = false;
                     let frac = slider_x_to_frac(lx, sl.rect, sl.thumb_inset);
                     let (min_x, max_x) = slider_travel_bounds(sl.rect, sl.thumb_inset);
                     let travel_w = (max_x - min_x).max(1.0);
@@ -1121,13 +1191,16 @@ impl AudioPopupView {
             let moved = self.drag_moved;
             let start_pos = self.drag_start_pos.take();
             self.drag_moved = false;
+            let output_write_ok = std::mem::replace(&mut self.output_drag_write_succeeded, false);
             if let Some(anim) = self.slider_anims.get_mut(&target) {
                 anim.lens_open.target = 0.0;
             }
             for anim in self.monitor_slider_anims.values_mut() {
                 anim.lens_open.target = 0.0;
             }
-            if should_toggle_slider_icon_mute(target, moved, start_pos, lx, ly, &self.sliders) {
+            let toggled_icon_mute =
+                should_toggle_slider_icon_mute(target, moved, start_pos, lx, ly, &self.sliders);
+            if toggled_icon_mute {
                 match target {
                     DragTarget::Output => audio.toggle_mute(),
                     DragTarget::Mic => {
@@ -1137,6 +1210,8 @@ impl AudioPopupView {
                     }
                     _ => {}
                 }
+            } else if should_play_release_feedback(target, toggled_icon_mute, output_write_ok) {
+                audio.play_output_volume_feedback(VolumeFeedbackTrigger::OutputRelease);
             }
             return AudioPopupOutcome::None;
         }
@@ -1309,8 +1384,19 @@ impl AudioPopupView {
     ) {
         let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
         match target {
-            DragTarget::Output => audio.set_volume(frac),
-            DragTarget::Mic => audio.set_mic_volume(frac),
+            DragTarget::Output => {
+                self.output_drag_write_succeeded = audio.set_volume(frac);
+            }
+            DragTarget::Mic => {
+                let prev_vol = audio.mic_volume();
+                let prev_muted = audio.is_mic_muted();
+                if audio.set_mic_volume(frac)
+                    || (audio.mic_volume() - prev_vol).abs() > 1e-6
+                    || audio.is_mic_muted() != prev_muted
+                {
+                    self.mic_usage.muted = audio.are_all_mics_muted();
+                }
+            }
             DragTarget::App(idx) => {
                 if let Some(s) = self.sessions.get_mut(idx) {
                     s.set_volume(frac);
@@ -6072,6 +6158,47 @@ fn apply_scroll_delta(scroll_y: f32, max_scroll: f32, delta: f32, step_px: f32) 
     (scroll_y - (delta / 120.0) * step_px).clamp(0.0, max_scroll)
 }
 
+fn step_volume_from_wheel(current: f32, delta: f32) -> f32 {
+    let base = if current.is_finite() {
+        current.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if !delta.is_finite() {
+        return base;
+    }
+    (base + (delta / 120.0) * 0.04).clamp(0.0, 1.0)
+}
+
+fn should_play_release_feedback(
+    target: DragTarget,
+    toggled_icon_mute: bool,
+    output_write_succeeded: bool,
+) -> bool {
+    !toggled_icon_mute && output_write_succeeded && matches!(target, DragTarget::Output)
+}
+
+fn hovered_audio_slider(
+    tab: AudioTab,
+    page: ControlPage,
+    mouse_pos: Option<(f32, f32)>,
+    sliders: &[SliderTrack],
+) -> Option<(DragTarget, D2D_RECT_F, f32)> {
+    if tab != AudioTab::Controls || page != ControlPage::Main {
+        return None;
+    }
+    let (lx, ly) = mouse_pos?;
+    sliders.iter().find_map(|sl| {
+        if matches!(sl.target, DragTarget::Output | DragTarget::Mic)
+            && point_in_rect(lx, ly, sl.hit_rect)
+        {
+            Some((sl.target, sl.rect, sl.thumb_inset))
+        } else {
+            None
+        }
+    })
+}
+
 fn is_momentary_pulse_active(pulse_until: Option<Instant>, now: Instant) -> bool {
     pulse_until.is_some_and(|until| now < until)
 }
@@ -6518,6 +6645,146 @@ mod tests {
         };
         assert_eq!(main_controls_brightness(None, &state), Some(64));
         assert_eq!(main_controls_brightness(Some(42), &state), Some(42));
+    }
+
+    #[test]
+    fn external_only_laptop_controls_brightness_routes_to_active_external_ddc_monitor() {
+        let inactive_internal = MonitorSnapshot {
+            id: "internal-panel".into(),
+            name: "Built-in Display".into(),
+            is_primary: false,
+            is_internal: true,
+            ddc_supported: false,
+            brightness: None,
+            contrast: None,
+            speaker_volume: None,
+        };
+        let active_external = MonitorSnapshot {
+            id: "ext-primary".into(),
+            name: "Dell U2723QE".into(),
+            is_primary: true,
+            is_internal: false,
+            ddc_supported: true,
+            brightness: Some(74),
+            contrast: Some(75),
+            speaker_volume: None,
+        };
+        let state = MonitorsState {
+            monitors: vec![active_external.clone(), inactive_internal],
+            topology: Some(DisplayTopology::ExternalOnly),
+            scanning: false,
+            last_error: None,
+        };
+
+        // With internal panel inactive (brightness_pct = None), Controls brightness reads external DDC/CI
+        assert_eq!(main_controls_brightness(None, &state), Some(74));
+        assert_eq!(
+            resolve_monitor_drag_action(
+                DragTarget::Brightness,
+                Some(&active_external.id),
+                &state.monitors,
+                false,
+                55,
+            ),
+            Some(AudioAction::SetMonitorBrightness {
+                monitor_id: "ext-primary".into(),
+                is_internal: false,
+                pct: 55,
+            })
+        );
+    }
+
+    #[test]
+    fn release_feedback_and_wheel_slider_helpers_only_chime_for_output() {
+        assert!(should_play_release_feedback(DragTarget::Output, false, true));
+        assert!(!should_play_release_feedback(DragTarget::Output, false, false));
+        assert!(!should_play_release_feedback(DragTarget::Output, true, true));
+        assert!(!should_play_release_feedback(DragTarget::Mic, false, true));
+        assert!(!should_play_release_feedback(
+            DragTarget::Brightness,
+            false,
+            true
+        ));
+        assert!(!should_play_release_feedback(
+            DragTarget::App(0),
+            false,
+            true
+        ));
+        assert!(!should_play_release_feedback(
+            DragTarget::MonitorBrightness(0),
+            false,
+            true
+        ));
+
+        assert!((step_volume_from_wheel(0.50, 120.0) - 0.54).abs() < 1e-6);
+        assert!((step_volume_from_wheel(0.02, -120.0) - 0.0).abs() < 1e-6);
+        assert!((step_volume_from_wheel(0.98, 120.0) - 1.0).abs() < 1e-6);
+        assert!((step_volume_from_wheel(0.40, f32::NAN) - 0.40).abs() < 1e-6);
+
+        let out_rect = rect_f(40.0, 260.0, 280.0, 24.0);
+        let mic_rect = rect_f(40.0, 307.0, 280.0, 24.0);
+        let bri_rect = rect_f(40.0, 213.0, 280.0, 24.0);
+        let sliders = vec![
+            SliderTrack {
+                rect: bri_rect,
+                hit_rect: bri_rect,
+                target: DragTarget::Brightness,
+                thumb_inset: SLIDER_THUMB_INSET,
+                monitor_id: None,
+            },
+            SliderTrack {
+                rect: out_rect,
+                hit_rect: out_rect,
+                target: DragTarget::Output,
+                thumb_inset: SLIDER_THUMB_INSET,
+                monitor_id: None,
+            },
+            SliderTrack {
+                rect: mic_rect,
+                hit_rect: mic_rect,
+                target: DragTarget::Mic,
+                thumb_inset: SLIDER_THUMB_INSET,
+                monitor_id: None,
+            },
+        ];
+        assert_eq!(
+            hovered_audio_slider(
+                AudioTab::Controls,
+                ControlPage::Main,
+                Some((120.0, 270.0)),
+                &sliders
+            )
+            .map(|(t, _, _)| t),
+            Some(DragTarget::Output)
+        );
+        assert_eq!(
+            hovered_audio_slider(
+                AudioTab::Controls,
+                ControlPage::Main,
+                Some((120.0, 315.0)),
+                &sliders
+            )
+            .map(|(t, _, _)| t),
+            Some(DragTarget::Mic)
+        );
+        assert_eq!(
+            hovered_audio_slider(
+                AudioTab::Controls,
+                ControlPage::Main,
+                Some((120.0, 220.0)),
+                &sliders
+            ),
+            None
+        );
+        assert_eq!(
+            hovered_audio_slider(
+                AudioTab::Displays,
+                ControlPage::Main,
+                Some((120.0, 270.0)),
+                &sliders
+            ),
+            None
+        );
     }
 
     #[test]

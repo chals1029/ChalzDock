@@ -17,6 +17,7 @@ use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
 };
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLongPathNameW};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -29,7 +30,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-    REG_BINARY, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+    REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
@@ -44,13 +45,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetCursorPos,
-    GetMessageW, GetPropW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, RemovePropW,
-    SendMessageTimeoutW, SetForegroundWindow, SetPropW, SetTimer, SetWindowPos, UnregisterClassW,
-    HWND_BROADCAST, HWND_TOPMOST, MSG, MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetForegroundWindow, GetMessageW, GetPropW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
+    RegisterWindowMessageW, RemovePropW, SendMessageTimeoutW, SetForegroundWindow, SetPropW,
+    SetTimer, SetWindowPos, UnregisterClassW, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST, MSG,
+    MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const NIN_SELECT: u32 = WM_USER;
@@ -130,6 +132,7 @@ pub struct TrayAppItem {
     pub icon_png: Option<Vec<u8>>,
     pub icon_raw: Option<RawIcon>,
     pub native_target: Option<NativeTrayTarget>,
+    pub target_pid: Option<u32>,
 }
 
 // Shell_NotifyIcon uses a fixed 32-bit wire layout even for 64-bit senders.
@@ -179,6 +182,9 @@ fn parse_tray_update(packet: &[u8]) -> Option<IconUpdate> {
     let key = if flags & NIF_GUID.0 != 0 {
         IconKey::Guid(data.get(GUID_OFFSET..GUID_OFFSET + 16)?.try_into().ok()?)
     } else {
+        if hwnd == 0 {
+            return None;
+        }
         IconKey::Window(hwnd, u_id)
     };
     let mut update = IconUpdate {
@@ -198,8 +204,13 @@ fn parse_tray_update(packet: &[u8]) -> Option<IconUpdate> {
             update.callback = Some(read_dword(data, 16)?);
         }
         if flags & NIF_TIP.0 != 0 {
-            // NOTIFYICONDATA_V1 contains only 64 UTF-16 code units.
-            let tip = data.get(24..if size == 152 { 152 } else { 280 })?;
+            // NOTIFYICONDATA_V1 contains 64 UTF-16 code units (offset 24..152);
+            // V2+ contains 128 UTF-16 code units (offset 24..280).
+            if size < 152 {
+                return None;
+            }
+            let tip_end = if size >= 280 { 280 } else { 152 };
+            let tip = data.get(24..tip_end)?;
             let units: Vec<_> = tip
                 .as_chunks::<2>()
                 .0
@@ -319,7 +330,7 @@ fn snapshot_live_proxy_icons() -> Vec<CapturedIcon> {
 fn best_proxy_icons_by_exe(snapshot: &[CapturedIcon]) -> HashMap<String, CapturedIcon> {
     let mut best = HashMap::<String, CapturedIcon>::new();
     for icon in snapshot {
-        let id = icon.exe_path.to_ascii_lowercase();
+        let id = normalize_exe_path_lexical(&icon.exe_path).to_ascii_lowercase();
         let Some(name) = Path::new(&id).file_name().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -384,17 +395,18 @@ pub fn find_live_native_tray_target(exe_path: &str) -> Option<NativeTrayTarget> 
     }
     if let Some((_, target)) = live_tray_targets()
         .into_iter()
-        .find(|(path, _)| path.eq_ignore_ascii_case(trimmed))
+        .find(|(path, _)| exe_paths_match(path, trimmed))
     {
         return Some(target);
     }
     let mut probe = vec![TrayAppItem {
-        id: trimmed.to_ascii_lowercase(),
+        id: normalize_exe_path(trimmed).to_ascii_lowercase(),
         name: String::new(),
         exe_path: trimmed.to_string(),
         icon_png: None,
         icon_raw: None,
         native_target: None,
+        target_pid: None,
     }];
     let (primary, overflow) =
         unsafe { (find_primary_tray_toolbar(), find_overflow_tray_toolbar()) };
@@ -414,66 +426,215 @@ fn attach_proxy_targets(apps: &mut Vec<TrayAppItem>) {
     merge_proxy_targets(apps, snapshot);
 }
 
+fn tray_icon_item_id(exe_key_lower: &str, target: &NativeTrayTarget) -> String {
+    format!("{exe_key_lower}#{:x}:{}", target.hwnd as usize, target.u_id)
+}
+
+fn tray_item_from_captured_icon(
+    id: String,
+    icon: CapturedIcon,
+) -> TrayAppItem {
+    let name = if icon.tooltip.is_empty() {
+        Path::new(&icon.exe_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("App")
+            .to_owned()
+    } else {
+        icon.tooltip
+    };
+    TrayAppItem {
+        id,
+        name,
+        icon_png: None,
+        icon_raw: extract_tray_icon_if_local(&icon.exe_path),
+        native_target: icon
+            .target
+            .is_valid_for(&icon.exe_path)
+            .then_some(icon.target),
+        target_pid: (icon.pid != 0).then_some(icon.pid),
+        exe_path: icon.exe_path,
+    }
+}
+
 fn merge_proxy_targets(apps: &mut Vec<TrayAppItem>, snapshot: Vec<CapturedIcon>) {
-    let mut best = HashMap::<String, CapturedIcon>::new();
+    merge_proxy_targets_with_canonicalizer(apps, snapshot, canonical_exe_key);
+}
+
+fn preserve_matching_native_target(
+    existing: &mut Option<NativeTrayTarget>,
+    target_pid: u32,
+    pid_of_hwnd: impl Fn(isize) -> u32,
+) {
+    if target_pid == 0 {
+        return;
+    }
+    if existing
+        .as_ref()
+        .is_some_and(|target| pid_of_hwnd(target.hwnd) != target_pid)
+    {
+        *existing = None;
+    }
+}
+
+fn merge_hidden_proxy_icon(
+    app: &mut TrayAppItem,
+    hidden_only: &[CapturedIcon],
+    pid_of_hwnd: impl Fn(isize) -> u32,
+) {
+    let existing_owner_pid = app.target_pid.or_else(|| {
+        app.native_target
+            .as_ref()
+            .map(|t| pid_of_hwnd(t.hwnd))
+            .filter(|&pid| pid != 0)
+    });
+    if let Some(owner_pid) = existing_owner_pid {
+        app.target_pid = Some(owner_pid);
+        preserve_matching_native_target(&mut app.native_target, owner_pid, &pid_of_hwnd);
+        if app.native_target.is_none() {
+            if let Some(matched) = hidden_only
+                .iter()
+                .find(|icon| icon.pid == owner_pid && icon.target.is_valid_for(&app.exe_path))
+            {
+                app.native_target = Some(matched.target.clone());
+            }
+        }
+        return;
+    }
+
+    if let Some(first_hidden) = hidden_only.first() {
+        if first_hidden.pid != 0 {
+            app.target_pid = Some(first_hidden.pid);
+        }
+        if first_hidden.target.is_valid_for(&app.exe_path) {
+            app.native_target = Some(first_hidden.target.clone());
+        } else {
+            preserve_matching_native_target(&mut app.native_target, first_hidden.pid, &pid_of_hwnd);
+        }
+    }
+}
+
+fn merge_proxy_targets_with_canonicalizer(
+    apps: &mut Vec<TrayAppItem>,
+    snapshot: Vec<CapturedIcon>,
+    canonicalize_key: impl Fn(&str) -> Option<String>,
+) {
+    let rank = |i: &CapturedIcon, exe_key: &str| {
+        (
+            i.target.is_valid_for(exe_key),
+            !i.hidden,
+            i.target.version,
+            std::cmp::Reverse(i.target.u_id),
+            std::cmp::Reverse(i.target.hwnd),
+        )
+    };
+
+    // Deduplicate identical (exe_key, hwnd, u_id) captures while keeping distinct
+    // tray icons sharing an executable (e.g. multiple AutoHotkey scripts).
+    let mut deduped = HashMap::<(String, isize, u32), CapturedIcon>::new();
     for icon in snapshot {
-        let id = icon.exe_path.to_ascii_lowercase();
-        let Some(name) = Path::new(&id).file_name().and_then(|s| s.to_str()) else {
+        let exe_key = normalize_exe_path(&icon.exe_path).to_ascii_lowercase();
+        let Some(name) = Path::new(&exe_key).file_name().and_then(|s| s.to_str()) else {
             continue;
         };
         if is_excluded_tray_exe(name) {
             continue;
         }
-        let rank = |i: &CapturedIcon| {
-            (
-                i.target.is_valid_for(&id),
-                !i.hidden,
-                i.target.version,
-                std::cmp::Reverse(i.target.u_id),
-                std::cmp::Reverse(i.target.hwnd),
-            )
-        };
-        if best.get(&id).is_none_or(|prev| rank(&icon) > rank(prev)) {
-            best.insert(id, icon);
+        let slot = (exe_key.clone(), icon.target.hwnd, icon.target.u_id);
+        if deduped
+            .get(&slot)
+            .is_none_or(|prev| rank(&icon, &exe_key) > rank(prev, &exe_key))
+        {
+            deduped.insert(slot, icon);
         }
     }
 
+    let mut grouped = HashMap::<String, Vec<CapturedIcon>>::new();
+    for ((exe_key, _, _), icon) in deduped {
+        grouped.entry(exe_key).or_default().push(icon);
+    }
+
+    let mut canonical_to_group = HashMap::<String, String>::new();
+    for (exe_key, icons) in &mut grouped {
+        icons.sort_by_key(|a| std::cmp::Reverse(rank(a, exe_key)));
+        if let Some(canon) = canonicalize_key(exe_key) {
+            canonical_to_group
+                .entry(canon)
+                .or_insert_with(|| exe_key.clone());
+        }
+    }
+
+    let mut extra_apps = Vec::new();
     for app in apps.iter_mut() {
-        if let Some(icon) = best.remove(&app.exe_path.to_ascii_lowercase()) {
-            if icon.target.is_valid_for(&app.exe_path)
-                && (!icon.hidden || app.native_target.is_none())
-            {
-                app.native_target = Some(icon.target);
-            }
-        }
-    }
-    let start = apps.len();
-    for (id, icon) in best {
-        if icon.hidden {
-            continue;
-        }
-        let name = if icon.tooltip.is_empty() {
-            Path::new(&icon.exe_path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("App")
-                .to_owned()
+        let app_key = normalize_exe_path(&app.exe_path).to_ascii_lowercase();
+        let group_key = if grouped.contains_key(&app_key) {
+            Some(app_key.clone())
         } else {
-            icon.tooltip
+            canonicalize_key(&app_key).and_then(|c| canonical_to_group.get(&c).cloned())
         };
-        apps.push(TrayAppItem {
-            id,
-            name,
-            icon_png: None,
-            icon_raw: extract_icon(&icon.exe_path, 48),
-            native_target: icon
-                .target
-                .is_valid_for(&icon.exe_path)
-                .then_some(icon.target),
-            exe_path: icon.exe_path,
-        });
+        let Some(group_key) = group_key else {
+            continue;
+        };
+        let Some(icons) = grouped.remove(&group_key) else {
+            continue;
+        };
+
+        let (mut visible, hidden_only): (Vec<_>, Vec<_>) =
+            icons.into_iter().partition(|icon| !icon.hidden);
+
+        if !visible.is_empty() {
+            let multiple_visible = visible.len() > 1;
+            let first = visible.remove(0);
+            if first.pid != 0 {
+                app.target_pid = Some(first.pid);
+            }
+            if first.target.is_valid_for(&app.exe_path) {
+                app.native_target = Some(first.target.clone());
+            } else {
+                preserve_matching_native_target(&mut app.native_target, first.pid, window_pid);
+            }
+            if !first.tooltip.is_empty() {
+                let stem = Path::new(&app.exe_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let name_is_fallback_stem = app.name.is_empty() || app.name.eq_ignore_ascii_case(stem);
+                if multiple_visible || name_is_fallback_stem {
+                    app.name = first.tooltip;
+                }
+            }
+            for extra in visible {
+                let id = tray_icon_item_id(&group_key, &extra.target);
+                extra_apps.push(tray_item_from_captured_icon(id, extra));
+            }
+        } else if !hidden_only.is_empty() {
+            merge_hidden_proxy_icon(app, &hidden_only, window_pid);
+        }
     }
-    apps[start..].sort_by_key(|app| app.name.to_ascii_lowercase());
+
+    let start = apps.len();
+    apps.extend(extra_apps);
+    for (exe_key, icons) in grouped {
+        let mut visible_idx = 0usize;
+        for icon in icons {
+            if icon.hidden {
+                continue;
+            }
+            let id = if visible_idx == 0 {
+                exe_key.clone()
+            } else {
+                tray_icon_item_id(&exe_key, &icon.target)
+            };
+            visible_idx += 1;
+            apps.push(tray_item_from_captured_icon(id, icon));
+        }
+    }
+    apps[start..].sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 fn pack_icon_rect_reply(message: u32, cursor: POINT) -> Option<LRESULT> {
@@ -495,6 +656,7 @@ fn menu_recently_invoked(now: u64, last: u64) -> bool {
 
 // The OS marshals WM_COPYDATA for the duration of the synchronous call. Only
 // retain owned fields and release the map lock before forwarding to Explorer.
+// Keep this path strictly free of filesystem I/O so proxy shutdown can never stall.
 unsafe fn inspect_copy_data(lp: LPARAM) -> Option<LRESULT> {
     if lp.0 == 0 {
         return None;
@@ -508,11 +670,15 @@ unsafe fn inspect_copy_data(lp: LPARAM) -> Option<LRESULT> {
     match cds.dwData {
         1 => {
             let update = parse_tray_update(data)?;
-            let pid = window_pid(update.hwnd);
+            let pid = if update.hwnd != 0 {
+                window_pid(update.hwnd)
+            } else {
+                0
+            };
             let mut icons = PROXY_ICONS.lock().unwrap_or_else(|e| e.into_inner());
             // A worker still finishing a timed send must not repopulate a cleared table.
             if !PROXY_STOPPING.load(Ordering::Relaxed) {
-                apply_tray_update(&mut icons, update, pid, query_exe_for_pid);
+                apply_tray_update(&mut icons, update, pid, query_exe_for_pid_lexical);
             }
             None
         }
@@ -591,6 +757,50 @@ unsafe fn forward_to_explorer(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     LRESULT(result as isize)
 }
 
+unsafe fn post_taskbar_created_to_message_windows(
+    msg: u32,
+    only_pid: Option<u32>,
+    skip_pids: &[u32],
+) -> usize {
+    let mut sent = 0usize;
+    let mut prev = HWND::default();
+    for _ in 0..4096 {
+        let Ok(hwnd) = FindWindowExW(HWND_MESSAGE, prev, PCWSTR::null(), PCWSTR::null()) else {
+            break;
+        };
+        if hwnd.0.is_null() {
+            break;
+        }
+        prev = hwnd;
+        let pid = window_pid(hwnd.0 as isize);
+        if pid == 0 || skip_pids.contains(&pid) {
+            continue;
+        }
+        if let Some(target) = only_pid {
+            if pid != target {
+                continue;
+            }
+        }
+        if PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0)).is_ok() {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+unsafe fn broadcast_taskbar_created(own_pid: u32) {
+    let msg = *TASKBAR_CREATED;
+    let _ = PostMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+
+    // HWND_BROADCAST skips message-only windows (HWND_MESSAGE). Many modern tray apps
+    // (Electron/Chromium, Qt, Rust tray-icon, Go systray, custom Win32/AHK helpers)
+    // host their tray callback window under HWND_MESSAGE, so notify them directly.
+    let explorer_pid = find_explorer_shell_tray_wnd()
+        .map(|h| window_pid(h.0 as isize))
+        .unwrap_or(0);
+    let _ = post_taskbar_created_to_message_windows(msg, None, &[own_pid, explorer_pid]);
+}
+
 unsafe extern "system" fn tray_proxy_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => {
@@ -610,6 +820,7 @@ unsafe extern "system" fn tray_proxy_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                             break;
                         }
                         if next == real {
+                            sync_taskband_prop(hwnd);
                             let _ = raise_proxy(hwnd);
                             break;
                         }
@@ -689,13 +900,14 @@ unsafe fn run_tray_proxy(ready: mpsc::SyncSender<isize>, discover: bool) {
         None,
     ) {
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, *TASKBAR_CREATED, MSGFLT_ALLOW, None);
         sync_taskband_prop(hwnd);
         if raise_proxy(hwnd).is_ok()
             && SetTimer(hwnd, 1, 500, None) != 0
             && ready.send(hwnd.0 as isize).is_ok()
         {
             if discover {
-                let _ = PostMessageW(HWND_BROADCAST, *TASKBAR_CREATED, WPARAM(0), LPARAM(0));
+                broadcast_taskbar_created(std::process::id());
             }
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -869,42 +1081,60 @@ fn candidates_to_tray_apps(candidates: Vec<RegCandidate>) -> Vec<TrayAppItem> {
         .map(|c| c.file_name_lower.clone())
         .collect();
     let running_paths = running_process_paths(&wanted_names);
+    candidates_to_tray_apps_with_running(candidates, &running_paths)
+}
+
+fn candidates_to_tray_apps_with_running(
+    candidates: Vec<RegCandidate>,
+    running_paths: &HashSet<String>,
+) -> Vec<TrayAppItem> {
     if running_paths.is_empty() {
         return Vec::new();
     }
 
-    let mut seen_paths = HashSet::new();
+    let mut seen_keys = HashSet::new();
     let mut apps = Vec::new();
 
     for cand in candidates {
-        let lower_path = cand.exe_path.to_ascii_lowercase();
-        if !running_paths.contains(&lower_path) {
+        let normalized = normalize_exe_path(&cand.exe_path);
+        let lower_path = normalized.to_ascii_lowercase();
+        let canonical_key = canonical_exe_key(&normalized);
+        let matched = running_paths.contains(&lower_path)
+            || canonical_key
+                .as_ref()
+                .is_some_and(|canon| running_paths.contains(canon));
+        if !matched {
             continue;
         }
-        if !seen_paths.insert(lower_path.clone()) {
+        let dedup_key = canonical_key.unwrap_or_else(|| lower_path.clone());
+        if !seen_keys.insert(dedup_key) {
             continue;
         }
         let name = if !cand.tooltip.is_empty() {
             cand.tooltip
         } else {
-            Path::new(&cand.exe_path)
+            Path::new(&normalized)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("App")
                 .to_string()
         };
-        let icon_raw = if cand.snapshot_png.is_none() {
-            extract_icon(&cand.exe_path, 48)
+        let icon_png = cand
+            .snapshot_png
+            .filter(|b| has_supported_icon_image_header(b));
+        let icon_raw = if icon_png.is_none() {
+            extract_tray_icon_if_local(&normalized)
         } else {
             None
         };
         apps.push(TrayAppItem {
             id: lower_path,
             name,
-            exe_path: cand.exe_path,
-            icon_png: cand.snapshot_png,
+            exe_path: normalized,
+            icon_png,
             icon_raw,
             native_target: None,
+            target_pid: None,
         });
     }
 
@@ -935,7 +1165,7 @@ pub fn invoke_native_tray_context_menu(
         let Some(path) = query_exe_for_pid(pid) else {
             return false;
         };
-        if !path.eq_ignore_ascii_case(expected_exe_path) {
+        if !exe_paths_match(&path, expected_exe_path) {
             return false;
         }
 
@@ -983,7 +1213,7 @@ pub fn invoke_native_tray_activate(
         let Some(path) = query_exe_for_pid(pid) else {
             return false;
         };
-        if !path.eq_ignore_ascii_case(expected_exe_path) {
+        if !exe_paths_match(&path, expected_exe_path) {
             return false;
         }
 
@@ -1032,11 +1262,138 @@ pub(crate) fn decide_tray_open(
     TrayOpenPlan::LaunchExecutable
 }
 
-fn find_windows_for_tray_exe(exe_path: &str) -> (Option<HWND>, Option<HWND>) {
+fn verified_pid_for_exe(pid: u32, expected_exe_path: &str) -> Option<u32> {
+    if pid <= 4 {
+        return None;
+    }
+    let path = query_exe_for_pid_lexical(pid)?;
+    exe_paths_match(&path, expected_exe_path).then_some(pid)
+}
+
+fn verified_pid_for_target(target: &NativeTrayTarget, expected_exe_path: &str) -> Option<u32> {
+    if !target.is_valid_for(expected_exe_path) {
+        return None;
+    }
+    let hwnd = HWND(target.hwnd as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let pid = window_pid(target.hwnd);
+        verified_pid_for_exe(pid, expected_exe_path)
+    }
+}
+
+fn resolve_verified_target_pid(
+    exe_path: &str,
+    native_target: Option<&NativeTrayTarget>,
+    target_pid: Option<u32>,
+) -> Option<u32> {
+    if let Some(target) = native_target {
+        let hwnd_pid = verified_pid_for_target(target, exe_path)?;
+        if let Some(expected_pid) = target_pid {
+            if hwnd_pid != expected_pid {
+                return None;
+            }
+        }
+        return Some(hwnd_pid);
+    }
+    target_pid.and_then(|pid| verified_pid_for_exe(pid, exe_path))
+}
+
+fn foreground_window_matches_pid_and_exe(expected_pid: u32, expected_exe_path: &str) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    let pid = window_pid(fg.0 as isize);
+    if pid != expected_pid {
+        return false;
+    }
+    query_exe_for_pid_lexical(pid).is_some_and(|p| exe_paths_match(&p, expected_exe_path))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrayOpenScope {
+    PidScoped {
+        pid: u32,
+        target: Option<NativeTrayTarget>,
+    },
+    ExeWide {
+        target: Option<NativeTrayTarget>,
+    },
+    AbortStaleTarget,
+}
+
+fn select_tray_open_scope(
+    native_target: Option<&NativeTrayTarget>,
+    target_pid: Option<u32>,
+    verified_pid: Option<u32>,
+    exe_wide_live_targets: &[(u32, NativeTrayTarget)],
+) -> TrayOpenScope {
+    if native_target.is_some() || target_pid.is_some() {
+        return match verified_pid {
+            Some(pid) => TrayOpenScope::PidScoped {
+                pid,
+                target: native_target.cloned(),
+            },
+            None => TrayOpenScope::AbortStaleTarget,
+        };
+    }
+    TrayOpenScope::ExeWide {
+        target: exe_wide_live_targets.first().map(|(_, t)| t.clone()),
+    }
+}
+
+fn should_consider_window_for_scope(window_pid: u32, scoped_pid: Option<u32>) -> bool {
+    match scoped_pid {
+        Some(expected) => window_pid == expected,
+        None => true,
+    }
+}
+
+fn select_retry_target_for_scope(
+    scoped_pid: Option<u32>,
+    failed_target: &NativeTrayTarget,
+    live_candidates: &[(u32, NativeTrayTarget)],
+) -> Option<NativeTrayTarget> {
+    live_candidates
+        .iter()
+        .find(|(pid, target)| {
+            should_consider_window_for_scope(*pid, scoped_pid) && target != failed_target
+        })
+        .map(|(_, target)| target.clone())
+}
+
+fn live_proxy_targets_for_exe(exe_path: &str) -> Vec<(u32, NativeTrayTarget)> {
+    let mut snapshot = snapshot_live_proxy_icons();
+    snapshot.retain(|icon| {
+        !icon.hidden
+            && icon.target.is_valid_for(&icon.exe_path)
+            && exe_paths_match(&icon.exe_path, exe_path)
+    });
+    snapshot.sort_by_key(|icon| {
+        std::cmp::Reverse((
+            icon.target.version,
+            std::cmp::Reverse(icon.target.u_id),
+            std::cmp::Reverse(icon.target.hwnd),
+        ))
+    });
+    snapshot
+        .into_iter()
+        .map(|icon| (icon.pid, icon.target))
+        .collect()
+}
+
+fn find_windows_for_tray_exe_scoped(
+    exe_path: &str,
+    scoped_pid: Option<u32>,
+) -> (Option<HWND>, Option<HWND>) {
     let target_lower = exe_path.to_ascii_lowercase();
 
     struct SearchCtx {
         target_lower: String,
+        scoped_pid: Option<u32>,
         visible_main: HWND,
         hidden_main: HWND,
     }
@@ -1055,7 +1412,10 @@ fn find_windows_for_tray_exe(exe_path: &str) -> (Option<HWND>, Option<HWND>) {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == std::process::id() {
+        if pid == 0
+            || pid == std::process::id()
+            || !should_consider_window_for_scope(pid, ctx.scoped_pid)
+        {
             return BOOL(1);
         }
         if is_visible {
@@ -1065,10 +1425,10 @@ fn find_windows_for_tray_exe(exe_path: &str) -> (Option<HWND>, Option<HWND>) {
         } else if !is_hwnd_eligible_hidden_main_window(hwnd) {
             return BOOL(1);
         }
-        let Some(path) = query_exe_for_pid(pid) else {
+        let Some(path) = query_exe_for_pid_lexical(pid) else {
             return BOOL(1);
         };
-        if !path.eq_ignore_ascii_case(&ctx.target_lower) {
+        if !exe_paths_match(&path, &ctx.target_lower) {
             return BOOL(1);
         }
         if is_visible {
@@ -1082,6 +1442,7 @@ fn find_windows_for_tray_exe(exe_path: &str) -> (Option<HWND>, Option<HWND>) {
 
     let mut ctx = SearchCtx {
         target_lower,
+        scoped_pid,
         visible_main: HWND::default(),
         hidden_main: HWND::default(),
     };
@@ -1093,23 +1454,101 @@ fn find_windows_for_tray_exe(exe_path: &str) -> (Option<HWND>, Option<HWND>) {
     (visible, hidden)
 }
 
+fn restore_hidden_window_for_scope(
+    raw: isize,
+    exe_path: &str,
+    scoped_pid: Option<u32>,
+) -> bool {
+    if let Some(expected_pid) = scoped_pid {
+        if window_pid(raw) != expected_pid {
+            return false;
+        }
+    }
+    restore_hidden_window_for_exe(HWND(raw as *mut c_void), exe_path)
+}
+
+fn live_proxy_pids_for_exe_from_snapshot(snapshot: &[CapturedIcon], exe_path: &str) -> HashSet<u32> {
+    snapshot
+        .iter()
+        .filter(|icon| icon.pid != 0 && exe_paths_match(&icon.exe_path, exe_path))
+        .map(|icon| icon.pid)
+        .collect()
+}
+
+fn live_proxy_pids_for_exe(exe_path: &str) -> HashSet<u32> {
+    let snapshot = snapshot_live_proxy_icons();
+    live_proxy_pids_for_exe_from_snapshot(&snapshot, exe_path)
+}
+
+fn allow_launch_fallback_for_pids(
+    scoped_pid: Option<u32>,
+    scoped_pid_alive: bool,
+    live_matching_pids: &HashSet<u32>,
+) -> bool {
+    let Some(pid) = scoped_pid else {
+        return true;
+    };
+    if !scoped_pid_alive {
+        return false;
+    }
+    live_matching_pids.is_empty()
+        || (live_matching_pids.len() == 1 && live_matching_pids.contains(&pid))
+}
+
+fn allow_launch_fallback_for_scope(exe_path: &str, scoped_pid: Option<u32>) -> bool {
+    let Some(pid) = scoped_pid else {
+        return true;
+    };
+    let alive = verified_pid_for_exe(pid, exe_path).is_some();
+    if !alive {
+        return false;
+    }
+    let distinct_pids = live_proxy_pids_for_exe(exe_path);
+    allow_launch_fallback_for_pids(Some(pid), alive, &distinct_pids)
+}
+
 /// Focuses an existing window owned by the tray app's process, wakes it via its native
 /// tray icon callback or eligible hidden main window, or launches its executable only if
 /// no running instance can be woken.
 pub fn open_tray_app(
     exe_path: &str,
     native_target: Option<&NativeTrayTarget>,
+    target_pid: Option<u32>,
     screen_x: i32,
     screen_y: i32,
 ) {
-    let (visible_hwnd, hidden_hwnd) = find_windows_for_tray_exe(exe_path);
+    let valid_explicit = native_target.filter(|t| t.is_valid_for(exe_path));
+    let has_explicit_identity = native_target.is_some() || target_pid.is_some();
+    let verified_pid = if has_explicit_identity {
+        resolve_verified_target_pid(exe_path, valid_explicit, target_pid)
+    } else {
+        None
+    };
+    let exe_wide_live = if has_explicit_identity {
+        Vec::new()
+    } else {
+        live_proxy_targets_for_exe(exe_path)
+    };
+
+    let (scoped_pid, candidate_target) = match select_tray_open_scope(
+        valid_explicit,
+        target_pid,
+        verified_pid,
+        &exe_wide_live,
+    ) {
+        TrayOpenScope::PidScoped { pid, target } => (Some(pid), target),
+        TrayOpenScope::ExeWide { target } => (
+            None,
+            target.or_else(|| find_live_native_tray_target(exe_path)),
+        ),
+        TrayOpenScope::AbortStaleTarget => return,
+    };
+
+    let (visible_hwnd, hidden_hwnd) = find_windows_for_tray_exe_scoped(exe_path, scoped_pid);
     let resolved_target = if visible_hwnd.is_some() {
         None
     } else {
-        native_target
-            .filter(|t| t.is_valid_for(exe_path))
-            .cloned()
-            .or_else(|| find_live_native_tray_target(exe_path))
+        candidate_target
     };
 
     match decide_tray_open(
@@ -1131,66 +1570,146 @@ pub fn open_tray_app(
         } => {
             let mut queued = invoke_native_tray_activate(&target, exe_path, screen_x, screen_y);
             if !queued {
-                if let Some(fresh_target) = find_live_native_tray_target(exe_path) {
-                    if fresh_target != target {
-                        queued = invoke_native_tray_activate(
-                            &fresh_target,
-                            exe_path,
-                            screen_x,
-                            screen_y,
-                        );
-                    }
+                let retry_target = if scoped_pid.is_some() {
+                    select_retry_target_for_scope(
+                        scoped_pid,
+                        &target,
+                        &live_proxy_targets_for_exe(exe_path),
+                    )
+                } else {
+                    find_live_native_tray_target(exe_path).filter(|fresh| fresh != &target)
+                };
+                if let Some(fresh_target) = retry_target {
+                    queued = invoke_native_tray_activate(
+                        &fresh_target,
+                        exe_path,
+                        screen_x,
+                        screen_y,
+                    );
                 }
             }
             if queued {
                 let exe_owned = exe_path.to_string();
-                spawn_post_tray_wake_check(exe_path, move || {
+                let dedup_key = match scoped_pid {
+                    Some(pid) => format!(
+                        "{}#pid:{pid}",
+                        normalize_exe_path_lexical(&exe_owned).to_ascii_lowercase()
+                    ),
+                    None => exe_owned.clone(),
+                };
+                spawn_post_tray_wake_check(&dedup_key, move || {
                     let _ = resolve_post_tray_activate_fallback(
-                        || find_windows_for_tray_exe(&exe_owned).0.is_some(),
-                        || foreground_window_matches_exe(&exe_owned),
+                        || find_windows_for_tray_exe_scoped(&exe_owned, scoped_pid).0.is_some(),
+                        || match scoped_pid {
+                            Some(pid) => foreground_window_matches_pid_and_exe(pid, &exe_owned),
+                            None => foreground_window_matches_exe(&exe_owned),
+                        },
                         || {
                             fallback_hidden_hwnd
                                 .or_else(|| {
-                                    find_windows_for_tray_exe(&exe_owned)
+                                    find_windows_for_tray_exe_scoped(&exe_owned, scoped_pid)
                                         .1
                                         .map(|h| h.0 as isize)
                                 })
                                 .is_some_and(|raw| {
-                                    restore_hidden_window_for_exe(
-                                        HWND(raw as *mut c_void),
-                                        &exe_owned,
-                                    )
+                                    restore_hidden_window_for_scope(raw, &exe_owned, scoped_pid)
                                 })
                         },
                         || {
-                            let _ = launch_target(&exe_owned);
+                            if allow_launch_fallback_for_scope(&exe_owned, scoped_pid) {
+                                let _ = launch_target(&exe_owned);
+                            }
                         },
                     );
                 });
                 return;
             }
             if let Some(raw) = fallback_hidden_hwnd {
-                if restore_hidden_window_for_exe(HWND(raw as *mut c_void), exe_path) {
+                if restore_hidden_window_for_scope(raw, exe_path, scoped_pid) {
                     return;
                 }
             }
-            let _ = launch_target(exe_path);
+            if allow_launch_fallback_for_scope(exe_path, scoped_pid) {
+                let _ = launch_target(exe_path);
+            }
         }
         TrayOpenPlan::RestoreHiddenWindow(raw) => {
-            if restore_hidden_window_for_exe(HWND(raw as *mut c_void), exe_path) {
+            if restore_hidden_window_for_scope(raw, exe_path, scoped_pid) {
                 return;
             }
-            let _ = launch_target(exe_path);
+            if allow_launch_fallback_for_scope(exe_path, scoped_pid) {
+                let _ = launch_target(exe_path);
+            }
         }
         TrayOpenPlan::LaunchExecutable => {
-            let _ = launch_target(exe_path);
+            if allow_launch_fallback_for_scope(exe_path, scoped_pid) {
+                let _ = launch_target(exe_path);
+            }
         }
     }
 }
 
-/// Force-stops every running process matching `exe_path` (handles multi-process apps like Discord/Spotify).
-pub fn force_stop_tray_app(exe_path: &str) -> usize {
-    let target_lower = exe_path.to_ascii_lowercase();
+fn should_terminate_process_for_exe(
+    pid: u32,
+    own_pid: u32,
+    exe_name_lower: &str,
+    target_name_lower: &str,
+    queried_full_path: Option<&str>,
+    target_exe_path: &str,
+) -> bool {
+    if pid <= 4 || pid == own_pid || exe_name_lower != target_name_lower {
+        return false;
+    }
+    queried_full_path.is_some_and(|p| exe_paths_match(p, target_exe_path))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForceStopScope {
+    SinglePid(u32),
+    ExeWide,
+    AbortStaleTarget,
+}
+
+fn decide_force_stop_scope(
+    native_target: Option<&NativeTrayTarget>,
+    target_pid: Option<u32>,
+    verified_target_pid: Option<u32>,
+    own_pid: u32,
+) -> ForceStopScope {
+    if native_target.is_some() || target_pid.is_some() {
+        return match verified_target_pid {
+            Some(pid) if pid > 4 && pid != own_pid => ForceStopScope::SinglePid(pid),
+            _ => ForceStopScope::AbortStaleTarget,
+        };
+    }
+    ForceStopScope::ExeWide
+}
+
+/// Force-stops the clicked tray app. When a specific `native_target` or `target_pid` is
+/// present, terminates only its verified owning PID (so sibling scripts sharing an
+/// interpreter like AutoHotkey64.exe are untouched). Without a specific target identity,
+/// terminates all path-verified processes matching `exe_path`.
+pub fn force_stop_tray_app(
+    exe_path: &str,
+    native_target: Option<&NativeTrayTarget>,
+    target_pid: Option<u32>,
+) -> usize {
+    let own_pid = std::process::id();
+    let verified_pid = resolve_verified_target_pid(exe_path, native_target, target_pid);
+    match decide_force_stop_scope(native_target, target_pid, verified_pid, own_pid) {
+        ForceStopScope::SinglePid(pid) => unsafe {
+            let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
+                return 0;
+            };
+            let stopped = usize::from(TerminateProcess(h, 1).is_ok());
+            let _ = CloseHandle(h);
+            return stopped;
+        },
+        ForceStopScope::AbortStaleTarget => return 0,
+        ForceStopScope::ExeWide => {}
+    }
+
+    let target_lower = normalize_exe_path_lexical(exe_path).to_ascii_lowercase();
     let target_name = Path::new(&target_lower)
         .file_name()
         .and_then(|s| s.to_str())
@@ -1211,28 +1730,34 @@ pub fn force_stop_tray_app(exe_path: &str) -> usize {
         };
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
-                if entry.th32ProcessID > 4 && entry.th32ProcessID != std::process::id() {
-                    let end = entry
-                        .szExeFile
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(entry.szExeFile.len());
-                    let exe_name =
-                        String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
-                    let matches = if exe_name == target_name {
-                        query_exe_for_pid(entry.th32ProcessID)
-                            .map(|p| p.eq_ignore_ascii_case(&target_lower))
-                            .unwrap_or(true)
-                    } else {
-                        false
-                    };
-                    if matches {
-                        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID) {
-                            if TerminateProcess(h, 1).is_ok() {
-                                stopped += 1;
-                            }
-                            let _ = CloseHandle(h);
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name =
+                    String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                let queried = if entry.th32ProcessID > 4
+                    && entry.th32ProcessID != own_pid
+                    && exe_name == target_name
+                {
+                    query_exe_for_pid_lexical(entry.th32ProcessID)
+                } else {
+                    None
+                };
+                if should_terminate_process_for_exe(
+                    entry.th32ProcessID,
+                    own_pid,
+                    &exe_name,
+                    &target_name,
+                    queried.as_deref(),
+                    exe_path,
+                ) {
+                    if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID) {
+                        if TerminateProcess(h, 1).is_ok() {
+                            stopped += 1;
                         }
+                        let _ = CloseHandle(h);
                     }
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
@@ -1304,7 +1829,7 @@ fn read_notify_icon_settings() -> Vec<RegCandidate> {
                         let clean_tip = clean_tray_tooltip(&raw_tip);
                         let is_promoted = reg_read_dword(sub_key, w!("IsPromoted")) == Some(1);
                         let snapshot_png = reg_read_binary(sub_key, w!("IconSnapshot"))
-                            .filter(|b| b.len() > 16);
+                            .filter(|b| has_supported_icon_image_header(b));
 
                         out.push(RegCandidate {
                             exe_path: resolved,
@@ -1323,7 +1848,64 @@ fn read_notify_icon_settings() -> Vec<RegCandidate> {
         let _ = RegCloseKey(root);
     }
 
-    out.sort_by_key(|a| std::cmp::Reverse(a.is_promoted));
+    out.sort_by_key(|a| {
+        (
+            std::cmp::Reverse(a.is_promoted),
+            std::cmp::Reverse(!a.tooltip.is_empty()),
+            std::cmp::Reverse(a.snapshot_png.is_some()),
+        )
+    });
+    out
+}
+
+fn has_supported_icon_image_header(bytes: &[u8]) -> bool {
+    if bytes.len() <= 16 {
+        return false;
+    }
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"BM")
+        || bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
+        || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+}
+
+fn expand_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() && !var_name.contains(['\\', '/']) {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                    rest = &after_start[end + 1..];
+                    continue;
+                }
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+                rest = &after_start[end + 1..];
+            } else {
+                // Stray '%' before a path separator or empty '%%': preserve this '%'
+                // and keep scanning so any later valid %VAR% still expands.
+                out.push('%');
+                rest = after_start;
+            }
+        } else {
+            out.push('%');
+            rest = after_start;
+            break;
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1331,7 +1913,7 @@ unsafe fn reg_read_string(hkey: HKEY, name: PCWSTR) -> Option<String> {
     let mut ty = REG_VALUE_TYPE(0);
     let mut size = 0u32;
     if RegQueryValueExW(hkey, name, None, Some(&mut ty), None, Some(&mut size)).is_err()
-        || ty != REG_SZ
+        || !matches!(ty, REG_SZ | REG_EXPAND_SZ)
         || size < 2
     {
         return None;
@@ -1350,7 +1932,12 @@ unsafe fn reg_read_string(hkey: HKEY, name: PCWSTR) -> Option<String> {
         return None;
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..end]))
+    let value = String::from_utf16_lossy(&buf[..end]);
+    if ty == REG_EXPAND_SZ {
+        Some(expand_env_vars(&value))
+    } else {
+        Some(value)
+    }
 }
 
 unsafe fn reg_read_dword(hkey: HKEY, name: PCWSTR) -> Option<u32> {
@@ -1409,16 +1996,146 @@ unsafe fn reg_read_binary_with_limit(
     }
 }
 
+const DRIVE_FIXED: u32 = 3;
+
+fn normalize_exe_path_lexical(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = s[1..s.len() - 1].trim();
+    }
+    let mut owned = if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\??\")) {
+        rest.to_string()
+    } else {
+        s.to_string()
+    };
+
+    if owned.contains('/') {
+        owned = owned.replace('/', "\\");
+    }
+
+    let is_unc = owned.starts_with(r"\\");
+    let mut collapsed = String::with_capacity(owned.len());
+    if is_unc {
+        collapsed.push_str(r"\\");
+    }
+    let body = if is_unc {
+        owned.trim_start_matches('\\')
+    } else {
+        owned.as_str()
+    };
+    let mut prev_sep = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                collapsed.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_sep = false;
+        }
+    }
+
+    while collapsed.len() > 3 && collapsed.ends_with('\\') {
+        collapsed.pop();
+    }
+    collapsed
+}
+
+fn is_local_fixed_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    let root = [bytes[0].to_ascii_uppercase() as u16, b':' as u16, b'\\' as u16, 0];
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+}
+
+/// Extracts a 48px icon only for executables on local fixed drives, avoiding UI-thread
+/// stalls on offline UNC shares, mapped network drives, or removable media.
+pub fn extract_tray_icon_if_local(exe_path: &str) -> Option<RawIcon> {
+    let normalized = normalize_exe_path_lexical(exe_path);
+    if !is_local_fixed_drive_path(&normalized) {
+        return None;
+    }
+    extract_icon(&normalized, 48)
+}
+
+fn expand_long_path(path: &str) -> String {
+    if !path.contains('~') || !is_local_fixed_drive_path(path) {
+        return path.to_string();
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let required = GetLongPathNameW(PCWSTR(wide.as_ptr()), None);
+        if required == 0 {
+            return path.to_string();
+        }
+        let mut out = vec![0u16; required as usize + 1];
+        let written = GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut out));
+        if written == 0 || written as usize >= out.len() {
+            return path.to_string();
+        }
+        String::from_utf16_lossy(&out[..written as usize])
+    }
+}
+
+fn normalize_exe_path(raw: &str) -> String {
+    let cleaned = normalize_exe_path_lexical(raw);
+    expand_long_path(&cleaned)
+}
+
+fn canonical_exe_key(normalized: &str) -> Option<String> {
+    if normalized.is_empty() || !is_local_fixed_drive_path(normalized) {
+        return None;
+    }
+    let canon = std::fs::canonicalize(normalized).ok()?;
+    Some(normalize_exe_path_lexical(&canon.to_string_lossy()).to_ascii_lowercase())
+}
+
+fn exe_paths_match(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let na = normalize_exe_path(a);
+    let nb = normalize_exe_path(b);
+    if na.eq_ignore_ascii_case(&nb) {
+        return true;
+    }
+    let fa = Path::new(&na).file_name().and_then(|s| s.to_str());
+    let fb = Path::new(&nb).file_name().and_then(|s| s.to_str());
+    if !fa
+        .zip(fb)
+        .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+    {
+        return false;
+    }
+    let ca = canonical_exe_key(&na).unwrap_or_else(|| na.to_ascii_lowercase());
+    let cb = canonical_exe_key(&nb).unwrap_or_else(|| nb.to_ascii_lowercase());
+    ca == cb
+}
+
 fn resolve_known_folder_path(
     raw: &str,
     cache: &mut HashMap<String, Option<String>>,
 ) -> Option<String> {
-    if !raw.starts_with('{') {
-        return Some(raw.to_string());
+    let expanded = if raw.contains('%') {
+        expand_env_vars(raw)
+    } else {
+        raw.to_string()
+    };
+    let trimmed = expanded.trim();
+    if !trimmed.starts_with('{') {
+        return Some(normalize_exe_path(trimmed));
     }
-    let end = raw.find('}')?;
-    let guid_str = &raw[1..end];
-    let rel = raw[end + 1..].trim_start_matches(['\\', '/']);
+    let end = trimmed.find('}')?;
+    let guid_str = &trimmed[1..end];
+    let rel = trimmed[end + 1..].trim_start_matches(['\\', '/']);
 
     let base = cache
         .entry(guid_str.to_ascii_lowercase())
@@ -1433,7 +2150,8 @@ fn resolve_known_folder_path(
         })
         .clone()?;
 
-    Some(format!("{}\\{}", base.trim_end_matches('\\'), rel))
+    let joined = format!("{}\\{}", base.trim_end_matches(['\\', '/']), rel);
+    Some(normalize_exe_path(&joined))
 }
 
 fn parse_guid(s: &str) -> Option<GUID> {
@@ -1465,7 +2183,11 @@ fn running_process_paths(wanted_names: &HashSet<String>) -> HashSet<String> {
                 let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
                 if entry.th32ProcessID != 0 && wanted_names.contains(&exe_name) {
                     if let Some(full) = query_exe_for_pid(entry.th32ProcessID) {
-                        paths.insert(full.to_ascii_lowercase());
+                        let normalized = normalize_exe_path(&full);
+                        if let Some(canon) = canonical_exe_key(&normalized) {
+                            paths.insert(canon);
+                        }
+                        paths.insert(normalized.to_ascii_lowercase());
                     }
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
@@ -1478,10 +2200,10 @@ fn running_process_paths(wanted_names: &HashSet<String>) -> HashSet<String> {
     paths
 }
 
-fn query_exe_for_pid(pid: u32) -> Option<String> {
+fn query_exe_for_pid_lexical(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 520];
+        let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
             h,
@@ -1492,11 +2214,17 @@ fn query_exe_for_pid(pid: u32) -> Option<String> {
         .is_ok();
         let _ = CloseHandle(h);
         if ok && len > 0 {
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
+            Some(normalize_exe_path_lexical(&String::from_utf16_lossy(
+                &buf[..len as usize],
+            )))
         } else {
             None
         }
     }
+}
+
+fn query_exe_for_pid(pid: u32) -> Option<String> {
+    query_exe_for_pid_lexical(pid).map(|p| expand_long_path(&p))
 }
 
 fn is_excluded_tray_exe(file_name_lower: &str) -> bool {
@@ -1569,13 +2297,22 @@ unsafe fn find_overflow_tray_toolbar() -> Option<HWND> {
 fn attach_toolbar_target(apps: &mut [TrayAppItem], exe_path: &str, data: &TrayData) -> bool {
     let Some(app) = apps
         .iter_mut()
-        .find(|a| a.exe_path.eq_ignore_ascii_case(exe_path))
+        .find(|a| exe_paths_match(&a.exe_path, exe_path))
     else {
         return false;
     };
-    // Multiple icons can share an executable. Prefer the first usable callback.
+    // Multiple icons can share an executable. Prefer the first usable callback
+    // whose window belongs to the tile's existing owner PID (when known).
     if app.native_target.is_none() {
-        app.native_target = data.native_target(exe_path);
+        if let Some(target) = data.native_target(exe_path) {
+            let pid = window_pid(target.hwnd);
+            if app.target_pid.is_none_or(|owner| pid != 0 && owner == pid) {
+                if app.target_pid.is_none() && pid != 0 {
+                    app.target_pid = Some(pid);
+                }
+                app.native_target = Some(target);
+            }
+        }
     }
     true
 }
@@ -1722,10 +2459,11 @@ fn collect_toolbar_tray_apps(
                     .to_string()
             };
 
-            let icon_raw = extract_icon(&exe_path, 48);
+            let icon_raw = extract_tray_icon_if_local(&exe_path);
             apps.push(TrayAppItem {
                 id: exe_path.to_ascii_lowercase(),
                 native_target: tray_data.native_target(&exe_path),
+                target_pid: (app_pid != 0).then_some(app_pid),
                 name,
                 exe_path,
                 icon_png: None,
@@ -1909,6 +2647,8 @@ fn rot13_decode_utf16(units: &[u16]) -> String {
 mod tests {
     use super::*;
 
+    static LIVE_PROXY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     const APP_PATH: &str = r"C:\Apps\Example.exe";
     const BUTTON: TrayData = TrayData {
         hwnd: 123,
@@ -2059,6 +2799,7 @@ mod tests {
 
     #[test]
     fn live_proxy_excludes_itself_and_releases_window_and_class() {
+        let _guard = LIVE_PROXY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Avoid requesting desktop-wide re-registration during routine tests.
         let explorer = find_explorer_shell_tray_wnd();
         for attempt in 0..2 {
@@ -2228,6 +2969,7 @@ mod tests {
             icon_png: None,
             icon_raw: None,
             native_target: BUTTON.native_target(APP_PATH),
+            target_pid: None,
         }];
         let valid = capture(r"c:\APPS\EXAMPLE.exe", WM_USER + 1, 4, false);
         merge_proxy_targets(
@@ -2326,6 +3068,7 @@ mod tests {
             icon_png: None,
             icon_raw: None,
             native_target: None,
+            target_pid: None,
         }];
         assert!(!attach_toolbar_target(
             &mut apps,
@@ -2610,5 +3353,918 @@ mod tests {
             decide_tray_open(None, None, None),
             TrayOpenPlan::LaunchExecutable
         );
+    }
+
+    #[test]
+    fn parse_tray_update_handles_v1_v2_v3_v4_and_win11_extended_packets() {
+        // V1 (152 bytes) with NIF_TIP (64 UTF-16 code units)
+        let mut v1 = vec![0u8; 8 + 152];
+        v1[0..4].copy_from_slice(&TRAY_SIGNATURE.to_le_bytes());
+        v1[4..8].copy_from_slice(&NIM_ADD.0.to_le_bytes());
+        v1[8..12].copy_from_slice(&152u32.to_le_bytes());
+        v1[12..16].copy_from_slice(&0x1234u32.to_le_bytes());
+        v1[16..20].copy_from_slice(&0x404u32.to_le_bytes());
+        v1[20..24].copy_from_slice(&(NIF_MESSAGE.0 | NIF_TIP.0).to_le_bytes());
+        v1[24..28].copy_from_slice(&(WM_USER + 4).to_le_bytes());
+        let ahk_tip: Vec<u16> = "script.ahk\0".encode_utf16().collect();
+        for (i, u) in ahk_tip.iter().enumerate() {
+            v1[32 + i * 2..32 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        let parsed_v1 = parse_tray_update(&v1).expect("V1 152B packet");
+        assert_eq!(parsed_v1.key, IconKey::Window(0x1234, 0x404));
+        assert_eq!(parsed_v1.callback, Some(WM_USER + 4));
+        assert_eq!(parsed_v1.tooltip.as_deref(), Some("script.ahk"));
+
+        // Intermediate padded V1 size (168 bytes) with NIF_TIP must not be dropped
+        let mut v1_padded = vec![0u8; 8 + 168];
+        v1_padded[..8 + 152].copy_from_slice(&v1);
+        v1_padded[8..12].copy_from_slice(&168u32.to_le_bytes());
+        let parsed_padded = parse_tray_update(&v1_padded).expect("V1 168B packet");
+        assert_eq!(parsed_padded.tooltip.as_deref(), Some("script.ahk"));
+
+        // V2 (936B), V3 (952B), V4 (956B), and Windows 11 1484B trailing-path packet
+        for (nid_size, total_len, flags) in [
+            (936usize, 8 + 936, NIF_MESSAGE.0 | NIF_TIP.0 | NIF_STATE.0),
+            (
+                952,
+                8 + 952,
+                NIF_MESSAGE.0 | NIF_TIP.0 | NIF_STATE.0 | NIF_GUID.0,
+            ),
+            (
+                956,
+                8 + 956,
+                NIF_MESSAGE.0 | NIF_TIP.0 | NIF_STATE.0 | NIF_GUID.0,
+            ),
+            (
+                956,
+                1484,
+                NIF_MESSAGE.0 | NIF_TIP.0 | NIF_STATE.0 | NIF_GUID.0,
+            ),
+        ] {
+            let mut pkt = vec![0u8; total_len];
+            pkt[0..4].copy_from_slice(&TRAY_SIGNATURE.to_le_bytes());
+            pkt[4..8].copy_from_slice(&NIM_ADD.0.to_le_bytes());
+            pkt[8..12].copy_from_slice(&(nid_size as u32).to_le_bytes());
+            pkt[12..16].copy_from_slice(&0x5555u32.to_le_bytes());
+            pkt[16..20].copy_from_slice(&9u32.to_le_bytes());
+            pkt[20..24].copy_from_slice(&flags.to_le_bytes());
+            pkt[24..28].copy_from_slice(&(WM_USER + 9).to_le_bytes());
+            for (i, u) in ahk_tip.iter().enumerate() {
+                pkt[32 + i * 2..32 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            if flags & NIF_GUID.0 != 0 {
+                pkt[8 + GUID_OFFSET..8 + GUID_OFFSET + 16].fill(0x5A);
+            }
+            let parsed = parse_tray_update(&pkt).expect("valid V2/V3/V4 packet");
+            assert_eq!(parsed.callback, Some(WM_USER + 9));
+            assert_eq!(parsed.tooltip.as_deref(), Some("script.ahk"));
+        }
+
+        // NIF_TIP with truncated struct (<152 bytes) is rejected safely
+        let mut short_tip = vec![0u8; 8 + 100];
+        short_tip[0..4].copy_from_slice(&TRAY_SIGNATURE.to_le_bytes());
+        short_tip[4..8].copy_from_slice(&NIM_ADD.0.to_le_bytes());
+        short_tip[8..12].copy_from_slice(&100u32.to_le_bytes());
+        short_tip[20..24].copy_from_slice(&NIF_TIP.0.to_le_bytes());
+        assert!(parse_tray_update(&short_tip).is_none());
+    }
+
+    #[test]
+    fn multi_script_same_exe_icons_are_preserved_with_unique_ids_and_targets() {
+        let ahk = r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe";
+        let t1 = NativeTrayTarget {
+            hwnd: 0x1001,
+            u_id: 0x404,
+            callback_msg: WM_USER + 4,
+            version: 0,
+        };
+        let t2 = NativeTrayTarget {
+            hwnd: 0x2002,
+            u_id: 0x404,
+            callback_msg: WM_USER + 4,
+            version: 0,
+        };
+        let icon1 = CapturedIcon {
+            target: t1.clone(),
+            pid: 101,
+            exe_path: ahk.into(),
+            tooltip: "shortcuts.ahk".into(),
+            hidden: false,
+        };
+        let icon2 = CapturedIcon {
+            target: t2.clone(),
+            pid: 202,
+            exe_path: ahk.into(),
+            tooltip: "remaps.ahk".into(),
+            hidden: false,
+        };
+
+        // Case 1: Single registry entry (no InitialTooltip -> fallback stem) + 2 live scripts
+        let mut apps = vec![TrayAppItem {
+            id: ahk.to_ascii_lowercase(),
+            name: "AutoHotkey64".into(),
+            exe_path: ahk.into(),
+            icon_png: None,
+            icon_raw: None,
+            native_target: None,
+            target_pid: None,
+        }];
+        merge_proxy_targets(&mut apps, vec![icon1.clone(), icon2.clone()]);
+        assert_eq!(apps.len(), 2);
+        assert_ne!(apps[0].id, apps[1].id);
+        let names: HashSet<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains("shortcuts.ahk"));
+        assert!(names.contains("remaps.ahk"));
+        let targets: HashSet<isize> = apps
+            .iter()
+            .filter_map(|a| a.native_target.as_ref().map(|t| t.hwnd))
+            .collect();
+        assert!(targets.contains(&0x1001));
+        assert!(targets.contains(&0x2002));
+        let pids: HashSet<u32> = apps.iter().filter_map(|a| a.target_pid).collect();
+        assert!(pids.contains(&101));
+        assert!(pids.contains(&202));
+
+        // Case 2: No registry entry yet + 2 live scripts (including one with invalid callback_msg)
+        // must still preserve target_pid independently of native_target.
+        let mut invalid_cb_icon = icon2.clone();
+        invalid_cb_icon.target.callback_msg = WM_CLOSE;
+        let mut invalid_apps = Vec::new();
+        merge_proxy_targets(&mut invalid_apps, vec![icon1.clone(), invalid_cb_icon]);
+        assert_eq!(invalid_apps.len(), 2);
+        let invalid_tile = invalid_apps
+            .iter()
+            .find(|a| a.name == "remaps.ahk")
+            .expect("remaps.ahk tile");
+        assert_eq!(invalid_tile.native_target, None);
+        assert_eq!(invalid_tile.target_pid, Some(202));
+
+        // Case 3: No registry entry yet + 2 valid live scripts -> both appear with distinct IDs
+        let mut empty_apps = Vec::new();
+        merge_proxy_targets(&mut empty_apps, vec![icon1, icon2]);
+        assert_eq!(empty_apps.len(), 2);
+        assert_ne!(empty_apps[0].id, empty_apps[1].id);
+        assert_eq!(empty_apps[0].name, "remaps.ahk");
+        assert_eq!(empty_apps[1].name, "shortcuts.ahk");
+        assert_eq!(empty_apps[0].native_target, Some(t2));
+        assert_eq!(empty_apps[0].target_pid, Some(202));
+        assert_eq!(empty_apps[1].native_target, Some(t1));
+        assert_eq!(empty_apps[1].target_pid, Some(101));
+    }
+
+    #[test]
+    fn path_normalization_handles_env_verbatim_slashes_short_paths_and_icon_headers() {
+        assert_eq!(
+            normalize_exe_path(r#"  "\\?\C:/Program Files//AutoHotkey/v2/AutoHotkey64.exe"  "#),
+            r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe"
+        );
+        assert_eq!(
+            normalize_exe_path(r"\\?\UNC\server\share\Tools\app.exe"),
+            r"\\server\share\Tools\app.exe"
+        );
+
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let expanded = expand_env_vars(r"%SystemRoot%\System32\notepad.exe");
+        assert!(
+            expanded.eq_ignore_ascii_case(&format!(r"{system_root}\System32\notepad.exe")),
+            "expanded={expanded}"
+        );
+        assert_eq!(
+            expand_env_vars(r"%CHALZDOCK_NONEXISTENT_ENV_999%\app.exe"),
+            r"%CHALZDOCK_NONEXISTENT_ENV_999%\app.exe"
+        );
+
+        let mut folder_cache = HashMap::new();
+        let resolved_env =
+            resolve_known_folder_path(r"%SystemRoot%/System32/notepad.exe", &mut folder_cache)
+                .expect("resolve %SystemRoot%");
+        assert!(resolved_env.eq_ignore_ascii_case(&format!(r"{system_root}\System32\notepad.exe")));
+
+        // Verify valid PNG / BMP headers accepted and corrupt blobs rejected
+        let mut valid_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        valid_png.extend_from_slice(&[0u8; 24]);
+        assert!(has_supported_icon_image_header(&valid_png));
+        assert!(!has_supported_icon_image_header(&[0xDE; 32]));
+        assert!(!has_supported_icon_image_header(&valid_png[..12]));
+
+        // Verify live 8.3 short path expansion on Windows (if filesystem has 8.3 names enabled)
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        let pf_wide: Vec<u16> = pf.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut short_buf = [0u16; 260];
+        let short_len = unsafe {
+            windows::Win32::Storage::FileSystem::GetShortPathNameW(
+                PCWSTR(pf_wide.as_ptr()),
+                Some(&mut short_buf),
+            )
+        };
+        if short_len > 0 && (short_len as usize) < short_buf.len() {
+            let short_pf = String::from_utf16_lossy(&short_buf[..short_len as usize]);
+            if short_pf.contains('~') {
+                assert!(
+                    normalize_exe_path(&short_pf).eq_ignore_ascii_case(&pf),
+                    "8.3 short path {short_pf} must expand to {pf}"
+                );
+                assert!(exe_paths_match(&short_pf, &pf));
+            }
+        }
+
+        // Verify candidates_to_tray_apps_with_running matches normalized paths and drops invalid snapshots
+        let running: HashSet<String> = [r"c:\program files\autohotkey\v2\autohotkey64.exe".into()]
+            .into_iter()
+            .collect();
+        let apps = candidates_to_tray_apps_with_running(
+            vec![RegCandidate {
+                exe_path: r"\\?\C:/Program Files/AutoHotkey/v2/AutoHotkey64.exe".into(),
+                file_name_lower: "autohotkey64.exe".into(),
+                tooltip: "MyScript.ahk".into(),
+                snapshot_png: Some(vec![0x11; 32]), // corrupt non-image blob
+                is_promoted: false,
+            }],
+            &running,
+        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "MyScript.ahk");
+        assert_eq!(apps[0].exe_path, r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe");
+        assert!(apps[0].icon_png.is_none());
+    }
+
+    #[test]
+    fn live_message_only_window_receives_taskbar_created_discovery() {
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+
+        unsafe {
+            let msg_hwnd = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .expect("create HWND_MESSAGE window");
+
+            let own_pid = std::process::id();
+            let sent = post_taskbar_created_to_message_windows(
+                *TASKBAR_CREATED,
+                Some(own_pid),
+                &[],
+            );
+            assert!(sent >= 1, "expected at least 1 message-only window notified");
+
+            let mut msg = MSG::default();
+            let received = PeekMessageW(
+                &mut msg,
+                msg_hwnd,
+                *TASKBAR_CREATED,
+                *TASKBAR_CREATED,
+                PM_REMOVE,
+            )
+            .as_bool();
+            let _ = DestroyWindow(msg_hwnd);
+            assert!(
+                received,
+                "HWND_MESSAGE window must receive targeted TaskbarCreated message"
+            );
+        }
+    }
+
+    #[test]
+    fn live_proxy_captures_ansi_and_v1_wide_and_hwnd_message_shell_notify_icons() {
+        use windows::Win32::UI::Shell::{
+            Shell_NotifyIconA, Shell_NotifyIconW, NOTIFYICONDATAA, NOTIFYICONDATAW,
+        };
+
+        let _guard = LIVE_PROXY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Spawn an isolated proxy without desktop-wide broadcast; verify Shell_NotifyIconW (V1 & V4),
+        // Shell_NotifyIconA (ANSI), and HWND_MESSAGE registrations all capture cleanly via WM_COPYDATA.
+        let proxy = TrayProxyService::spawn(false).expect("start test tray proxy");
+        unsafe {
+            let msg_hwnd = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .expect("create HWND_MESSAGE tray window");
+
+            // 1. Wide V4 on HWND_MESSAGE with NIM_ADD (tip only) then NIM_MODIFY (add callback)
+            let mut wide = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: msg_hwnd,
+                uID: 0x404,
+                uFlags: NIF_TIP,
+                ..Default::default()
+            };
+            let tip_w: Vec<u16> = "ahk-msg.ahk\0".encode_utf16().collect();
+            wide.szTip[..tip_w.len()].copy_from_slice(&tip_w);
+            let _ = Shell_NotifyIconW(NIM_ADD, &wide);
+
+            wide.uFlags = NIF_MESSAGE;
+            wide.uCallbackMessage = WM_USER + 4;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &wide);
+
+            // 2. ANSI Shell_NotifyIconA on the same HWND_MESSAGE with a distinct uID
+            let mut ansi = NOTIFYICONDATAA {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAA>() as u32,
+                hWnd: msg_hwnd,
+                uID: 0x405,
+                uFlags: NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: WM_USER + 5,
+                ..Default::default()
+            };
+            for (dst, &src) in ansi.szTip.iter_mut().zip(b"ansi-script.ahk\0") {
+                *dst = src as i8;
+            }
+            let _ = Shell_NotifyIconA(NIM_ADD, &ansi);
+
+            let key_w = IconKey::Window(msg_hwnd.0 as isize, 0x404);
+            let key_a = IconKey::Window(msg_hwnd.0 as isize, 0x405);
+            let (cap_w, cap_a) = {
+                let icons = PROXY_ICONS.lock().unwrap();
+                (icons.get(&key_w).cloned(), icons.get(&key_a).cloned())
+            };
+
+            let _ = Shell_NotifyIconW(NIM_DELETE, &wide);
+            let _ = Shell_NotifyIconA(NIM_DELETE, &ansi);
+            let _ = DestroyWindow(msg_hwnd);
+            drop(proxy);
+
+            let w_icon = cap_w.expect("captured HWND_MESSAGE Shell_NotifyIconW");
+            assert_eq!(w_icon.tooltip, "ahk-msg.ahk");
+            assert_eq!(w_icon.target.callback_msg, WM_USER + 4);
+
+            let a_icon = cap_a.expect("captured Shell_NotifyIconA");
+            assert_eq!(a_icon.tooltip, "ansi-script.ahk");
+            assert_eq!(a_icon.target.callback_msg, WM_USER + 5);
+
+            // Verify GUID NIM_ADD with data.hWnd == 0 is NOT accepted (no unauthenticated wParam trust),
+            // whereas GUID NIM_MODIFY with data.hWnd == 0 updates an already-known GUID entry.
+            let mut zero_guid_add = tray_packet(NIM_ADD, NIF_GUID.0 | NIF_MESSAGE.0);
+            zero_guid_add[12..16].fill(0);
+            let cds = COPYDATASTRUCT {
+                dwData: 1,
+                cbData: zero_guid_add.len() as u32,
+                lpData: zero_guid_add.as_mut_ptr() as *mut c_void,
+            };
+            PROXY_STOPPING.store(false, Ordering::Relaxed);
+            let _ = inspect_copy_data(LPARAM(&cds as *const COPYDATASTRUCT as isize));
+            let guid_key = IconKey::Guid([9; 16]);
+            assert!(
+                PROXY_ICONS.lock().unwrap().remove(&guid_key).is_none(),
+                "GUID NIM_ADD with data.hWnd == 0 must not insert an unauthenticated entry"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_hwnd_non_guid_packets_rejected_and_known_guid_modify_preserved() {
+        for message in [NIM_ADD, NIM_MODIFY, NIM_DELETE, NIM_SETVERSION] {
+            let mut non_guid = tray_packet(message, NIF_MESSAGE.0);
+            non_guid[12..16].fill(0); // data.hWnd == 0 without NIF_GUID
+            assert!(
+                parse_tray_update(&non_guid).is_none(),
+                "non-GUID packet {message:?} with hwnd==0 must be rejected"
+            );
+        }
+
+        // Known GUID entry accepts hwnd==0 on NIM_MODIFY/NIM_SETVERSION/NIM_DELETE
+        // while preserving its original real target.hwnd and pid.
+        let mut icons = IconTable::new();
+        let add = parse_tray_update(&tray_packet(NIM_ADD, NIF_GUID.0 | NIF_MESSAGE.0)).unwrap();
+        let key = IconKey::Guid([9; 16]);
+        let orig_hwnd = add.hwnd;
+        apply_tray_update(&mut icons, add, 77, |_| Some(APP_PATH.into()));
+        assert_eq!(icons[&key].target.hwnd, orig_hwnd);
+        assert_eq!(icons[&key].pid, 77);
+
+        let mut modify_zero = tray_packet(NIM_MODIFY, NIF_GUID.0 | NIF_TIP.0);
+        modify_zero[12..16].fill(0);
+        modify_zero[32..36].copy_from_slice(&[b'O', 0, b'K', 0]);
+        apply_tray_update(
+            &mut icons,
+            parse_tray_update(&modify_zero).unwrap(),
+            0,
+            |_| unreachable!(),
+        );
+        assert_eq!(icons[&key].target.hwnd, orig_hwnd);
+        assert_eq!(icons[&key].pid, 77);
+        assert_eq!(icons[&key].tooltip, "OK");
+
+        // Fresh GUID NIM_ADD with hwnd==0 and pid==0 must not clobber or create entries
+        let mut bad_add = tray_packet(NIM_ADD, NIF_GUID.0 | NIF_MESSAGE.0);
+        bad_add[12..16].fill(0);
+        apply_tray_update(
+            &mut icons,
+            parse_tray_update(&bad_add).unwrap(),
+            0,
+            |_| unreachable!(),
+        );
+        assert_eq!(icons[&key].target.hwnd, orig_hwnd);
+        assert_eq!(icons[&key].pid, 77);
+    }
+
+    #[test]
+    fn multi_script_open_and_force_stop_scoping_prevents_sibling_crosstalk() {
+        let t1 = NativeTrayTarget {
+            hwnd: 0x1001,
+            u_id: 0x404,
+            callback_msg: WM_USER + 4,
+            version: 0,
+        };
+        let t2 = NativeTrayTarget {
+            hwnd: 0x2002,
+            u_id: 0x404,
+            callback_msg: WM_USER + 4,
+            version: 0,
+        };
+        let t2_recreated = NativeTrayTarget {
+            hwnd: 0x2009,
+            u_id: 0x404,
+            callback_msg: WM_USER + 4,
+            version: 0,
+        };
+
+        // Explicit live target locks open scope strictly to its verified PID (202)
+        let scope = select_tray_open_scope(Some(&t2), Some(202), Some(202), &[]);
+        assert_eq!(
+            scope,
+            TrayOpenScope::PidScoped {
+                pid: 202,
+                target: Some(t2.clone()),
+            }
+        );
+        // Proxy icon with target_pid but no valid native_target stays strictly PID-scoped
+        assert_eq!(
+            select_tray_open_scope(None, Some(202), Some(202), &[(101, t1.clone())]),
+            TrayOpenScope::PidScoped {
+                pid: 202,
+                target: None,
+            }
+        );
+        assert!(!should_consider_window_for_scope(101, Some(202)));
+        assert!(should_consider_window_for_scope(202, Some(202)));
+        assert!(should_consider_window_for_scope(101, None));
+
+        // Stale-target retry under PID 202 NEVER picks sibling PID 101, only PID 202
+        assert_eq!(
+            select_retry_target_for_scope(Some(202), &t2, &[(101, t1.clone())]),
+            None
+        );
+        assert_eq!(
+            select_retry_target_for_scope(
+                Some(202),
+                &t2,
+                &[(101, t1.clone()), (202, t2_recreated.clone())],
+            ),
+            Some(t2_recreated)
+        );
+
+        // Two callback-less scripts sharing one exe must still populate distinct proxy PIDs and
+        // block launching a third interpreter instance.
+        let ahk_path = r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe";
+        let callbackless_snapshot = vec![
+            CapturedIcon {
+                target: NativeTrayTarget {
+                    hwnd: 0x3001,
+                    u_id: 1,
+                    callback_msg: 0,
+                    version: 0,
+                },
+                pid: 101,
+                exe_path: ahk_path.into(),
+                tooltip: "script_a.ahk".into(),
+                hidden: false,
+            },
+            CapturedIcon {
+                target: NativeTrayTarget {
+                    hwnd: 0x3002,
+                    u_id: 1,
+                    callback_msg: 0,
+                    version: 0,
+                },
+                pid: 202,
+                exe_path: ahk_path.into(),
+                tooltip: "script_b.ahk".into(),
+                hidden: false,
+            },
+        ];
+        let pids = live_proxy_pids_for_exe_from_snapshot(&callbackless_snapshot, ahk_path);
+        assert_eq!(pids, HashSet::from([101, 202]));
+        assert!(!allow_launch_fallback_for_pids(Some(101), true, &pids));
+        assert!(allow_launch_fallback_for_pids(
+            Some(101),
+            true,
+            &HashSet::from([101])
+        ));
+
+        // Callback-less proxy icon merging onto a toolbar item must clear any toolbar callback
+        // belonging to a different PID, while keeping a callback owned by the same PID.
+        let mut mismatched_target = Some(t1.clone());
+        preserve_matching_native_target(&mut mismatched_target, 202, |hwnd| {
+            if hwnd == t1.hwnd { 101 } else { 0 }
+        });
+        assert_eq!(mismatched_target, None);
+
+        let mut matching_target = Some(t2.clone());
+        preserve_matching_native_target(&mut matching_target, 202, |hwnd| {
+            if hwnd == t2.hwnd { 202 } else { 0 }
+        });
+        assert_eq!(matching_target, Some(t2.clone()));
+
+        // Hidden-only merge must NEVER attach a sibling PID's hidden callback onto a tile
+        // already owned by PID 101 (both via direct helper and via full merge_proxy_targets).
+        let hidden_sibling = CapturedIcon {
+            target: t2.clone(),
+            pid: 202,
+            exe_path: ahk_path.into(),
+            tooltip: "script_b.ahk".into(),
+            hidden: true,
+        };
+        let hidden_owner = CapturedIcon {
+            target: t1.clone(),
+            pid: 101,
+            exe_path: ahk_path.into(),
+            tooltip: "script_a.ahk".into(),
+            hidden: true,
+        };
+        let mut owned_app = TrayAppItem {
+            id: ahk_path.to_ascii_lowercase(),
+            name: "AutoHotkey64".into(),
+            exe_path: ahk_path.into(),
+            icon_png: None,
+            icon_raw: None,
+            native_target: None,
+            target_pid: Some(101),
+        };
+        merge_hidden_proxy_icon(&mut owned_app, std::slice::from_ref(&hidden_sibling), |_| 0);
+        assert_eq!(owned_app.target_pid, Some(101));
+        assert_eq!(
+            owned_app.native_target, None,
+            "PID 202 hidden callback must never attach to PID 101 tile"
+        );
+        // Full merge_proxy_targets branch with only PID 202 hidden icon
+        let mut apps = vec![owned_app.clone()];
+        merge_proxy_targets_with_canonicalizer(
+            &mut apps,
+            vec![hidden_sibling.clone()],
+            |_| None,
+        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].target_pid, Some(101));
+        assert_eq!(apps[0].native_target, None);
+        // When PID 101's own hidden icon is present alongside PID 202's, only PID 101 attaches
+        let mut apps_both = vec![owned_app];
+        merge_proxy_targets_with_canonicalizer(
+            &mut apps_both,
+            vec![hidden_sibling, hidden_owner],
+            |_| None,
+        );
+        assert_eq!(apps_both[0].target_pid, Some(101));
+        assert_eq!(apps_both[0].native_target, Some(t1.clone()));
+
+        // Selected script #2 exited leaving 1 surviving sibling (#1): MUST abort instead of
+        // activating the surviving sibling (both with native_target and with target_pid-only).
+        assert_eq!(
+            select_tray_open_scope(Some(&t2), Some(202), None, &[(101, t1.clone())]),
+            TrayOpenScope::AbortStaleTarget
+        );
+        assert_eq!(
+            select_tray_open_scope(None, Some(202), None, &[(101, t1.clone())]),
+            TrayOpenScope::AbortStaleTarget
+        );
+        assert_eq!(
+            select_tray_open_scope(
+                Some(&t2),
+                Some(202),
+                None,
+                &[(101, t1.clone()), (303, t2.clone())],
+            ),
+            TrayOpenScope::AbortStaleTarget
+        );
+
+        // Registry-only tile (no native_target and no target_pid) uses EXE-wide wake (Issue #5)
+        assert_eq!(
+            select_tray_open_scope(None, None, None, &[(101, t1.clone())]),
+            TrayOpenScope::ExeWide {
+                target: Some(t1.clone()),
+            }
+        );
+
+        // Force-stop with specific live target kills ONLY that verified PID
+        assert_eq!(
+            decide_force_stop_scope(Some(&t2), Some(202), Some(202), 999),
+            ForceStopScope::SinglePid(202)
+        );
+        // Force-stop with target_pid only (native_target == None) kills ONLY that PID
+        assert_eq!(
+            decide_force_stop_scope(None, Some(202), Some(202), 999),
+            ForceStopScope::SinglePid(202)
+        );
+        // Force-stop with stale specific target or exited target_pid aborts instead of killing siblings
+        assert_eq!(
+            decide_force_stop_scope(Some(&t2), Some(202), None, 999),
+            ForceStopScope::AbortStaleTarget
+        );
+        assert_eq!(
+            decide_force_stop_scope(None, Some(202), None, 999),
+            ForceStopScope::AbortStaleTarget
+        );
+        // Force-stop without specific target identity uses EXE-wide path-verified sweep
+        assert_eq!(
+            decide_force_stop_scope(None, None, None, 999),
+            ForceStopScope::ExeWide
+        );
+
+        // EXE-wide force-stop NEVER kills unverified processes when query_exe_for_pid fails
+        let ahk = r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe";
+        assert!(!should_terminate_process_for_exe(
+            202,
+            999,
+            "autohotkey64.exe",
+            "autohotkey64.exe",
+            None,
+            ahk,
+        ));
+        assert!(!should_terminate_process_for_exe(
+            202,
+            999,
+            "autohotkey64.exe",
+            "autohotkey64.exe",
+            Some(r"D:\Other\AutoHotkey64.exe"),
+            ahk,
+        ));
+        assert!(should_terminate_process_for_exe(
+            202,
+            999,
+            "autohotkey64.exe",
+            "autohotkey64.exe",
+            Some(ahk),
+            ahk,
+        ));
+    }
+
+    #[test]
+    fn junction_alias_merges_without_duplication_and_drive_guard_skips_unc() {
+        assert!(!is_local_fixed_drive_path(r"\\server\share\App\tool.exe"));
+        assert!(!is_local_fixed_drive_path(r"relative\tool.exe"));
+        assert!(
+            extract_tray_icon_if_local(r"\\nonexistent-offline-host\share\app.exe").is_none(),
+            "UNC paths must immediately return None without touching the network"
+        );
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        assert!(is_local_fixed_drive_path(&format!(
+            r"{system_root}\System32\notepad.exe"
+        )));
+
+        // Stray '%' before a valid %SystemRoot% still expands cleanly
+        assert!(expand_env_vars(r"C:\100%\%SystemRoot%\notepad.exe")
+            .eq_ignore_ascii_case(&format!(r"C:\100%\{system_root}\notepad.exe")));
+
+        // Pure deterministic canonical-alias merge test (independent of filesystem state)
+        let fake_alias = r"C:\Scoop\apps\ahk\current\AutoHotkey64.exe";
+        let fake_real = r"C:\Scoop\apps\ahk\2.0.19\AutoHotkey64.exe";
+        let pure_canon = |p: &str| {
+            let lower = p.to_ascii_lowercase();
+            if lower == fake_alias.to_ascii_lowercase() || lower == fake_real.to_ascii_lowercase() {
+                Some(fake_real.to_ascii_lowercase())
+            } else {
+                None
+            }
+        };
+        let pure_target = NativeTrayTarget {
+            hwnd: 0x4040,
+            u_id: 0x404,
+            callback_msg: WM_USER + 4,
+            version: 0,
+        };
+        for (reg_path, proxy_path) in [(fake_alias, fake_real), (fake_real, fake_alias)] {
+            let mut pure_apps = vec![TrayAppItem {
+                id: reg_path.to_ascii_lowercase(),
+                name: "AutoHotkey64".into(),
+                exe_path: reg_path.into(),
+                icon_png: None,
+                icon_raw: None,
+                native_target: None,
+                target_pid: None,
+            }];
+            merge_proxy_targets_with_canonicalizer(
+                &mut pure_apps,
+                vec![CapturedIcon {
+                    target: pure_target.clone(),
+                    pid: 88,
+                    exe_path: proxy_path.into(),
+                    tooltip: "pure.ahk".into(),
+                    hidden: false,
+                }],
+                pure_canon,
+            );
+            assert_eq!(pure_apps.len(), 1);
+            assert_eq!(pure_apps[0].native_target, Some(pure_target.clone()));
+            assert_eq!(pure_apps[0].target_pid, Some(88));
+        }
+
+        // Real NTFS directory junction test (requires no elevation on Windows)
+        struct TempJunctionGuard {
+            junc: std::path::PathBuf,
+            base: std::path::PathBuf,
+        }
+        impl Drop for TempJunctionGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.junc);
+                let _ = std::fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("chalzdock_junc_test_{}", std::process::id()));
+        let real_dir = base.join("2.0.19");
+        let junc_dir = base.join("current");
+        let _ = std::fs::remove_dir(&junc_dir);
+        let _ = std::fs::remove_dir_all(&base);
+        let _cleanup = TempJunctionGuard {
+            junc: junc_dir.clone(),
+            base: base.clone(),
+        };
+        std::fs::create_dir_all(&real_dir).expect("create temp real dir");
+        let real_exe = real_dir.join("AutoHotkey64.exe");
+        std::fs::write(&real_exe, b"stub").expect("create stub exe");
+
+        let mklink = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J");
+        let junc_exe = junc_dir.join("AutoHotkey64.exe");
+        assert!(
+            mklink.status.success() && junc_exe.exists(),
+            "mklink /J must succeed on local NTFS temp dir (stderr: {})",
+            String::from_utf8_lossy(&mklink.stderr)
+        );
+
+        let real_str = normalize_exe_path(&real_exe.to_string_lossy());
+        let junc_str = normalize_exe_path(&junc_exe.to_string_lossy());
+        assert!(exe_paths_match(&real_str, &junc_str));
+
+        let target = NativeTrayTarget {
+            hwnd: 0x3030,
+            u_id: 0x404,
+            callback_msg: WM_USER + 4,
+            version: 0,
+        };
+
+        // Direction 1: Registry has junction path, Proxy has canonical real path
+        let mut apps_dir1 = vec![TrayAppItem {
+            id: junc_str.to_ascii_lowercase(),
+            name: "AutoHotkey64".into(),
+            exe_path: junc_str.clone(),
+            icon_png: None,
+            icon_raw: None,
+            native_target: None,
+            target_pid: None,
+        }];
+        merge_proxy_targets(
+            &mut apps_dir1,
+            vec![CapturedIcon {
+                target: target.clone(),
+                pid: 55,
+                exe_path: real_str.clone(),
+                tooltip: "main.ahk".into(),
+                hidden: false,
+            }],
+        );
+        assert_eq!(
+            apps_dir1.len(),
+            1,
+            "registry=junction + proxy=real must merge without duplication"
+        );
+        assert_eq!(apps_dir1[0].native_target, Some(target.clone()));
+        assert_eq!(apps_dir1[0].target_pid, Some(55));
+        assert_eq!(apps_dir1[0].name, "main.ahk");
+
+        // Direction 2: Registry has canonical real path, Proxy has junction path
+        let mut apps_dir2 = vec![TrayAppItem {
+            id: real_str.to_ascii_lowercase(),
+            name: "AutoHotkey64".into(),
+            exe_path: real_str.clone(),
+            icon_png: None,
+            icon_raw: None,
+            native_target: None,
+            target_pid: None,
+        }];
+        merge_proxy_targets(
+            &mut apps_dir2,
+            vec![CapturedIcon {
+                target: target.clone(),
+                pid: 55,
+                exe_path: junc_str.clone(),
+                tooltip: "main.ahk".into(),
+                hidden: false,
+            }],
+        );
+        assert_eq!(
+            apps_dir2.len(),
+            1,
+            "registry=real + proxy=junction must merge without duplication"
+        );
+        assert_eq!(apps_dir2[0].native_target, Some(target));
+        assert_eq!(apps_dir2[0].target_pid, Some(55));
+
+        // candidates_to_tray_apps_with_running matches junction candidate against real running path
+        let mut running = HashSet::new();
+        running.insert(real_str.to_ascii_lowercase());
+        if let Some(canon) = canonical_exe_key(&real_str) {
+            running.insert(canon);
+        }
+        let matched = candidates_to_tray_apps_with_running(
+            vec![RegCandidate {
+                exe_path: junc_str,
+                file_name_lower: "autohotkey64.exe".into(),
+                tooltip: "main.ahk".into(),
+                snapshot_png: None,
+                is_promoted: false,
+            }],
+            &running,
+        );
+        assert_eq!(matched.len(), 1);
+    }
+
+    #[test]
+    fn reg_read_string_reads_both_reg_sz_and_reg_expand_sz() {
+        use windows::Win32::System::Registry::{
+            RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+        };
+
+        let subkey = format!(
+            "Software\\ChalzDockTestTray_{}",
+            std::process::id()
+        );
+        let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut hkey = HKEY::default();
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_wide.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .ok()
+            .expect("create test reg key");
+
+            let raw_sz: Vec<u16> = r"C:\Apps\Plain.exe\0"
+                .trim_end_matches(r"\0")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let raw_expand: Vec<u16> = r"%SystemRoot%\System32\notepad.exe"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+
+            let sz_bytes =
+                std::slice::from_raw_parts(raw_sz.as_ptr() as *const u8, raw_sz.len() * 2);
+            let exp_bytes =
+                std::slice::from_raw_parts(raw_expand.as_ptr() as *const u8, raw_expand.len() * 2);
+
+            let _ = RegSetValueExW(hkey, w!("PlainPath"), 0, REG_SZ, Some(sz_bytes));
+            let _ = RegSetValueExW(hkey, w!("ExpandPath"), 0, REG_EXPAND_SZ, Some(exp_bytes));
+
+            let got_sz = reg_read_string(hkey, w!("PlainPath"));
+            let got_exp = reg_read_string(hkey, w!("ExpandPath"));
+
+            let _ = RegCloseKey(hkey);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_wide.as_ptr()));
+
+            assert_eq!(got_sz.as_deref(), Some(r"C:\Apps\Plain.exe"));
+            let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            assert!(
+                got_exp
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&format!(r"{system_root}\System32\notepad.exe"))),
+                "got_exp={got_exp:?}"
+            );
+        }
     }
 }

@@ -483,6 +483,101 @@ fn query_paths(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputConnectorKind {
+    Internal,
+    External,
+    Unknown,
+}
+
+fn classify_output_technology(tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> OutputConnectorKind {
+    if is_internal_output_technology(tech) {
+        OutputConnectorKind::Internal
+    } else if matches!(
+        tech,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDTVDONGLE
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL
+    ) {
+        OutputConnectorKind::External
+    } else {
+        OutputConnectorKind::Unknown
+    }
+}
+
+fn classify_path_connector(path: &DISPLAYCONFIG_PATH_INFO) -> OutputConnectorKind {
+    if is_internal_output_technology(path.targetInfo.outputTechnology) {
+        return OutputConnectorKind::Internal;
+    }
+    let target = path.targetInfo;
+    let mut device = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            adapterId: target.adapterId,
+            id: target.id,
+        },
+        ..Default::default()
+    };
+    let ok = unsafe { DisplayConfigGetDeviceInfo(std::ptr::addr_of_mut!(device).cast()) == 0 };
+    if !ok {
+        return OutputConnectorKind::Unknown;
+    }
+    classify_output_technology(device.outputTechnology)
+}
+
+fn active_internal_display_from_paths<F>(
+    paths: Option<&[DISPLAYCONFIG_PATH_INFO]>,
+    mut classify: F,
+) -> Option<bool>
+where
+    F: FnMut(&DISPLAYCONFIG_PATH_INFO) -> OutputConnectorKind,
+{
+    let paths = paths?;
+    let mut saw_active_available = false;
+    let mut saw_unknown = false;
+    for path in paths {
+        if path.flags & DISPLAYCONFIG_PATH_ACTIVE == 0
+            || !path.targetInfo.targetAvailable.as_bool()
+        {
+            continue;
+        }
+        saw_active_available = true;
+        match classify(path) {
+            OutputConnectorKind::Internal => return Some(true),
+            OutputConnectorKind::External => {}
+            OutputConnectorKind::Unknown => saw_unknown = true,
+        }
+    }
+    if saw_active_available && !saw_unknown {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Reports whether any currently active, available Windows display path targets an internal
+/// laptop panel. Returns `Some(true)` for internal-only or dual setups, `Some(false)` only when
+/// at least one active available path is confirmed external and zero are internal or unknown,
+/// and `None` when `QueryDisplayConfig` fails, reports zero active available paths, or any active
+/// path has unknown connector metadata.
+pub(crate) fn has_active_internal_display() -> Option<bool> {
+    let (paths, _) = query_paths(QDC_ONLY_ACTIVE_PATHS)?;
+    active_internal_display_from_paths(Some(&paths), classify_path_connector)
+}
+
 #[derive(Default)]
 struct Target {
     source: String,
@@ -1258,5 +1353,131 @@ mod tests {
             Work::Scan(Some(DisplayTopology::Clone))
         ));
         assert!(matches!(requests.next(now), Work::Wait(None)));
+    }
+
+    #[test]
+    fn active_internal_display_distinguishes_internal_dual_and_external_only_laptop() {
+        let mk_path = |active: bool, available: bool, tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY| {
+            let mut path = DISPLAYCONFIG_PATH_INFO::default();
+            if active {
+                path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+            }
+            path.targetInfo.targetAvailable = BOOL(i32::from(available));
+            path.targetInfo.outputTechnology = tech;
+            path
+        };
+
+        // Internal-only ("PC screen only")
+        let internal_only = [mk_path(
+            true,
+            true,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        )];
+        assert_eq!(
+            active_internal_display_from_paths(Some(&internal_only), |p| {
+                classify_output_technology(p.targetInfo.outputTechnology)
+            }),
+            Some(true)
+        );
+
+        // Dual (Extend / Duplicate): internal + external both active
+        let dual = [
+            mk_path(true, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL),
+            mk_path(true, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI),
+        ];
+        assert_eq!(
+            active_internal_display_from_paths(Some(&dual), |p| {
+                classify_output_technology(p.targetInfo.outputTechnology)
+            }),
+            Some(true)
+        );
+
+        // External-only on a laptop ("Second screen only"): internal path inactive, external active
+        let laptop_external_only = [
+            mk_path(
+                false,
+                true,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+            ),
+            mk_path(true, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI),
+        ];
+        assert_eq!(
+            active_internal_display_from_paths(Some(&laptop_external_only), |p| {
+                classify_output_technology(p.targetInfo.outputTechnology)
+            }),
+            Some(false)
+        );
+
+        // Multi-external docked laptop with lid closed (two external active, internal inactive)
+        let docked_dual_external = [
+            mk_path(false, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL),
+            mk_path(
+                true,
+                true,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
+            ),
+            mk_path(true, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI),
+        ];
+        assert_eq!(
+            active_internal_display_from_paths(Some(&docked_dual_external), |p| {
+                classify_output_technology(p.targetInfo.outputTechnology)
+            }),
+            Some(false)
+        );
+
+        // Unavailable active targets are ignored (do not falsely produce Some(false) or Some(true))
+        let unavailable_only = [
+            mk_path(true, false, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI),
+            mk_path(true, false, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL),
+        ];
+        assert_eq!(
+            active_internal_display_from_paths(Some(&unavailable_only), |p| {
+                classify_output_technology(p.targetInfo.outputTechnology)
+            }),
+            None
+        );
+
+        // Unknown connector (e.g. OTHER or failed DisplayConfigGetDeviceInfo) returns None, never Some(false)
+        let unknown_only = [mk_path(true, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER)];
+        assert_eq!(
+            active_internal_display_from_paths(Some(&unknown_only), |p| {
+                classify_output_technology(p.targetInfo.outputTechnology)
+            }),
+            None
+        );
+        let external_plus_unknown = [
+            mk_path(true, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI),
+            mk_path(true, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER),
+        ];
+        assert_eq!(
+            active_internal_display_from_paths(Some(&external_plus_unknown), |p| {
+                classify_output_technology(p.targetInfo.outputTechnology)
+            }),
+            None
+        );
+        // Confirmed internal alongside unknown still resolves to Some(true)
+        let internal_plus_unknown = [
+            mk_path(true, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER),
+            mk_path(true, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL),
+        ];
+        assert_eq!(
+            active_internal_display_from_paths(Some(&internal_plus_unknown), |p| {
+                classify_output_technology(p.targetInfo.outputTechnology)
+            }),
+            Some(true)
+        );
+
+        // Query failure or zero active paths remain indeterminate (None)
+        assert_eq!(
+            active_internal_display_from_paths(None, |_| OutputConnectorKind::Internal),
+            None
+        );
+        let no_active = [mk_path(false, true, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL)];
+        assert_eq!(
+            active_internal_display_from_paths(Some(&no_active), |p| {
+                classify_output_technology(p.targetInfo.outputTechnology)
+            }),
+            None
+        );
     }
 }

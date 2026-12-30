@@ -4,8 +4,10 @@ use crate::gfx::dcomp::{
     SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::i18n::{tr, tr_fmt};
-use crate::shell::tray::{enumerate_running_tray_apps, NativeTrayTarget, TrayAppItem};
-use std::collections::HashMap;
+use crate::shell::tray::{
+    enumerate_running_tray_apps, extract_tray_icon_if_local, NativeTrayTarget, TrayAppItem,
+};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -37,13 +39,22 @@ const CONFIRM_STOP_ARM_DELAY: Duration = Duration::from_millis(350);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
-    OpenApp(String),
+    OpenApp {
+        exe_path: String,
+        native_target: Option<NativeTrayTarget>,
+        target_pid: Option<u32>,
+    },
     InvokeNativeContextMenu {
         target: NativeTrayTarget,
         exe_path: String,
         app_idx: usize,
     },
-    ForceStopApp(String, String),
+    ForceStopApp {
+        exe_path: String,
+        name: String,
+        native_target: Option<NativeTrayTarget>,
+        target_pid: Option<u32>,
+    },
     OpenNativeOverflow,
     Dismiss,
 }
@@ -151,7 +162,15 @@ impl TrayPopupState {
                 return (None, true);
             }
             if point_in_rect(x, y, layout.open_row) {
-                return (Some(TrayAction::OpenApp(self.apps[idx].exe_path.clone())), false);
+                let app = &self.apps[idx];
+                return (
+                    Some(TrayAction::OpenApp {
+                        exe_path: app.exe_path.clone(),
+                        native_target: app.native_target.clone(),
+                        target_pid: app.target_pid,
+                    }),
+                    false,
+                );
             }
             if point_in_rect(x, y, layout.overflow_row) {
                 return (Some(TrayAction::OpenNativeOverflow), false);
@@ -164,10 +183,12 @@ impl TrayPopupState {
                         }
                         let app = &self.apps[idx];
                         return (
-                            Some(TrayAction::ForceStopApp(
-                                app.exe_path.clone(),
-                                app.name.clone(),
-                            )),
+                            Some(TrayAction::ForceStopApp {
+                                exe_path: app.exe_path.clone(),
+                                name: app.name.clone(),
+                                native_target: app.native_target.clone(),
+                                target_pid: app.target_pid,
+                            }),
                             false,
                         );
                     }
@@ -200,7 +221,15 @@ impl TrayPopupState {
                 break;
             };
             if point_in_rect(x, y, tile_r) {
-                return (Some(TrayAction::OpenApp(self.apps[idx].exe_path.clone())), false);
+                let app = &self.apps[idx];
+                return (
+                    Some(TrayAction::OpenApp {
+                        exe_path: app.exe_path.clone(),
+                        native_target: app.native_target.clone(),
+                        target_pid: app.target_pid,
+                    }),
+                    false,
+                );
             }
         }
         (None, false)
@@ -260,7 +289,7 @@ pub struct TrayPopupView {
     pub w: f32,
     pub h: f32,
     state: TrayPopupState,
-    gpu_icons: HashMap<String, ID2D1Bitmap1>,
+    gpu_icons: HashMap<String, Option<ID2D1Bitmap1>>,
     mouse_pos: Option<(f32, f32)>,
     fmt_hdr: IDWriteTextFormat,
     fmt_muted: IDWriteTextFormat,
@@ -313,7 +342,9 @@ impl TrayPopupView {
     }
 
     pub fn refresh(&mut self) {
-        self.state.set_apps(enumerate_running_tray_apps());
+        let apps = enumerate_running_tray_apps();
+        prune_gpu_icon_cache(&mut self.gpu_icons, &apps);
+        self.state.set_apps(apps);
     }
 
     pub fn native_target_for_exe(&self, exe_path: &str) -> Option<NativeTrayTarget> {
@@ -383,10 +414,19 @@ impl TrayPopupView {
                             )
                             .ok()
                         })
+                    })
+                    .or_else(|| {
+                        extract_tray_icon_if_local(&app.exe_path).and_then(|raw| {
+                            gfx.load_bitmap_from_bgra(
+                                &self.surface.dc,
+                                raw.width,
+                                raw.height,
+                                &raw.bgra,
+                            )
+                            .ok()
+                        })
                     });
-                if let Some(b) = bmp {
-                    self.gpu_icons.insert(app.id.clone(), b);
-                }
+                self.gpu_icons.insert(app.id.clone(), bmp);
             }
         }
 
@@ -830,7 +870,7 @@ impl TrayPopupView {
     }
 
     fn draw_app_icon(&self, app: &TrayAppItem, dest: D2D_RECT_F, fallback_radius: f32) {
-        if let Some(bmp) = self.gpu_icons.get(&app.id) {
+        if let Some(Some(bmp)) = self.gpu_icons.get(&app.id) {
             self.surface.draw_bitmap(bmp, dest, 1.0);
         } else {
             self.surface
@@ -904,6 +944,11 @@ impl TrayPopupView {
         }
         self.surface.draw_line(cx, y + 1.6, cx, cy - 1.0, s, col);
     }
+}
+
+fn prune_gpu_icon_cache<T>(cache: &mut HashMap<String, Option<T>>, apps: &[TrayAppItem]) {
+    let live_ids: HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+    cache.retain(|id, bmp| bmp.is_some() && live_ids.contains(id.as_str()));
 }
 
 struct TrayLayout {
@@ -1057,6 +1102,7 @@ mod tests {
             icon_png: None,
             icon_raw: None,
             native_target,
+            target_pid: None,
         }
     }
 
@@ -1204,7 +1250,11 @@ mod tests {
         let (click_act, _) = state.on_click(TRAY_W as f32, h, tile.right - 4.0, tile.top + 4.0);
         assert_eq!(
             click_act,
-            Some(TrayAction::OpenApp(r"C:\Apps\Spotify.exe".to_string()))
+            Some(TrayAction::OpenApp {
+                exe_path: r"C:\Apps\Spotify.exe".to_string(),
+                native_target: None,
+                target_pid: None,
+            })
         );
     }
 
@@ -1222,7 +1272,11 @@ mod tests {
         let (ox, oy) = rect_center(layout.open_row);
         assert_eq!(
             state.on_click(TRAY_W as f32, h, ox, oy).0,
-            Some(TrayAction::OpenApp(r"C:\Apps\Slack.exe".to_string()))
+            Some(TrayAction::OpenApp {
+                exe_path: r"C:\Apps\Slack.exe".to_string(),
+                native_target: None,
+                target_pid: None,
+            })
         );
 
         // Windows Tray Menu
@@ -1260,10 +1314,12 @@ mod tests {
             state
                 .on_click_at(TRAY_W as f32, h, sx, sy, t1 + CONFIRM_STOP_ARM_DELAY)
                 .0,
-            Some(TrayAction::ForceStopApp(
-                r"C:\Apps\Slack.exe".to_string(),
-                "Slack".to_string()
-            ))
+            Some(TrayAction::ForceStopApp {
+                exe_path: r"C:\Apps\Slack.exe".to_string(),
+                name: "Slack".to_string(),
+                native_target: None,
+                target_pid: None,
+            })
         );
 
         // Clicking Back returns to tray grid and clears confirm_stop
@@ -1317,10 +1373,12 @@ mod tests {
             state
                 .on_click_at(TRAY_W as f32, h, sx, sy, t0 + Duration::from_millis(350))
                 .0,
-            Some(TrayAction::ForceStopApp(
-                r"C:\Apps\Discord.exe".to_string(),
-                "Discord".to_string()
-            ))
+            Some(TrayAction::ForceStopApp {
+                exe_path: r"C:\Apps\Discord.exe".to_string(),
+                name: "Discord".to_string(),
+                native_target: None,
+                target_pid: None,
+            })
         );
     }
 
@@ -1350,6 +1408,109 @@ mod tests {
         let (act3, switched3) = state.on_key_down(VK_ESCAPE.0);
         assert_eq!(act3, Some(TrayAction::Dismiss));
         assert!(!switched3);
+    }
+
+    #[test]
+    fn multi_script_same_exe_tiles_route_clicks_to_distinct_native_targets() {
+        let exe = r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe";
+        let t1 = NativeTrayTarget {
+            hwnd: 0x1001,
+            u_id: 0x404,
+            callback_msg: 0x0404,
+            version: 0,
+        };
+        let t2 = NativeTrayTarget {
+            hwnd: 0x2002,
+            u_id: 0x404,
+            callback_msg: 0x0404,
+            version: 0,
+        };
+        let mut state = TrayPopupState::default();
+        state.set_apps(vec![
+            TrayAppItem {
+                id: exe.to_ascii_lowercase(),
+                name: "script1.ahk".into(),
+                exe_path: exe.into(),
+                icon_png: None,
+                icon_raw: None,
+                native_target: Some(t1.clone()),
+                target_pid: Some(101),
+            },
+            TrayAppItem {
+                id: format!("{}#2002:1028", exe.to_ascii_lowercase()),
+                name: "script2.ahk".into(),
+                exe_path: exe.into(),
+                icon_png: None,
+                icon_raw: None,
+                native_target: Some(t2.clone()),
+                target_pid: Some(202),
+            },
+        ]);
+
+        let h = state.desired_height();
+        let layout = TrayLayout::new(TRAY_W as f32, h, state.apps.len());
+        let (x2, y2) = rect_center(layout.tiles[1]);
+
+        let (left_act, _) = state.on_click(TRAY_W as f32, h, x2, y2);
+        assert_eq!(
+            left_act,
+            Some(TrayAction::OpenApp {
+                exe_path: exe.into(),
+                native_target: Some(t2.clone()),
+                target_pid: Some(202),
+            })
+        );
+
+        let (right_act, _) = state.on_right_click(TRAY_W as f32, h, x2, y2);
+        assert_eq!(
+            right_act,
+            Some(TrayAction::InvokeNativeContextMenu {
+                target: t2.clone(),
+                exe_path: exe.into(),
+                app_idx: 1,
+            })
+        );
+
+        // Fallback context menu Quit on script2 carries script2's exact native_target and target_pid
+        assert!(state.open_context_menu(1));
+        let menu_h = state.desired_height();
+        let menu_layout = ContextMenuLayout::new(TRAY_W as f32, menu_h);
+        let (qx, qy) = rect_center(menu_layout.quit_row);
+        let (sx, sy) = rect_center(menu_layout.confirm_stop_btn);
+        let t0 = Instant::now();
+        assert_eq!(state.on_click_at(TRAY_W as f32, menu_h, qx, qy, t0).0, None);
+        assert_eq!(
+            state
+                .on_click_at(TRAY_W as f32, menu_h, sx, sy, t0 + CONFIRM_STOP_ARM_DELAY)
+                .0,
+            Some(TrayAction::ForceStopApp {
+                exe_path: exe.into(),
+                name: "script2.ahk".into(),
+                native_target: Some(t2),
+                target_pid: Some(202),
+            })
+        );
+    }
+
+    #[test]
+    fn refresh_prunes_cached_none_icon_failures_and_stale_ids() {
+        let apps = vec![
+            sample_app("AliveOk", r"C:\Apps\Ok.exe", None),
+            sample_app("AliveFailed", r"C:\Apps\Failed.exe", None),
+        ];
+        let mut cache: HashMap<String, Option<u32>> = HashMap::new();
+        cache.insert(r"c:\apps\ok.exe".into(), Some(1));
+        cache.insert(r"c:\apps\failed.exe".into(), None);
+        cache.insert(r"c:\apps\gone.exe".into(), Some(2));
+
+        prune_gpu_icon_cache(&mut cache, &apps);
+
+        assert_eq!(cache.get(r"c:\apps\ok.exe"), Some(&Some(1)));
+        assert!(
+            !cache.contains_key(r"c:\apps\failed.exe"),
+            "cached None decode failures must be dropped on refresh so icons can recover"
+        );
+        assert!(!cache.contains_key(r"c:\apps\gone.exe"));
     }
 
     #[test]
