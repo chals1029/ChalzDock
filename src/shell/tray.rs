@@ -3,7 +3,7 @@ use crate::shell::taskbar::{find_explorer_shell_tray_wnd, is_window_cloaked};
 use crate::shell::windows::{
     foreground_window_matches_exe, is_hwnd_eligible_hidden_main_window,
     is_hwnd_eligible_visible_tray_window, launch_target, resolve_post_tray_activate_fallback,
-    restore_hidden_window_for_exe, spawn_post_tray_wake_check,
+    restore_and_activate_window, restore_hidden_window_for_exe, spawn_post_tray_wake_check,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -44,14 +44,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetCursorPos,
-    GetMessageW, GetPropW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW,
-    RemovePropW, SendMessageTimeoutW, SetForegroundWindow, SetPropW, SetTimer, SetWindowPos,
-    ShowWindow, SwitchToThisWindow, UnregisterClassW, HWND_BROADCAST, HWND_TOPMOST, MSG,
-    MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetMessageW, GetPropW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+    PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, RemovePropW,
+    SendMessageTimeoutW, SetForegroundWindow, SetPropW, SetTimer, SetWindowPos, UnregisterClassW,
+    HWND_BROADCAST, HWND_TOPMOST, MSG, MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const NIN_SELECT: u32 = WM_USER;
@@ -1123,14 +1122,7 @@ pub fn open_tray_app(
             unsafe {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid != 0 {
-                    let _ = AllowSetForegroundWindow(pid);
-                }
-                SwitchToThisWindow(hwnd, true);
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = SetForegroundWindow(hwnd);
+                let _ = restore_and_activate_window(hwnd, (pid != 0).then_some(pid), false);
             }
         }
         TrayOpenPlan::WakeNativeTray {

@@ -5,6 +5,7 @@ use crate::gfx::dcomp::{
 };
 use crate::gfx::spring::Spring;
 use crate::shell::icons::RawIcon;
+use crate::shell::taskbar::window_class_name;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -967,6 +968,15 @@ impl Drop for WgcCaptureGuard {
     }
 }
 
+/// Returns `true` for Chromium / Electron top-level window classes (`Chrome_WidgetWin_*`)
+/// whose DirectComposition swapchains can wedge when probed with `PrintWindow(PW_RENDERFULLCONTENT)`.
+pub fn is_chromium_window_class(class_name: &str) -> bool {
+    class_name
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("chrome_widgetwin_")
+}
+
 /// Returns `true` when the interior client region of a captured BGRA bitmap looks complete
 /// (neither blank/black nor a uniform chrome-only fill such as GPU/DComp windows under PrintWindow).
 pub fn print_window_interior_is_valid(w: u32, h: u32, bgra: &[u8]) -> bool {
@@ -1036,6 +1046,9 @@ fn capture_window_wgc(
             return None;
         }
 
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let mut d3d_dev = None;
         let mut d3d_ctx = None;
         let levels = [D3D_FEATURE_LEVEL_11_0];
@@ -1057,6 +1070,9 @@ fn capture_window_wgc(
         let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev).ok()?;
         let winrt_dev: IDirect3DDevice = inspectable.cast().ok()?;
 
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_dev,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -1102,7 +1118,7 @@ fn capture_window_wgc(
                 return None;
             }
             let rem = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(rem.min(Duration::from_millis(15))) {
+            match rx.recv_timeout(rem.min(Duration::from_millis(10))) {
                 Ok(()) => {
                     got_frame = true;
                     break;
@@ -1240,7 +1256,14 @@ pub fn capture_window_bgra(hwnd_raw: isize, cancel: &AtomicBool) -> Option<(u32,
         let mut pw_fallback: Option<(u32, u32, Vec<u8>)> = None;
         let mut pw_looks_complete = false;
 
-        let screen_dc = GetDC(None);
+        // Avoid PrintWindow(PW_RENDERFULLCONTENT) on Chromium/Electron top-level windows:
+        // on Windows 11 it can wedge background DComp swapchains into a black screen until restart.
+        let skip_print_window = is_chromium_window_class(&window_class_name(hwnd));
+        let screen_dc = if skip_print_window {
+            Default::default()
+        } else {
+            GetDC(None)
+        };
         if !screen_dc.0.is_null() {
             let src_dc = CreateCompatibleDC(screen_dc);
             let src_bmp = if !src_dc.0.is_null() {
@@ -2503,5 +2526,17 @@ mod tests {
                 pill_top + pill_h
             );
         }
+    }
+
+    #[test]
+    fn is_chromium_window_class_matches_chromium_and_rejects_native_classes() {
+        assert!(is_chromium_window_class("Chrome_WidgetWin_1"));
+        assert!(is_chromium_window_class("Chrome_WidgetWin_0"));
+        assert!(is_chromium_window_class("chrome_widgetwin_1"));
+        assert!(is_chromium_window_class("  Chrome_WidgetWin_2  "));
+        assert!(!is_chromium_window_class("Notepad"));
+        assert!(!is_chromium_window_class("CabinetWClass"));
+        assert!(!is_chromium_window_class("ApplicationFrameWindow"));
+        assert!(!is_chromium_window_class(""));
     }
 }

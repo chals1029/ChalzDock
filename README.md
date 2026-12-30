@@ -21,7 +21,7 @@
 
 <p align="center">
   <a href="https://github.com/chals1029/ChalzDock/releases/latest"><b>Download</b></a> ·
-  <a href="#visual-showcase-v198">Showcase</a> ·
+  <a href="#visual-showcase-v199">Showcase</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#features--keyboard-shortcuts">Features &amp; Shortcuts</a> ·
   <a href="#building-from-source--architecture">Build</a> ·
@@ -30,7 +30,7 @@
 
 - **Dock:** Direct3D 11 HLSL Liquid Glass with Floating App Exposé. Click an icon with several windows to fan out live previews over your wallpaper.
 - **Island:** a **13-module Dynamic Island** plus QR Drop local Wi-Fi file transfer, shown as a floating pill or a flush **Top Notch**.
-- **Small:** one **~4.66 MiB** Rust executable (`ChalzDock.exe`) with no Electron, Chromium, WebView2, or `.NET` runtime.
+- **Small:** one **~4.67 MiB** Rust executable (`ChalzDock.exe`) with no Electron, Chromium, WebView2, or `.NET` runtime.
 - **Quiet:** frees idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
 - **Yours:** free, open source (`GPL-3.0-only`), and local-first, with no telemetry, cloud accounts, or ads.
 
@@ -88,7 +88,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ---
 
-## Visual Showcase (v1.9.8)
+## Visual Showcase (v1.9.9)
 
 **Introduced in `v1.9.6`**
 
@@ -172,11 +172,13 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ## Features & Keyboard Shortcuts
 
-**Flagship in `v1.9.8` (AI Usage Redesign &amp; Tray-Resident App Wake Fix):**
-- **AI Usage Redesign (Live Reset Countdowns &amp; Exact Local Times):** Limits-first Claude &amp; ChatGPT panels with live 5-hour and weekly reset countdowns, exact timezone- and DST-aware local reset dates/times, event-driven `ReadDirectoryChangesW` credential watching (no timer-based credential reads between refreshes), strict per-account salted SHA-256 cache binding, and a click-only Claude **Banked resets** shortcut (`https://claude.ai/settings/usage`).
-- **Tray-Resident App Wake &amp; Duplicate-Launch Fix (`#5` — WeChat / QQ / Discord):** Native `NIN_SELECT` / left-click tray wake with a `450ms` COM-safe fallback and safe hidden-main-window restore for WeChat 4.x, QQ NT, and Discord — fixing duplicate launches, `open_tray_app()`, and hiding dead `Quit` entries when no visible windows exist.
+**Flagship in `v1.9.9` (Maximized Window Restore, Chromium Blank-Screen Stability &amp; Tiny Spotlight Math):**
+- **Preserve Maximized Window Restore (`#7` — thanks `@StraySole`):** Fixes the double-restore bug across Dock, Preview, Exposé, Spotlight, System Tray, and Alt+Tab using non-blocking `ShowWindowAsync` + `WPF_RESTORETOMAXIMIZED` without dropping maximize or spawning duplicate launches on slow restores.
+- **Chromium Blank-Screen &amp; Display-Sleep Stability (`#8` — thanks `@bvaught-21` &amp; Kayden):** Skips destructive `PrintWindow(PW_RENDERFULLCONTENT)` on Chromium windows in 3D Alt+Tab, waits for WGC teardown and hides Alt+Tab before activating the target window, releases DXGI Desktop Duplication when Dock/Island auto-hide, stops `1.8s` `HWND_TOPMOST` Z-order pulses while hidden, and handles `WM_POWERBROADCAST` display sleep/resume cleanly.
+- **Tiny Spotlight Math Notation (`#6` — thanks `@fwmu`):** Formats small Spotlight calculator outputs (`< 0.0001`, e.g., `5 / 10000000` → `5e-7`) in compact scientific notation while keeping floating-point noise (`0.1 + 0.2 - 0.3`) at `0`.
 
 **Earlier highlights:**
+- **AI Usage Redesign &amp; Tray-Resident App Wake Fix (`v1.9.8` — `#5`):** Limits-first Claude &amp; ChatGPT panels with live 5-hour and weekly reset countdowns, exact timezone- and DST-aware local reset dates/times, event-driven `ReadDirectoryChangesW` credential watching (no timer-based credential reads between refreshes), strict per-account salted SHA-256 cache binding, and a click-only Claude **Banked resets** shortcut (`https://claude.ai/settings/usage`); plus native `NIN_SELECT` / left-click tray wake with a `450ms` COM-safe fallback and safe hidden-main-window restore for WeChat 4.x, QQ NT, and Discord — fixing duplicate launches, `open_tray_app()`, and hiding dead `Quit` entries when no visible windows exist.
 - **Radial Window Manager (`Ctrl+Alt+W`) &amp; Native Store/MSIX App Launching (`v1.9.7`):** 2-ring Liquid Glass circular snapping wheel at cursor (Center Maximize, Inner 8 halves/quarters, Outer 8 thirds, Center, Prev/Next Monitor, Undo Snap, Minimize) with live translucent desktop snap-zone preview, customizable hotkey (`Ctrl+Alt+W` | `Alt+W` | `Ctrl+Shift+W`) in **Settings → Switcher**, and `0%` idle CPU (`10s` lazy GPU reap); replaces `cmd /c start` with native `ShellExecuteExW` + `IApplicationActivationManager` fallback, self-healing legacy `WindowsApps` / `TaskBar` Store pins (such as Spotify) to `shell:AppsFolder\<AUMID>` and deduplicating Start Menu entries.
 - **3-Tier Dynamic Island Bento Home Hub, Island Style &amp; Creator Pulse (`v1.9.6`):** Redesigned `318 DIP` smoked-glass Bento layout with dynamic reflow; live `Island Style` switching (`Dynamic Island` default | `Top Notch` flush bezel with `104×6` idle handle); and opt-in **Creator Pulse** with a 12-month GitHub heatmap plus clickable YouTube &amp; X counter cards.
 - **Simplified Chinese (`zh-CN`) Localization Polish (`v1.9.5` — Issue #4):** Refined opacity labels (`不透明度`), unified Dock terminology (`程序坞`), compact battery pill countdowns (`剩 {h}时{m}分` / `剩 {m} 分`), and half-width Keep Awake parenthesis formatting.
@@ -248,7 +250,7 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 <summary>Runtime &amp; worker architecture</summary>
 
 ```text
-ChalzDock.exe (~4.66 MiB · Single Native Rust EXE)
+ChalzDock.exe (~4.67 MiB · Single Native Rust EXE)
  ├── --watchdog mode     -> Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
  └── Main UI thread
       ├── Win32 Event Loop  (DwmFlush VSync -> 55ms Visualizers -> 150ms MsgWait idle sleep)
@@ -271,7 +273,7 @@ ChalzDock.exe (~4.66 MiB · Single Native Rust EXE)
 ## Privacy & License
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), Creator Pulse (opt-in, when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
-- **Release verification (`v1.9.8`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
-  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,883,456` bytes (`4.66 MiB`) · SHA-256: `66BCC8872E24458F6A52387E15421958D0413771F665CE6A20216E874166FC06` — cross-check against `SHA256SUMS.txt` on [GitHub Releases `v1.9.8`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.8).
+- **Release verification (`v1.9.9`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `~4.67 MiB` — verify the SHA-256 checksum against `SHA256SUMS.txt` on [GitHub Releases `v1.9.9`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.9).
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).

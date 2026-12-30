@@ -90,8 +90,9 @@ use crate::shell::windows::{
     enumerate_window_snapshot, extract_package_family, focus_window, is_application_frame_host,
     launch_dock_item, launch_target, load_pinned_apps_with_legacy,
     merge_dock_items_with_tray_state, open_file_location, pin_app_in_memory,
-    reorder_pinned_in_memory, resolve_lnk_target_path, run_as_administrator, save_pinned_apps,
-    try_save_pinned_apps, unpin_app_in_memory, CachedIcon, DockAppItem,
+    reorder_pinned_in_memory, resolve_allow_foreground_pid, resolve_lnk_target_path,
+    restore_and_activate_window, restore_show_cmd_for_placement, run_as_administrator,
+    save_pinned_apps, try_save_pinned_apps, unpin_app_in_memory, CachedIcon, DockAppItem,
 };
 use crate::sys::audio::{AudioController, MicPrivacyMonitor};
 use crate::sys::awake::{AwakeController, AwakeMode};
@@ -176,7 +177,7 @@ use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
 use windows::Win32::System::SystemServices::{
-    GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, MODIFIERKEYS_FLAGS,
+    GUID_CONSOLE_DISPLAY_STATE, GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, MODIFIERKEYS_FLAGS,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
@@ -212,28 +213,27 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetLastActivePopup,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     LoadCursorW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SwitchToThisWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
-    DBT_DEVNODES_CHANGED, DEVICE_NOTIFY_WINDOW_HANDLE, GWL_EXSTYLE, HTCAPTION, HTCLIENT,
-    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE,
-    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, PBT_APMPOWERSTATUSCHANGE,
-    PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, RI_KEY_BREAK, SMTO_ABORTIFHUNG,
-    SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SPI_SETDESKWALLPAPER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE,
-    WM_CLOSE,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY,
-    WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT,
-    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, DEVICE_NOTIFY_WINDOW_HANDLE,
+    GWL_EXSTYLE, HTCAPTION, HTCLIENT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    IDC_CROSS, LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+    MSG, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, RI_KEY_BREAK, SMTO_ABORTIFHUNG, SM_SWAPBUTTON,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETDESKWALLPAPER, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
+    SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY, WM_INPUT,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_POWERBROADCAST,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
-    ASFW_ANY,
 };
 
 const HOTKEY_SPOTLIGHT_ALT: i32 = 101;
@@ -411,6 +411,10 @@ enum UiEvent {
     DisplayChanged,
     WallpaperChanged,
     PowerStatusChanged,
+    PowerSuspended,
+    PowerResumeAutomatic,
+    PowerResumeSuspend,
+    ConsoleDisplayStateChanged(u32),
     SessionUnlocked,
     BrightnessChanged(u8),
     DeviceTopologyChanged,
@@ -1335,9 +1339,18 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_POWERBROADCAST => {
             if wp.0 == PBT_APMPOWERSTATUSCHANGE as usize {
                 push_event(UiEvent::PowerStatusChanged);
+            } else if wp.0 == PBT_APMSUSPEND as usize {
+                push_event(UiEvent::PowerSuspended);
+            } else if wp.0 == PBT_APMRESUMEAUTOMATIC as usize {
+                push_event(UiEvent::PowerResumeAutomatic);
+            } else if wp.0 == PBT_APMRESUMESUSPEND as usize {
+                push_event(UiEvent::PowerResumeSuspend);
             } else if wp.0 == PBT_POWERSETTINGCHANGE as usize {
-                if let Some(pct) = parse_brightness_power_setting(lp.0 as *const u8) {
+                let ptr = lp.0 as *const u8;
+                if let Some(pct) = parse_brightness_power_setting(ptr) {
                     push_event(UiEvent::BrightnessChanged(pct));
+                } else if let Some(state) = parse_console_display_state_power_setting(ptr) {
+                    push_event(UiEvent::ConsoleDisplayStateChanged(state));
                 }
             }
             return LRESULT(1);
@@ -5954,6 +5967,21 @@ unsafe fn parse_brightness_power_setting(ptr: *const u8) -> Option<u8> {
     Some(raw.min(100) as u8)
 }
 
+unsafe fn parse_console_display_state_power_setting(ptr: *const u8) -> Option<u32> {
+    if ptr.is_null() {
+        return None;
+    }
+    let guid_off = std::mem::offset_of!(POWERBROADCAST_SETTING, PowerSetting);
+    let len_off = std::mem::offset_of!(POWERBROADCAST_SETTING, DataLength);
+    let data_off = std::mem::offset_of!(POWERBROADCAST_SETTING, Data);
+    let guid = std::ptr::read_unaligned(ptr.add(guid_off).cast::<GUID>());
+    let data_len = std::ptr::read_unaligned(ptr.add(len_off).cast::<u32>());
+    if guid != GUID_CONSOLE_DISPLAY_STATE || data_len < std::mem::size_of::<u32>() as u32 {
+        return None;
+    }
+    Some(std::ptr::read_unaligned(ptr.add(data_off).cast::<u32>()))
+}
+
 fn is_lock_key_toggled(kind: LockKeyKind) -> bool {
     let vk = match kind {
         LockKeyKind::CapsLock => VK_CAPITAL,
@@ -6791,6 +6819,14 @@ fn main() {
         )
         .ok()
     });
+    let power_display_state_notify = PowerSettingNotifyGuard(unsafe {
+        RegisterPowerSettingNotification(
+            HANDLE(dock_hwnd.0),
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+        .ok()
+    });
     let raw_keyboard_guard = {
         let dev = RAWINPUTDEVICE {
             usUsagePage: 0x01,
@@ -6836,7 +6872,8 @@ fn main() {
     let mut alt_tab_open = false;
     let mut force_alt_tab_render = false;
     let mut alt_tab_gen: u64 = 0;
-    let mut alt_tab_capture_cancel: Option<std::sync::Arc<AtomicBool>> = None;
+    let mut alt_tab_capture_cancel: Option<AltTabCaptureTask> = None;
+    let mut pending_alt_tab_activation: Option<PendingAltTabActivation> = None;
     let (alt_tab_cap_tx, alt_tab_cap_rx) = mpsc::channel::<(u64, usize, u32, u32, Vec<u8>)>();
     let mut screen_tool_hwnd: Option<HWND> = None;
     let mut screen_tool_overlay: Option<ScreenToolOverlay> = None;
@@ -7093,6 +7130,9 @@ fn main() {
     let mut last_stats_poll = Instant::now() - Duration::from_secs(5);
     let mut last_fs_poll = Instant::now();
     let mut last_topmost_pulse = Instant::now();
+    let mut dock_unhide_topmost = UnhideTopmostTracker::new(dock_view.is_fully_hidden());
+    let mut island_unhide_topmost = UnhideTopmostTracker::new(island_view.is_fully_hidden());
+    let mut display_off = false;
     let mut last_reap_poll = Instant::now();
     let mut last_backdrop_poll = Instant::now() - Duration::from_secs(1);
     let mut overlay_opened_at = Instant::now() - Duration::from_secs(5);
@@ -7466,6 +7506,22 @@ fn main() {
         }
         let drained: Vec<UiEvent> = EVENTS.with(|q| q.borrow_mut().drain(..).collect());
         for ev in drained {
+            if pending_alt_tab_activation.is_some()
+                && should_cancel_pending_alt_tab_activation(&ev)
+            {
+                pending_alt_tab_activation = None;
+            }
+            if display_off && is_user_present_ui_event(&ev) {
+                let eff = apply_display_power_event(
+                    &mut display_off,
+                    DisplayPowerEvent::UserInteraction,
+                );
+                if eff.refresh_surfaces {
+                    gfx.on_display_changed(mon.bounds);
+                    force_dock_render = true;
+                    force_island_render = true;
+                }
+            }
             if dismisses_radial_snap(&ev) {
                 radial_snap.end_session();
             }
@@ -12761,8 +12817,65 @@ fn main() {
                         }
                     }
                 }
+                UiEvent::PowerSuspended => {
+                    let eff = apply_display_power_event(
+                        &mut display_off,
+                        DisplayPowerEvent::Suspend,
+                    );
+                    if eff.release_live_backdrop && gfx.release_live_backdrop() {
+                        gfx.trim_gpu_memory();
+                    }
+                }
+                UiEvent::PowerResumeAutomatic => {
+                    let eff = apply_display_power_event(
+                        &mut display_off,
+                        DisplayPowerEvent::ResumeAutomatic,
+                    );
+                    if eff.release_live_backdrop && gfx.release_live_backdrop() {
+                        gfx.trim_gpu_memory();
+                    }
+                    if eff.refresh_surfaces {
+                        gfx.on_display_changed(mon.bounds);
+                        force_dock_render = true;
+                        force_island_render = true;
+                    }
+                }
+                UiEvent::PowerResumeSuspend => {
+                    let eff = apply_display_power_event(
+                        &mut display_off,
+                        DisplayPowerEvent::ResumeSuspend,
+                    );
+                    if eff.refresh_surfaces {
+                        gfx.on_display_changed(mon.bounds);
+                        force_dock_render = true;
+                        force_island_render = true;
+                    }
+                }
+                UiEvent::ConsoleDisplayStateChanged(state) => {
+                    let eff = apply_display_power_event(
+                        &mut display_off,
+                        DisplayPowerEvent::ConsoleDisplayState(state),
+                    );
+                    if eff.release_live_backdrop && gfx.release_live_backdrop() {
+                        gfx.trim_gpu_memory();
+                    }
+                    if eff.refresh_surfaces {
+                        gfx.on_display_changed(mon.bounds);
+                        force_dock_render = true;
+                        force_island_render = true;
+                    }
+                }
                 UiEvent::SessionUnlocked => {
                     screen_time.record_unlock();
+                    let eff = apply_display_power_event(
+                        &mut display_off,
+                        DisplayPowerEvent::SessionUnlocked,
+                    );
+                    if eff.refresh_surfaces {
+                        gfx.on_display_changed(mon.bounds);
+                        force_dock_render = true;
+                        force_island_render = true;
+                    }
                 }
                 UiEvent::BrightnessChanged(pct) => {
                     if audio_pop.is_visible(|v| v.visible) {
@@ -13580,18 +13693,17 @@ fn main() {
                                 alt_tab_open = true;
                                 force_alt_tab_render = false;
                                 alt_tab_gen = alt_tab_gen.wrapping_add(1);
-                                if let Some(prev) = alt_tab_capture_cancel.take() {
-                                    prev.store(true, Ordering::Release);
-                                }
+                                pending_alt_tab_activation = None;
                                 if !capture_targets.is_empty() {
                                     let cap_gen = alt_tab_gen;
                                     let cap_tx = alt_tab_cap_tx.clone();
                                     let dock_hwnd_raw = dock_hwnd.0 as isize;
-                                    let cancel = std::sync::Arc::new(AtomicBool::new(false));
-                                    alt_tab_capture_cancel = Some(cancel.clone());
-                                    let _ = std::thread::Builder::new()
-                                        .name("alt-tab-capture".into())
-                                        .spawn(move || {
+                                    let spawned = try_spawn_alt_tab_capture(
+                                        &mut alt_tab_capture_cancel,
+                                        Duration::from_millis(20),
+                                        "alt-tab-capture",
+                                        Some(dock_hwnd_raw),
+                                        move |cancel| {
                                             for (idx, hwnd_raw) in capture_targets {
                                                 if cancel.load(Ordering::Acquire) {
                                                     break;
@@ -13618,7 +13730,18 @@ fn main() {
                                                     }
                                                 }
                                             }
-                                        });
+                                        },
+                                    );
+                                    if !spawned {
+                                        eprintln!(
+                                            "[alt-tab] skipping capture spawn while prior capture worker is still draining"
+                                        );
+                                    }
+                                } else {
+                                    let _ = cancel_and_drain_alt_tab_capture(
+                                        &mut alt_tab_capture_cancel,
+                                        Duration::ZERO,
+                                    );
                                 }
                             }
                         } else if let Some(hook) = win_key_hook.as_ref() {
@@ -13660,7 +13783,8 @@ fn main() {
                                 &mut alt_tab_open,
                                 &mut force_alt_tab_render,
                                 &mut alt_tab_gen,
-                                    &mut alt_tab_capture_cancel,
+                                &mut alt_tab_capture_cancel,
+                                &mut pending_alt_tab_activation,
                                 win_key_hook.as_ref(),
                             );
                         } else {
@@ -13684,7 +13808,8 @@ fn main() {
                             &mut alt_tab_open,
                             &mut force_alt_tab_render,
                             &mut alt_tab_gen,
-                                    &mut alt_tab_capture_cancel,
+                            &mut alt_tab_capture_cancel,
+                            &mut pending_alt_tab_activation,
                             win_key_hook.as_ref(),
                         );
                     } else if let Some(hook) = win_key_hook.as_ref() {
@@ -13743,9 +13868,29 @@ fn main() {
                     &mut alt_tab_open,
                     &mut force_alt_tab_render,
                     &mut alt_tab_gen,
-                                    &mut alt_tab_capture_cancel,
+                    &mut alt_tab_capture_cancel,
+                    &mut pending_alt_tab_activation,
                     win_key_hook.as_ref(),
                 );
+            }
+        }
+        let pending_escape_pressed = pending_alt_tab_activation.is_some()
+            && (unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8001) != 0;
+        if let PendingAltTabResolution::Activate(target) = poll_pending_alt_tab_activation(
+            &mut pending_alt_tab_activation,
+            &mut alt_tab_capture_cancel,
+            alt_tab_gen,
+            Instant::now(),
+            pending_escape_pressed,
+        ) {
+            let can_activate = unsafe {
+                !target.0.is_null()
+                    && IsWindow(target).as_bool()
+                    && !IsHungAppWindow(target).as_bool()
+            };
+            if can_activate {
+                grant_foreground_for_window(target);
+                activate_alt_tab_target(target);
             }
         }
 
@@ -14699,24 +14844,39 @@ fn main() {
         let island_effectively_visible =
             dynamic_island_effectively_visible(&cfg, suppressed_fullscreen);
 
-        // Keep Dock & Dynamic Island cleanly above borderless maximized apps (Spotify, Chrome, Zeron)
-        if screen_tool_overlay.is_none()
-            && !alt_tab_open
-            && !radial_snap.is_open()
+        // Keep visible Dock & Dynamic Island cleanly above borderless maximized apps without
+        // pulsing hidden windows or while the display is off.
+        let overlay_blocking_topmost =
+            screen_tool_overlay.is_some() || alt_tab_open || radial_snap.is_open();
+        let pulse_dock = should_pulse_dock_topmost(
+            dock_view.is_fully_hidden(),
+            dock_suppressed_fullscreen,
+            display_off,
+            overlay_blocking_topmost,
+        );
+        let pulse_island = should_pulse_island_topmost(
+            island_effectively_visible,
+            island_view.is_fully_hidden(),
+            display_off,
+            overlay_blocking_topmost,
+        );
+        if (pulse_dock || pulse_island)
             && last_topmost_pulse.elapsed() >= Duration::from_millis(1800)
         {
             last_topmost_pulse = Instant::now();
             unsafe {
-                let _ = SetWindowPos(
-                    dock_hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                if island_effectively_visible {
+                if pulse_dock {
+                    let _ = SetWindowPos(
+                        dock_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                if pulse_island {
                     let _ = SetWindowPos(
                         island_hwnd,
                         HWND_TOPMOST,
@@ -15270,6 +15430,7 @@ fn main() {
         let live_glass_active = cfg.is_liquid_glass()
             && cfg.glass_live_refraction
             && live_capture_ok
+            && !display_off
             && (!dock_view.is_fully_hidden()
                 || (island_effectively_visible && !island_view.is_fully_hidden())
                 || settings_visible
@@ -15331,9 +15492,7 @@ fn main() {
                     }
                 }
             }
-        } else if (!cfg.is_liquid_glass() || !cfg.glass_live_refraction)
-            && gfx.release_live_backdrop()
-        {
+        } else if should_release_live_backdrop(live_glass_active) && gfx.release_live_backdrop() {
             gfx.trim_gpu_memory();
         }
         let dock_dragging = dock_view.is_dragging();
@@ -15346,6 +15505,29 @@ fn main() {
             dock_suppressed_fullscreen,
             mon.bounds,
         );
+        let dock_fully_hidden_now = dock_view.is_fully_hidden();
+        if dock_unhide_topmost.update(
+            dock_fully_hidden_now,
+            should_pulse_dock_topmost(
+                dock_fully_hidden_now,
+                dock_suppressed_fullscreen,
+                display_off,
+                overlay_blocking_topmost,
+            ),
+        ) {
+            last_topmost_pulse = Instant::now();
+            unsafe {
+                let _ = SetWindowPos(
+                    dock_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
         let media_snap = media_svc.snapshot();
         if media_snap.version != last_media_version {
             last_media_version = media_snap.version;
@@ -15616,6 +15798,29 @@ fn main() {
             dock_view.is_hidden,
             cursor_at_top_center,
         );
+        let island_fully_hidden_now = island_view.is_fully_hidden();
+        if island_unhide_topmost.update(
+            island_fully_hidden_now,
+            should_pulse_island_topmost(
+                island_effectively_visible,
+                island_fully_hidden_now,
+                display_off,
+                overlay_blocking_topmost,
+            ),
+        ) {
+            last_topmost_pulse = Instant::now();
+            unsafe {
+                let _ = SetWindowPos(
+                    island_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
         sync_island_slider_capture(island_hwnd, island_view.is_slider_dragging());
         if island_timer_tick && cfg.widget_timer.on_dock() {
             force_dock_render = true;
@@ -16039,6 +16244,7 @@ fn main() {
         } else if lock_recheck_until.is_some()
             || screen_tool_overlay.is_some()
             || radial_snap.is_open()
+            || pending_alt_tab_activation.is_some()
         {
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, false, 15, QS_ALLINPUT);
@@ -16111,6 +16317,7 @@ fn main() {
     drop(settings_pop);
     drop(shelf_drop_guard);
     drop(raw_keyboard_guard);
+    drop(power_display_state_notify);
     drop(power_brightness_notify);
     unsafe {
         let _ = UnregisterHotKey(dock_hwnd, HOTKEY_SPOTLIGHT_ALT);
@@ -16373,18 +16580,385 @@ fn active_monitor_work_and_dpi() -> (RECT, f32) {
     }
 }
 
+const ALT_TAB_CAPTURE_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(120);
+const ALT_TAB_PENDING_ACTIVATION_TTL: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingAltTabActivation {
+    target: HWND,
+    generation: u64,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAltTabResolution {
+    Idle,
+    WaitingForCapture,
+    Dropped,
+    Activate(HWND),
+}
+
+struct AltTabCaptureTask {
+    cancel: std::sync::Arc<AtomicBool>,
+    done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl AltTabCaptureTask {
+    fn spawn(
+        name: &str,
+        wake_hwnd: Option<isize>,
+        work: impl FnOnce(std::sync::Arc<AtomicBool>) + Send + 'static,
+    ) -> Option<Self> {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let done = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let cancel_worker = cancel.clone();
+        let done_worker = done.clone();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                struct DoneSignal {
+                    done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+                    wake_hwnd: Option<isize>,
+                }
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        let (lock, cv) = &*self.done;
+                        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *finished = true;
+                        cv.notify_all();
+                        if let Some(raw) = self.wake_hwnd.filter(|&h| h != 0) {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(raw as *mut _),
+                                    WM_NULL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                }
+                let _signal = DoneSignal {
+                    done: done_worker,
+                    wake_hwnd,
+                };
+                work(cancel_worker);
+            })
+            .ok()?;
+        Some(Self { cancel, done })
+    }
+
+    fn is_finished(&self) -> bool {
+        let (lock, _) = &*self.done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cancel_and_wait(&mut self, timeout: Duration) -> bool {
+        self.cancel.store(true, Ordering::Release);
+        let (lock, cv) = &*self.done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |finished| !*finished)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
+
+/// Cancels any tracked capture task and waits up to `timeout`.
+/// Clears `slot` only when the worker has finished; retains a timed-out handle so
+/// subsequent opens will not spawn an overlapping WGC capture thread.
+fn cancel_and_drain_alt_tab_capture(
+    slot: &mut Option<AltTabCaptureTask>,
+    timeout: Duration,
+) -> bool {
+    let Some(task) = slot.as_mut() else {
+        return true;
+    };
+    if task.is_finished() || task.cancel_and_wait(timeout) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Spawns a new capture worker only if no prior worker is still draining.
+fn try_spawn_alt_tab_capture(
+    slot: &mut Option<AltTabCaptureTask>,
+    drain_timeout: Duration,
+    name: &str,
+    wake_hwnd: Option<isize>,
+    work: impl FnOnce(std::sync::Arc<AtomicBool>) + Send + 'static,
+) -> bool {
+    if !cancel_and_drain_alt_tab_capture(slot, drain_timeout) {
+        return false;
+    }
+    *slot = AltTabCaptureTask::spawn(name, wake_hwnd, work);
+    slot.is_some()
+}
+
+fn should_cancel_pending_alt_tab_activation(ev: &UiEvent) -> bool {
+    matches!(
+        ev,
+        UiEvent::AltTabStep { .. }
+            | UiEvent::AltTabCancel
+            | UiEvent::DockMouseDown(..)
+            | UiEvent::DockMouseUp(..)
+            | UiEvent::DockRightClick(..)
+            | UiEvent::IslandMouseDown(..)
+            | UiEvent::IslandClick(..)
+            | UiEvent::StartClick(..)
+            | UiEvent::SpotClick(..)
+            | UiEvent::ExposeMouseDown(..)
+            | UiEvent::ExposeMouseUp(..)
+            | UiEvent::PreviewMouseDown(..)
+            | UiEvent::PreviewMouseUp(..)
+            | UiEvent::TrayClick(..)
+            | UiEvent::StackMouseDown(..)
+            | UiEvent::StackMouseUp(..)
+            | UiEvent::AppMenuClick(..)
+            | UiEvent::HotkeySpotlight
+            | UiEvent::HotkeyRevealDock
+            | UiEvent::HotkeyControlCenter
+            | UiEvent::HotkeySystemMonitor
+            | UiEvent::HotkeyClockPopup
+            | UiEvent::HotkeyToggleIsland
+            | UiEvent::HotkeySettings
+            | UiEvent::HotkeyColorPicker
+            | UiEvent::HotkeyRegionSnip
+            | UiEvent::HotkeyTextExtract
+            | UiEvent::HotkeyClipboard
+            | UiEvent::HotkeySnap(_)
+            | UiEvent::HotkeyRadialSnap
+            | UiEvent::WinKeyPressed
+            | UiEvent::WinRunPressed
+            | UiEvent::OpenSettingsWindow
+            | UiEvent::OpenSettingsWidgets(_)
+            | UiEvent::DisplayChanged
+            | UiEvent::PowerSuspended
+            | UiEvent::ConsoleDisplayStateChanged(0)
+            | UiEvent::Quit
+    )
+}
+
+fn poll_pending_alt_tab_activation(
+    pending: &mut Option<PendingAltTabActivation>,
+    capture_slot: &mut Option<AltTabCaptureTask>,
+    current_gen: u64,
+    now: Instant,
+    escape_pressed: bool,
+) -> PendingAltTabResolution {
+    let Some(item) = *pending else {
+        // Never cancel an active capture while Alt+Tab is open; only reap already-finished handles.
+        if capture_slot
+            .as_ref()
+            .is_some_and(AltTabCaptureTask::is_finished)
+        {
+            *capture_slot = None;
+        }
+        return PendingAltTabResolution::Idle;
+    };
+    if escape_pressed || item.generation != current_gen || now > item.expires_at {
+        *pending = None;
+        return PendingAltTabResolution::Dropped;
+    }
+    if !cancel_and_drain_alt_tab_capture(capture_slot, Duration::ZERO) {
+        return PendingAltTabResolution::WaitingForCapture;
+    }
+    *pending = None;
+    PendingAltTabResolution::Activate(item.target)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayPowerEvent {
+    Suspend,
+    ResumeAutomatic,
+    ResumeSuspend,
+    ConsoleDisplayState(u32),
+    SessionUnlocked,
+    UserInteraction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DisplayPowerEffect {
+    release_live_backdrop: bool,
+    refresh_surfaces: bool,
+}
+
+fn apply_display_power_event(
+    display_off: &mut bool,
+    event: DisplayPowerEvent,
+) -> DisplayPowerEffect {
+    match event {
+        DisplayPowerEvent::Suspend => {
+            *display_off = true;
+            DisplayPowerEffect {
+                release_live_backdrop: true,
+                refresh_surfaces: false,
+            }
+        }
+        DisplayPowerEvent::ResumeAutomatic => {
+            // Unattended automatic wakes can leave displays powered off: preserve `display_off`.
+            DisplayPowerEffect {
+                release_live_backdrop: *display_off,
+                refresh_surfaces: !*display_off,
+            }
+        }
+        DisplayPowerEvent::ResumeSuspend => {
+            *display_off = false;
+            DisplayPowerEffect {
+                release_live_backdrop: false,
+                refresh_surfaces: true,
+            }
+        }
+        DisplayPowerEvent::ConsoleDisplayState(0) => {
+            *display_off = true;
+            DisplayPowerEffect {
+                release_live_backdrop: true,
+                refresh_surfaces: false,
+            }
+        }
+        DisplayPowerEvent::ConsoleDisplayState(_)
+        | DisplayPowerEvent::SessionUnlocked
+        | DisplayPowerEvent::UserInteraction => {
+            let was_off = *display_off;
+            *display_off = false;
+            DisplayPowerEffect {
+                release_live_backdrop: false,
+                refresh_surfaces: was_off,
+            }
+        }
+    }
+}
+
+fn is_user_present_ui_event(ev: &UiEvent) -> bool {
+    matches!(
+        ev,
+        UiEvent::DockMouseMove(..)
+            | UiEvent::DockMouseDown(..)
+            | UiEvent::DockMouseUp(..)
+            | UiEvent::DockRightClick(..)
+            | UiEvent::DockWheel(..)
+            | UiEvent::IslandMouseMove(..)
+            | UiEvent::IslandMouseDown(..)
+            | UiEvent::IslandClick(..)
+            | UiEvent::IslandWheel(..)
+            | UiEvent::IslandChar(..)
+            | UiEvent::IslandKey(..)
+            | UiEvent::HotkeySpotlight
+            | UiEvent::HotkeyRevealDock
+            | UiEvent::HotkeyControlCenter
+            | UiEvent::HotkeySystemMonitor
+            | UiEvent::HotkeyClockPopup
+            | UiEvent::HotkeyToggleIsland
+            | UiEvent::HotkeySettings
+            | UiEvent::HotkeyColorPicker
+            | UiEvent::HotkeyRegionSnip
+            | UiEvent::HotkeyTextExtract
+            | UiEvent::HotkeyClipboard
+            | UiEvent::HotkeySnap(_)
+            | UiEvent::HotkeyRadialSnap
+            | UiEvent::WinKeyPressed
+            | UiEvent::WinRunPressed
+            | UiEvent::AltTabStep { .. }
+            | UiEvent::LockKeyPressed(_)
+            | UiEvent::OpenSettingsWindow
+            | UiEvent::OpenSettingsWidgets(_)
+    )
+}
+
+fn should_release_live_backdrop(live_glass_active: bool) -> bool {
+    !live_glass_active
+}
+
+fn should_pulse_dock_topmost(
+    dock_fully_hidden: bool,
+    dock_suppressed_fullscreen: bool,
+    display_off: bool,
+    overlay_blocking: bool,
+) -> bool {
+    !dock_fully_hidden && !dock_suppressed_fullscreen && !display_off && !overlay_blocking
+}
+
+fn should_pulse_island_topmost(
+    island_effectively_visible: bool,
+    island_fully_hidden: bool,
+    display_off: bool,
+    overlay_blocking: bool,
+) -> bool {
+    island_effectively_visible && !island_fully_hidden && !display_off && !overlay_blocking
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct UnhideTopmostTracker {
+    was_fully_hidden: bool,
+    pending_raise: bool,
+}
+
+impl UnhideTopmostTracker {
+    fn new(initially_fully_hidden: bool) -> Self {
+        Self {
+            was_fully_hidden: initially_fully_hidden,
+            pending_raise: false,
+        }
+    }
+
+    /// Tracks hidden -> visible transitions and preserves a pending raise if topmost
+    /// raising is temporarily blocked, firing immediately on the first unblocked tick.
+    fn update(&mut self, is_fully_hidden_now: bool, topmost_allowed: bool) -> bool {
+        if is_fully_hidden_now {
+            self.pending_raise = false;
+        } else if self.was_fully_hidden {
+            self.pending_raise = true;
+        }
+        self.was_fully_hidden = is_fully_hidden_now;
+        if self.pending_raise && topmost_allowed {
+            self.pending_raise = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn close_alt_tab_overlay(
     alt_tab_pop: &mut LazyPopup<AltTab3DView>,
     alt_tab_hwnd: Option<HWND>,
     alt_tab_open: &mut bool,
     force_alt_tab_render: &mut bool,
     alt_tab_gen: &mut u64,
-    alt_tab_capture_cancel: &mut Option<std::sync::Arc<AtomicBool>>,
+    alt_tab_capture_cancel: &mut Option<AltTabCaptureTask>,
     win_key_hook: Option<&WinKeyHook>,
 ) {
+    close_alt_tab_overlay_with_drain_timeout(
+        alt_tab_pop,
+        alt_tab_hwnd,
+        alt_tab_open,
+        force_alt_tab_render,
+        alt_tab_gen,
+        alt_tab_capture_cancel,
+        win_key_hook,
+        ALT_TAB_CAPTURE_TEARDOWN_TIMEOUT,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_alt_tab_overlay_with_drain_timeout(
+    alt_tab_pop: &mut LazyPopup<AltTab3DView>,
+    alt_tab_hwnd: Option<HWND>,
+    alt_tab_open: &mut bool,
+    force_alt_tab_render: &mut bool,
+    alt_tab_gen: &mut u64,
+    alt_tab_capture_cancel: &mut Option<AltTabCaptureTask>,
+    win_key_hook: Option<&WinKeyHook>,
+    drain_timeout: Duration,
+) {
     *alt_tab_gen = alt_tab_gen.wrapping_add(1);
-    if let Some(prev) = alt_tab_capture_cancel.take() {
-        prev.store(true, Ordering::Release);
+    if !cancel_and_drain_alt_tab_capture(alt_tab_capture_cancel, drain_timeout) && !drain_timeout.is_zero() {
+        eprintln!(
+            "[alt-tab] capture worker teardown timed out after {}ms; retaining draining handle",
+            drain_timeout.as_millis()
+        );
     }
     if let Some(view) = alt_tab_pop.as_mut() {
         view.release_session();
@@ -16409,6 +16983,46 @@ fn move_active_window_to_front(windows: &mut Vec<crate::shell::windows::RunningW
     }
 }
 
+fn grant_foreground_for_window(target: HWND) {
+    if target.0.is_null() {
+        return;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        if let Some(fg_pid) = resolve_allow_foreground_pid(pid, None) {
+            let _ = AllowSetForegroundWindow(fg_pid);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AltTabCommitStep {
+    CancelCapture,
+    GrantForeground,
+    HideOverlay,
+    ActivateTarget,
+    DeferActivation,
+}
+
+fn run_alt_tab_commit_sequence(
+    has_target: bool,
+    mut on_step: impl FnMut(AltTabCommitStep) -> bool,
+) {
+    let capture_drained = on_step(AltTabCommitStep::CancelCapture);
+    if has_target {
+        let _ = on_step(AltTabCommitStep::GrantForeground);
+    }
+    let _ = on_step(AltTabCommitStep::HideOverlay);
+    if has_target {
+        if capture_drained {
+            let _ = on_step(AltTabCommitStep::ActivateTarget);
+        } else {
+            let _ = on_step(AltTabCommitStep::DeferActivation);
+        }
+    }
+}
+
 fn activate_alt_tab_target(target: HWND) {
     unsafe {
         if target.0.is_null() || !IsWindow(target).as_bool() || IsHungAppWindow(target).as_bool() {
@@ -16425,44 +17039,94 @@ fn activate_alt_tab_target(target: HWND) {
         {
             activate_hwnd = popup;
         }
-        if IsIconic(target).as_bool() {
-            let _ = ShowWindowAsync(target, SW_RESTORE);
+        if activate_hwnd != target && IsIconic(target).as_bool() {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let flags = if GetWindowPlacement(target, &mut wp).is_ok() {
+                wp.flags.0
+            } else {
+                0
+            };
+            let cmd = restore_show_cmd_for_placement(true, flags, IsZoomed(target).as_bool());
+            let _ = ShowWindowAsync(target, cmd);
         }
 
-        // Avoid AttachThreadInput to foreign threads (which can hang ChalzDock if a target
-        // app stops responding mid-switch). SwitchToThisWindow(fAltTab = true) + BringWindowToTop
-        // + SetForegroundWindow performs the native Alt-Tab handoff without coupling queues.
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        SwitchToThisWindow(activate_hwnd, true);
+        // Avoid AttachThreadInput and synchronous ShowWindow on foreign threads so ChalzDock
+        // never freezes if a target stops responding mid-switch.
+        let _ = restore_and_activate_window(activate_hwnd, None, false);
         let _ = BringWindowToTop(activate_hwnd);
-        let _ = SetForegroundWindow(activate_hwnd);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_alt_tab_selection(
     alt_tab_pop: &mut LazyPopup<AltTab3DView>,
     alt_tab_hwnd: Option<HWND>,
     alt_tab_open: &mut bool,
     force_alt_tab_render: &mut bool,
     alt_tab_gen: &mut u64,
-    alt_tab_capture_cancel: &mut Option<std::sync::Arc<AtomicBool>>,
+    alt_tab_capture_cancel: &mut Option<AltTabCaptureTask>,
+    pending_alt_tab_activation: &mut Option<PendingAltTabActivation>,
     win_key_hook: Option<&WinKeyHook>,
 ) {
     let target = alt_tab_pop.as_mut().and_then(|v| v.selected_hwnd());
-    // Activate the chosen app BEFORE hiding alt_tab_hwnd so Windows hands foreground
-    // directly to the target instead of bouncing focus back to the previous window.
-    if let Some(target) = target {
-        activate_alt_tab_target(target);
-    }
-    close_alt_tab_overlay(
-        alt_tab_pop,
-        alt_tab_hwnd,
-        alt_tab_open,
-        force_alt_tab_render,
-        alt_tab_gen,
-        alt_tab_capture_cancel,
-        win_key_hook,
-    );
+    *pending_alt_tab_activation = None;
+    run_alt_tab_commit_sequence(target.is_some(), |step| match step {
+        AltTabCommitStep::CancelCapture => {
+            let drained = cancel_and_drain_alt_tab_capture(
+                alt_tab_capture_cancel,
+                ALT_TAB_CAPTURE_TEARDOWN_TIMEOUT,
+            );
+            if !drained {
+                eprintln!(
+                    "[alt-tab] capture worker teardown timed out after {}ms; deferring target activation until teardown finishes",
+                    ALT_TAB_CAPTURE_TEARDOWN_TIMEOUT.as_millis()
+                );
+            }
+            drained
+        }
+        AltTabCommitStep::GrantForeground => {
+            if let Some(hwnd) = target {
+                grant_foreground_for_window(hwnd);
+            }
+            true
+        }
+        AltTabCommitStep::HideOverlay => {
+            close_alt_tab_overlay_with_drain_timeout(
+                alt_tab_pop,
+                alt_tab_hwnd,
+                alt_tab_open,
+                force_alt_tab_render,
+                alt_tab_gen,
+                alt_tab_capture_cancel,
+                win_key_hook,
+                Duration::ZERO,
+            );
+            true
+        }
+        AltTabCommitStep::ActivateTarget => {
+            if let Some(hwnd) = target {
+                activate_alt_tab_target(hwnd);
+            }
+            true
+        }
+        AltTabCommitStep::DeferActivation => {
+            if let Some(hwnd) = target {
+                // Clear any latched Escape state so only a fresh Escape press cancels this wait.
+                unsafe {
+                    let _ = GetAsyncKeyState(VK_ESCAPE.0 as i32);
+                }
+                *pending_alt_tab_activation = Some(PendingAltTabActivation {
+                    target: hwnd,
+                    generation: *alt_tab_gen,
+                    expires_at: Instant::now() + ALT_TAB_PENDING_ACTIVATION_TTL,
+                });
+            }
+            true
+        }
+    });
 }
 
 fn next_island_expanded_on_hotkey(
@@ -20478,6 +21142,357 @@ mod tests {
         buf[guid_off] ^= 0xFF;
         assert_eq!(unsafe { parse_brightness_power_setting(buf.as_ptr()) }, None);
         assert_eq!(unsafe { parse_brightness_power_setting(std::ptr::null()) }, None);
+    }
+
+    #[test]
+    fn parse_console_display_state_power_setting_handles_unaligned_buffers() {
+        let guid_off = std::mem::offset_of!(POWERBROADCAST_SETTING, PowerSetting);
+        let len_off = std::mem::offset_of!(POWERBROADCAST_SETTING, DataLength);
+        let data_off = std::mem::offset_of!(POWERBROADCAST_SETTING, Data);
+
+        let mut backing = [0u8; 64];
+        let buf = &mut backing[1..];
+        let guid_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&GUID_CONSOLE_DISPLAY_STATE as *const GUID).cast::<u8>(),
+                std::mem::size_of::<GUID>(),
+            )
+        };
+        buf[guid_off..guid_off + std::mem::size_of::<GUID>()].copy_from_slice(guid_bytes);
+        buf[len_off..len_off + 4].copy_from_slice(&4u32.to_le_bytes());
+
+        buf[data_off..data_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            unsafe { parse_console_display_state_power_setting(buf.as_ptr()) },
+            Some(0)
+        );
+
+        buf[data_off..data_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            unsafe { parse_console_display_state_power_setting(buf.as_ptr()) },
+            Some(1)
+        );
+
+        buf[len_off..len_off + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            unsafe { parse_console_display_state_power_setting(buf.as_ptr()) },
+            None
+        );
+
+        buf[len_off..len_off + 4].copy_from_slice(&4u32.to_le_bytes());
+        buf[guid_off] ^= 0xFF;
+        assert_eq!(
+            unsafe { parse_console_display_state_power_setting(buf.as_ptr()) },
+            None
+        );
+        assert_eq!(
+            unsafe { parse_console_display_state_power_setting(std::ptr::null()) },
+            None
+        );
+    }
+
+    #[test]
+    fn topmost_pulse_and_live_backdrop_gates_suppress_when_hidden_or_display_off() {
+        assert!(should_release_live_backdrop(false));
+        assert!(!should_release_live_backdrop(true));
+
+        assert!(should_pulse_dock_topmost(false, false, false, false));
+        assert!(!should_pulse_dock_topmost(true, false, false, false));
+        assert!(!should_pulse_dock_topmost(false, true, false, false));
+        assert!(!should_pulse_dock_topmost(false, false, true, false));
+        assert!(!should_pulse_dock_topmost(false, false, false, true));
+
+        assert!(should_pulse_island_topmost(true, false, false, false));
+        assert!(!should_pulse_island_topmost(false, false, false, false));
+        assert!(!should_pulse_island_topmost(true, true, false, false));
+        assert!(!should_pulse_island_topmost(true, false, true, false));
+        assert!(!should_pulse_island_topmost(true, false, false, true));
+
+        // Unhide while blocked preserves a pending raise until the first unblocked tick.
+        let mut tracker = UnhideTopmostTracker::new(true);
+        assert!(!tracker.update(true, false));
+        assert!(!tracker.update(false, false)); // un-hid while blocked -> queued
+        assert!(!tracker.update(false, false)); // still blocked -> stays queued
+        assert!(tracker.update(false, true));   // block cleared -> immediate raise
+        assert!(!tracker.update(false, true));  // already raised -> no repeat spam
+
+        // Re-hiding before block clears cancels the stale pending raise.
+        assert!(!tracker.update(true, false));
+        assert!(!tracker.update(false, false));
+        assert!(!tracker.update(true, false));
+        assert!(!tracker.update(true, true));
+    }
+
+    #[test]
+    fn display_power_state_keeps_off_on_automatic_resume_and_recovers_on_user_wake() {
+        let mut display_off = false;
+
+        // Suspend marks display off and releases live backdrop.
+        let eff = apply_display_power_event(&mut display_off, DisplayPowerEvent::Suspend);
+        assert!(display_off);
+        assert!(eff.release_live_backdrop && !eff.refresh_surfaces);
+
+        // Unattended PBT_APMRESUMEAUTOMATIC must NOT clear display_off.
+        let eff = apply_display_power_event(&mut display_off, DisplayPowerEvent::ResumeAutomatic);
+        assert!(display_off);
+        assert!(eff.release_live_backdrop && !eff.refresh_surfaces);
+
+        // User-present PBT_APMRESUMESUSPEND clears display_off and refreshes surfaces.
+        let eff = apply_display_power_event(&mut display_off, DisplayPowerEvent::ResumeSuspend);
+        assert!(!display_off);
+        assert!(!eff.release_live_backdrop && eff.refresh_surfaces);
+
+        // GUID_CONSOLE_DISPLAY_STATE 0 -> off, 1 -> on (refreshes), duplicate 1 -> no-op.
+        let eff = apply_display_power_event(
+            &mut display_off,
+            DisplayPowerEvent::ConsoleDisplayState(0),
+        );
+        assert!(display_off && eff.release_live_backdrop && !eff.refresh_surfaces);
+        let eff = apply_display_power_event(
+            &mut display_off,
+            DisplayPowerEvent::ConsoleDisplayState(1),
+        );
+        assert!(!display_off && !eff.release_live_backdrop && eff.refresh_surfaces);
+        let eff = apply_display_power_event(
+            &mut display_off,
+            DisplayPowerEvent::ConsoleDisplayState(1),
+        );
+        assert!(!display_off && !eff.refresh_surfaces);
+
+        // SessionUnlocked and explicit user interaction recover even if display-on was missed.
+        let _ = apply_display_power_event(
+            &mut display_off,
+            DisplayPowerEvent::ConsoleDisplayState(0),
+        );
+        assert!(display_off);
+        let eff = apply_display_power_event(&mut display_off, DisplayPowerEvent::SessionUnlocked);
+        assert!(!display_off && eff.refresh_surfaces);
+
+        let _ = apply_display_power_event(
+            &mut display_off,
+            DisplayPowerEvent::ConsoleDisplayState(0),
+        );
+        assert!(is_user_present_ui_event(&UiEvent::HotkeySpotlight));
+        assert!(!is_user_present_ui_event(&UiEvent::PowerResumeAutomatic));
+        let eff = apply_display_power_event(&mut display_off, DisplayPowerEvent::UserInteraction);
+        assert!(!display_off && eff.refresh_surfaces);
+    }
+
+    #[test]
+    fn alt_tab_commit_sequence_cancels_capture_and_hides_before_activating() {
+        let mut steps = Vec::new();
+        run_alt_tab_commit_sequence(true, |step| {
+            steps.push(step);
+            true
+        });
+        assert_eq!(
+            steps,
+            vec![
+                AltTabCommitStep::CancelCapture,
+                AltTabCommitStep::GrantForeground,
+                AltTabCommitStep::HideOverlay,
+                AltTabCommitStep::ActivateTarget,
+            ]
+        );
+
+        // When capture drain times out (returns false), activation is deferred instead of immediate.
+        let mut deferred_steps = Vec::new();
+        run_alt_tab_commit_sequence(true, |step| {
+            deferred_steps.push(step);
+            !matches!(step, AltTabCommitStep::CancelCapture)
+        });
+        assert_eq!(
+            deferred_steps,
+            vec![
+                AltTabCommitStep::CancelCapture,
+                AltTabCommitStep::GrantForeground,
+                AltTabCommitStep::HideOverlay,
+                AltTabCommitStep::DeferActivation,
+            ]
+        );
+
+        let mut no_target_steps = Vec::new();
+        run_alt_tab_commit_sequence(false, |step| {
+            no_target_steps.push(step);
+            true
+        });
+        assert_eq!(
+            no_target_steps,
+            vec![
+                AltTabCommitStep::CancelCapture,
+                AltTabCommitStep::HideOverlay,
+            ]
+        );
+
+        // Verify AltTabCaptureTask waits for active worker teardown before returning
+        let finished_flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = finished_flag.clone();
+        let mut task = AltTabCaptureTask::spawn("test-alt-tab-cap", None, move |cancel| {
+            while !cancel.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(12));
+            worker_flag.store(true, Ordering::Release);
+        })
+        .expect("spawn test capture task");
+        assert!(task.cancel_and_wait(Duration::from_millis(120)));
+        assert!(task.is_finished());
+        assert!(
+            finished_flag.load(Ordering::Acquire),
+            "capture worker teardown must complete before activation"
+        );
+
+        // Verify a timed-out draining capture task defers activation, blocks overlapping spawns,
+        // and fires deferred activation only once the worker finishes.
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let worker_gate = gate.clone();
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel_obs = observed_cancel.clone();
+        let mut slot: Option<AltTabCaptureTask> = None;
+        assert!(try_spawn_alt_tab_capture(
+            &mut slot,
+            Duration::from_millis(10),
+            "test-alt-tab-stalled",
+            None,
+            move |cancel| {
+                let (lock, cv) = &*worker_gate;
+                let guard = lock.lock().unwrap();
+                drop(cv.wait_while(guard, |release| !*release).unwrap());
+                worker_cancel_obs.store(cancel.load(Ordering::Acquire), Ordering::Release);
+            },
+        ));
+
+        // Idle poll when pending == None MUST NOT cancel or clear an active open Alt+Tab capture.
+        let mut no_pending: Option<PendingAltTabActivation> = None;
+        assert_eq!(
+            poll_pending_alt_tab_activation(&mut no_pending, &mut slot, 7, Instant::now(), false),
+            PendingAltTabResolution::Idle
+        );
+        assert!(slot.as_ref().is_some_and(|t| !t.is_finished()));
+        assert!(
+            slot.as_ref()
+                .is_some_and(|t| !t.cancel.load(Ordering::Acquire)),
+            "idle poll must leave active Alt+Tab capture uncanceled"
+        );
+
+        // Short drain times out -> slot retains draining handle and blocks overlapping spawn.
+        assert!(!cancel_and_drain_alt_tab_capture(
+            &mut slot,
+            Duration::from_millis(15)
+        ));
+        assert!(slot.as_ref().is_some_and(|t| !t.is_finished()));
+
+        let fake_hwnd = HWND(0x1234usize as *mut std::ffi::c_void);
+        let now = Instant::now();
+        let mut pending = Some(PendingAltTabActivation {
+            target: fake_hwnd,
+            generation: 7,
+            expires_at: now + ALT_TAB_PENDING_ACTIVATION_TTL,
+        });
+        assert_eq!(
+            poll_pending_alt_tab_activation(&mut pending, &mut slot, 7, now, false),
+            PendingAltTabResolution::WaitingForCapture
+        );
+        assert!(pending.is_some());
+
+        // Escape pressed during deferred wait cancels pending activation immediately without activating.
+        let mut esc_pending = Some(PendingAltTabActivation {
+            target: fake_hwnd,
+            generation: 7,
+            expires_at: now + ALT_TAB_PENDING_ACTIVATION_TTL,
+        });
+        assert_eq!(
+            poll_pending_alt_tab_activation(&mut esc_pending, &mut slot, 7, now, true),
+            PendingAltTabResolution::Dropped
+        );
+        assert!(esc_pending.is_none());
+
+        let overlapping_ran = Arc::new(AtomicBool::new(false));
+        let overlapping_flag = overlapping_ran.clone();
+        assert!(!try_spawn_alt_tab_capture(
+            &mut slot,
+            Duration::from_millis(15),
+            "test-alt-tab-overlap",
+            None,
+            move |_| {
+                overlapping_flag.store(true, Ordering::Release);
+            },
+        ));
+        assert!(!overlapping_ran.load(Ordering::Acquire));
+
+        // Release stalled worker -> pending activation now fires once teardown finishes.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut resolved = PendingAltTabResolution::WaitingForCapture;
+        while Instant::now() < deadline {
+            resolved =
+                poll_pending_alt_tab_activation(&mut pending, &mut slot, 7, Instant::now(), false);
+            if resolved != PendingAltTabResolution::WaitingForCapture {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(resolved, PendingAltTabResolution::Activate(fake_hwnd));
+        assert!(observed_cancel.load(Ordering::Acquire));
+        assert!(pending.is_none());
+        assert!(slot.is_none());
+
+        // Superseding generation, expiry, or cancel events drop stale pending activation without activating.
+        let mut superseded = Some(PendingAltTabActivation {
+            target: fake_hwnd,
+            generation: 7,
+            expires_at: now + ALT_TAB_PENDING_ACTIVATION_TTL,
+        });
+        assert_eq!(
+            poll_pending_alt_tab_activation(&mut superseded, &mut slot, 8, now, false),
+            PendingAltTabResolution::Dropped
+        );
+        assert!(superseded.is_none());
+
+        let mut expired = Some(PendingAltTabActivation {
+            target: fake_hwnd,
+            generation: 8,
+            expires_at: now,
+        });
+        assert_eq!(
+            poll_pending_alt_tab_activation(
+                &mut expired,
+                &mut slot,
+                8,
+                now + Duration::from_millis(1),
+                false,
+            ),
+            PendingAltTabResolution::Dropped
+        );
+        assert!(expired.is_none());
+
+        assert!(should_cancel_pending_alt_tab_activation(&UiEvent::AltTabStep { reverse: false }));
+        assert!(should_cancel_pending_alt_tab_activation(&UiEvent::AltTabCancel));
+        assert!(should_cancel_pending_alt_tab_activation(&UiEvent::DockMouseDown(10.0, 10.0)));
+        assert!(should_cancel_pending_alt_tab_activation(&UiEvent::HotkeySpotlight));
+        assert!(should_cancel_pending_alt_tab_activation(&UiEvent::WinKeyPressed));
+        assert!(!should_cancel_pending_alt_tab_activation(&UiEvent::PowerStatusChanged));
+
+        let fresh_ran = Arc::new(AtomicBool::new(false));
+        let fresh_flag = fresh_ran.clone();
+        assert!(try_spawn_alt_tab_capture(
+            &mut slot,
+            Duration::from_millis(20),
+            "test-alt-tab-fresh",
+            None,
+            move |_| {
+                fresh_flag.store(true, Ordering::Release);
+            },
+        ));
+        assert!(cancel_and_drain_alt_tab_capture(
+            &mut slot,
+            Duration::from_millis(120)
+        ));
+        assert!(fresh_ran.load(Ordering::Acquire));
     }
 
     #[test]

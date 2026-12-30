@@ -21,6 +21,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
 };
@@ -31,13 +32,14 @@ use windows::Win32::UI::Shell::{
     SHELLEXECUTEINFOW, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumChildWindows, EnumWindows, GetCursorPos, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, ShowWindow, SwitchToThisWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE, WS_CAPTION,
-    WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_SYSMENU, WS_THICKFRAME,
+    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetCursorPos,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, ShowWindowAsync,
+    SwitchToThisWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SHOW_WINDOW_CMD, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CLOSE,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 #[derive(Clone)]
@@ -1983,6 +1985,335 @@ where
     verify_restored()
 }
 
+/// Chooses the Win32 `ShowWindowAsync` command that preserves a window's maximized state
+/// when restoring from minimized or unhiding from tray, avoiding accidental un-maximize.
+pub(crate) fn restore_show_cmd_for_placement(
+    was_iconic: bool,
+    placement_flags: u32,
+    is_zoomed: bool,
+) -> SHOW_WINDOW_CMD {
+    if was_iconic {
+        if (placement_flags & WPF_RESTORETOMAXIMIZED.0) != 0 {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_RESTORE
+        }
+    } else if is_zoomed {
+        SW_SHOWMAXIMIZED
+    } else {
+        SW_SHOW
+    }
+}
+
+/// Resolves a strict target PID for `AllowSetForegroundWindow` (never `ASFW_ANY`).
+pub(crate) fn resolve_allow_foreground_pid(
+    window_pid: u32,
+    fallback_pid: Option<u32>,
+) -> Option<u32> {
+    (window_pid != 0)
+        .then_some(window_pid)
+        .or_else(|| fallback_pid.filter(|&pid| pid != 0))
+}
+
+/// `SwitchToThisWindow` only posts `SC_RESTORE` when the target window is STILL minimized
+/// (`IsIconic == true`). Once `ShowWindowAsync` has cleared `IsIconic` (`is_iconic_now == false`),
+/// calling `SwitchToThisWindow(hwnd, true)` preserves maximized state while bypassing Windows'
+/// Foreground Lock for our `WS_EX_NOACTIVATE` Dock bar so the restored app rises in front of
+/// other foreground windows (e.g. Chrome).
+pub(crate) fn should_call_switch_to_this_window(_was_iconic: bool, is_iconic_now: bool) -> bool {
+    !is_iconic_now
+}
+
+fn poll_until_bounded(
+    timeout: Duration,
+    step: Duration,
+    mut is_aborted: impl FnMut() -> bool,
+    mut check: impl FnMut() -> bool,
+) -> bool {
+    if is_aborted() {
+        return false;
+    }
+    if check() {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        std::thread::sleep(step);
+        if is_aborted() {
+            return false;
+        }
+        if check() {
+            return true;
+        }
+    }
+    !is_aborted() && check()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsyncRestoreOutcome {
+    /// Target state (non-iconic / visible) was observed within the bounded poll window.
+    Restored,
+    /// `ShowWindowAsync` succeeded on a live, non-hung window, but the target's message loop
+    /// has not processed the queued transition yet.
+    Pending,
+    /// `ShowWindowAsync` was rejected (e.g., UIPI), or the window was destroyed or hung.
+    Failed,
+}
+
+pub(crate) fn classify_async_restore(
+    verified: bool,
+    show_async_queued: bool,
+    still_valid: bool,
+    is_hung: bool,
+) -> AsyncRestoreOutcome {
+    if verified {
+        AsyncRestoreOutcome::Restored
+    } else if show_async_queued && still_valid && !is_hung {
+        AsyncRestoreOutcome::Pending
+    } else {
+        AsyncRestoreOutcome::Failed
+    }
+}
+
+/// Returns `true` only when an async restore definitively failed and callers should fall
+/// back to launching the target executable. Pending restores on slow apps must not spawn
+/// duplicate instances.
+pub(crate) fn should_fallback_to_launch_after_restore(outcome: AsyncRestoreOutcome) -> bool {
+    matches!(outcome, AsyncRestoreOutcome::Failed)
+}
+
+/// Decides whether a Dock click on a visible window should fall back to Shell relaunch.
+/// Never relaunches while a valid non-hung `ShowWindowAsync` restore is still `Pending`,
+/// even for elevated single-instance tools whose foreground handoff has not completed yet.
+pub(crate) fn should_relaunch_after_dock_activate(
+    outcome: AsyncRestoreOutcome,
+    is_single_instance_tool: bool,
+    foreground_matches_target: bool,
+) -> bool {
+    match outcome {
+        AsyncRestoreOutcome::Failed => true,
+        AsyncRestoreOutcome::Pending => false,
+        AsyncRestoreOutcome::Restored => is_single_instance_tool && !foreground_matches_target,
+    }
+}
+
+static DEFERRED_ACTIVATE_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForegroundSwitchAction {
+    SwitchNow,
+    DeferOffThread,
+    Skip,
+}
+
+pub(crate) fn decide_foreground_switch_action(
+    outcome: AsyncRestoreOutcome,
+    was_iconic: bool,
+    is_iconic_now: bool,
+) -> ForegroundSwitchAction {
+    if outcome == AsyncRestoreOutcome::Pending {
+        ForegroundSwitchAction::DeferOffThread
+    } else if should_call_switch_to_this_window(was_iconic, is_iconic_now) {
+        ForegroundSwitchAction::SwitchNow
+    } else {
+        ForegroundSwitchAction::Skip
+    }
+}
+
+fn current_last_input_tick() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe { GetLastInputInfo(&mut info).as_bool().then_some(info.dwTime) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_run_deferred_activate(
+    current_gen: u64,
+    expected_gen: u64,
+    still_valid: bool,
+    is_hung: bool,
+    is_iconic_now: bool,
+    is_visible_now: bool,
+    is_hidden_restore: bool,
+    current_fg: isize,
+    initial_fg: isize,
+    target_hwnd: isize,
+    current_input_tick: Option<u32>,
+    initial_input_tick: Option<u32>,
+) -> bool {
+    current_gen == expected_gen
+        && still_valid
+        && !is_hung
+        && !is_iconic_now
+        && (!is_hidden_restore || is_visible_now)
+        && current_fg != target_hwnd
+        && current_fg == initial_fg
+        && current_input_tick == initial_input_tick
+}
+
+fn spawn_deferred_switch_to_window(
+    raw_hwnd: isize,
+    fg_pid: Option<u32>,
+    is_hidden_restore: bool,
+    expected_gen: u64,
+    initial_fg: isize,
+    initial_input_tick: Option<u32>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("chalzdock-deferred-activate".to_owned())
+        .spawn(move || {
+            let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline {
+                if DEFERRED_ACTIVATE_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen
+                {
+                    return;
+                }
+                if current_last_input_tick() != initial_input_tick {
+                    return;
+                }
+                let ready = unsafe {
+                    if !IsWindow(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+                        return;
+                    }
+                    let fg = GetForegroundWindow().0 as isize;
+                    if fg != initial_fg && fg != raw_hwnd {
+                        return;
+                    }
+                    !IsIconic(hwnd).as_bool()
+                        && (!is_hidden_restore || IsWindowVisible(hwnd).as_bool())
+                };
+                if ready {
+                    unsafe {
+                        let current_gen =
+                            DEFERRED_ACTIVATE_GEN.load(std::sync::atomic::Ordering::Acquire);
+                        let current_fg = GetForegroundWindow().0 as isize;
+                        if should_run_deferred_activate(
+                            current_gen,
+                            expected_gen,
+                            IsWindow(hwnd).as_bool(),
+                            IsHungAppWindow(hwnd).as_bool(),
+                            IsIconic(hwnd).as_bool(),
+                            IsWindowVisible(hwnd).as_bool(),
+                            is_hidden_restore,
+                            current_fg,
+                            initial_fg,
+                            raw_hwnd,
+                            current_last_input_tick(),
+                            initial_input_tick,
+                        ) {
+                            if let Some(pid) = fg_pid {
+                                let _ = AllowSetForegroundWindow(pid);
+                            }
+                            SwitchToThisWindow(hwnd, true);
+                            let _ = BringWindowToTop(hwnd);
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+}
+
+/// Restores (if hidden or minimized) and activates a top-level window while preserving its
+/// maximized placement without blocking on hung foreign windows.
+pub(crate) unsafe fn restore_and_activate_window(
+    hwnd: HWND,
+    allow_fg_pid: Option<u32>,
+    is_hidden_restore: bool,
+) -> AsyncRestoreOutcome {
+    let activate_gen = DEFERRED_ACTIVATE_GEN
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1);
+    if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+        return AsyncRestoreOutcome::Failed;
+    }
+    let initial_fg = GetForegroundWindow().0 as isize;
+    let mut wp = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let placement_flags = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+        wp.flags.0
+    } else {
+        0
+    };
+    let was_iconic = IsIconic(hwnd).as_bool();
+    let is_zoomed = IsZoomed(hwnd).as_bool();
+    let restore_cmd = restore_show_cmd_for_placement(was_iconic, placement_flags, is_zoomed);
+
+    let mut show_async_queued = true;
+    let mut needs_verify = false;
+    if is_hidden_restore && !IsWindowVisible(hwnd).as_bool() && !was_iconic {
+        show_async_queued =
+            ShowWindowAsync(hwnd, if is_zoomed { SW_SHOWMAXIMIZED } else { SW_SHOW }).as_bool();
+        needs_verify = true;
+    }
+    if was_iconic {
+        show_async_queued = ShowWindowAsync(hwnd, restore_cmd).as_bool();
+        needs_verify = true;
+    }
+
+    // Keep synchronous UI-thread verification <= 15ms (< 1 frame at 60 Hz); slow apps finish
+    // their foreground switch off-thread via `spawn_deferred_switch_to_window`.
+    let verified = if needs_verify && show_async_queued {
+        poll_until_bounded(
+            Duration::from_millis(15),
+            Duration::from_millis(5),
+            || !IsWindow(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool(),
+            || {
+                !IsIconic(hwnd).as_bool()
+                    && (!is_hidden_restore || IsWindowVisible(hwnd).as_bool())
+            },
+        )
+    } else {
+        !needs_verify
+    };
+
+    let still_valid = IsWindow(hwnd).as_bool();
+    let is_hung = still_valid && IsHungAppWindow(hwnd).as_bool();
+    let outcome = classify_async_restore(verified, show_async_queued, still_valid, is_hung);
+
+    if still_valid && !is_hung {
+        let mut win_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+        let fg_pid = resolve_allow_foreground_pid(win_pid, allow_fg_pid);
+        if let Some(pid) = fg_pid {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+
+        let iconic_now = IsIconic(hwnd).as_bool();
+        match decide_foreground_switch_action(outcome, was_iconic, iconic_now) {
+            ForegroundSwitchAction::SwitchNow => {
+                SwitchToThisWindow(hwnd, true);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            ForegroundSwitchAction::DeferOffThread => {
+                spawn_deferred_switch_to_window(
+                    hwnd.0 as isize,
+                    fg_pid,
+                    is_hidden_restore,
+                    activate_gen,
+                    initial_fg,
+                    current_last_input_tick(),
+                );
+            }
+            ForegroundSwitchAction::Skip => {
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    outcome
+}
+
 fn restore_hidden_window_validated(
     hwnd: HWND,
     matches_expected: impl FnOnce(&str, Option<&str>, Option<&str>) -> bool,
@@ -2012,6 +2343,7 @@ fn restore_hidden_window_validated(
         };
         let was_visible = is_valid && IsWindowVisible(hwnd).as_bool();
 
+        let restore_outcome = std::cell::Cell::new(AsyncRestoreOutcome::Failed);
         restore_hidden_window_with(
             is_valid,
             pid,
@@ -2021,17 +2353,9 @@ fn restore_hidden_window_validated(
             matches_expected,
             || is_hwnd_eligible_hidden_main_window(hwnd),
             |target_pid| {
-                if !IsWindowVisible(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = AllowSetForegroundWindow(target_pid);
-                SwitchToThisWindow(hwnd, true);
-                let _ = SetForegroundWindow(hwnd);
+                restore_outcome.set(restore_and_activate_window(hwnd, Some(target_pid), true));
             },
-            || IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool(),
+            || !should_fallback_to_launch_after_restore(restore_outcome.get()),
         )
     }
 }
@@ -2107,23 +2431,22 @@ pub fn activate_or_launch(item: &DockAppItem) {
             unsafe {
                 let was_iconic = IsIconic(hwnd).as_bool();
                 if item.is_active && !was_iconic {
-                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    if !IsHungAppWindow(hwnd).as_bool() {
+                        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+                    }
                     return;
                 }
-                // SwitchToThisWindow reliably un-minimizes and activates across shell/non-activating dock clicks
-                SwitchToThisWindow(hwnd, true);
-                if was_iconic {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                let _ = SetForegroundWindow(hwnd);
+                let outcome = restore_and_activate_window(hwnd, None, false);
 
-                // If UIPI blocked restoring or foregrounding an elevated single-instance window (e.g. Task Manager),
-                // re-invoking its executable through Shell wakes & brings the existing elevated window cleanly to front.
+                // If UIPI blocked restoring or foregrounding an elevated single-instance window
+                // (e.g. Task Manager), re-invoking its executable through Shell wakes it cleanly.
+                // Pending async restores on slow non-hung apps must not spawn duplicate instances.
                 let is_single_instance_tool = item.exe_path.ends_with("taskmgr.exe")
                     || item.exe_path.ends_with("perfmon.exe");
-                let still_iconic = was_iconic && IsIconic(hwnd).as_bool();
-                let uipi_blocked_fg = is_single_instance_tool && GetForegroundWindow() != hwnd;
-                if (still_iconic || uipi_blocked_fg) && !item.launch_target.is_empty() {
+                let fg_matches = GetForegroundWindow() == hwnd;
+                if should_relaunch_after_dock_activate(outcome, is_single_instance_tool, fg_matches)
+                    && !item.launch_target.is_empty()
+                {
                     let _ = launch_dock_item(item);
                 }
             }
@@ -2207,12 +2530,7 @@ pub fn focus_window(hwnd: HWND) {
         return;
     }
     unsafe {
-        let was_iconic = IsIconic(hwnd).as_bool();
-        SwitchToThisWindow(hwnd, true);
-        if was_iconic {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(hwnd);
+        let _ = restore_and_activate_window(hwnd, None, false);
     }
 }
 
@@ -4351,5 +4669,157 @@ mod tests {
             PostTrayWakeAction::LaunchedFallback
         );
         assert!(restored && launched);
+    }
+
+    #[test]
+    fn restore_show_cmd_for_placement_preserves_maximized_state() {
+        assert_eq!(
+            restore_show_cmd_for_placement(true, WPF_RESTORETOMAXIMIZED.0, false),
+            SW_SHOWMAXIMIZED
+        );
+        assert_eq!(
+            restore_show_cmd_for_placement(true, 0, false),
+            SW_RESTORE
+        );
+        assert_eq!(
+            restore_show_cmd_for_placement(false, 0, true),
+            SW_SHOWMAXIMIZED
+        );
+        assert_eq!(
+            restore_show_cmd_for_placement(false, 0, false),
+            SW_SHOW
+        );
+    }
+
+    #[test]
+    fn restore_activation_guards_skip_switch_on_iconic_and_restrict_fg_pid() {
+        // Never invoke SwitchToThisWindow while the target is still iconic (avoids duplicate SC_RESTORE).
+        // Once ShowWindowAsync has cleared IsIconic (`is_iconic_now == false`), SwitchToThisWindow
+        // safely raises the restored (including maximized) window above foreground apps.
+        assert!(!should_call_switch_to_this_window(true, true));
+        assert!(should_call_switch_to_this_window(true, false));
+        assert!(should_call_switch_to_this_window(false, false));
+        assert!(!should_call_switch_to_this_window(false, true));
+
+        // Pending hidden (non-minimized) restores must defer off-thread instead of switching while invisible.
+        assert_eq!(
+            decide_foreground_switch_action(AsyncRestoreOutcome::Pending, false, false),
+            ForegroundSwitchAction::DeferOffThread
+        );
+        assert_eq!(
+            decide_foreground_switch_action(AsyncRestoreOutcome::Pending, true, true),
+            ForegroundSwitchAction::DeferOffThread
+        );
+        assert_eq!(
+            decide_foreground_switch_action(AsyncRestoreOutcome::Restored, true, false),
+            ForegroundSwitchAction::SwitchNow
+        );
+        assert_eq!(
+            decide_foreground_switch_action(AsyncRestoreOutcome::Restored, false, false),
+            ForegroundSwitchAction::SwitchNow
+        );
+        assert_eq!(
+            decide_foreground_switch_action(AsyncRestoreOutcome::Failed, true, true),
+            ForegroundSwitchAction::Skip
+        );
+
+        // Deferred off-thread SwitchToThisWindow fires only when generation, foreground, visibility,
+        // and last-input tick all match (intervening click/keystroke inside the same window aborts).
+        assert!(should_run_deferred_activate(7, 7, true, false, false, true, false, 100, 100, 200, Some(500), Some(500)));
+        assert!(!should_run_deferred_activate(7, 7, true, false, false, true, false, 100, 100, 200, Some(501), Some(500)));
+        assert!(!should_run_deferred_activate(7, 7, true, false, false, false, true, 100, 100, 200, Some(500), Some(500)));
+        assert!(!should_run_deferred_activate(8, 7, true, false, false, true, false, 100, 100, 200, Some(500), Some(500)));
+        assert!(!should_run_deferred_activate(7, 7, true, false, false, true, false, 300, 100, 200, Some(500), Some(500)));
+        assert!(!should_run_deferred_activate(7, 7, true, false, false, true, false, 200, 100, 200, Some(500), Some(500)));
+        assert!(!should_run_deferred_activate(7, 7, true, false, true, true, false, 100, 100, 200, Some(500), Some(500)));
+        assert!(!should_run_deferred_activate(7, 7, false, false, false, true, false, 100, 100, 200, Some(500), Some(500)));
+        assert!(!should_run_deferred_activate(7, 7, true, true, false, true, false, 100, 100, 200, Some(500), Some(500)));
+
+        // Strict target PID resolution (never falls back to ASFW_ANY / u32::MAX).
+        assert_eq!(resolve_allow_foreground_pid(4242, None), Some(4242));
+        assert_eq!(resolve_allow_foreground_pid(4242, Some(9999)), Some(4242));
+        assert_eq!(resolve_allow_foreground_pid(0, Some(9999)), Some(9999));
+        assert_eq!(resolve_allow_foreground_pid(0, Some(0)), None);
+        assert_eq!(resolve_allow_foreground_pid(0, None), None);
+
+        // Bounded async verification waits until condition flips true, and aborts immediately when hung.
+        let mut polls = 0u32;
+        assert!(poll_until_bounded(
+            Duration::from_millis(40),
+            Duration::from_millis(2),
+            || false,
+            || {
+                polls += 1;
+                polls >= 3
+            },
+        ));
+        assert_eq!(polls, 3);
+
+        let mut hung_polls = 0u32;
+        assert!(!poll_until_bounded(
+            Duration::from_millis(40),
+            Duration::from_millis(2),
+            || true,
+            || {
+                hung_polls += 1;
+                true
+            },
+        ));
+        assert_eq!(hung_polls, 0);
+    }
+
+    #[test]
+    fn async_restore_outcome_distinguishes_pending_slow_restore_from_confirmed_failures() {
+        // Verified within poll -> Restored, never launch duplicate.
+        let restored = classify_async_restore(true, true, true, false);
+        assert_eq!(restored, AsyncRestoreOutcome::Restored);
+        assert!(!should_fallback_to_launch_after_restore(restored));
+
+        // Queued on live non-hung slow app (not yet visible/un-minimized within poll) -> Pending, never launch duplicate.
+        let pending = classify_async_restore(false, true, true, false);
+        assert_eq!(pending, AsyncRestoreOutcome::Pending);
+        assert!(!should_fallback_to_launch_after_restore(pending));
+
+        // Rejected by UIPI / invalid call (ShowWindowAsync returned false) -> Failed, fall back to launch.
+        let rejected = classify_async_restore(false, false, true, false);
+        assert_eq!(rejected, AsyncRestoreOutcome::Failed);
+        assert!(should_fallback_to_launch_after_restore(rejected));
+
+        // Window destroyed during poll -> Failed, fall back to launch.
+        let destroyed = classify_async_restore(false, true, false, false);
+        assert_eq!(destroyed, AsyncRestoreOutcome::Failed);
+        assert!(should_fallback_to_launch_after_restore(destroyed));
+
+        // Window hung during poll -> Failed, fall back to launch.
+        let hung = classify_async_restore(false, true, true, true);
+        assert_eq!(hung, AsyncRestoreOutcome::Failed);
+        assert!(should_fallback_to_launch_after_restore(hung));
+
+        // Elevated single-instance relaunch fallback must NEVER fire while restore is Pending.
+        assert!(!should_relaunch_after_dock_activate(
+            AsyncRestoreOutcome::Pending,
+            true,
+            false
+        ));
+        assert!(should_relaunch_after_dock_activate(
+            AsyncRestoreOutcome::Restored,
+            true,
+            false
+        ));
+        assert!(!should_relaunch_after_dock_activate(
+            AsyncRestoreOutcome::Restored,
+            true,
+            true
+        ));
+        assert!(!should_relaunch_after_dock_activate(
+            AsyncRestoreOutcome::Restored,
+            false,
+            false
+        ));
+        assert!(should_relaunch_after_dock_activate(
+            AsyncRestoreOutcome::Failed,
+            false,
+            true
+        ));
     }
 }
