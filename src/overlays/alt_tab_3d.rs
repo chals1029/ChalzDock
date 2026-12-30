@@ -3857,8 +3857,8 @@ mod tests {
         view.render(&gfx, &cfg);
         assert_eq!(view.hit_test(click.0, click.1), Some(1));
 
-        // Wider than Direct3D 11 allows, so creating the layer really fails.
-        view.surface.width = 20_000;
+        // Zero width always fails CreateTexture2D (E_INVALIDARG), including on WARP adapters.
+        view.surface.width = 0;
         view.render(&gfx, &cfg);
         assert!(view.scene.is_none());
         view.surface.width = w;
