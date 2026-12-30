@@ -207,6 +207,7 @@ pub enum SettingsAction {
     ToggleDockSearch,
     ToggleDockAudio,
     ToggleDockClock,
+    ToggleDockClockShowDate,
     ToggleDockTray,
     ToggleDockRecycleBin,
     ToggleDockBattery,
@@ -470,6 +471,7 @@ enum RowIcon {
     QuickTools,
     FocusDnd,
     Clock,
+    ClockDate,
     Search,
     Tray,
     RecycleBin,
@@ -514,6 +516,7 @@ fn toggle_anim_key(action: &SettingsAction) -> &'static str {
         SettingsAction::ToggleDockSearch => "toggle_dock_search",
         SettingsAction::ToggleDockAudio => "toggle_dock_audio",
         SettingsAction::ToggleDockClock => "toggle_dock_clock",
+        SettingsAction::ToggleDockClockShowDate => "toggle_dock_clock_show_date",
         SettingsAction::ToggleDockTray => "toggle_dock_tray",
         SettingsAction::ToggleDockRecycleBin => "toggle_dock_recycle_bin",
         SettingsAction::ToggleDockBattery => "toggle_dock_battery",
@@ -2215,7 +2218,6 @@ impl SettingsWindowView {
         let tokens = ThemeTokens::from_config(cfg);
         let (left_r, right_r) = dock_paired_toggle_rects(y, h);
         let mid_x = CONTENT_X + CONTENT_W * 0.5;
-        let cy = y + h * 0.5;
 
         // Subtle center vertical divider between the two paired toggles
         self.surface.draw_line(
@@ -2231,45 +2233,54 @@ impl SettingsWindowView {
             },
         );
 
+        self.draw_toggle_cell(cfg, left_r, left);
+        self.draw_toggle_cell(cfg, right_r, right);
+    }
+
+    /// One `(icon, label, on, interactive, action)` switch filling `cell_r`.
+    fn draw_toggle_cell(
+        &mut self,
+        cfg: &AppConfig,
+        cell_r: D2D_RECT_F,
+        (icon, label, on, interactive, action): (RowIcon, &'static str, bool, bool, SettingsAction),
+    ) {
+        let tokens = ThemeTokens::from_config(cfg);
         let icon_col = if tokens.is_liquid {
             tokens.text_secondary
         } else {
             ICON_GLYPH
         };
-
-        for (cell_r, (icon, label, on, interactive, action)) in [(left_r, left), (right_r, right)]
-        {
-            let dim = if interactive { 1.0 } else { 0.38 };
-            if interactive && self.is_hovered(cell_r) {
-                self.surface.fill_rounded_rect(
-                    cell_r,
-                    7.5,
-                    (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.045 }),
-                );
-            }
-            let x0 = cell_r.left;
-            let cell_w = cell_r.right - cell_r.left;
-            self.draw_row_icon(icon, x0 + 9.0, cy - 7.5, scale_alpha(icon_col, dim));
-            let switch_x = cell_r.right - 9.0 - 36.0;
-            let label_w = (switch_x - (x0 + 29.0) - 4.0).max(40.0).min(cell_w);
-            self.surface.draw_text_themed(
-                cfg,
-                label,
-                &self.fmt_meta,
-                rect_f(x0 + 29.0, y, label_w, h),
-                scale_alpha(tokens.text_primary, dim),
+        let dim = if interactive { 1.0 } else { 0.38 };
+        if interactive && self.is_hovered(cell_r) {
+            self.surface.fill_rounded_rect(
+                cell_r,
+                7.5,
+                (1.0, 1.0, 1.0, if tokens.is_liquid { 0.10 } else { 0.045 }),
             );
-            let toggle_key = toggle_anim_key(&action);
-            self.draw_pill_switch(cfg, toggle_key, switch_x, cy - 10.0, on, dim);
-            if interactive {
-                self.hits.push((
-                    cell_r,
-                    HitTarget::Toggle {
-                        key: toggle_key,
-                        action,
-                    },
-                ));
-            }
+        }
+        let cy = (cell_r.top + cell_r.bottom) * 0.5;
+        let x0 = cell_r.left;
+        let cell_w = cell_r.right - cell_r.left;
+        self.draw_row_icon(icon, x0 + 9.0, cy - 7.5, scale_alpha(icon_col, dim));
+        let switch_x = cell_r.right - 9.0 - 36.0;
+        let label_w = (switch_x - (x0 + 29.0) - 4.0).max(40.0).min(cell_w);
+        self.surface.draw_text_themed(
+            cfg,
+            label,
+            &self.fmt_meta,
+            rect_f(x0 + 29.0, cell_r.top, label_w, cell_r.bottom - cell_r.top),
+            scale_alpha(tokens.text_primary, dim),
+        );
+        let toggle_key = toggle_anim_key(&action);
+        self.draw_pill_switch(cfg, toggle_key, switch_x, cy - 10.0, on, dim);
+        if interactive {
+            self.hits.push((
+                cell_r,
+                HitTarget::Toggle {
+                    key: toggle_key,
+                    action,
+                },
+            ));
         }
     }
 
@@ -3675,16 +3686,25 @@ impl SettingsWindowView {
             );
         }
 
-        // Section 2: DOCK ELEMENTS (6 x 36px paired rows)
+        // Section 2: DOCK ELEMENTS (6 x 36px paired rows + full-width lens row)
         self.draw_section_label(cfg, tr("settings.section.dock_elements"), geom.modules_label_y - scroll);
         let modules_card_y = geom.modules_card_y - scroll;
         self.draw_card(
             cfg,
-            rect_f(CONTENT_X, modules_card_y, CONTENT_W, 6.0 * geom.modules_row_h),
+            rect_f(CONTENT_X, modules_card_y, CONTENT_W, DOCK_ELEMENT_ROWS * geom.modules_row_h),
         );
-        self.draw_paired_toggle_row(
+        let [clock, clock_date] = dock_clock_cells(cfg);
+        self.draw_paired_toggle_row_state(
             cfg,
             modules_card_y,
+            geom.modules_row_h,
+            clock,
+            clock_date,
+        );
+        self.draw_row_divider(cfg, modules_card_y + geom.modules_row_h);
+        self.draw_paired_toggle_row(
+            cfg,
+            modules_card_y + geom.modules_row_h,
             geom.modules_row_h,
             (
                 RowIcon::DockStats,
@@ -3693,16 +3713,16 @@ impl SettingsWindowView {
                 SettingsAction::ToggleDockStats,
             ),
             (
-                RowIcon::Clock,
-                tr("settings.widgets.clock"),
-                cfg.dock_clock_enabled,
-                SettingsAction::ToggleDockClock,
+                RowIcon::Pulse,
+                tr("settings.widgets.pulse"),
+                cfg.dock_pulse_enabled,
+                SettingsAction::ToggleDockPulse,
             ),
         );
-        self.draw_row_divider(cfg, modules_card_y + geom.modules_row_h);
+        self.draw_row_divider(cfg, modules_card_y + 2.0 * geom.modules_row_h);
         self.draw_paired_toggle_row(
             cfg,
-            modules_card_y + geom.modules_row_h,
+            modules_card_y + 2.0 * geom.modules_row_h,
             geom.modules_row_h,
             (
                 RowIcon::WinKey,
@@ -3717,10 +3737,10 @@ impl SettingsWindowView {
                 SettingsAction::ToggleDockSearch,
             ),
         );
-        self.draw_row_divider(cfg, modules_card_y + 2.0 * geom.modules_row_h);
+        self.draw_row_divider(cfg, modules_card_y + 3.0 * geom.modules_row_h);
         self.draw_paired_toggle_row(
             cfg,
-            modules_card_y + 2.0 * geom.modules_row_h,
+            modules_card_y + 3.0 * geom.modules_row_h,
             geom.modules_row_h,
             (
                 RowIcon::ControlCenter,
@@ -3735,10 +3755,10 @@ impl SettingsWindowView {
                 SettingsAction::ToggleDockTray,
             ),
         );
-        self.draw_row_divider(cfg, modules_card_y + 3.0 * geom.modules_row_h);
+        self.draw_row_divider(cfg, modules_card_y + 4.0 * geom.modules_row_h);
         self.draw_paired_toggle_row(
             cfg,
-            modules_card_y + 3.0 * geom.modules_row_h,
+            modules_card_y + 4.0 * geom.modules_row_h,
             geom.modules_row_h,
             (
                 RowIcon::RecycleBin,
@@ -3753,10 +3773,10 @@ impl SettingsWindowView {
                 SettingsAction::ToggleDockBattery,
             ),
         );
-        self.draw_row_divider(cfg, modules_card_y + 4.0 * geom.modules_row_h);
+        self.draw_row_divider(cfg, modules_card_y + 5.0 * geom.modules_row_h);
         self.draw_paired_toggle_row(
             cfg,
-            modules_card_y + 4.0 * geom.modules_row_h,
+            modules_card_y + 5.0 * geom.modules_row_h,
             geom.modules_row_h,
             (
                 RowIcon::QuickTools,
@@ -3771,22 +3791,16 @@ impl SettingsWindowView {
                 SettingsAction::ToggleDockDnd,
             ),
         );
-        self.draw_row_divider(cfg, modules_card_y + 5.0 * geom.modules_row_h);
-        self.draw_paired_toggle_row(
+        self.draw_row_divider(cfg, modules_card_y + 6.0 * geom.modules_row_h);
+        self.draw_toggle_cell(
             cfg,
-            modules_card_y + 5.0 * geom.modules_row_h,
-            geom.modules_row_h,
+            full_toggle_rect(modules_card_y + 6.0 * geom.modules_row_h, geom.modules_row_h),
             (
                 RowIcon::LiquidLens,
                 tr("settings.widgets.glass_bubble_lens"),
                 cfg.liquid_lens_enabled,
+                true,
                 SettingsAction::ToggleLiquidLens,
-            ),
-            (
-                RowIcon::Pulse,
-                tr("settings.widgets.pulse"),
-                cfg.dock_pulse_enabled,
-                SettingsAction::ToggleDockPulse,
             ),
         );
 
@@ -7190,6 +7204,17 @@ impl SettingsWindowView {
                 self.surface
                     .draw_line(x + 7.5, y + 7.5, x + 10.0, y + 8.8, 1.2, col);
             }
+            RowIcon::ClockDate => {
+                self.surface
+                    .stroke_rounded_rect(rect_f(x + 2.4, y + 3.4, 10.2, 9.2), 2.0, 1.25, col);
+                self.surface
+                    .draw_line(x + 2.4, y + 6.4, x + 12.6, y + 6.4, 1.2, col);
+                self.surface
+                    .draw_line(x + 5.2, y + 1.9, x + 5.2, y + 4.4, 1.25, col);
+                self.surface
+                    .draw_line(x + 9.8, y + 1.9, x + 9.8, y + 4.4, 1.25, col);
+                self.surface.fill_ellipse(x + 9.8, y + 9.6, 1.1, 1.1, col);
+            }
             RowIcon::Search => {
                 self.surface
                     .stroke_ellipse(x + 6.4, y + 6.4, 4.0, 4.0, 1.25, col);
@@ -7338,6 +7363,11 @@ fn dock_paired_toggle_rects(y: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F) {
     let left_r = rect_f(CONTENT_X + 3.0, y + 2.5, half_w - 6.0, h - 5.0);
     let right_r = rect_f(CONTENT_X + half_w + 3.0, y + 2.5, half_w - 6.0, h - 5.0);
     (left_r, right_r)
+}
+
+/// Full-width row that lines up with the paired cells above and below it.
+fn full_toggle_rect(y: f32, h: f32) -> D2D_RECT_F {
+    rect_f(CONTENT_X + 3.0, y + 2.5, CONTENT_W - 6.0, h - 5.0)
 }
 
 struct SwitcherTabGeometry {
@@ -7699,6 +7729,30 @@ fn widgets_preview_layout(stage: D2D_RECT_F, cfg: &AppConfig) -> WidgetsPreviewL
     }
 }
 
+/// `(icon, label, on, interactive, action)` for the Clock pair. The date lives inside the clock, so
+/// its switch keeps its value but goes inert while the clock is hidden.
+fn dock_clock_cells(cfg: &AppConfig) -> [(RowIcon, &'static str, bool, bool, SettingsAction); 2] {
+    [
+        (
+            RowIcon::Clock,
+            tr("settings.widgets.clock"),
+            cfg.dock_clock_enabled,
+            true,
+            SettingsAction::ToggleDockClock,
+        ),
+        (
+            RowIcon::ClockDate,
+            tr("settings.widgets.clock_date"),
+            cfg.dock_clock_show_date,
+            cfg.dock_clock_enabled,
+            SettingsAction::ToggleDockClockShowDate,
+        ),
+    ]
+}
+
+/// Rows in the Widgets tab's DOCK ELEMENTS card.
+const DOCK_ELEMENT_ROWS: f32 = 7.0;
+
 struct WidgetsTabGeometry {
     scroll_top: f32,
     scroll_h: f32,
@@ -7750,7 +7804,7 @@ fn widgets_tab_geometry() -> WidgetsTabGeometry {
     let modules_label_y = live_card_y + 6.0 * live_row_h + GROUP_GAP;
     let modules_card_y = modules_label_y + header_span;
     let modules_row_h = 36.0;
-    let island_label_y = modules_card_y + 6.0 * modules_row_h + GROUP_GAP;
+    let island_label_y = modules_card_y + DOCK_ELEMENT_ROWS * modules_row_h + GROUP_GAP;
     let island_card_y = island_label_y + header_span;
     let island_row_h = 36.0;
     let caption_y = island_card_y + 4.0 * island_row_h + 10.0;
@@ -8731,7 +8785,7 @@ mod tests {
         assert!(w_geom.live_card_y > w_geom.live_label_y);
         assert!(w_geom.modules_label_y > w_geom.live_card_y + 6.0 * w_geom.live_row_h);
         assert!(w_geom.modules_card_y > w_geom.modules_label_y);
-        assert!(w_geom.island_label_y > w_geom.modules_card_y + 6.0 * w_geom.modules_row_h);
+        assert!(w_geom.island_label_y > w_geom.modules_card_y + DOCK_ELEMENT_ROWS * w_geom.modules_row_h);
         assert!(w_geom.island_card_y > w_geom.island_label_y);
         assert!(w_geom.caption_y > w_geom.island_card_y + 4.0 * w_geom.island_row_h);
         assert!(w_geom.max_scroll() > 0.0);
@@ -9377,6 +9431,11 @@ mod tests {
         })
     }
 
+    fn widgets_lens_row_rect(geom: &WidgetsTabGeometry) -> D2D_RECT_F {
+        let y = geom.modules_card_y + (DOCK_ELEMENT_ROWS - 1.0) * geom.modules_row_h;
+        full_toggle_rect(y, geom.modules_row_h)
+    }
+
     fn widgets_tab_action_at(lx: f32, ly: f32, scroll: f32) -> Option<SettingsAction> {
         let geom = widgets_tab_geometry();
         let scroll_vp = geom.scroll_vp();
@@ -9404,12 +9463,12 @@ mod tests {
         }
 
         let dock_pairs: [(SettingsAction, SettingsAction); 6] = [
-            (SettingsAction::ToggleDockStats, SettingsAction::ToggleDockClock),
+            (SettingsAction::ToggleDockClock, SettingsAction::ToggleDockClockShowDate),
+            (SettingsAction::ToggleDockStats, SettingsAction::ToggleDockPulse),
             (SettingsAction::ToggleDockStart, SettingsAction::ToggleDockSearch),
             (SettingsAction::ToggleDockAudio, SettingsAction::ToggleDockTray),
             (SettingsAction::ToggleDockRecycleBin, SettingsAction::ToggleDockBattery),
             (SettingsAction::ToggleDockQuickTools, SettingsAction::ToggleDockDnd),
-            (SettingsAction::ToggleLiquidLens, SettingsAction::ToggleDockPulse),
         ];
         for (row_idx, (left_act, right_act)) in dock_pairs.into_iter().enumerate() {
             let (l_r, r_r) = dock_paired_toggle_rects(
@@ -9422,6 +9481,9 @@ mod tests {
             if point_in_rect(lx, cy, r_r) {
                 return Some(right_act);
             }
+        }
+        if point_in_rect(lx, cy, widgets_lens_row_rect(&geom)) {
+            return Some(SettingsAction::ToggleLiquidLens);
         }
 
         let island_pairs: [(SettingsAction, SettingsAction); 4] = [
@@ -9455,6 +9517,29 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn clock_date_toggle_dispatches_and_goes_inert_while_the_clock_is_hidden() {
+        let mut cfg = AppConfig::default();
+        let [clock, date] = dock_clock_cells(&cfg);
+        assert_eq!((clock.2, clock.3), (true, true));
+        assert_eq!(clock.4, SettingsAction::ToggleDockClock);
+        assert_eq!((date.2, date.3), (false, true));
+        assert_eq!(date.4, SettingsAction::ToggleDockClockShowDate);
+        assert_ne!(toggle_anim_key(&clock.4), toggle_anim_key(&date.4));
+
+        assert!(crate::apply_settings_config_edit(&date.4, &mut cfg));
+        assert!(cfg.dock_clock_show_date && cfg.dock_clock_enabled);
+
+        // Hiding the clock keeps the choice for later, but the switch stops taking clicks.
+        assert!(crate::apply_settings_config_edit(&SettingsAction::ToggleDockClock, &mut cfg));
+        let [clock, date] = dock_clock_cells(&cfg);
+        assert_eq!((clock.2, clock.3), (false, true));
+        assert_eq!((date.2, date.3), (true, false));
+
+        assert!(crate::apply_settings_config_edit(&SettingsAction::ResetDefaults, &mut cfg));
+        assert!(!cfg.dock_clock_show_date);
     }
 
     #[test]
@@ -9501,15 +9586,13 @@ mod tests {
 
         // Bottom dock & island module rows clipped below scroll_vp must NOT hit at scroll = 0.0
         let (tools_r, dnd_r) = dock_paired_toggle_rects(
-            geom.modules_card_y + 4.0 * geom.modules_row_h,
-            geom.modules_row_h,
-        );
-        let (lens_r, dock_pulse_r) = dock_paired_toggle_rects(
             geom.modules_card_y + 5.0 * geom.modules_row_h,
             geom.modules_row_h,
         );
-        assert!(lens_r.right < dock_pulse_r.left);
-        assert!(dock_pulse_r.right <= CONTENT_X + CONTENT_W);
+        let lens_r = widgets_lens_row_rect(&geom);
+        assert!(tools_r.bottom < lens_r.top);
+        assert!(lens_r.bottom < geom.island_label_y);
+        assert!(lens_r.right <= CONTENT_X + CONTENT_W);
         assert_eq!(
             widgets_tab_action_at(
                 (tools_r.left + tools_r.right) * 0.5,
@@ -9529,10 +9612,17 @@ mod tests {
 
         // Mid-scroll reaches DOCK ELEMENTS cleanly
         let dock_scroll = (geom.modules_label_y - geom.scroll_top).clamp(0.0, max_scroll);
-        let (stats_r, clock_r) =
+        let (clock_r, clock_date_r) =
             dock_paired_toggle_rects(geom.modules_card_y, geom.modules_row_h);
-        assert!(stats_r.right < clock_r.left);
-        assert!(clock_r.right <= CONTENT_X + CONTENT_W);
+        let (stats_r, dock_pulse_r) = dock_paired_toggle_rects(
+            geom.modules_card_y + geom.modules_row_h,
+            geom.modules_row_h,
+        );
+        assert!(clock_r.right < clock_date_r.left);
+        assert!(clock_date_r.right <= CONTENT_X + CONTENT_W);
+        assert!(clock_date_r.bottom < dock_pulse_r.top);
+        assert!(stats_r.right < dock_pulse_r.left);
+        assert!(dock_pulse_r.right <= CONTENT_X + CONTENT_W);
         assert!(tools_r.right < dnd_r.left);
         assert!(dnd_r.right <= CONTENT_X + CONTENT_W);
 
@@ -9551,6 +9641,14 @@ mod tests {
                 dock_scroll,
             ),
             Some(SettingsAction::ToggleDockClock)
+        );
+        assert_eq!(
+            widgets_tab_action_at(
+                (clock_date_r.left + clock_date_r.right) * 0.5,
+                (clock_date_r.top + clock_date_r.bottom) * 0.5 - dock_scroll,
+                dock_scroll,
+            ),
+            Some(SettingsAction::ToggleDockClockShowDate)
         );
         assert_eq!(
             widgets_tab_action_at(

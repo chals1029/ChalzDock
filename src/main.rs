@@ -7041,6 +7041,7 @@ fn main() {
         stats_snap.ram_pct,
         stats_snap.gpu_pct,
         stats_snap.clock_text.clone(),
+        stats_snap.local_date,
     );
     let mut stats_tick_count: u64 = 0;
     let app_scanner = AppScannerService::start();
@@ -14688,6 +14689,7 @@ fn main() {
                 stats_snap.ram_pct,
                 stats_snap.gpu_pct,
                 stats_snap.clock_text.clone(),
+                stats_snap.local_date,
             );
             if !dock_view.is_fully_hidden() && cur_dock_stats != last_dock_stats {
                 last_dock_stats = cur_dock_stats;
@@ -17500,6 +17502,12 @@ fn apply_settings_config_edit(action: &SettingsAction, cfg: &mut AppConfig) -> b
         SettingsAction::ToggleDockSearch => cfg.dock_search_enabled = !cfg.dock_search_enabled,
         SettingsAction::ToggleDockAudio => cfg.dock_audio_enabled = !cfg.dock_audio_enabled,
         SettingsAction::ToggleDockClock => cfg.dock_clock_enabled = !cfg.dock_clock_enabled,
+        SettingsAction::ToggleDockClockShowDate => {
+            if !cfg.dock_clock_enabled {
+                return false;
+            }
+            cfg.dock_clock_show_date = !cfg.dock_clock_show_date;
+        }
         SettingsAction::ToggleDockTray => cfg.dock_tray_enabled = !cfg.dock_tray_enabled,
         SettingsAction::ToggleDockRecycleBin => {
             cfg.dock_recycle_bin_enabled = !cfg.dock_recycle_bin_enabled;
@@ -24351,5 +24359,43 @@ mod tests {
         cfg.dock_position = DockPosition::Bottom;
         cfg.dynamic_island_enabled = false;
         assert!(!pulse_service_wanted(&cfg));
+    }
+
+    #[test]
+    fn toggle_dock_clock_show_date_is_ignored_while_clock_is_disabled() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.dock_clock_enabled);
+        assert!(!cfg.dock_clock_show_date);
+
+        assert!(apply_settings_config_edit(
+            &SettingsAction::ToggleDockClockShowDate,
+            &mut cfg,
+        ));
+        assert!(cfg.dock_clock_show_date);
+
+        assert!(apply_settings_config_edit(
+            &SettingsAction::ToggleDockClock,
+            &mut cfg,
+        ));
+        assert!(!cfg.dock_clock_enabled);
+
+        // Queued stale Clock Date click arriving after Clock was turned off must no-op and
+        // preserve the saved preference.
+        assert!(!apply_settings_config_edit(
+            &SettingsAction::ToggleDockClockShowDate,
+            &mut cfg,
+        ));
+        assert!(cfg.dock_clock_show_date);
+
+        // Turning Clock back on restores toggleability.
+        assert!(apply_settings_config_edit(
+            &SettingsAction::ToggleDockClock,
+            &mut cfg,
+        ));
+        assert!(apply_settings_config_edit(
+            &SettingsAction::ToggleDockClockShowDate,
+            &mut cfg,
+        ));
+        assert!(!cfg.dock_clock_show_date);
     }
 }

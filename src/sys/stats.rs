@@ -3,6 +3,8 @@ use super::power::{
     ConnectedPeripheral, PowerMonitor,
 };
 use super::weather::now_unix_secs;
+use crate::ai::reset_time::{MONTH_KEYS, WEEKDAY_KEYS};
+use crate::i18n::{tr_fmt_for, tr_for, Locale};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Foundation::{CloseHandle, FILETIME};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, SYSTEMTIME};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
 };
@@ -76,6 +78,7 @@ pub struct SystemSnapshot {
     pub ram_total_gb: f32,
     pub uptime_text: String,
     pub clock_text: String,
+    pub local_date: LocalDate,
     pub cpu_history: Vec<u32>,
     pub gpu_history: Vec<u32>,
     pub cpu_cores: u32,
@@ -447,6 +450,8 @@ impl StatsMonitor {
         push_hist(&mut self.cpu_hist, cpu_pct);
         push_hist(&mut self.gpu_hist, gpu_pct);
 
+        // One reading for both, so midnight never pairs a new time with the old date.
+        let now = unsafe { GetLocalTime() };
         SystemSnapshot {
             cpu_pct,
             ram_pct,
@@ -454,7 +459,8 @@ impl StatsMonitor {
             ram_used_gb,
             ram_total_gb,
             uptime_text: format_uptime(),
-            clock_text: format_local_clock(),
+            clock_text: format_clock(&now),
+            local_date: LocalDate::from_system_time(&now),
             cpu_history: self.cpu_hist.iter().copied().collect(),
             gpu_history: self.gpu_hist.iter().copied().collect(),
             ..Default::default()
@@ -646,8 +652,56 @@ fn format_uptime() -> String {
     }
 }
 
-pub fn format_local_clock() -> String {
-    let st = unsafe { GetLocalTime() };
+/// Calendar date in local time. Kept as numbers so a language switch relabels it at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocalDate {
+    /// 1-12, or 0 before the first sample.
+    pub month: u16,
+    pub day: u16,
+    /// 0 = Sunday.
+    pub weekday: u16,
+}
+
+impl LocalDate {
+    fn from_system_time(st: &SYSTEMTIME) -> Self {
+        Self {
+            month: st.wMonth,
+            day: st.wDay,
+            weekday: st.wDayOfWeek,
+        }
+    }
+
+    /// `Tue, Dec 30` / `12月30日 周二`
+    pub fn label(self, locale: Locale) -> String {
+        self.format(locale, "dock.clock.date")
+    }
+
+    /// `Dec 30` / `12/30`, for side docks.
+    pub fn short_label(self, locale: Locale) -> String {
+        self.format(locale, "dock.clock.date_short")
+    }
+
+    fn format(self, locale: Locale, key: &str) -> String {
+        if !(1..=12).contains(&self.month) {
+            return String::new();
+        }
+        let month = match locale {
+            Locale::En => tr_for(locale, MONTH_KEYS[usize::from(self.month - 1)]).to_string(),
+            Locale::ZhCn => self.month.to_string(),
+        };
+        tr_fmt_for(
+            locale,
+            key,
+            &[
+                ("weekday", tr_for(locale, WEEKDAY_KEYS[usize::from(self.weekday % 7)])),
+                ("month", &month),
+                ("day", &self.day.to_string()),
+            ],
+        )
+    }
+}
+
+fn format_clock(st: &SYSTEMTIME) -> String {
     let ampm = if st.wHour >= 12 { "PM" } else { "AM" };
     let h12 = match st.wHour % 12 {
         0 => 12,
@@ -942,6 +996,49 @@ pub(super) fn write_json_atomic(path: Option<&Path>, value: &impl Serialize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lets Windows work out the weekday, as `GetLocalTime` does.
+    fn local_date(year: u16, month: u16, day: u16) -> LocalDate {
+        let ymd = SYSTEMTIME {
+            wYear: year,
+            wMonth: month,
+            wDay: day,
+            ..Default::default()
+        };
+        let mut ft = FILETIME::default();
+        let mut st = SYSTEMTIME::default();
+        unsafe {
+            SystemTimeToFileTime(&ymd, &mut ft).unwrap();
+            windows::Win32::System::Time::FileTimeToSystemTime(&ft, &mut st).unwrap();
+        }
+        LocalDate::from_system_time(&st)
+    }
+
+    #[test]
+    fn dock_clock_date_labels_are_localized() {
+        for (ymd, en, en_short, zh, zh_short) in [
+            ((2026, 12, 30), "Wed, Dec 30", "Dec 30", "12月30日 周三", "12/30"),
+            ((2026, 9, 30), "Wed, Sep 30", "Sep 30", "9月30日 周三", "9/30"),
+            // Year boundary.
+            ((2026, 12, 31), "Thu, Dec 31", "Dec 31", "12月31日 周四", "12/31"),
+            ((2027, 1, 1), "Fri, Jan 1", "Jan 1", "1月1日 周五", "1/1"),
+            // Leap day, and the day after February in a common year.
+            ((2028, 2, 29), "Tue, Feb 29", "Feb 29", "2月29日 周二", "2/29"),
+            ((2027, 3, 1), "Mon, Mar 1", "Mar 1", "3月1日 周一", "3/1"),
+            // Both ends of the weekday table.
+            ((2027, 1, 2), "Sat, Jan 2", "Jan 2", "1月2日 周六", "1/2"),
+            ((2027, 1, 3), "Sun, Jan 3", "Jan 3", "1月3日 周日", "1/3"),
+        ] {
+            let date = local_date(ymd.0, ymd.1, ymd.2);
+            assert_eq!(date.label(Locale::En), en);
+            assert_eq!(date.short_label(Locale::En), en_short);
+            assert_eq!(date.label(Locale::ZhCn), zh);
+            assert_eq!(date.short_label(Locale::ZhCn), zh_short);
+        }
+        // Nothing to show before the first sample.
+        assert_eq!(LocalDate::default().label(Locale::En), "");
+        assert_eq!(LocalDate::default().short_label(Locale::ZhCn), "");
+    }
 
     fn empty_history() -> BatteryHistoryStore {
         BatteryHistoryStore::load(None, 0)

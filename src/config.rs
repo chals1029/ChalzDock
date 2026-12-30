@@ -704,6 +704,8 @@ pub struct AppConfig {
     pub dock_audio_enabled: bool,
     #[serde(default = "default_true")]
     pub dock_clock_enabled: bool,
+    #[serde(default)]
+    pub dock_clock_show_date: bool,
     #[serde(default = "default_true")]
     pub dock_tray_enabled: bool,
     #[serde(default = "default_true")]
@@ -834,6 +836,7 @@ impl Default for AppConfig {
             dock_search_enabled: true,
             dock_audio_enabled: true,
             dock_clock_enabled: true,
+            dock_clock_show_date: false,
             dock_tray_enabled: true,
             dock_recycle_bin_enabled: true,
             dock_battery_enabled: false,
@@ -1984,6 +1987,7 @@ mod tests {
         assert!(legacy.dock_search_enabled);
         assert!(legacy.dock_audio_enabled);
         assert!(legacy.dock_clock_enabled);
+        assert!(!legacy.dock_clock_show_date);
         assert!(legacy.dock_tray_enabled);
         assert!(legacy.dock_recycle_bin_enabled);
         assert!(legacy.island_mod_stats);
@@ -2001,6 +2005,7 @@ mod tests {
             dock_search_enabled: false,
             dock_audio_enabled: false,
             dock_clock_enabled: false,
+            dock_clock_show_date: true,
             dock_tray_enabled: false,
             dock_recycle_bin_enabled: false,
             island_mod_stats: false,
@@ -2024,6 +2029,7 @@ mod tests {
         assert!(!restored.dock_search_enabled);
         assert!(!restored.dock_audio_enabled);
         assert!(!restored.dock_clock_enabled);
+        assert!(restored.dock_clock_show_date);
         assert!(!restored.dock_tray_enabled);
         assert!(!restored.dock_recycle_bin_enabled);
         assert!(!restored.island_mod_stats);

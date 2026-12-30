@@ -15,7 +15,7 @@ const MAX_UNIX: i64 = 253_402_300_799;
 /// Longer than any quota window; larger relative values are malformed.
 const MAX_RELATIVE_SECS: f64 = 366.0 * DAY_SECS as f64;
 
-const WEEKDAY_KEYS: [&str; 7] = [
+pub(crate) const WEEKDAY_KEYS: [&str; 7] = [
     "island.weather.day.sun",
     "island.weather.day.mon",
     "island.weather.day.tue",
@@ -24,7 +24,7 @@ const WEEKDAY_KEYS: [&str; 7] = [
     "island.weather.day.fri",
     "island.weather.day.sat",
 ];
-const MONTH_KEYS: [&str; 12] = [
+pub(crate) const MONTH_KEYS: [&str; 12] = [
     "island.pulse.month.jan",
     "island.pulse.month.feb",
     "island.pulse.month.mar",

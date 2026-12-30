@@ -7,7 +7,7 @@ use crate::gfx::dcomp::{
     SurfaceRole, TextAlign, ThemeTokens,
 };
 use crate::gfx::spring::{fisheye_scale, Spring};
-use crate::i18n::{tr, tr_fmt};
+use crate::i18n::{current_locale, tr, tr_fmt};
 use crate::shell::icons::{extract_icon, RawIcon, RECYCLE_BIN_SHELL};
 use crate::shell::windows::DockAppItem;
 use crate::sys::audio::AudioState;
@@ -576,6 +576,7 @@ const STACK_STRIP_GAP: f32 = 4.0;
 const HORIZ_UPDATE_SLOT: f32 = 32.0;
 const VERT_UPDATE_SLOT: f32 = 28.0;
 const HORIZ_STATS_W: f32 = 113.0;
+const HORIZ_CLOCK_SLOT: f32 = 96.0;
 const HORIZ_MEDIA_WIDGET_W: f32 = 176.0;
 const HORIZ_MEDIA_WIDGET_SLOT: f32 = HORIZ_MEDIA_WIDGET_W + 8.0;
 const HORIZ_WEATHER_WIDGET_W: f32 = 74.0;
@@ -598,6 +599,13 @@ const HORIZ_PULSE_WIDGET_W: f32 = 66.0;
 const HORIZ_PULSE_WIDGET_SLOT: f32 = HORIZ_PULSE_WIDGET_W + 8.0;
 
 const VERT_STATS_H: f32 = 48.0;
+const VERT_CLOCK_SLOT: f32 = 36.0;
+const VERT_CLOCK_DATE_SLOT: f32 = 48.0;
+/// Digits sit low in their line box, so a stack centered by its boxes looks like it sags.
+const CLOCK_STACK_LIFT: f32 = 1.0;
+const CLOCK_TIME_SIZE: f32 = 13.0;
+const CLOCK_DATE_SIZE: f32 = 9.5;
+const SIDE_CLOCK_SUB_SIZE: f32 = 8.5;
 const VERT_MEDIA_SLOT: f32 = 36.0;
 const VERT_WEATHER_SLOT: f32 = 36.0;
 const VERT_DND_SLOT: f32 = 30.0;
@@ -648,6 +656,7 @@ struct DockCoreElements {
     show_search: bool,
     show_audio: bool,
     show_clock: bool,
+    show_clock_date: bool,
     show_tray: bool,
     show_recycle_bin: bool,
 }
@@ -659,6 +668,7 @@ impl Default for DockCoreElements {
             show_search: true,
             show_audio: true,
             show_clock: true,
+            show_clock_date: false,
             show_tray: true,
             show_recycle_bin: true,
         }
@@ -672,8 +682,22 @@ impl DockCoreElements {
             show_search: cfg.dock_search_enabled,
             show_audio: cfg.dock_audio_enabled,
             show_clock: cfg.dock_clock_enabled,
+            show_clock_date: cfg.dock_clock_enabled && cfg.dock_clock_show_date,
             show_tray: cfg.dock_tray_enabled,
             show_recycle_bin: cfg.dock_recycle_bin_enabled,
+        }
+    }
+
+    /// The date fits under the time inside the same slot, so it adds no width.
+    fn clock_w(self) -> f32 {
+        if self.show_clock { HORIZ_CLOCK_SLOT } else { 0.0 }
+    }
+
+    fn clock_h(self) -> f32 {
+        match (self.show_clock, self.show_clock_date) {
+            (false, _) => 0.0,
+            (true, false) => VERT_CLOCK_SLOT,
+            (true, true) => VERT_CLOCK_DATE_SLOT,
         }
     }
 
@@ -752,7 +776,7 @@ fn compute_horizontal_fixed_non_item_w_for_selection(
         + (if selected.want_shelf { HORIZ_SHELF_WIDGET_SLOT } else { 0.0 })
         + (if selected.want_tools { HORIZ_TOOLS_WIDGET_SLOT } else { 0.0 })
         + (if selected.want_media { HORIZ_MEDIA_WIDGET_SLOT } else { 0.0 });
-    let clock_w = if core.show_clock { 96.0 } else { 0.0 };
+    let clock_w = core.clock_w();
     let right_controls_w = (if dividers.show_right_divider { 10.0 } else { 0.0 })
         + (if core.show_tray { 32.0 } else { 0.0 })
         + (if selected.has_update { HORIZ_UPDATE_SLOT } else { 0.0 })
@@ -1072,7 +1096,7 @@ fn compute_vertical_fixed_non_item_h_for_selection(
         + (if selected.want_tools { VERT_TOOLS_SLOT } else { 0.0 })
         + (if selected.want_dnd { VERT_DND_SLOT } else { 0.0 })
         + (if selected.want_pulse { VERT_PULSE_SLOT } else { 0.0 });
-    let clock_h = if core.show_clock { 36.0 } else { 0.0 };
+    let clock_h = core.clock_h();
     let bottom_controls_h = (if dividers.show_right_divider { 10.0 } else { 0.0 })
         + (if core.show_tray { 28.0 } else { 0.0 })
         + (if selected.has_update { VERT_UPDATE_SLOT } else { 0.0 })
@@ -1749,6 +1773,69 @@ fn split_clock_lines(clock_text: &str) -> (&str, Option<&str>) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ClockLayout {
+    pill: D2D_RECT_F,
+    time: D2D_RECT_F,
+    /// AM/PM on its own line, side docks only.
+    suffix: Option<D2D_RECT_F>,
+    date: Option<D2D_RECT_F>,
+}
+
+/// Clock slot on a `Bottom`/`Top` dock. Text sits right of the dial, centered on the dock's axis.
+fn horizontal_clock_layout(x: f32, dock_y: f32, dock_h: f32, show_date: bool) -> ClockLayout {
+    let pill = rect_f(x, dock_y + 5.0, HORIZ_CLOCK_SLOT - 4.0, dock_h - 10.0);
+    let (text_x, text_w) = (x + 21.0, HORIZ_CLOCK_SLOT - 25.0);
+    if !show_date {
+        return ClockLayout {
+            pill,
+            time: rect_f(text_x, dock_y, text_w, dock_h),
+            suffix: None,
+            date: None,
+        };
+    }
+    let (time_h, date_h) = (15.0, 12.0);
+    let top = dock_y + (dock_h - time_h - date_h) * 0.5 - CLOCK_STACK_LIFT;
+    ClockLayout {
+        pill,
+        time: rect_f(text_x, top, text_w, time_h),
+        suffix: None,
+        date: Some(rect_f(text_x, top + time_h, text_w, date_h)),
+    }
+}
+
+/// Clock slot on a `Left`/`Right` dock: time, then AM/PM, then the short date.
+fn vertical_clock_layout(
+    dock_x: f32,
+    y: f32,
+    dock_w: f32,
+    has_suffix: bool,
+    show_date: bool,
+) -> ClockLayout {
+    let slot_h = if show_date { VERT_CLOCK_DATE_SLOT } else { VERT_CLOCK_SLOT };
+    let (time_h, sub_step) = (16.0, 12.0);
+    let sub_lines = f32::from(u8::from(has_suffix) + u8::from(show_date));
+    let lift = if show_date { CLOCK_STACK_LIFT } else { 0.0 };
+    let top = y + (slot_h - time_h - sub_lines * sub_step) * 0.5 - lift;
+    let sub_rect = |line: f32| {
+        rect_f(dock_x + 2.0, top + time_h - 1.0 + line * sub_step, dock_w - 4.0, sub_step + 1.0)
+    };
+    ClockLayout {
+        pill: rect_f(dock_x + 4.0, y + 1.0, dock_w - 8.0, slot_h - 2.0),
+        time: rect_f(dock_x + 2.0, top, dock_w - 4.0, time_h),
+        suffix: has_suffix.then(|| sub_rect(0.0)),
+        date: show_date.then(|| sub_rect(sub_lines - 1.0)),
+    }
+}
+
+fn clock_sub_color(is_liquid: bool) -> (f32, f32, f32, f32) {
+    if is_liquid {
+        (0.90, 0.94, 1.0, 0.88)
+    } else {
+        (0.72, 0.75, 0.82, 0.88)
+    }
+}
+
 pub struct DockView {
     pub surface: CompositionSurface,
     pub host_width: f32,
@@ -1794,6 +1881,7 @@ pub struct DockView {
     fmt_label: IDWriteTextFormat,
     fmt_value: IDWriteTextFormat,
     fmt_clock: IDWriteTextFormat,
+    fmt_clock_date: IDWriteTextFormat,
     fmt_side_stat: IDWriteTextFormat,
     fmt_side_clock_top: IDWriteTextFormat,
     fmt_side_clock_sub: IDWriteTextFormat,
@@ -1969,7 +2057,13 @@ impl DockView {
             fmt_label: gfx.create_text_format(9.5, FontWeight::SemiBold, TextAlign::Left, false)?,
             fmt_value: gfx.create_text_format(12.0, FontWeight::SemiBold, TextAlign::Left, false)?,
             fmt_clock: gfx.create_text_format(
-                13.0,
+                CLOCK_TIME_SIZE,
+                FontWeight::SemiBold,
+                TextAlign::Center,
+                false,
+            )?,
+            fmt_clock_date: gfx.create_text_format(
+                CLOCK_DATE_SIZE,
                 FontWeight::SemiBold,
                 TextAlign::Center,
                 false,
@@ -1987,7 +2081,7 @@ impl DockView {
                 false,
             )?,
             fmt_side_clock_sub: gfx.create_text_format(
-                8.5,
+                SIDE_CLOCK_SUB_SIZE,
                 FontWeight::SemiBold,
                 TextAlign::Center,
                 false,
@@ -2579,10 +2673,10 @@ impl DockView {
         let dock_h = cfg.dock_height;
         let audio_w = 44.0f32;
         let stats_w = HORIZ_STATS_W;
-        let clock_w = 96.0f32;
         let pad_x = 12.0f32;
         let max_dock_w = (self.host_width - 16.0).max(0.0);
         let core = DockCoreElements::from_cfg(cfg);
+        let clock_w = core.clock_w();
         let budget = compute_horizontal_dock_widgets_budget_with_core(
             cfg.dock_stacks.len(),
             items.len(),
@@ -3807,7 +3901,8 @@ impl DockView {
 
             // 6. Compact Clock
             if core.show_clock {
-                let clock_rect = rect_f(cx, y0 + 5.0, clock_w - 4.0, dock_h - 10.0);
+                let layout = horizontal_clock_layout(cx, y0, dock_h, core.show_clock_date);
+                let clock_rect = layout.pill;
                 let clock_hit = rect_f(cx, hit_y_top, clock_w - 4.0, hit_y_h);
                 if self.is_hovered(clock_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3836,13 +3931,22 @@ impl DockView {
                     cfg,
                     &stats.clock_text,
                     &self.fmt_clock,
-                    rect_f(cx + 21.0, y0, clock_w - 25.0, dock_h),
+                    layout.time,
                     if is_liquid {
                         (1.0, 1.0, 1.0, 1.0)
                     } else {
                         (0.97, 0.97, 0.99, 0.98)
                     },
                 );
+                if let Some(date_rect) = layout.date {
+                    self.surface.draw_text_themed(
+                        cfg,
+                        &stats.local_date.label(current_locale()),
+                        &self.fmt_clock_date,
+                        date_rect,
+                        clock_sub_color(is_liquid),
+                    );
+                }
                 self.hits.push(HitZone {
                     rect: clock_hit,
                     visual_rect: clock_rect,
@@ -4010,8 +4114,8 @@ impl DockView {
         let pad_y = 10.0f32;
         let audio_h = 36.0f32;
         let stats_h = VERT_STATS_H; // compact stacked CPU / RAM / GPU
-        let clock_h = 36.0f32; // compact 2-line Clock
         let core = DockCoreElements::from_cfg(cfg);
+        let clock_h = core.clock_h();
         let max_dock_h = (self.host_height - 16.0).max(0.0);
         let budget = compute_vertical_dock_budget_with_core(
             items.len(),
@@ -4943,7 +5047,15 @@ impl DockView {
 
             // 6. Compact 2-line Clock
             if core.show_clock {
-                let clock_rect = rect_f(x0 + 4.0, cy + 1.0, dock_w - 8.0, clock_h - 2.0);
+                let (time_line, suffix_line) = split_clock_lines(&stats.clock_text);
+                let layout = vertical_clock_layout(
+                    x0,
+                    cy,
+                    dock_w,
+                    suffix_line.is_some(),
+                    core.show_clock_date,
+                );
+                let clock_rect = layout.pill;
                 let clock_hit = rect_f(hit_x_left, cy, hit_x_w, clock_h);
                 if self.is_hovered(clock_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -4956,38 +5068,34 @@ impl DockView {
                         0.0,
                     ));
                 }
-                let (time_line, suffix_line) = split_clock_lines(&stats.clock_text);
-                let clock_fg = if is_liquid {
-                    (1.0, 1.0, 1.0, 1.0)
-                } else {
-                    (0.97, 0.97, 0.99, 0.98)
-                };
-                if let Some(suffix) = suffix_line {
+                self.surface.draw_text_themed(
+                    cfg,
+                    time_line,
+                    &self.fmt_side_clock_top,
+                    layout.time,
+                    if is_liquid {
+                        (1.0, 1.0, 1.0, 1.0)
+                    } else {
+                        (0.97, 0.97, 0.99, 0.98)
+                    },
+                );
+                if let Some(rect) = layout.suffix {
                     self.surface.draw_text_themed(
                         cfg,
-                        time_line,
-                        &self.fmt_side_clock_top,
-                        rect_f(x0 + 2.0, cy + 4.0, dock_w - 4.0, 16.0),
-                        clock_fg,
-                    );
-                    self.surface.draw_text_themed(
-                        cfg,
-                        suffix,
+                        suffix_line.unwrap_or_default(),
                         &self.fmt_side_clock_sub,
-                        rect_f(x0 + 2.0, cy + 19.0, dock_w - 4.0, 13.0),
-                        if is_liquid {
-                            (0.90, 0.94, 1.0, 0.88)
-                        } else {
-                            (0.72, 0.75, 0.82, 0.88)
-                        },
+                        rect,
+                        clock_sub_color(is_liquid),
                     );
-                } else {
+                }
+                if let Some(rect) = layout.date {
+                    let date_line = stats.local_date.short_label(current_locale());
                     self.surface.draw_text_themed(
                         cfg,
-                        time_line,
-                        &self.fmt_side_clock_top,
-                        rect_f(x0 + 2.0, cy + 4.0, dock_w - 4.0, clock_h - 8.0),
-                        clock_fg,
+                        &date_line,
+                        &self.fmt_side_clock_sub,
+                        rect,
+                        clock_sub_color(is_liquid),
                     );
                 }
                 self.hits.push(HitZone {
@@ -8379,6 +8487,7 @@ mod tests {
             show_search: false,
             show_audio: false,
             show_clock: false,
+            show_clock_date: false,
             show_tray: false,
             show_recycle_bin: false,
         };
@@ -8534,6 +8643,7 @@ mod tests {
             show_search: false,
             show_audio: false,
             show_clock: false,
+            show_clock_date: false,
             show_tray: false,
             show_recycle_bin: false,
         };
@@ -8633,6 +8743,7 @@ mod tests {
                 show_search: false,
                 show_audio: false,
                 show_clock: true,
+                show_clock_date: false,
                 show_tray: false,
                 show_recycle_bin: true,
             },
@@ -8641,6 +8752,7 @@ mod tests {
                 show_search: false,
                 show_audio: false,
                 show_clock: false,
+                show_clock_date: false,
                 show_tray: false,
                 show_recycle_bin: false,
             },
@@ -9419,6 +9531,148 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dock_clock_date_stays_inside_its_slot_on_every_edge() {
+        let cfg_for = |pos, clock, date, dock_height| AppConfig {
+            dock_position: pos,
+            dock_clock_enabled: clock,
+            dock_clock_show_date: date,
+            dock_height,
+            ..AppConfig::default()
+        };
+        for pos in [
+            DockPosition::Bottom,
+            DockPosition::Top,
+            DockPosition::Left,
+            DockPosition::Right,
+        ] {
+            let vertical = pos.is_vertical();
+            // Smallest, default and largest Dock sizes the config allows.
+            for thickness in [38.0_f32, 48.0, 64.0] {
+                let fixed_len = |clock, date| {
+                    let cfg = cfg_for(pos, clock, date, thickness);
+                    let core = DockCoreElements::from_cfg(&cfg);
+                    let flags = DockWidgetFlags::from_cfg(&cfg, false);
+                    if vertical {
+                        compute_vertical_dock_budget_with_core(
+                            8, 0, 1064.0, thickness, true, flags, core,
+                        )
+                        .fixed_non_item_h
+                    } else {
+                        compute_horizontal_dock_widgets_budget_with_core(
+                            0, 8, 1904.0, thickness, true, flags, core,
+                        )
+                        .fixed_w
+                    }
+                };
+                let hidden = fixed_len(false, false);
+                assert_eq!(fixed_len(false, true), hidden, "{pos:?}: hidden clock keeps no slot");
+                let slot = fixed_len(true, false) - hidden;
+                let date_slot = fixed_len(true, true) - hidden;
+                assert_eq!((slot, date_slot), if vertical { (36.0, 48.0) } else { (96.0, 96.0) });
+
+                let (host_w, host_h) = if vertical { (240.0, 1080.0) } else { (1920.0, 136.0) };
+                let dock = compute_dock_capsule_rect(pos, host_w, host_h, 700.0, thickness, 8.0, 0.0);
+                for (show_date, slot_len) in [(false, slot), (true, date_slot)] {
+                    for has_suffix in [true, false] {
+                        let start = 300.0;
+                        let layout = if vertical {
+                            vertical_clock_layout(dock.left, start, thickness, has_suffix, show_date)
+                        } else {
+                            horizontal_clock_layout(start, dock.top, thickness, show_date)
+                        };
+                        let what = format!("{pos:?} {thickness} date={show_date} suffix={has_suffix}");
+                        assert_eq!(layout.date.is_some(), show_date, "{what}");
+
+                        let pill = layout.pill;
+                        assert!(pill.left >= dock.left && pill.right <= dock.right || !vertical);
+                        assert!(pill.top >= dock.top && pill.bottom <= dock.bottom || vertical);
+                        let (pill_start, pill_end) = if vertical {
+                            (pill.top, pill.bottom)
+                        } else {
+                            (pill.left, pill.right)
+                        };
+                        assert!(pill_start >= start && pill_end <= start + slot_len, "{what}");
+
+                        if !show_date {
+                            continue;
+                        }
+                        let lines: Vec<D2D_RECT_F> =
+                            [Some(layout.time), layout.suffix, layout.date].into_iter().flatten().collect();
+                        for pair in lines.windows(2) {
+                            // Line boxes may share their 1 DIP of leading, never glyph area.
+                            assert!(pair[1].top >= pair[0].bottom - 1.01, "{what}");
+                        }
+                        let (first, last) = (lines[0], lines[lines.len() - 1]);
+                        assert!(first.top >= pill.top - 1.0 && last.bottom <= pill.bottom, "{what}");
+                        let stack_mid = (first.top + last.bottom) * 0.5;
+                        let pill_mid = (pill.top + pill.bottom) * 0.5;
+                        assert!((pill_mid - stack_mid - CLOCK_STACK_LIFT).abs() < 0.01, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dock_clock_date_never_truncates_in_either_language() {
+        use crate::i18n::Locale;
+        use crate::sys::stats::LocalDate;
+        use windows::core::w;
+        use windows::Win32::Graphics::DirectWrite::{
+            DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
+            DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_METRICS,
+        };
+
+        let dwrite: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let measure = |text: &str, size: f32, locale: Locale| unsafe {
+            let tag = match locale {
+                Locale::En => w!("en-us"),
+                Locale::ZhCn => w!("zh-cn"),
+            };
+            let fmt = dwrite
+                .CreateTextFormat(
+                    w!("Segoe UI Variable Display"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    tag,
+                )
+                .unwrap();
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let layout = dwrite.CreateTextLayout(&wide, &fmt, 10_000.0, 30.0).unwrap();
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics).unwrap();
+            metrics.width
+        };
+        let width = |r: D2D_RECT_F| r.right - r.left;
+
+        let wide = horizontal_clock_layout(0.0, 0.0, 48.0, true);
+        // The narrowest side dock the config allows.
+        let side = vertical_clock_layout(0.0, 0.0, 38.0, true, true);
+        assert!(measure("12:59 PM", CLOCK_TIME_SIZE, Locale::En) <= width(wide.time));
+        for locale in [Locale::En, Locale::ZhCn] {
+            let (mut widest, mut widest_short) = (0.0_f32, 0.0_f32);
+            for month in 1..=12 {
+                for day in [1, 8, 20, 28, 29, 30, 31] {
+                    for weekday in 0..7 {
+                        let date = LocalDate { month, day, weekday };
+                        widest = widest.max(measure(&date.label(locale), CLOCK_DATE_SIZE, locale));
+                    }
+                    let short = LocalDate { month, day, weekday: 0 }.short_label(locale);
+                    widest_short = widest_short.max(measure(&short, SIDE_CLOCK_SUB_SIZE, locale));
+                }
+            }
+            println!("{locale:?}: widest date {widest:.1}, short {widest_short:.1}");
+            assert!(widest <= width(wide.date.unwrap()), "{locale:?} date is {widest} wide");
+            assert!(widest_short <= width(side.pill), "{locale:?} short date is {widest_short} wide");
         }
     }
 }
