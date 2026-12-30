@@ -4,6 +4,8 @@ pub mod awake;
 #[allow(dead_code)]
 pub mod brightness;
 pub mod converter;
+#[allow(dead_code)] // Spotlight wiring follows in Phase 2C.
+pub mod file_search;
 pub mod media;
 pub mod monitors;
 pub mod notifications;

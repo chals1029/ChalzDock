@@ -1,6 +1,7 @@
 mod ai_view;
 mod battery_view;
 mod converter_view;
+mod live_view;
 mod pulse_view;
 mod qr_view;
 mod screentime_view;
@@ -50,6 +51,8 @@ use converter_view::{
     drop_zone_for_cursor, quality_pct_from_x, resolve_drop_route_at_point, ConverterUiState,
     CONVERTER_EXPANDED_H, DRAG_OVERLAY_H, DRAG_OVERLAY_W,
 };
+pub(crate) use live_view::{indeterminate_sweep, live_state_rgb};
+use live_view::{live_strip_height, LiveSegment, LiveUi};
 use pulse_view::{
     format_hub_pulse_subtitle, PulseEditField, PulseKeyOutcome, PulseUiState, PULSE_EXPANDED_H,
 };
@@ -954,7 +957,22 @@ fn idle_notch_layout(marks: &[NotchMark], clock_w: f32, temp_w: Option<f32>) -> 
 /// to empty space.
 struct CollapsedNotch {
     width: f32,
+    content_x: f32,
+    content_w: f32,
     content: NotchContent,
+    live: Option<LiveSegment>,
+}
+
+impl CollapsedNotch {
+    fn new(width: f32, content: NotchContent) -> Self {
+        Self {
+            width,
+            content_x: 0.0,
+            content_w: width,
+            content,
+            live: None,
+        }
+    }
 }
 
 enum NotchContent {
@@ -1104,6 +1122,10 @@ pub enum IslandAction {
         notif_id: i64,
     },
     NotificationHistoryCleared,
+    FocusLiveActivity {
+        hwnd: isize,
+        pid: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1150,6 +1172,7 @@ enum HitTarget {
     PulseClearField(PulseEditField),
     PulseSaveEdit,
     PulseCancelEdit,
+    LiveNextTiles,
 }
 
 struct HitBox {
@@ -1719,6 +1742,7 @@ pub struct DynamicIslandView {
     weather_search_caret_on: bool,
     art_key: String,
     art_bmp: Option<ID2D1Bitmap1>,
+    live: LiveUi,
     fmt_title: IDWriteTextFormat,
     fmt_title_lg: IDWriteTextFormat,
     fmt_timer_hero: IDWriteTextFormat,
@@ -2011,6 +2035,7 @@ impl DynamicIslandView {
             weather_search_caret_on: true,
             art_key: String::new(),
             art_bmp: None,
+            live: LiveUi::new(),
         })
     }
 
@@ -3463,6 +3488,12 @@ impl DynamicIslandView {
                     }
                 })
             }
+            HitTarget::LiveNextTiles => {
+                self.live.show_next_tiles();
+                self.hits_dirty = true;
+                self.render_dirty = true;
+                None
+            }
             HitTarget::ClearNotifHistory => {
                 self.clear_notifications();
                 Some(IslandAction::NotificationHistoryCleared)
@@ -3938,7 +3969,7 @@ impl DynamicIslandView {
                             self.focus_web_search();
                         }
                     }
-                    IslandAction::OpenSystemMonitor => {
+                    IslandAction::OpenSystemMonitor | IslandAction::FocusLiveActivity { .. } => {
                         self.expanded = false;
                         self.close_weather_search();
                         self.close_web_search();
@@ -3969,6 +4000,7 @@ impl DynamicIslandView {
             let w = expanded_width_for_page(page);
             let h = if page == IslandPage::Hub {
                 hub_expanded_height_for_count(self.module_vis.visible_hub_count())
+                    + live_strip_height(self.live.len())
             } else {
                 expanded_height_for_page(
                     page,
@@ -4086,7 +4118,8 @@ impl DynamicIslandView {
             self.timer.running && self.show_idle_timer,
             self.mic_usage.active,
             self.is_drag_active(),
-        ) || self.ticker_ui.is_active();
+        ) || self.ticker_ui.is_active()
+            || self.live.is_active();
         // Follow Dock: the notch drops in for a glance whenever the Dock slides back in.
         let dock_glance = self.style == IslandStyle::TopNotch
             && self.visibility_mode == IslandVisibilityMode::FollowDock
@@ -4195,6 +4228,10 @@ impl DynamicIslandView {
         );
         if wave_active {
             self.wave_phase += dt * 7.2;
+        }
+
+        if self.live.advance(dt, self.live_scope()) {
+            animating = true;
         }
 
         let mut caret_redraw = false;
@@ -4440,19 +4477,22 @@ impl DynamicIslandView {
                 );
                 let content_clipped = self.surface.push_rounded_clip(content_bounds, 0.0);
                 match page {
-                    IslandPage::Hub => self.draw_expanded_hub_grid(
-                        cfg,
-                        x0,
-                        content_y,
-                        w,
-                        expanded_alpha,
-                        media,
-                        ai,
-                        weather,
-                        shelf,
-                        stats,
-                        &effective_battery,
-                    ),
+                    IslandPage::Hub => {
+                        self.draw_expanded_hub_grid(
+                            cfg,
+                            x0,
+                            content_y,
+                            w,
+                            expanded_alpha,
+                            media,
+                            ai,
+                            weather,
+                            shelf,
+                            stats,
+                            &effective_battery,
+                        );
+                        self.draw_live_strip(gfx, cfg, x0, y0, w, expanded_alpha);
+                    }
                     IslandPage::Media => self.draw_expanded_media(
                         x0,
                         content_y,
@@ -5819,22 +5859,23 @@ impl DynamicIslandView {
         };
         let page = self.current_page();
         if let Some((width, _)) = self.ticker_target_size() {
-            return CollapsedNotch {
-                width,
-                content: NotchContent::Ticker,
-            };
+            return CollapsedNotch::new(width, NotchContent::Ticker);
         }
+        let live_slot = self.live_slot(media);
+        let with_live = |notch| self.with_live_segment(notch, live_slot, measure);
         if self.compact_mode_is_timer_pill(media) {
             let left = format_mmss(self.timer.remaining as f64);
-            return CollapsedNotch {
-                width: NOTCH_TITLE_X + measure(&left) + NOTCH_PAD,
-                content: NotchContent::Timer(left),
-            };
+            return with_live(CollapsedNotch::new(
+                NOTCH_TITLE_X + measure(&left) + NOTCH_PAD,
+                NotchContent::Timer(left),
+            ));
         }
         if page == IslandPage::Hub || self.compact_mode_is_idle_pill(media) {
             let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
             let clock = format_idle_clock(st.wHour, st.wMinute, false);
-            let show_weather = idle_pill_shows_weather(weather.has_data, cfg.widget_weather);
+            // A live job takes the weather's place, so the clock pill stays slim.
+            let show_weather = live_slot.is_none()
+                && idle_pill_shows_weather(weather.has_data, cfg.widget_weather);
             let temp = if show_weather {
                 format_temp(weather.temp_c, cfg.weather_use_fahrenheit)
             } else {
@@ -5845,14 +5886,14 @@ impl DynamicIslandView {
                 measure(&clock),
                 show_weather.then(|| measure(&temp)),
             );
-            return CollapsedNotch {
-                width: layout.width,
-                content: NotchContent::Clock {
+            return with_live(CollapsedNotch::new(
+                layout.width,
+                NotchContent::Clock {
                     layout,
                     clock,
                     temp,
                 },
-            };
+            ));
         }
         if page == IslandPage::Media {
             let title = if media.title.trim().is_empty() {
@@ -5861,10 +5902,10 @@ impl DynamicIslandView {
                 media.title.clone()
             };
             let title_w = measure(&title).min(NOTCH_TITLE_MAX_W);
-            return CollapsedNotch {
-                width: MUSIC_TITLE_X + title_w + 12.0 + MUSIC_BARS_W + NOTCH_PAD,
-                content: NotchContent::Music { title, title_w },
-            };
+            return with_live(CollapsedNotch::new(
+                MUSIC_TITLE_X + title_w + 12.0 + MUSIC_BARS_W + NOTCH_PAD,
+                NotchContent::Music { title, title_w },
+            ));
         }
 
         let (title, value, meter) = self.notch_page_text(cfg, page, ai, weather, shelf, stats, battery);
@@ -5876,15 +5917,15 @@ impl DynamicIslandView {
         if !value.is_empty() {
             width += if meter.is_some() { 8.0 } else { 14.0 } + measure(&value);
         }
-        CollapsedNotch {
+        with_live(CollapsedNotch::new(
             width,
-            content: NotchContent::Page {
+            NotchContent::Page {
                 title,
                 title_w,
                 value,
                 meter,
             },
-        }
+        ))
     }
 
     /// Status marks in reading order. Do Not Disturb replaces the unread dot.
@@ -6075,7 +6116,11 @@ impl DynamicIslandView {
         let h = (pill.bottom - pill.top).min(IDLE_PILL_H + 2.0);
         let y0 = pill.top;
         let mid_y = y0 + h * 0.5;
-        let x0 = (pill.left + pill.right - notch.width) * 0.5;
+        let notch_x = (pill.left + pill.right - notch.width) * 0.5;
+        if let Some(live) = &notch.live {
+            self.draw_live_segment(live, notch_x, pill, h, a);
+        }
+        let x0 = notch_x + notch.content_x;
         let tint = |rgb: (f32, f32, f32), alpha: f32| (rgb.0, rgb.1, rgb.2, alpha * a);
         let icon_cx = x0 + NOTCH_PAD + 8.0;
 
@@ -6088,7 +6133,7 @@ impl DynamicIslandView {
                 self.surface.draw_text(
                     left,
                     &self.fmt_idle_clock,
-                    rect_f(x0 + NOTCH_TITLE_X, y0, notch.width - NOTCH_TITLE_X, h),
+                    rect_f(x0 + NOTCH_TITLE_X, y0, notch.content_w - NOTCH_TITLE_X, h),
                     tint(INK, 0.98),
                 );
             }
@@ -6164,7 +6209,7 @@ impl DynamicIslandView {
                     tint(INK, if media.is_playing { 0.98 } else { 0.72 }),
                 );
                 self.draw_notch_music_bars(
-                    x0 + notch.width - NOTCH_PAD - MUSIC_BARS_W,
+                    x0 + notch.content_w - NOTCH_PAD - MUSIC_BARS_W,
                     mid_y,
                     media.is_playing,
                     tint(PLATINUM, if media.is_playing { 0.92 } else { 0.50 }),
@@ -6215,7 +6260,7 @@ impl DynamicIslandView {
                 self.surface.draw_text(
                     value,
                     &self.fmt_idle_clock,
-                    rect_f(value_x, y0, x0 + notch.width - value_x, h),
+                    rect_f(value_x, y0, x0 + notch.content_w - value_x, h),
                     tint(MUTED, 0.96),
                 );
             }

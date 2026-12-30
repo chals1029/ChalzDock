@@ -8,7 +8,9 @@ use crate::gfx::dcomp::{
 };
 use crate::gfx::spring::{fisheye_scale, Spring};
 use crate::i18n::{current_locale, tr, tr_fmt};
+use crate::island::{indeterminate_sweep, live_state_rgb};
 use crate::shell::icons::{extract_icon, RawIcon, RECYCLE_BIN_SHELL};
+use crate::shell::progress::{DockProgressBadge, LiveProgressSnapshot, ProgressState};
 use crate::shell::windows::DockAppItem;
 use crate::sys::audio::AudioState;
 use crate::sys::media::MediaSnapshot;
@@ -1844,6 +1846,10 @@ pub struct DockView {
     pub is_hidden: bool,
     update_tag: Option<String>,
     app_badges: HashMap<String, u32>,
+    progress: HashMap<String, DockProgress>,
+    /// Position of the indeterminate shimmer, `0.0..1.0`.
+    progress_phase: f32,
+    progress_shimmer: bool,
     hide_spring: Spring,
     last_overlap_check: Instant,
     has_overlap: bool,
@@ -2001,25 +2007,199 @@ fn format_badge_count(count: u32) -> Option<String> {
     }
 }
 
+const BADGE_STROKE: f32 = 0.9;
+const BADGE_SHADOW_DY: f32 = 1.0;
+/// Share of the badge height that stands above the icon.
+const BADGE_OVERHANG: f32 = 0.18;
+/// Free space between badge and progress capsule. Their painted edges (badge shadow and capsule
+/// halo) use 1.4 of it.
+const BADGE_CAPSULE_GAP: f32 = 1.5;
+
 fn badge_pill_rect(
     icon_rect: D2D_RECT_F,
     text: &str,
     host_width: f32,
     host_height: f32,
 ) -> D2D_RECT_F {
-    let icon_size = (icon_rect.right - icon_rect.left).max(16.0);
-    let h = (15.5 + ((icon_size - 36.0) / 28.0).clamp(0.0, 1.0) * 1.0).clamp(15.5, 16.5);
+    let icon_size = (icon_rect.right - icon_rect.left).max(0.0);
+    // On crowded Docks the pill flattens to stay clear of the progress capsule below it.
+    let room = dock_progress_rect(icon_rect).top - icon_rect.top - BADGE_CAPSULE_GAP;
+    let h = (15.5 + ((icon_size - 36.0) / 28.0).clamp(0.0, 1.0))
+        .min((room / (1.0 - BADGE_OVERHANG)).max(8.0));
     let w = match text.len() {
-        0 | 1 => h,
+        0 | 1 => h.max(10.0),
         2 => (h + 5.0).clamp(20.5, 22.0),
         _ => (h + 8.0).clamp(23.5, 24.5),
     };
     let raw_x = icon_rect.right - w * 0.78;
-    let raw_y = icon_rect.top - h * 0.18;
+    let raw_y = icon_rect.top - h * BADGE_OVERHANG;
     let margin = 2.0;
     let max_x = (host_width - w - margin).max(margin);
     let max_y = (host_height - h - margin).max(margin);
     rect_f(raw_x.clamp(margin, max_x), raw_y.clamp(margin, max_y), w, h)
+}
+
+const DOCK_SHIMMER_PER_SEC: f32 = 0.62;
+const DOCK_PROGRESS_RIM: f32 = 0.7;
+/// How long a finished capsule stays full before it fades out.
+const DOCK_PROGRESS_DONE_HOLD: f32 = 0.55;
+
+/// Animated progress capsule of one Dock icon.
+struct DockProgress {
+    state: ProgressState,
+    progress: Spring,
+    alpha: Spring,
+    /// Platinum flash on completion, `1.0` down to `0.0`.
+    flash: Spring,
+    /// Seconds left before a finished capsule fades.
+    hold: f32,
+    leaving: bool,
+}
+
+impl DockProgress {
+    fn new(badge: DockProgressBadge) -> Self {
+        let mut alpha = Spring::smooth(0.0);
+        // A job first seen after it ended has nothing to show.
+        if badge.state != ProgressState::Completed {
+            alpha.target = 1.0;
+        }
+        Self {
+            state: badge.state,
+            progress: Spring::smooth(badge.progress.clamp(0.0, 1.0)),
+            alpha,
+            flash: Spring::smooth(0.0),
+            hold: 0.0,
+            leaving: false,
+        }
+    }
+
+    /// Returns `true` when the capsule has to change.
+    fn apply(&mut self, badge: DockProgressBadge) -> bool {
+        let done = badge.state == ProgressState::Completed;
+        let was_done = self.state == ProgressState::Completed;
+        let target = if done { 1.0 } else { badge.progress.clamp(0.0, 1.0) };
+        let changed =
+            self.leaving || self.state != badge.state || self.progress.target != target;
+        if done && !was_done {
+            self.flash.value = 1.0;
+            self.hold = DOCK_PROGRESS_DONE_HOLD;
+        } else if !done && (was_done || self.leaving) {
+            // A new job starts over instead of running backwards.
+            self.progress.snap(target);
+        }
+        if !done {
+            // The previous job's flash and fade timer must not reach into this one.
+            self.hold = 0.0;
+            self.flash.snap(0.0);
+            self.alpha.target = 1.0;
+        }
+        self.leaving = false;
+        self.state = badge.state;
+        self.progress.target = target;
+        changed
+    }
+}
+
+fn sync_dock_progress(
+    capsules: &mut HashMap<String, DockProgress>,
+    badges: &HashMap<&str, DockProgressBadge>,
+) -> bool {
+    let mut changed = false;
+    for (&id, &badge) in badges {
+        if let Some(capsule) = capsules.get_mut(id) {
+            changed |= capsule.apply(badge);
+        } else {
+            capsules.insert(id.to_string(), DockProgress::new(badge));
+            changed = true;
+        }
+    }
+    for (id, capsule) in capsules.iter_mut() {
+        if !capsule.leaving && !badges.contains_key(id.as_str()) {
+            capsule.leaving = true;
+            capsule.alpha.target = 0.0;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Advances every capsule and drops the ones that faded out. Returns `true` while one still moves.
+fn step_dock_progress(
+    capsules: &mut HashMap<String, DockProgress>,
+    dt: f32,
+    dock_fully_hidden: bool,
+) -> bool {
+    let mut moving = false;
+    capsules.retain(|_, c| {
+        if dock_fully_hidden {
+            if c.state == ProgressState::Completed {
+                c.alpha.target = 0.0;
+            }
+            c.hold = 0.0;
+            c.flash.snap(0.0);
+            c.progress.snap(c.progress.target);
+            c.alpha.snap(c.alpha.target);
+        } else {
+            moving |= c.progress.step(dt);
+            moving |= c.flash.step(dt);
+            if c.hold > 0.0 {
+                c.hold -= dt;
+                moving = true;
+                if c.hold <= 0.0 {
+                    c.alpha.target = 0.0;
+                }
+            }
+            moving |= c.alpha.step(dt);
+        }
+        !(c.leaving && c.alpha.value <= 0.0 && c.alpha.is_settled())
+    });
+    moving
+}
+
+/// Glass capsule along the bottom edge of an icon. It stays inside the icon on every Dock edge, so
+/// it can meet neither the running dot outside it nor the unread badge on its top corner.
+fn dock_progress_rect(icon: D2D_RECT_F) -> D2D_RECT_F {
+    let size = icon.right - icon.left;
+    // Crowded Docks shrink icons to 12 px: there the capsule thins out and tucks into the edge.
+    let roomy = ((size - 12.0) / 14.0).clamp(0.0, 1.0);
+    let h = (size * 0.14)
+        .clamp(2.6 + 1.6 * roomy, 7.5)
+        .min(size * 0.22);
+    let w = size * 0.74;
+    rect_f(
+        icon.left + (size - w) * 0.5,
+        icon.bottom - size * 0.085 * (0.4 + 0.6 * roomy) - h,
+        w,
+        h,
+    )
+}
+
+/// Dark halo behind the capsule: the outermost thing it paints.
+fn dock_progress_halo_rect(well: D2D_RECT_F) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: well.left - 0.8,
+        top: well.top - 0.4,
+        right: well.right + 0.8,
+        bottom: well.bottom + 1.2,
+    }
+}
+
+/// Filled part of a capsule well. `None` while there is nothing to show.
+fn dock_progress_fill_rect(well: D2D_RECT_F, progress: f32) -> Option<D2D_RECT_F> {
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= 0.005 {
+        return None;
+    }
+    let (w, h) = (well.right - well.left, well.bottom - well.top);
+    Some(rect_f(well.left, well.top, (w * progress).max(h), h))
+}
+
+fn retain_live_icons<V>(cache: &mut HashMap<String, V>, live_ids: &HashSet<String>) {
+    let before = cache.len();
+    cache.retain(|id, _| live_ids.contains(id));
+    if cache.len() != before {
+        cache.shrink_to_fit();
+    }
 }
 
 impl DockView {
@@ -2137,6 +2317,9 @@ impl DockView {
             is_hidden: false,
             update_tag: None,
             app_badges: HashMap::new(),
+            progress: HashMap::new(),
+            progress_phase: 0.0,
+            progress_shimmer: false,
             hide_spring: Spring::smooth(0.0),
             last_overlap_check: Instant::now(),
             has_overlap: false,
@@ -2198,6 +2381,55 @@ impl DockView {
             self.app_badges = badges;
             true
         }
+    }
+
+    /// Matches running jobs to Dock items. Returns `true` when a redraw is due.
+    pub fn set_live_progress(
+        &mut self,
+        snapshot: &LiveProgressSnapshot,
+        items: &[DockAppItem],
+    ) -> bool {
+        if snapshot.is_empty() && self.progress.is_empty() {
+            return false;
+        }
+        let badges = items
+            .iter()
+            .filter_map(|item| {
+                let hwnds: Vec<isize> = item
+                    .hwnds
+                    .iter()
+                    .chain(&item.hidden_hwnds)
+                    .map(|h| h.0 as isize)
+                    .collect();
+                let badge = snapshot.badge_for_dock_item(
+                    &hwnds,
+                    &item.exe_path,
+                    &item.launch_target,
+                    &item.name,
+                )?;
+                (badge.state != ProgressState::NoProgress).then_some((item.id.as_str(), badge))
+            })
+            .collect();
+        sync_dock_progress(&mut self.progress, &badges)
+    }
+
+    /// An indeterminate capsule is on screen and needs a steady, gentle frame rate.
+    pub fn has_progress_shimmer(&self) -> bool {
+        self.progress_shimmer
+    }
+
+    /// Whether the GPU still holds icons of apps that left the Dock.
+    pub fn has_unused_icons(&self, items: &[DockAppItem]) -> bool {
+        self.gpu_icons
+            .keys()
+            .chain(self.icon_accents.keys())
+            .any(|id| !items.iter().any(|item| item.id == *id))
+    }
+
+    /// Drops the bitmaps and accents of every app that is no longer on the Dock.
+    pub fn prune_unused_icons(&mut self, live_ids: &HashSet<String>) {
+        retain_live_icons(&mut self.gpu_icons, live_ids);
+        retain_live_icons(&mut self.icon_accents, live_ids);
     }
 
     /// Resets transient hover, drag, and droplet spring state when the Dock moves to a new edge
@@ -2541,6 +2773,22 @@ impl DockView {
             &mut self.icon_springs,
         ) {
             animating = true;
+        }
+
+        let fully_hidden = self.is_fully_hidden();
+        self.progress_shimmer = false;
+        if !self.progress.is_empty() {
+            if step_dock_progress(&mut self.progress, dt, fully_hidden) {
+                animating = true;
+            }
+            self.progress_shimmer = !fully_hidden
+                && self
+                    .progress
+                    .values()
+                    .any(|c| c.state == ProgressState::Indeterminate);
+            if self.progress_shimmer {
+                self.progress_phase = (self.progress_phase + dt * DOCK_SHIMMER_PER_SEC).fract();
+            }
         }
 
         // Liquid Lift & Pulse app-opening animations (auto-removes settled entries for 0% idle GPU)
@@ -2942,6 +3190,7 @@ impl DockView {
                         }
                     }
 
+                    self.draw_app_progress(&item.id, geom.bitmap_rect, is_liquid);
                     self.draw_app_badge(item, geom.bitmap_rect);
                 }
 
@@ -4382,6 +4631,7 @@ impl DockView {
                         }
                     }
 
+                    self.draw_app_progress(&item.id, geom.bitmap_rect, is_liquid);
                     self.draw_app_badge(item, geom.bitmap_rect);
                 }
 
@@ -5490,6 +5740,62 @@ impl DockView {
         }
     }
 
+    /// Smoked-glass progress capsule on the lower edge of an app icon.
+    fn draw_app_progress(&self, id: &str, icon: D2D_RECT_F, is_liquid: bool) {
+        let Some(capsule) = self.progress.get(id) else {
+            return;
+        };
+        let a = capsule.alpha.value.clamp(0.0, 1.0);
+        if a <= 0.01 || icon.right - icon.left < 8.0 {
+            return;
+        }
+        let well = dock_progress_rect(icon);
+        let radius = (well.bottom - well.top) * 0.5;
+        // The dark halo keeps the capsule readable on white and on busy icons.
+        self.surface.fill_rounded_rect(
+            dock_progress_halo_rect(well),
+            radius + 0.8,
+            (0.0, 0.0, 0.0, 0.30 * a),
+        );
+        let well_a = if is_liquid { 0.62 } else { 0.78 };
+        self.surface
+            .fill_rounded_rect(well, radius, (0.055, 0.058, 0.070, well_a * a));
+
+        // Finished jobs keep the Dock's platinum; the Island carries the tinted celebration.
+        let rgb = match capsule.state {
+            ProgressState::Completed => live_state_rgb(ProgressState::Normal),
+            state => live_state_rgb(state),
+        };
+        let inset = (radius * 0.38).min(0.8);
+        let inner = D2D_RECT_F {
+            left: well.left + inset,
+            top: well.top + inset,
+            right: well.right - inset,
+            bottom: well.bottom - inset,
+        };
+        let inner_r = (inner.bottom - inner.top) * 0.5;
+        let fill = if capsule.state == ProgressState::Indeterminate {
+            indeterminate_sweep(inner, self.progress_phase)
+        } else {
+            dock_progress_fill_rect(inner, capsule.progress.value)
+        };
+        if let Some(fill) = fill {
+            let lift = 0.5 * capsule.flash.value.clamp(0.0, 1.0);
+            let bright = |c: f32| c + (1.0 - c) * (0.35 + lift).min(1.0);
+            let base = |c: f32| c * 0.90 + (1.0 - c * 0.90) * lift;
+            fill_rounded_rect_v_gradient(
+                &self.surface,
+                fill,
+                inner_r,
+                (bright(rgb.0), bright(rgb.1), bright(rgb.2), 0.98 * a),
+                (base(rgb.0), base(rgb.1), base(rgb.2), 0.94 * a),
+            );
+        }
+        let rim_a = if is_liquid { 0.34 } else { 0.22 };
+        self.surface
+            .stroke_rounded_rect(well, radius, DOCK_PROGRESS_RIM, (1.0, 1.0, 1.0, rim_a * a));
+    }
+
     fn draw_app_badge(&self, item: &DockAppItem, icon_rect: D2D_RECT_F) {
         let count = badge_count_for_item(item, &self.app_badges);
         let Some(text) = format_badge_count(count) else {
@@ -5499,13 +5805,13 @@ impl DockView {
         let h = pill.bottom - pill.top;
         let w = pill.right - pill.left;
         let radius = h * 0.5;
-        let shadow_rect = rect_f(pill.left, pill.top + 1.0, w, h);
+        let shadow_rect = rect_f(pill.left, pill.top + BADGE_SHADOW_DY, w, h);
         self.surface
             .fill_rounded_rect(shadow_rect, radius, (0.0, 0.0, 0.0, 0.35));
         self.surface
             .fill_rounded_rect(pill, radius, (0.96, 0.24, 0.22, 0.96));
         self.surface
-            .stroke_rounded_rect(pill, radius, 0.9, (1.0, 1.0, 1.0, 0.42));
+            .stroke_rounded_rect(pill, radius, BADGE_STROKE, (1.0, 1.0, 1.0, 0.42));
         self.surface
             .draw_text(&text, &self.fmt_badge, pill, (1.0, 1.0, 1.0, 0.99));
     }
@@ -8583,6 +8889,207 @@ mod tests {
         assert_eq!(format_badge_count(1), Some("1".to_string()));
         assert_eq!(format_badge_count(99), Some("99".to_string()));
         assert_eq!(format_badge_count(142), Some("99+".to_string()));
+    }
+
+    fn badge(state: ProgressState, progress: f32) -> DockProgressBadge {
+        DockProgressBadge { progress, state }
+    }
+
+    fn settle_progress(capsules: &mut HashMap<String, DockProgress>) {
+        for _ in 0..400 {
+            step_dock_progress(capsules, 0.016, false);
+        }
+    }
+
+    #[test]
+    fn progress_capsule_stays_inside_the_icon_and_clear_of_dot_and_badge() {
+        for size in [18.0, 26.0, 36.0, 48.0, 72.0] {
+            let icon = rect_f(100.0, 40.0, size, size);
+            let well = dock_progress_rect(icon);
+            assert!(well.left > icon.left && well.right < icon.right, "{size}");
+            assert!(well.bottom < icon.bottom && well.top > icon.top + size * 0.5, "{size}");
+            let centre = (well.left + well.right) * 0.5;
+            assert!((centre - (100.0 + size * 0.5)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn progress_capsule_never_touches_the_unread_badge_on_any_edge() {
+        let grow = |r: D2D_RECT_F, by: f32| D2D_RECT_F {
+            left: r.left - by,
+            top: r.top - by,
+            right: r.right + by,
+            bottom: r.bottom + by,
+        };
+        let union = |a: D2D_RECT_F, b: D2D_RECT_F| D2D_RECT_F {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        };
+        // Everything `draw_app_badge` and `draw_app_progress` put on screen
+        let painted_badge = |pill: D2D_RECT_F| {
+            let shadow = D2D_RECT_F {
+                top: pill.top + BADGE_SHADOW_DY,
+                bottom: pill.bottom + BADGE_SHADOW_DY,
+                ..pill
+            };
+            union(grow(pill, BADGE_STROKE * 0.5), shadow)
+        };
+        let painted_capsule = |well: D2D_RECT_F| {
+            union(grow(well, DOCK_PROGRESS_RIM * 0.5), dock_progress_halo_rect(well))
+        };
+        let thickness = 52.0;
+        for pos in [
+            DockPosition::Bottom,
+            DockPosition::Top,
+            DockPosition::Left,
+            DockPosition::Right,
+        ] {
+            let vertical = pos.is_vertical();
+            let (host_w, host_h) = if vertical { (130.0, 900.0) } else { (900.0, 130.0) };
+            let dock = compute_dock_capsule_rect(pos, host_w, host_h, 600.0, thickness, 8.0, 0.0);
+            let (start, cross) = if vertical {
+                (dock.top, dock.left + thickness * 0.5)
+            } else {
+                (dock.left, dock.top + thickness * 0.5)
+            };
+            // Half-pixel steps from the most crowded icon to a fully magnified one
+            for size in (24..=128).map(|half| half as f32 * 0.5) {
+                let geom = compute_app_icon_geometry(
+                    pos, dock, start, size + 2.0, cross, size, 1.0, 1.0, 0.0,
+                );
+                let icon = geom.bitmap_rect;
+                assert!((icon.right - icon.left - size).abs() < 0.01);
+                let well = dock_progress_rect(icon);
+                assert!(well.top > icon.top && well.bottom < icon.bottom, "{pos:?} {size}");
+                assert!(well.bottom - well.top >= 2.5, "{pos:?} {size}: still readable");
+                for text in ["1", "42", "99+"] {
+                    let pill = badge_pill_rect(icon, text, host_w, host_h);
+                    let gap = well.top - pill.bottom;
+                    assert!(gap >= 1.4, "{pos:?} {size}px {text}: gap {gap}");
+                    let (badge, capsule) = (painted_badge(pill), painted_capsule(well));
+                    assert!(
+                        badge.bottom <= capsule.top,
+                        "{pos:?} {size}px {text}: painted {} > {}",
+                        badge.bottom,
+                        capsule.top
+                    );
+                    assert!(pill.bottom - pill.top >= 9.0, "{size}px: digits still fit");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restart_during_the_completion_hold_drops_the_old_flash_and_fade() {
+        for state in [
+            ProgressState::Normal,
+            ProgressState::Indeterminate,
+            ProgressState::Paused,
+            ProgressState::Error,
+        ] {
+            let mut capsules = HashMap::new();
+            let running = HashMap::from([("run:a", badge(ProgressState::Normal, 0.9))]);
+            sync_dock_progress(&mut capsules, &running);
+            settle_progress(&mut capsules);
+            let done = HashMap::from([("run:a", badge(ProgressState::Completed, 1.0))]);
+            sync_dock_progress(&mut capsules, &done);
+            for _ in 0..6 {
+                step_dock_progress(&mut capsules, 0.016, false);
+            }
+            let held = &capsules["run:a"];
+            assert!(held.hold > 0.0 && held.flash.value > 0.0, "still inside the hold");
+
+            let restarted = HashMap::from([("run:a", badge(state, 0.1))]);
+            assert!(sync_dock_progress(&mut capsules, &restarted));
+            let capsule = &capsules["run:a"];
+            assert_eq!((capsule.hold, capsule.flash.value, capsule.flash.velocity), (0.0, 0.0, 0.0));
+            assert_eq!(capsule.progress.value, 0.1);
+
+            // Well past the old deadline the restarted job is still fully visible
+            settle_progress(&mut capsules);
+            assert_eq!(capsules["run:a"].alpha.target, 1.0, "{state:?}");
+            assert_eq!(capsules["run:a"].alpha.value, 1.0, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn progress_fill_follows_the_value_and_never_leaves_the_well() {
+        let well = rect_f(10.0, 10.0, 30.0, 4.0);
+        assert!(dock_progress_fill_rect(well, 0.0).is_none());
+        let width = |p| dock_progress_fill_rect(well, p).map(|r| r.right - r.left).unwrap();
+        assert_eq!(width(0.02), 4.0, "a round dot at the start");
+        assert_eq!(width(0.5), 15.0);
+        assert_eq!(width(1.7), 30.0);
+    }
+
+    #[test]
+    fn progress_capsules_animate_flash_on_completion_and_leave() {
+        let mut capsules = HashMap::new();
+        let running = HashMap::from([("run:a", badge(ProgressState::Normal, 0.4))]);
+        assert!(sync_dock_progress(&mut capsules, &running));
+        assert!(!sync_dock_progress(&mut capsules, &running), "nothing new");
+        assert!(step_dock_progress(&mut capsules, 0.016, false));
+        settle_progress(&mut capsules);
+        assert!(!step_dock_progress(&mut capsules, 0.016, false), "idle once settled");
+        assert_eq!(capsules["run:a"].alpha.value, 1.0);
+
+        for state in [ProgressState::Paused, ProgressState::Error] {
+            let badges = HashMap::from([("run:a", badge(state, 0.4))]);
+            assert!(sync_dock_progress(&mut capsules, &badges));
+            assert_eq!(capsules["run:a"].state, state);
+        }
+
+        let done = HashMap::from([("run:a", badge(ProgressState::Completed, 1.0))]);
+        assert!(sync_dock_progress(&mut capsules, &done));
+        assert_eq!(capsules["run:a"].flash.value, 1.0);
+        settle_progress(&mut capsules);
+        assert_eq!(capsules["run:a"].alpha.value, 0.0, "fades before the snapshot drops it");
+        assert!(!step_dock_progress(&mut capsules, 0.016, false));
+
+        // The next job in the same app starts from its own value
+        let next = HashMap::from([("run:a", badge(ProgressState::Normal, 0.1))]);
+        assert!(sync_dock_progress(&mut capsules, &next));
+        assert_eq!(capsules["run:a"].progress.value, 0.1);
+
+        assert!(sync_dock_progress(&mut capsules, &HashMap::new()));
+        settle_progress(&mut capsules);
+        assert!(capsules.is_empty());
+    }
+
+    #[test]
+    fn hidden_dock_settles_progress_at_once() {
+        let mut capsules = HashMap::new();
+        let running = HashMap::from([("run:a", badge(ProgressState::Normal, 0.4))]);
+        sync_dock_progress(&mut capsules, &running);
+        assert!(!step_dock_progress(&mut capsules, 0.016, true));
+        assert_eq!(capsules["run:a"].alpha.value, 1.0);
+        sync_dock_progress(&mut capsules, &HashMap::new());
+        assert!(!step_dock_progress(&mut capsules, 0.016, true));
+        assert!(capsules.is_empty());
+    }
+
+    #[test]
+    fn icon_pruning_evicts_closed_unpinned_apps_and_keeps_live_ones() {
+        let ids = ["pin:files", "run:open", "run:closed"];
+        let mut gpu_icons: HashMap<String, u8> = ids.iter().map(|id| (id.to_string(), 0)).collect();
+        let mut icon_accents: HashMap<String, (f32, f32, f32)> = ids
+            .iter()
+            .map(|id| (id.to_string(), DEFAULT_PLATINUM_ACCENT))
+            .collect();
+        let mut open = dummy_item("run:open");
+        open.is_pinned = false;
+        let items = [dummy_item("pin:files"), open];
+        let live: HashSet<String> = items.iter().map(|it| it.id.clone()).collect();
+
+        retain_live_icons(&mut gpu_icons, &live);
+        retain_live_icons(&mut icon_accents, &live);
+        for id in ["pin:files", "run:open"] {
+            assert!(gpu_icons.contains_key(id) && icon_accents.contains_key(id));
+        }
+        assert!(!gpu_icons.contains_key("run:closed"));
+        assert!(!icon_accents.contains_key("run:closed"));
     }
 
     #[test]

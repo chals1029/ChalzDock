@@ -1,13 +1,13 @@
 export const WINDOWS_RELEASE = {
-  version: 'v1.9.12',
-  sizeLabel: '4.74 MiB',
-  sizeBytes: '4,971,008 B',
-  sha256: '0F1C8AE3EB8C9A54747F63F0BDC4B5247E3295D7AE60306385A327449BBA99B7',
-  sha256Short: '0F1C8AE3...A99B7',
+  version: 'v1.10.0',
+  sizeLabel: '4.85 MiB',
+  sizeBytes: '~5.08 MB',
+  sha256: 'Verify via GitHub SHA256SUMS.txt',
+  sha256Short: 'CI SHA256SUMS',
   downloadUrl: 'https://github.com/chals1029/ChalzDock/releases/latest/download/ChalzDock.exe',
   fileName: 'ChalzDock.exe',
   repoUrl: 'https://github.com/chals1029/ChalzDock',
-  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.9.12',
+  releaseUrl: 'https://github.com/chals1029/ChalzDock/releases/tag/v1.10.0',
   releasesUrl: 'https://github.com/chals1029/ChalzDock/releases',
   privacyUrl: 'https://github.com/chals1029/ChalzDock/blob/main/PRIVACY.md',
   licenseUrl: 'https://github.com/chals1029/ChalzDock/blob/main/LICENSE',
@@ -228,7 +228,7 @@ export interface OptimizationPillar {
 export const OPTIMIZATION_PILLARS: OptimizationPillar[] = [
   {
     id: 'single-exe',
-    metric: '4.74 MiB',
+    metric: '4.85 MiB',
     title: 'Single Native Rust EXE',
     detail: 'Standalone binary with zero Electron, WebView2, or .NET.',
     source: 'ChalzDock.exe',
@@ -322,7 +322,7 @@ export const ARCH_SPEC_ROWS_IDLE: ArchSpecRow[] = [
   {
     id: 'packaging',
     label: 'Packaging / Runtime',
-    chalz: '~4.74 MiB single EXE',
+    chalz: '~4.85 MiB single EXE',
     wpf: 'App + .NET desktop runtime',
     electron: 'App + Chromium + Node bundle',
   },
@@ -379,7 +379,7 @@ export const ARCH_SCHEMATIC_NODES: ArchSchematicNode[] = [
     id: 'root',
     title: 'ChalzDock.exe Entry',
     shortLabel: 'ChalzDock.exe',
-    badge: '4.74 MiB Single EXE',
+    badge: '4.85 MiB Single EXE',
     file: 'src/main.rs',
     role: 'Branches into --watchdog or boots the single-instance Win32 UI thread.',
     mascotSrc: '/brand/logo.png',
@@ -497,9 +497,9 @@ export const SUITE_CAPABILITIES: SuiteCapability[] = [
   },
   {
     id: 'follow-display',
-    title: 'Follow Display & Badges',
+    title: 'Follow Display & Live Activities',
     category: 'Multi-Monitor',
-    summary: 'Cursor-edge dock follow on one swapchain with live unread badges.',
+    summary: 'Cursor-edge dock follow on one swapchain with live progress rings, Dock fills, and unread badges.',
   },
   {
     id: 'clipboard-manager',
@@ -527,7 +527,7 @@ export const SUITE_CAPABILITIES: SuiteCapability[] = [
     title: 'Spotlight & kill <app>',
     keys: ['Alt', 'Space'],
     category: 'Launcher',
-    summary: 'Offline unit converter, app launcher, and process kill.',
+    summary: 'Open Windows, instant local file search, unit converter, app launcher, and kill <app>.',
   },
   {
     id: 'screen-ocr',

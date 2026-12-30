@@ -4,9 +4,11 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_precompiled_liquid_glass)");
+    println!("cargo:rustc-check-cfg=cfg(has_precompiled_alt_tab_3d)");
     println!("cargo:rerun-if-changed=assets/chalzdock.ico");
     println!("cargo:rerun-if-changed=assets/chalzdock.rc");
     println!("cargo:rerun-if-changed=src/gfx/shaders/liquid_glass.hlsl");
+    println!("cargo:rerun-if-changed=src/gfx/shaders/alt_tab_3d.hlsl");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -28,43 +30,75 @@ fn main() {
         }
     }
 
+    let require_precompiled =
+        env::var_os("CI").is_some() || env::var("PROFILE").as_deref() == Ok("release");
+
     if let Some(fxc) = find_fxc_exe() {
-        let vs_out = out_dir.join("liquid_glass_vs.cso");
-        let ps_out = out_dir.join("liquid_glass_ps.cso");
-        let vs_status = Command::new(&fxc)
-            .args([
-                "/nologo",
-                "/T",
-                "vs_5_0",
-                "/E",
-                "VSMain",
-                "/O3",
-                "/Fo",
-                vs_out.to_str().unwrap(),
-                "src/gfx/shaders/liquid_glass.hlsl",
-            ])
-            .status();
-        let ps_status = Command::new(&fxc)
-            .args([
-                "/nologo",
-                "/T",
-                "ps_5_0",
-                "/E",
-                "PSMain",
-                "/O3",
-                "/Fo",
-                ps_out.to_str().unwrap(),
-                "src/gfx/shaders/liquid_glass.hlsl",
-            ])
-            .status();
-        if matches!(vs_status, Ok(s) if s.success())
-            && matches!(ps_status, Ok(s) if s.success())
-            && vs_out.exists()
-            && ps_out.exists()
-        {
+        if compile_hlsl_pair(
+            &fxc,
+            "src/gfx/shaders/liquid_glass.hlsl",
+            &out_dir.join("liquid_glass_vs.cso"),
+            &out_dir.join("liquid_glass_ps.cso"),
+        ) {
             println!("cargo:rustc-cfg=has_precompiled_liquid_glass");
+        } else if require_precompiled {
+            panic!(
+                "fxc.exe failed to precompile src/gfx/shaders/liquid_glass.hlsl in CI/release build"
+            );
         }
+        if compile_hlsl_pair(
+            &fxc,
+            "src/gfx/shaders/alt_tab_3d.hlsl",
+            &out_dir.join("alt_tab_3d_vs.cso"),
+            &out_dir.join("alt_tab_3d_ps.cso"),
+        ) {
+            println!("cargo:rustc-cfg=has_precompiled_alt_tab_3d");
+        } else if require_precompiled {
+            panic!(
+                "fxc.exe failed to precompile src/gfx/shaders/alt_tab_3d.hlsl in CI/release build"
+            );
+        }
+    } else if require_precompiled {
+        panic!("fxc.exe not found in PATH or Windows Kits; shader precompilation is required in CI/release builds");
     }
+}
+
+fn compile_hlsl_pair(
+    fxc: &PathBuf,
+    hlsl_path: &str,
+    vs_out: &PathBuf,
+    ps_out: &PathBuf,
+) -> bool {
+    let vs_status = Command::new(fxc)
+        .args([
+            "/nologo",
+            "/T",
+            "vs_5_0",
+            "/E",
+            "VSMain",
+            "/O3",
+            "/Fo",
+            vs_out.to_str().unwrap(),
+            hlsl_path,
+        ])
+        .status();
+    let ps_status = Command::new(fxc)
+        .args([
+            "/nologo",
+            "/T",
+            "ps_5_0",
+            "/E",
+            "PSMain",
+            "/O3",
+            "/Fo",
+            ps_out.to_str().unwrap(),
+            hlsl_path,
+        ])
+        .status();
+    matches!(vs_status, Ok(s) if s.success())
+        && matches!(ps_status, Ok(s) if s.success())
+        && vs_out.exists()
+        && ps_out.exists()
 }
 
 fn find_rc_exe() -> Option<PathBuf> {

@@ -1,4 +1,5 @@
 pub mod icons;
+pub mod progress;
 pub mod scanner;
 pub mod snap;
 pub mod taskbar;

@@ -1035,6 +1035,26 @@ impl AppCatalog {
             .collect()
     }
 
+    /// Drops every cached CPU icon and the extraction worker once no launcher popup uses them.
+    /// Late worker results land in the detached cache, so they cannot refill this one.
+    /// Returns whether anything was released.
+    pub fn clear_icon_cache(&mut self) -> bool {
+        let worker = self
+            .icon_worker
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let is_empty = self
+            .icon_cache
+            .lock()
+            .is_ok_and(|cache| cache.icons.is_empty() && cache.in_flight.is_empty());
+        if worker.is_none() && is_empty {
+            return false;
+        }
+        self.icon_cache = Arc::default();
+        true
+    }
+
     pub fn get_icon_async(&self, target: &str) -> Option<RawIcon> {
         let mut cache = self.icon_cache.try_lock().ok()?;
         if let Some(icon) = cache.icons.get(target) {
@@ -2368,6 +2388,41 @@ mod tests {
         );
         worker_thread.join().unwrap();
         assert!(cache.lock().unwrap().icons.contains_key(last_target));
+    }
+
+    #[test]
+    fn clear_icon_cache_releases_icons_and_ignores_late_results() {
+        let mut catalog = AppCatalog::default();
+        assert!(!catalog.clear_icon_cache(), "an unused cache has nothing to release");
+
+        let icon = RawIcon {
+            width: 1,
+            height: 1,
+            bgra: vec![0; 4],
+        };
+        finish_icon(
+            &catalog.icon_cache,
+            &catalog.icons_version,
+            "kept.exe".into(),
+            Some(icon),
+        );
+        assert!(catalog.get_icon_async("kept.exe").is_some());
+        assert!(catalog.get_icon_async("chalzdock-test-pending.exe").is_none());
+        assert!(catalog.icon_worker.lock().unwrap().is_some());
+
+        let detached = Arc::clone(&catalog.icon_cache);
+        assert!(catalog.clear_icon_cache());
+        assert!(catalog.icon_worker.lock().unwrap().is_none());
+        finish_icon(&detached, &catalog.icons_version, "late.exe".into(), None);
+        {
+            let cache = catalog.icon_cache.lock().unwrap();
+            assert!(cache.icons.is_empty() && cache.in_flight.is_empty());
+        }
+        assert!(!catalog.clear_icon_cache());
+
+        // The next open extracts again through a fresh worker.
+        assert!(catalog.get_icon_async("chalzdock-test-pending.exe").is_none());
+        assert!(catalog.icon_worker.lock().unwrap().is_some());
     }
 
     #[test]

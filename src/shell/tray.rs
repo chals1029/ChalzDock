@@ -1,21 +1,24 @@
 use crate::shell::icons::{extract_icon, RawIcon};
+use crate::shell::progress::live_progress_tracker;
 use crate::shell::taskbar::{find_explorer_shell_tray_wnd, is_window_cloaked};
 use crate::shell::windows::{
     foreground_window_matches_exe, is_hwnd_eligible_hidden_main_window,
     is_hwnd_eligible_visible_tray_window, launch_target, resolve_post_tray_activate_fallback,
     restore_and_activate_window, restore_hidden_window_for_exe, spawn_post_tray_wake_check,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use windows::core::{w, GUID, PCWSTR, PWSTR};
+use windows::core::{s, w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GetLastError, SetLastError, BOOL, ERROR_INVALID_PARAMETER,
+    ERROR_INVALID_WINDOW_HANDLE, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, STILL_ACTIVE,
+    WAIT_OBJECT_0, WIN32_ERROR, WPARAM, FILETIME,
 };
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLongPathNameW};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -24,9 +27,11 @@ use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{
-    VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    VirtualAllocEx, VirtualFreeEx, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RELEASE,
+    MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
@@ -34,13 +39,15 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetThreadId, IsWow64Process, OpenProcess, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, GetThreadId, IsWow64Process,
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    PROCESS_VM_OPERATION, PROCESS_VM_READ,
 };
 use windows::Win32::UI::Shell::{
     SHGetKnownFolderPath, KF_FLAG_DEFAULT, NIF_GUID, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIS_HIDDEN, NOTIFYICON_VERSION_4, NOTIFY_ICON_MESSAGE,
+    THUMBBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
@@ -699,20 +706,940 @@ unsafe fn inspect_copy_data(lp: LPARAM) -> Option<LRESULT> {
 }
 
 const TRAY_CLASS: PCWSTR = w!("Shell_TrayWnd");
+const TASKBAND_PROXY_CLASS: PCWSTR = w!("ChalzDockTaskbandProxy");
 const TASKBAND_PROP: PCWSTR = w!("TaskbandHWND");
 const FORWARD_TIMEOUT_MS: u32 = 500;
 const SHUTDOWN_TIMEOUT_MS: u32 = FORWARD_TIMEOUT_MS + 200;
+const MAX_SHARED_SECTION_BYTES: usize = 1024 * 1024;
+const MAX_DEFERRED_SHARED_FREES: usize = 64;
+const SHALLOCSHARED_MAGIC: u32 = 0xBAFF_1AFF;
+
+// Empirically verified Windows 11 ITaskbarList3/4 wire messages on TaskbandHWND.
+const TBM_MSG_50: u32 = WM_USER + 50;
+const TBM_MSG_60: u32 = WM_USER + 60;
+const TBM_SET_PROGRESS_VALUE: u32 = WM_USER + 64;
+const TBM_SET_PROGRESS_STATE: u32 = WM_USER + 65;
+const TBM_MSG_67: u32 = WM_USER + 67;
+const TBM_MSG_68: u32 = WM_USER + 68;
+const TBM_MSG_71: u32 = WM_USER + 71;
+const TBM_MSG_72: u32 = WM_USER + 72;
+const TBM_THUMBBAR_ADD: u32 = WM_USER + 76;
+const TBM_THUMBBAR_UPDATE: u32 = WM_USER + 77;
+const TBM_THUMBBAR_SET_IMAGELIST: u32 = WM_USER + 78;
+const TBM_MSG_79: u32 = WM_USER + 79;
+const TBM_SET_THUMBNAIL_TOOLTIP: u32 = WM_USER + 80;
+const TBM_SET_THUMBNAIL_CLIP: u32 = WM_USER + 81;
+const TBM_MSG_85: u32 = WM_USER + 85;
+const TBM_MSG_87: u32 = WM_USER + 87;
+
+const TASKBAND_FILTERED_MESSAGES: [u32; 16] = [
+    TBM_MSG_50,
+    TBM_MSG_60,
+    TBM_SET_PROGRESS_VALUE,
+    TBM_SET_PROGRESS_STATE,
+    TBM_MSG_67,
+    TBM_MSG_68,
+    TBM_MSG_71,
+    TBM_MSG_72,
+    TBM_THUMBBAR_ADD,
+    TBM_THUMBBAR_UPDATE,
+    TBM_THUMBBAR_SET_IMAGELIST,
+    TBM_MSG_79,
+    TBM_SET_THUMBNAIL_TOOLTIP,
+    TBM_SET_THUMBNAIL_CLIP,
+    TBM_MSG_85,
+    TBM_MSG_87,
+];
+
 static TASKBAR_CREATED: LazyLock<u32> =
     LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+static TASKBAR_BUTTON_CREATED: LazyLock<u32> =
+    LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) });
+static SHELLHOOK_MSG: LazyLock<u32> =
+    LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) });
+
+static TASKBAND_PROXY_HWND: AtomicIsize = AtomicIsize::new(0);
+static REAL_TASKBAND_HWND: AtomicIsize = AtomicIsize::new(0);
+static EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
+static EXPLORER_CREATION_TIME: AtomicU64 = AtomicU64::new(0);
+
+type ShAllocSharedFn = unsafe extern "system" fn(*const c_void, u32, u32) -> HANDLE;
+type ShLockSharedFn = unsafe extern "system" fn(HANDLE, u32) -> *mut c_void;
+type ShUnlockSharedFn = unsafe extern "system" fn(*mut c_void) -> BOOL;
+type ShFreeSharedFn = unsafe extern "system" fn(HANDLE, u32) -> BOOL;
+type NtQuerySectionFn =
+    unsafe extern "system" fn(HANDLE, u32, *mut c_void, usize, *mut usize) -> i32;
+
+#[repr(C)]
+struct SectionBasicInformation {
+    base_address: *mut c_void,
+    allocation_attributes: u32,
+    _pad: u32,
+    maximum_size: i64,
+}
+
+struct SharedMemFns {
+    alloc: ShAllocSharedFn,
+    lock: ShLockSharedFn,
+    unlock: ShUnlockSharedFn,
+    free: ShFreeSharedFn,
+    nt_query_section: Option<NtQuerySectionFn>,
+}
+
+static SHARED_MEM_FNS: LazyLock<Option<SharedMemFns>> = LazyLock::new(|| unsafe {
+    let shlwapi = LoadLibraryW(w!("shlwapi.dll")).ok()?;
+    let alloc = GetProcAddress(shlwapi, s!("SHAllocShared"))?;
+    let lock = GetProcAddress(shlwapi, s!("SHLockShared"))?;
+    let unlock = GetProcAddress(shlwapi, s!("SHUnlockShared"))?;
+    let free = GetProcAddress(shlwapi, s!("SHFreeShared"))?;
+    let nt_query_section = GetModuleHandleW(w!("ntdll.dll"))
+        .ok()
+        .and_then(|ntdll| GetProcAddress(ntdll, s!("NtQuerySection")))
+        .map(|p| std::mem::transmute::<_, NtQuerySectionFn>(p));
+    Some(SharedMemFns {
+        alloc: std::mem::transmute::<_, ShAllocSharedFn>(alloc),
+        lock: std::mem::transmute::<_, ShLockSharedFn>(lock),
+        unlock: std::mem::transmute::<_, ShUnlockSharedFn>(unlock),
+        free: std::mem::transmute::<_, ShFreeSharedFn>(free),
+        nt_query_section,
+    })
+});
+
+struct SharedLockGuard {
+    ptr: *mut c_void,
+    unlock: ShUnlockSharedFn,
+}
+
+impl Drop for SharedLockGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = (self.unlock)(self.ptr);
+            }
+        }
+    }
+}
+
+struct SharedAllocGuard {
+    handle: HANDLE,
+    target_pid: u32,
+    free: ShFreeSharedFn,
+    disarmed: bool,
+}
+
+impl SharedAllocGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for SharedAllocGuard {
+    fn drop(&mut self) {
+        if !self.disarmed && !self.handle.0.is_null() {
+            unsafe {
+                let _ = (self.free)(self.handle, self.target_pid);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedFreeAction {
+    FreeNow,
+    DeferUntilProcessExit,
+}
+
+fn decide_shared_free_action(send_succeeded: bool, last_error_code: u32) -> SharedFreeAction {
+    if send_succeeded || last_error_code == ERROR_INVALID_WINDOW_HANDLE.0 {
+        SharedFreeAction::FreeNow
+    } else {
+        // Timeout or any ambiguous failure (e.g. 0 / unknown error): Explorer may still be
+        // reading `h_exp`, so disarm and defer until that Explorer process exits.
+        SharedFreeAction::DeferUntilProcessExit
+    }
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+/// Queries a live process's creation timestamp (100ns FILETIME ticks).
+fn query_process_creation_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let _guard = ProcessGuard(handle);
+        let mut exit_code = 0u32;
+        if GetExitCodeProcess(handle, &mut exit_code).is_err()
+            || exit_code != STILL_ACTIVE.0 as u32
+        {
+            return None;
+        }
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).ok()?;
+        let ticks = filetime_to_u64(creation);
+        (ticks != 0).then_some(ticks)
+    }
+}
+
+/// Returns `true` only when the exact `(pid, expected_creation_time)` process instance is
+/// confirmed terminated (never confuses a recycled PID or an access-denied live process).
+fn is_process_instance_terminated(pid: u32, expected_creation_time: u64) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    unsafe {
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            // Only ERROR_INVALID_PARAMETER definitively proves the PID does not exist;
+            // treat access-denied or any unrecognized OpenProcess error conservatively as alive.
+            Err(err) if err.code() == ERROR_INVALID_PARAMETER.to_hresult() => return true,
+            Err(_) => return false,
+        };
+        let _guard = ProcessGuard(handle);
+        let mut exit_code = 0u32;
+        if GetExitCodeProcess(handle, &mut exit_code).is_ok()
+            && exit_code != STILL_ACTIVE.0 as u32
+        {
+            return true;
+        }
+        if expected_creation_time != 0 {
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+                let live_creation = filetime_to_u64(creation);
+                if live_creation != 0 && live_creation != expected_creation_time {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredSharedEntry {
+    handle_raw: isize,
+    explorer_pid: u32,
+    explorer_creation_time: u64,
+}
+
+/// Tracks disarmed `SHAllocShared` handles after `SendMessageTimeoutW` returned `ERROR_TIMEOUT`.
+///
+/// Entries are held until the exact `(explorer_pid, explorer_creation_time)` process terminates,
+/// at which point Windows has already torn down its handle table so the entry is simply reaped
+/// without ever calling `SHFreeShared` on a live timed-out or recycled PID. Capacity is reserved
+/// BEFORE calling `SHAllocShared`, so timed-out handles can never be silently dropped.
+#[derive(Default)]
+struct DeferredSharedFreeQueue {
+    entries: VecDeque<DeferredSharedEntry>,
+    reserved: usize,
+}
+
+impl DeferredSharedFreeQueue {
+    fn reap_terminated(&mut self, mut is_terminated: impl FnMut(u32, u64) -> bool) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| !is_terminated(e.explorer_pid, e.explorer_creation_time));
+        before - self.entries.len()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn occupied(&self) -> usize {
+        self.entries.len() + self.reserved
+    }
+
+    fn try_reserve_slot(&mut self, is_terminated: impl FnMut(u32, u64) -> bool) -> bool {
+        self.reap_terminated(is_terminated);
+        if self.occupied() >= MAX_DEFERRED_SHARED_FREES {
+            return false;
+        }
+        self.reserved += 1;
+        true
+    }
+
+    fn commit_reserved(
+        &mut self,
+        handle_raw: isize,
+        explorer_pid: u32,
+        explorer_creation_time: u64,
+    ) {
+        debug_assert!(self.reserved > 0);
+        if self.reserved > 0 {
+            self.reserved -= 1;
+        }
+        if handle_raw != 0 && explorer_pid != 0 {
+            self.entries.push_back(DeferredSharedEntry {
+                handle_raw,
+                explorer_pid,
+                explorer_creation_time,
+            });
+        }
+    }
+
+    fn release_reserved(&mut self) {
+        debug_assert!(self.reserved > 0);
+        if self.reserved > 0 {
+            self.reserved -= 1;
+        }
+    }
+}
+
+static DEFERRED_SHARED_FREES: LazyLock<Mutex<DeferredSharedFreeQueue>> =
+    LazyLock::new(Mutex::default);
+static DEFERRED_SHARED_FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct DeferredSlotReservation {
+    active: bool,
+}
+
+impl DeferredSlotReservation {
+    fn try_reserve() -> Option<Self> {
+        let ok = {
+            let mut q = DEFERRED_SHARED_FREES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ok = q.try_reserve_slot(is_process_instance_terminated);
+            DEFERRED_SHARED_FREE_COUNT.store(q.len(), Ordering::Release);
+            ok
+        };
+        ok.then(|| Self { active: true })
+    }
+
+    fn commit(mut self, handle: HANDLE, explorer_pid: u32, explorer_creation_time: u64) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut q = DEFERRED_SHARED_FREES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.commit_reserved(handle.0 as isize, explorer_pid, explorer_creation_time);
+        DEFERRED_SHARED_FREE_COUNT.store(q.len(), Ordering::Release);
+    }
+}
+
+impl Drop for DeferredSlotReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut q = DEFERRED_SHARED_FREES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.release_reserved();
+            DEFERRED_SHARED_FREE_COUNT.store(q.len(), Ordering::Release);
+        }
+    }
+}
+
+fn reap_terminated_deferred_shared_entries() {
+    if DEFERRED_SHARED_FREE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut q = DEFERRED_SHARED_FREES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    q.reap_terminated(is_process_instance_terminated);
+    DEFERRED_SHARED_FREE_COUNT.store(q.len(), Ordering::Release);
+}
+
+/// Safely reads exact bytes from this process's own address space via `ReadProcessMemory`
+/// instead of constructing raw Rust slices over external `SHLockShared` memory.
+unsafe fn read_own_memory_exact(src_ptr: *const c_void, dst: &mut [u8]) -> bool {
+    if src_ptr.is_null() || dst.is_empty() {
+        return false;
+    }
+    let mut bytes_read = 0usize;
+    ReadProcessMemory(
+        GetCurrentProcess(),
+        src_ptr,
+        dst.as_mut_ptr() as *mut c_void,
+        dst.len(),
+        Some(&mut bytes_read),
+    )
+    .is_ok()
+        && bytes_read == dst.len()
+}
+
+thread_local! {
+    static IN_TASKBAND_SYNC_FORWARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SyncForwardGuard;
+
+impl SyncForwardGuard {
+    fn try_enter() -> Option<Self> {
+        IN_TASKBAND_SYNC_FORWARD.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for SyncForwardGuard {
+    fn drop(&mut self) {
+        IN_TASKBAND_SYNC_FORWARD.with(|flag| flag.set(false));
+    }
+}
+
+fn is_readable_page_protect(protect: u32) -> bool {
+    if protect == 0 || (protect & (PAGE_GUARD.0 | PAGE_NOACCESS.0)) != 0 {
+        return false;
+    }
+    let base = protect & 0xFF;
+    matches!(
+        base,
+        x if x == PAGE_READONLY.0
+            || x == PAGE_READWRITE.0
+            || x == PAGE_WRITECOPY.0
+            || x == PAGE_EXECUTE_READ.0
+            || x == PAGE_EXECUTE_READWRITE.0
+            || x == PAGE_EXECUTE_WRITECOPY.0
+    )
+}
+
+/// Validates exact per-message wire payloads strictly within an owned byte buffer
+/// copied from `SHLockShared`. Rejects truncated, overflowing, or unknown payloads.
+fn validate_shared_payload(msg: u32, owned: &[u8]) -> Option<&[u8]> {
+    if owned.is_empty() || owned.len() > MAX_SHARED_SECTION_BYTES {
+        return None;
+    }
+    match msg {
+        TBM_SET_THUMBNAIL_CLIP => {
+            // RECT = 4 * i32 = 16 bytes
+            const RECT_BYTES: usize = 16;
+            owned.get(..RECT_BYTES)
+        }
+        TBM_SET_THUMBNAIL_TOOLTIP | TBM_MSG_85 => {
+            // Bounded NUL-terminated UTF-16 string strictly within `owned`
+            if owned.len() < 2 {
+                return None;
+            }
+            let nul_idx = owned
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .position(|&pair| u16::from_le_bytes(pair) == 0)?;
+            let str_bytes = (nul_idx + 1) * 2;
+            owned.get(..str_bytes)
+        }
+        TBM_THUMBBAR_ADD | TBM_THUMBBAR_UPDATE => {
+            // u32 button count followed by `count` THUMBBUTTON structs
+            if owned.len() < 4 {
+                return None;
+            }
+            let count = u32::from_le_bytes(owned[0..4].try_into().ok()?) as usize;
+            if count == 0 {
+                return None;
+            }
+            let exact_len =
+                4usize.checked_add(count.checked_mul(std::mem::size_of::<THUMBBUTTON>())?)?;
+            owned.get(..exact_len)
+        }
+        // WM_USER + 78 with lp != 0 carries an opaque serialized HIMAGELIST with no documented
+        // wire length framing; reject rather than guessing its byte length.
+        TBM_THUMBBAR_SET_IMAGELIST => None,
+        _ => None,
+    }
+}
+
+/// Resolves a strict, validated byte bound for an `SHLockShared` pointer without ever falling
+/// back to raw `VirtualQuery` region size:
+/// 1. Queries `NtQuerySection(lp, SectionBasicInformation)` when `lp` is a raw NT Section handle
+///    (rejecting zero, overflow, or sizes exceeding `MAX_SHARED_SECTION_BYTES` or committed region).
+/// 2. On Windows 10/11 where `SHAllocShared` returns a `GlobalAtom` (cross-process) or heap
+///    pointer (in-process) rather than a kernel Section handle, verifies the `SHAllocShared`
+///    16-byte header (`magic == 0xBAFF_1AFF`, `dest_pid == own_pid`) strictly inside the same
+///    committed readable page and bounded by `MAX_SHARED_SECTION_BYTES` and `region_avail`.
+unsafe fn resolve_shared_copy_bound(
+    fns: &SharedMemFns,
+    caller_handle: HANDLE,
+    ptr: *mut c_void,
+    own_pid: u32,
+) -> Option<usize> {
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let vq = VirtualQuery(
+        Some(ptr as *const c_void),
+        &mut mbi,
+        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if vq == 0 || mbi.State != MEM_COMMIT || !is_readable_page_protect(mbi.Protect.0) {
+        return None;
+    }
+    let region_end = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize)?;
+    let region_avail = region_end.checked_sub(ptr as usize)?;
+    if region_avail == 0 {
+        return None;
+    }
+
+    if let Some(nt_query) = fns.nt_query_section {
+        let mut sbi = SectionBasicInformation {
+            base_address: std::ptr::null_mut(),
+            allocation_attributes: 0,
+            _pad: 0,
+            maximum_size: 0,
+        };
+        let mut ret_len = 0usize;
+        let status = nt_query(
+            caller_handle,
+            0,
+            &mut sbi as *mut SectionBasicInformation as *mut c_void,
+            std::mem::size_of::<SectionBasicInformation>(),
+            &mut ret_len,
+        );
+        if status >= 0 {
+            let max_size = usize::try_from(sbi.maximum_size).ok()?;
+            if max_size == 0 || max_size > MAX_SHARED_SECTION_BYTES || max_size > region_avail {
+                return None;
+            }
+            return Some(max_size);
+        }
+    }
+
+    // Windows 10/11 SHAllocShared encodes cross-process shared sections via a GlobalAtom
+    // (0xC000..0xFFFF) and in-process blocks via heap pointers, so NtQuerySection returns
+    // STATUS_INVALID_HANDLE. Read the 16-byte header safely via ReadProcessMemory only when
+    // it lies inside the same committed readable region and matches both magic and own_pid.
+    if (ptr as usize) >= (mbi.BaseAddress as usize).saturating_add(16) {
+        let mut hdr_bytes = [0u8; 16];
+        let hdr_ptr = (ptr as usize - 16) as *const c_void;
+        if read_own_memory_exact(hdr_ptr, &mut hdr_bytes) {
+            let hdr_size = u32::from_le_bytes(hdr_bytes[0..4].try_into().unwrap()) as usize;
+            let hdr_magic = u32::from_le_bytes(hdr_bytes[4..8].try_into().unwrap());
+            let hdr_dest_pid = u32::from_le_bytes(hdr_bytes[12..16].try_into().unwrap());
+            if hdr_magic == SHALLOCSHARED_MAGIC
+                && hdr_dest_pid == own_pid
+                && hdr_size > 0
+                && hdr_size <= MAX_SHARED_SECTION_BYTES
+                && hdr_size <= region_avail
+            {
+                return Some(hdr_size);
+            }
+        }
+    }
+
+    None
+}
+
+unsafe fn remarshal_and_send_shared(
+    target_hwnd: HWND,
+    target_pid: u32,
+    target_creation_time: u64,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if lp.0 == 0 {
+        let mut res = 0usize;
+        if SendMessageTimeoutW(
+            target_hwnd,
+            msg,
+            wp,
+            lp,
+            SMTO_ABORTIFHUNG,
+            FORWARD_TIMEOUT_MS,
+            Some(&mut res),
+        ) == LRESULT(0)
+        {
+            return LRESULT(0);
+        }
+        return LRESULT(res as isize);
+    }
+
+    // Reject unknown non-zero payloads early before locking caller shared memory.
+    if msg == TBM_THUMBBAR_SET_IMAGELIST {
+        return LRESULT(0);
+    }
+
+    // Reserve a deferred-cleanup slot BEFORE allocating Explorer shared memory so a
+    // timed-out handle can never be silently dropped if the bounded queue is full.
+    let Some(slot_reservation) = DeferredSlotReservation::try_reserve() else {
+        return LRESULT(0);
+    };
+
+    let Some(fns) = SHARED_MEM_FNS.as_ref() else {
+        return LRESULT(0);
+    };
+    let own_pid = std::process::id();
+    let caller_handle = HANDLE(lp.0 as *mut c_void);
+    let ptr = (fns.lock)(caller_handle, own_pid);
+    if ptr.is_null() {
+        return LRESULT(0);
+    }
+    let lock_guard = SharedLockGuard {
+        ptr,
+        unlock: fns.unlock,
+    };
+
+    let Some(bound_len) = resolve_shared_copy_bound(fns, caller_handle, ptr, own_pid) else {
+        return LRESULT(0);
+    };
+    // Safely copy locked payload via ReadProcessMemory into an owned Vec<u8> before unlocking `lp`.
+    let mut owned = vec![0u8; bound_len];
+    let copied = read_own_memory_exact(ptr as *const c_void, &mut owned);
+    // Unlock caller's shared pointer immediately; NEVER call SHFreeShared on caller's handle.
+    drop(lock_guard);
+    if !copied {
+        return LRESULT(0);
+    }
+
+    let Some(valid_payload) = validate_shared_payload(msg, &owned) else {
+        return LRESULT(0);
+    };
+    let Ok(copy_len_u32) = u32::try_from(valid_payload.len()) else {
+        return LRESULT(0);
+    };
+
+    let h_exp = (fns.alloc)(valid_payload.as_ptr() as *const c_void, copy_len_u32, target_pid);
+    if h_exp.0.is_null() {
+        return LRESULT(0);
+    }
+    let mut exp_guard = SharedAllocGuard {
+        handle: h_exp,
+        target_pid,
+        free: fns.free,
+        disarmed: false,
+    };
+
+    let mut res = 0usize;
+    SetLastError(WIN32_ERROR(0));
+    let send_ok = SendMessageTimeoutW(
+        target_hwnd,
+        msg,
+        wp,
+        LPARAM(h_exp.0 as isize),
+        SMTO_ABORTIFHUNG,
+        FORWARD_TIMEOUT_MS,
+        Some(&mut res),
+    ) != LRESULT(0);
+    let last_err = if send_ok { 0 } else { GetLastError().0 };
+
+    match decide_shared_free_action(send_ok, last_err) {
+        SharedFreeAction::FreeNow => {
+            drop(exp_guard);
+            drop(slot_reservation);
+            if send_ok {
+                LRESULT(res as isize)
+            } else {
+                LRESULT(0)
+            }
+        }
+        SharedFreeAction::DeferUntilProcessExit => {
+            // Explorer timed out and may still read `h_exp`; hold in the pre-reserved slot
+            // until this exact Explorer process terminates (never UAF, never free recycled PID).
+            exp_guard.disarm();
+            slot_reservation.commit(h_exp, target_pid, target_creation_time);
+            LRESULT(0)
+        }
+    }
+}
+
+fn is_valid_taskband_target(
+    tb_raw: isize,
+    proxy_raw: isize,
+    expected_explorer_pid: u32,
+    actual_tb_pid: u32,
+    own_pid: u32,
+    is_window: bool,
+) -> bool {
+    tb_raw != 0
+        && tb_raw != proxy_raw
+        && is_window
+        && expected_explorer_pid != 0
+        && expected_explorer_pid != own_pid
+        && actual_tb_pid == expected_explorer_pid
+}
+
+unsafe fn refresh_real_taskband() -> (HWND, u32, u64) {
+    let tb_proxy = TASKBAND_PROXY_HWND.load(Ordering::Relaxed);
+    let own_pid = std::process::id();
+    let Some(explorer_tray) = find_explorer_shell_tray_wnd() else {
+        REAL_TASKBAND_HWND.store(0, Ordering::Relaxed);
+        EXPLORER_PID.store(0, Ordering::Relaxed);
+        EXPLORER_CREATION_TIME.store(0, Ordering::Relaxed);
+        return (HWND::default(), 0, 0);
+    };
+    let explorer_tray_pid = window_pid(explorer_tray.0 as isize);
+    let prop = GetPropW(explorer_tray, TASKBAND_PROP);
+    let real_tb = HWND(prop.0);
+    let real_raw = real_tb.0 as isize;
+    let is_win = real_raw != 0 && IsWindow(real_tb).as_bool();
+    let actual_tb_pid = if is_win { window_pid(real_raw) } else { 0 };
+    if !is_valid_taskband_target(
+        real_raw,
+        tb_proxy,
+        explorer_tray_pid,
+        actual_tb_pid,
+        own_pid,
+        is_win,
+    ) {
+        REAL_TASKBAND_HWND.store(0, Ordering::Relaxed);
+        EXPLORER_PID.store(0, Ordering::Relaxed);
+        EXPLORER_CREATION_TIME.store(0, Ordering::Relaxed);
+        return (HWND::default(), 0, 0);
+    }
+    let creation_time = query_process_creation_time(explorer_tray_pid).unwrap_or(0);
+    REAL_TASKBAND_HWND.store(real_raw, Ordering::Relaxed);
+    EXPLORER_PID.store(explorer_tray_pid, Ordering::Relaxed);
+    EXPLORER_CREATION_TIME.store(creation_time, Ordering::Relaxed);
+    (real_tb, explorer_tray_pid, creation_time)
+}
+
+unsafe fn resolve_real_taskband_target(proxy_hwnd: HWND) -> Option<(HWND, u32, u64)> {
+    let own_pid = std::process::id();
+    let proxy_raw = proxy_hwnd.0 as isize;
+    let cached_raw = REAL_TASKBAND_HWND.load(Ordering::Relaxed);
+    let cached_pid = EXPLORER_PID.load(Ordering::Relaxed);
+    let cached_creation = EXPLORER_CREATION_TIME.load(Ordering::Relaxed);
+    let cached = HWND(cached_raw as *mut c_void);
+    if cached_raw != 0 {
+        let is_win = IsWindow(cached).as_bool();
+        let actual_pid = if is_win { window_pid(cached_raw) } else { 0 };
+        if is_valid_taskband_target(cached_raw, proxy_raw, cached_pid, actual_pid, own_pid, is_win)
+        {
+            return Some((cached, cached_pid, cached_creation));
+        }
+    }
+    let (tb, tray_pid, creation_time) = refresh_real_taskband();
+    let tb_raw = tb.0 as isize;
+    let is_win = tb_raw != 0 && IsWindow(tb).as_bool();
+    let actual_pid = if is_win { window_pid(tb_raw) } else { 0 };
+    if is_valid_taskband_target(tb_raw, proxy_raw, tray_pid, actual_pid, own_pid, is_win) {
+        Some((tb, tray_pid, creation_time))
+    } else {
+        None
+    }
+}
 
 unsafe fn sync_taskband_prop(proxy_hwnd: HWND) {
-    let taskband = find_explorer_shell_tray_wnd()
-        .map(|real| GetPropW(real, TASKBAND_PROP))
-        .unwrap_or_default();
-    if taskband.0.is_null() {
+    let (real_tb, _, _) = refresh_real_taskband();
+    let tb_proxy = HWND(TASKBAND_PROXY_HWND.load(Ordering::Relaxed) as *mut c_void);
+    if !tb_proxy.0.is_null() && IsWindow(tb_proxy).as_bool() {
+        let _ = SetPropW(proxy_hwnd, TASKBAND_PROP, HANDLE(tb_proxy.0));
+    } else if real_tb.0.is_null() {
         let _ = RemovePropW(proxy_hwnd, TASKBAND_PROP);
     } else {
-        let _ = SetPropW(proxy_hwnd, TASKBAND_PROP, taskband);
+        let _ = SetPropW(proxy_hwnd, TASKBAND_PROP, HANDLE(real_tb.0));
+    }
+}
+
+unsafe fn destroy_taskband_proxy_if_alive() {
+    let raw = TASKBAND_PROXY_HWND.swap(0, Ordering::Relaxed);
+    if raw != 0 {
+        let tb = HWND(raw as *mut c_void);
+        if IsWindow(tb).as_bool() {
+            let _ = DestroyWindow(tb);
+        }
+    }
+    live_progress_tracker().clear();
+}
+
+unsafe fn create_taskband_proxy(instance: HINSTANCE) -> Option<HWND> {
+    let class = WNDCLASSW {
+        hInstance: instance,
+        lpfnWndProc: Some(taskband_proxy_proc),
+        lpszClassName: TASKBAND_PROXY_CLASS,
+        ..Default::default()
+    };
+    if RegisterClassW(&class) == 0 {
+        // Class may already be registered in rare race conditions; still attempt creation.
+    }
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        TASKBAND_PROXY_CLASS,
+        None,
+        WS_POPUP,
+        -32000,
+        -32000,
+        0,
+        0,
+        None,
+        None,
+        instance,
+        None,
+    )
+    .ok()?;
+    for msg in TASKBAND_FILTERED_MESSAGES {
+        let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
+    }
+    let shellhook = *SHELLHOOK_MSG;
+    if shellhook != 0 {
+        let _ = ChangeWindowMessageFilterEx(hwnd, shellhook, MSGFLT_ALLOW, None);
+    }
+    TASKBAND_PROXY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    Some(hwnd)
+}
+
+unsafe fn broadcast_taskbar_button_created(own_pid: u32) -> usize {
+    let msg = *TASKBAR_BUTTON_CREATED;
+    if msg == 0 {
+        return 0;
+    }
+    let explorer_pid = {
+        let cached = EXPLORER_PID.load(Ordering::Relaxed);
+        if cached != 0 {
+            cached
+        } else {
+            find_explorer_shell_tray_wnd()
+                .map(|h| window_pid(h.0 as isize))
+                .unwrap_or(0)
+        }
+    };
+
+    struct BroadcastCtx {
+        msg: u32,
+        own_pid: u32,
+        explorer_pid: u32,
+        sent: usize,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ctx = &mut *(lparam.0 as *mut BroadcastCtx);
+        let pid = window_pid(hwnd.0 as isize);
+        if pid == 0 || pid == ctx.own_pid || (ctx.explorer_pid != 0 && pid == ctx.explorer_pid) {
+            return BOOL(1);
+        }
+        if PostMessageW(hwnd, ctx.msg, WPARAM(0), LPARAM(0)).is_ok() {
+            ctx.sent += 1;
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = BroadcastCtx {
+        msg,
+        own_pid,
+        explorer_pid,
+        sent: 0,
+    };
+    let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut BroadcastCtx as isize));
+    ctx.sent
+}
+
+unsafe extern "system" fn taskband_proxy_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        TBM_SET_PROGRESS_VALUE => {
+            if !PROXY_STOPPING.load(Ordering::Relaxed) {
+                live_progress_tracker().record_value(wp.0 as isize, lp.0 as usize);
+            }
+            if let Some((real_tb, _, _)) = resolve_real_taskband_target(hwnd) {
+                let _ = PostMessageW(real_tb, msg, wp, lp);
+            }
+            LRESULT(0)
+        }
+        TBM_SET_PROGRESS_STATE => {
+            if !PROXY_STOPPING.load(Ordering::Relaxed) {
+                live_progress_tracker().record_state(wp.0 as isize, lp.0 as usize);
+            }
+            if let Some((real_tb, _, _)) = resolve_real_taskband_target(hwnd) {
+                let _ = PostMessageW(real_tb, msg, wp, lp);
+            }
+            LRESULT(0)
+        }
+        TBM_MSG_67 | TBM_MSG_68 | TBM_MSG_71 | TBM_MSG_72 | TBM_MSG_87 => {
+            if let Some((real_tb, _, _)) = resolve_real_taskband_target(hwnd) {
+                let _ = PostMessageW(real_tb, msg, wp, lp);
+            }
+            LRESULT(0)
+        }
+        TBM_MSG_50 | TBM_MSG_60 | TBM_MSG_79 => {
+            let Some(_reentrancy_guard) = SyncForwardGuard::try_enter() else {
+                return LRESULT(0);
+            };
+            let Some((real_tb, _, _)) = resolve_real_taskband_target(hwnd) else {
+                return LRESULT(0);
+            };
+            let mut res = 0usize;
+            if SendMessageTimeoutW(
+                real_tb,
+                msg,
+                wp,
+                lp,
+                SMTO_ABORTIFHUNG,
+                FORWARD_TIMEOUT_MS,
+                Some(&mut res),
+            ) == LRESULT(0)
+            {
+                return LRESULT(0);
+            }
+            LRESULT(res as isize)
+        }
+        TBM_THUMBBAR_ADD
+        | TBM_THUMBBAR_UPDATE
+        | TBM_THUMBBAR_SET_IMAGELIST
+        | TBM_SET_THUMBNAIL_TOOLTIP
+        | TBM_SET_THUMBNAIL_CLIP
+        | TBM_MSG_85 => {
+            let Some(_reentrancy_guard) = SyncForwardGuard::try_enter() else {
+                return LRESULT(0);
+            };
+            let Some((real_tb, explorer_pid, explorer_creation_time)) =
+                resolve_real_taskband_target(hwnd)
+            else {
+                return LRESULT(0);
+            };
+            remarshal_and_send_shared(
+                real_tb,
+                explorer_pid,
+                explorer_creation_time,
+                msg,
+                wp,
+                lp,
+            )
+        }
+        _ if *SHELLHOOK_MSG != 0 && msg == *SHELLHOOK_MSG => {
+            let Some(_reentrancy_guard) = SyncForwardGuard::try_enter() else {
+                return LRESULT(0);
+            };
+            let Some((real_tb, _, _)) = resolve_real_taskband_target(hwnd) else {
+                return LRESULT(0);
+            };
+            let mut res = 0usize;
+            if SendMessageTimeoutW(
+                real_tb,
+                msg,
+                wp,
+                lp,
+                SMTO_ABORTIFHUNG,
+                FORWARD_TIMEOUT_MS,
+                Some(&mut res),
+            ) == LRESULT(0)
+            {
+                return LRESULT(0);
+            }
+            LRESULT(res as isize)
+        }
+        WM_DESTROY => {
+            let _ = TASKBAND_PROXY_HWND.compare_exchange(
+                hwnd.0 as isize,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
@@ -741,6 +1668,9 @@ unsafe fn forward_to_explorer(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     if msg == WM_USER + 372 {
         return LRESULT(PostMessageW(real, msg, wp, lp).is_ok() as isize);
     }
+    let Some(_reentrancy_guard) = SyncForwardGuard::try_enter() else {
+        return LRESULT(0);
+    };
     let mut result = 0;
     if SendMessageTimeoutW(
         real,
@@ -807,6 +1737,16 @@ unsafe extern "system" fn tray_proxy_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             inspect_copy_data(lp).unwrap_or_else(|| forward_to_explorer(hwnd, msg, wp, lp))
         }
         WM_TIMER => {
+            let cached_raw = REAL_TASKBAND_HWND.load(Ordering::Relaxed);
+            let cached_pid = EXPLORER_PID.load(Ordering::Relaxed);
+            let cached_tb = HWND(cached_raw as *mut c_void);
+            let cached_valid = cached_raw != 0
+                && IsWindow(cached_tb).as_bool()
+                && window_pid(cached_raw) == cached_pid;
+            if !cached_valid {
+                sync_taskband_prop(hwnd);
+            }
+            reap_terminated_deferred_shared_entries();
             // Usually the first match is us. Avoid process queries and Z-order
             // changes on that fast path.
             if FindWindowExW(None, None, TRAY_CLASS, None).ok() != Some(hwnd) {
@@ -832,6 +1772,7 @@ unsafe extern "system" fn tray_proxy_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         }
         WM_DESTROY => {
             let _ = RemovePropW(hwnd, TASKBAND_PROP);
+            destroy_taskband_proxy_if_alive();
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -885,6 +1826,7 @@ unsafe fn run_tray_proxy(ready: mpsc::SyncSender<isize>, discover: bool) {
         return;
     }
     PROXY_STOPPING.store(false, Ordering::Relaxed);
+    let has_taskband_proxy = create_taskband_proxy(instance).is_some();
     if let Ok(hwnd) = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
         TRAY_CLASS,
@@ -907,7 +1849,11 @@ unsafe fn run_tray_proxy(ready: mpsc::SyncSender<isize>, discover: bool) {
             && ready.send(hwnd.0 as isize).is_ok()
         {
             if discover {
-                broadcast_taskbar_created(std::process::id());
+                let own_pid = std::process::id();
+                broadcast_taskbar_created(own_pid);
+                if has_taskband_proxy {
+                    let _ = broadcast_taskbar_button_created(own_pid);
+                }
             }
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -918,7 +1864,9 @@ unsafe fn run_tray_proxy(ready: mpsc::SyncSender<isize>, discover: bool) {
             let _ = DestroyWindow(hwnd);
         }
     }
+    destroy_taskband_proxy_if_alive();
     clear_proxy_state();
+    let _ = UnregisterClassW(TASKBAND_PROXY_CLASS, instance);
     let _ = UnregisterClassW(TRAY_CLASS, instance);
 }
 
@@ -928,6 +1876,11 @@ fn clear_proxy_state() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     LAST_NATIVE_MENU.store(0, Ordering::Relaxed);
+    REAL_TASKBAND_HWND.store(0, Ordering::Relaxed);
+    EXPLORER_PID.store(0, Ordering::Relaxed);
+    EXPLORER_CREATION_TIME.store(0, Ordering::Relaxed);
+    reap_terminated_deferred_shared_entries();
+    live_progress_tracker().clear();
 }
 
 impl Drop for TrayProxyService {
@@ -2817,10 +3770,17 @@ mod tests {
             assert_eq!(find_explorer_shell_tray_wnd(), explorer);
             assert_ne!(explorer, Some(hwnd));
             unsafe {
-                let expected = explorer
+                let expected_real = explorer
                     .map(|real| GetPropW(real, TASKBAND_PROP))
                     .unwrap_or_default();
-                assert_eq!(GetPropW(hwnd, TASKBAND_PROP), expected);
+                let expected_proxy =
+                    HANDLE(TASKBAND_PROXY_HWND.load(Ordering::Relaxed) as *mut c_void);
+                assert!(!expected_proxy.0.is_null());
+                assert_eq!(GetPropW(hwnd, TASKBAND_PROP), expected_proxy);
+                assert_eq!(
+                    REAL_TASKBAND_HWND.load(Ordering::Relaxed),
+                    expected_real.0 as isize
+                );
                 // Exercise restart handling on the proxy alone, without restarting Explorer.
                 let _ = RemovePropW(hwnd, TASKBAND_PROP);
                 assert_ne!(
@@ -2835,10 +3795,14 @@ mod tests {
                     ),
                     LRESULT(0)
                 );
-                assert_eq!(GetPropW(hwnd, TASKBAND_PROP), expected);
+                assert_eq!(GetPropW(hwnd, TASKBAND_PROP), expected_proxy);
+                assert_eq!(
+                    REAL_TASKBAND_HWND.load(Ordering::Relaxed),
+                    expected_real.0 as isize
+                );
                 eprintln!(
-                    "Explorer taskband mirrored (present: {})",
-                    !expected.0.is_null()
+                    "Explorer taskband proxied (real present: {})",
+                    !expected_real.0.is_null()
                 );
             }
             if discover {
@@ -4265,6 +5229,339 @@ mod tests {
                     .is_some_and(|s| s.eq_ignore_ascii_case(&format!(r"{system_root}\System32\notepad.exe"))),
                 "got_exp={got_exp:?}"
             );
+        }
+    }
+
+    #[test]
+    fn shared_payload_validation_enforces_exact_bounds_and_rejects_unknown_or_overflow() {
+        // WM_USER + 81 (RECT = 16 bytes)
+        assert_eq!(validate_shared_payload(TBM_SET_THUMBNAIL_CLIP, &[0u8; 15]), None);
+        assert_eq!(
+            validate_shared_payload(TBM_SET_THUMBNAIL_CLIP, &[7u8; 16]).map(|s| s.len()),
+            Some(16)
+        );
+        assert_eq!(
+            validate_shared_payload(TBM_SET_THUMBNAIL_CLIP, &[7u8; 64]).map(|s| s.len()),
+            Some(16)
+        );
+
+        // WM_USER + 80 / 85 (bounded NUL-terminated UTF-16, copies strictly up to and including NUL)
+        let mut utf16_padded: Vec<u8> = "Hi\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        utf16_padded.extend_from_slice(&[0xAA; 16]);
+        assert_eq!(
+            validate_shared_payload(TBM_SET_THUMBNAIL_TOOLTIP, &utf16_padded).map(|s| s.len()),
+            Some(6)
+        );
+        assert_eq!(
+            validate_shared_payload(TBM_MSG_85, &utf16_padded).map(|s| s.len()),
+            Some(6)
+        );
+        // Unterminated UTF-16 rejected
+        let unterminated: Vec<u8> = "Hi".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(validate_shared_payload(TBM_SET_THUMBNAIL_TOOLTIP, &unterminated), None);
+
+        // WM_USER + 76 / 77 (4 + count * size_of::<THUMBBUTTON>() strictly <= owned.len())
+        let btn_size = std::mem::size_of::<THUMBBUTTON>();
+        let mut two_btns = vec![0u8; 4 + 2 * btn_size + 32];
+        two_btns[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            validate_shared_payload(TBM_THUMBBAR_ADD, &two_btns).map(|s| s.len()),
+            Some(4 + 2 * btn_size)
+        );
+        // Truncated THUMBBUTTON array rejected
+        assert_eq!(
+            validate_shared_payload(TBM_THUMBBAR_UPDATE, &two_btns[..4 + btn_size]),
+            None
+        );
+        // Zero count rejected
+        let mut zero_btns = vec![0u8; 4 + btn_size];
+        zero_btns[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(validate_shared_payload(TBM_THUMBBAR_ADD, &zero_btns), None);
+        // Arithmetic overflow count rejected
+        let mut overflow_btns = vec![0u8; 64];
+        overflow_btns[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(validate_shared_payload(TBM_THUMBBAR_ADD, &overflow_btns), None);
+
+        // WM_USER + 78 non-zero payload rejected (unknown wire length framing)
+        assert_eq!(validate_shared_payload(TBM_THUMBBAR_SET_IMAGELIST, &[0u8; 256]), None);
+        // Empty or oversized buffers rejected
+        assert_eq!(validate_shared_payload(TBM_SET_THUMBNAIL_CLIP, &[]), None);
+    }
+
+    #[test]
+    fn timeout_free_decision_and_deferred_queue_prevent_explorer_uaf() {
+        use windows::Win32::Foundation::ERROR_TIMEOUT;
+
+        assert_eq!(decide_shared_free_action(true, 0), SharedFreeAction::FreeNow);
+        // Only definitive non-delivery (invalid window handle) frees immediately on failure
+        assert_eq!(
+            decide_shared_free_action(false, ERROR_INVALID_WINDOW_HANDLE.0),
+            SharedFreeAction::FreeNow
+        );
+        // Timeout AND ambiguous failures (0 or unknown error) must defer to prevent UAF
+        assert_eq!(
+            decide_shared_free_action(false, ERROR_TIMEOUT.0),
+            SharedFreeAction::DeferUntilProcessExit
+        );
+        assert_eq!(
+            decide_shared_free_action(false, 0),
+            SharedFreeAction::DeferUntilProcessExit
+        );
+        assert_eq!(
+            decide_shared_free_action(false, 5),
+            SharedFreeAction::DeferUntilProcessExit
+        );
+
+        // Pre-allocation reservation tracks capacity accurately and refuses when full
+        let mut q = DeferredSharedFreeQueue::default();
+        for i in 0..MAX_DEFERRED_SHARED_FREES {
+            assert!(
+                q.try_reserve_slot(|_, _| false),
+                "slot {i} should reserve while below capacity"
+            );
+            q.commit_reserved(0xC000 + i as isize, 4242, 100_000);
+        }
+        assert_eq!(q.len(), MAX_DEFERRED_SHARED_FREES);
+        // At capacity with live Explorer (4242, 100_000): refuse new reservation/allocation
+        assert!(
+            !q.try_reserve_slot(|_, _| false),
+            "full deferred queue must refuse new allocations rather than silently dropping handles"
+        );
+
+        // Reaping a terminated exact (pid, creation_time) frees capacity without calling SHFreeShared,
+        // while keeping entries for a newer Explorer instance even if it recycled PID 4242!
+        let reaped = q.reap_terminated(|pid, created| pid == 4242 && created == 100_000);
+        assert_eq!(reaped, MAX_DEFERRED_SHARED_FREES);
+        assert_eq!(q.len(), 0);
+
+        // Normal completion releases its reserved slot cleanly without enqueuing
+        assert!(q.try_reserve_slot(|_, _| false));
+        assert_eq!(q.occupied(), 1);
+        q.release_reserved();
+        assert_eq!(q.occupied(), 0);
+        assert_eq!(q.len(), 0);
+
+        // Distinguish same PID with different creation_time (recycled PID)
+        assert!(q.try_reserve_slot(|_, _| false));
+        q.commit_reserved(0xC101, 4242, 100_000); // old exited instance
+        assert!(q.try_reserve_slot(|_, _| false));
+        q.commit_reserved(0xC102, 4242, 200_000); // new live instance that recycled PID 4242
+        let reaped_old = q.reap_terminated(|pid, created| pid == 4242 && created == 100_000);
+        assert_eq!(reaped_old, 1);
+        assert_eq!(q.len(), 1);
+
+        // Regression test: global DeferredSlotReservation::try_reserve() until full returns None
+        // on overflow without deadlocking and preserves exact reserved count.
+        let _guard = LIVE_PROXY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = Vec::with_capacity(MAX_DEFERRED_SHARED_FREES);
+        while let Some(slot) = DeferredSlotReservation::try_reserve() {
+            held.push(slot);
+            if held.len() > MAX_DEFERRED_SHARED_FREES {
+                panic!("exceeded MAX_DEFERRED_SHARED_FREES");
+            }
+        }
+        assert!(
+            DeferredSlotReservation::try_reserve().is_none(),
+            "overflow reservation must return None without deadlocking"
+        );
+        let reserved_while_full = DEFERRED_SHARED_FREES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserved;
+        assert_eq!(reserved_while_full, held.len());
+        drop(held);
+        let reserved_after_drop = DEFERRED_SHARED_FREES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserved;
+        assert_eq!(reserved_after_drop, 0);
+    }
+
+    #[test]
+    fn taskband_target_validation_and_sync_reentrancy_guard_block_unsafe_forwards() {
+        // Valid Explorer target
+        assert!(is_valid_taskband_target(0x10100, 0x20200, 5000, 5000, 1234, true));
+        // Recycled HWND now owned by a different PID -> reject
+        assert!(!is_valid_taskband_target(0x10100, 0x20200, 5000, 6000, 1234, true));
+        // Owned by our own PID -> reject
+        assert!(!is_valid_taskband_target(0x10100, 0x20200, 1234, 1234, 1234, true));
+        // Self-forwarding loop -> reject
+        assert!(!is_valid_taskband_target(0x20200, 0x20200, 5000, 5000, 1234, true));
+        // Dead HWND -> reject
+        assert!(!is_valid_taskband_target(0x10100, 0x20200, 5000, 5000, 1234, false));
+
+        // Reentrancy guard allows first entry, blocks nested entry, and restores on drop
+        let outer = SyncForwardGuard::try_enter().expect("first entry must succeed");
+        assert!(
+            SyncForwardGuard::try_enter().is_none(),
+            "nested synchronous forward on proxy thread must be blocked"
+        );
+        drop(outer);
+        assert!(
+            SyncForwardGuard::try_enter().is_some(),
+            "reentrancy guard must clear on drop"
+        );
+    }
+
+    #[test]
+    fn live_taskband_proxy_intercepts_progress_and_cleans_up_on_drop() {
+        use crate::shell::progress::ProgressState;
+
+        let _guard = LIVE_PROXY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        live_progress_tracker().clear();
+        let proxy = TrayProxyService::spawn(false).expect("start test tray proxy");
+        unsafe {
+            let prop = GetPropW(proxy.hwnd, TASKBAND_PROP);
+            let tb_proxy = HWND(prop.0);
+            assert!(!tb_proxy.0.is_null(), "TaskbandHWND prop must point to taskband_proxy");
+            assert_eq!(
+                tb_proxy.0 as isize,
+                TASKBAND_PROXY_HWND.load(Ordering::Relaxed),
+                "shell_tray_proxy must advertise taskband_proxy"
+            );
+            assert!(IsWindow(tb_proxy).as_bool());
+
+            let dummy_hwnd = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .expect("create dummy progress window");
+
+            let _ = PostMessageW(
+                tb_proxy,
+                TBM_SET_PROGRESS_VALUE,
+                WPARAM(dummy_hwnd.0 as usize),
+                LPARAM(32767),
+            );
+            let _ = PostMessageW(
+                tb_proxy,
+                TBM_SET_PROGRESS_STATE,
+                WPARAM(dummy_hwnd.0 as usize),
+                LPARAM(2),
+            );
+
+            // Wait briefly for the proxy thread to drain posted messages
+            let mut found = None;
+            for _ in 0..40 {
+                let snap = live_progress_tracker().snapshot_and_prune();
+                if let Some(item) = snap.items.iter().find(|i| i.hwnd == dummy_hwnd.0 as isize) {
+                    found = Some(item.clone());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = DestroyWindow(dummy_hwnd);
+            drop(proxy);
+
+            let item = found.expect("taskband_proxy must record WM_USER+64/65 in LiveProgressTracker");
+            assert_eq!(item.state, ProgressState::Normal);
+            assert!((item.progress - 0.5).abs() < 0.01);
+            assert!(
+                live_progress_tracker().is_empty(),
+                "live_progress_tracker must be cleared automatically on proxy teardown"
+            );
+            assert!(
+                !IsWindow(tb_proxy).as_bool(),
+                "taskband_proxy must be destroyed cleanly on TrayProxyService drop"
+            );
+        }
+    }
+
+    #[test]
+    fn remarshal_shared_roundtrips_rect_without_freeing_caller_handle() {
+        let fns = SHARED_MEM_FNS.as_ref().expect("shlwapi shared mem exports");
+        let own_pid = std::process::id();
+
+        static RECEIVED_RECT: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+        unsafe extern "system" fn mock_tb_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if msg == TBM_SET_THUMBNAIL_CLIP && lp.0 != 0 {
+                if let Some(fns) = SHARED_MEM_FNS.as_ref() {
+                    let pid = std::process::id();
+                    let ptr = (fns.lock)(HANDLE(lp.0 as *mut c_void), pid);
+                    if !ptr.is_null() {
+                        let rect = std::ptr::read_unaligned(ptr as *const [i32; 4]);
+                        *RECEIVED_RECT.lock().unwrap() = Some(rect);
+                        let _ = (fns.unlock)(ptr);
+                        return LRESULT(1);
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+
+        unsafe {
+            let module = GetModuleHandleW(None).unwrap();
+            let instance = HINSTANCE(module.0);
+            let cls_name = w!("ChalzDockMockTaskbandRectTest");
+            let class = WNDCLASSW {
+                hInstance: instance,
+                lpfnWndProc: Some(mock_tb_proc),
+                lpszClassName: cls_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+            let target = CreateWindowExW(
+                Default::default(),
+                cls_name,
+                None,
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                instance,
+                None,
+            )
+            .expect("create mock target");
+
+            let expected = [10i32, 20, 310, 220];
+            let caller_h = (fns.alloc)(
+                expected.as_ptr() as *const c_void,
+                std::mem::size_of_val(&expected) as u32,
+                own_pid,
+            );
+            assert!(!caller_h.0.is_null());
+
+            *RECEIVED_RECT.lock().unwrap() = None;
+            let res = remarshal_and_send_shared(
+                target,
+                own_pid,
+                query_process_creation_time(own_pid).unwrap_or(0),
+                TBM_SET_THUMBNAIL_CLIP,
+                WPARAM(0),
+                LPARAM(caller_h.0 as isize),
+            );
+            assert_eq!(res, LRESULT(1));
+            assert_eq!(*RECEIVED_RECT.lock().unwrap(), Some(expected));
+
+            // Caller's handle must STILL be lockable & intact (proxy must never free caller's lp)
+            let verify_ptr = (fns.lock)(caller_h, own_pid);
+            assert!(!verify_ptr.is_null());
+            let still_there = std::ptr::read_unaligned(verify_ptr as *const [i32; 4]);
+            assert_eq!(still_there, expected);
+            let _ = (fns.unlock)(verify_ptr);
+            let _ = (fns.free)(caller_h, own_pid);
+
+            let _ = DestroyWindow(target);
+            let _ = UnregisterClassW(cls_name, instance);
         }
     }
 }

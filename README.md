@@ -21,7 +21,7 @@
 
 <p align="center">
   <a href="https://github.com/chals1029/ChalzDock/releases/latest"><b>Download</b></a> ·
-  <a href="#visual-showcase-v1912">Showcase</a> ·
+  <a href="#visual-showcase-v1100">Showcase</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#features--keyboard-shortcuts">Features &amp; Shortcuts</a> ·
   <a href="#building-from-source--architecture">Build</a> ·
@@ -30,7 +30,7 @@
 
 - **Dock:** Direct3D 11 HLSL Liquid Glass with Floating App Exposé. Click an icon with several windows to fan out live previews over your wallpaper.
 - **Island:** a **13-module Dynamic Island** plus QR Drop local Wi-Fi file transfer, shown as a floating pill or a flush **Top Notch**.
-- **Small:** one **~4.74 MiB** Rust executable (`ChalzDock.exe`) with no Electron, Chromium, WebView2, or `.NET` runtime.
+- **Small:** one **~4.85 MiB** Rust executable (`ChalzDock.exe`) with no Electron, Chromium, WebView2, or `.NET` runtime.
 - **Quiet:** frees idle popup GPU surfaces after `10s`, pauses overlays in fullscreen games, and guards the Windows taskbar with a `~2.5 MB` kernel-wait `--watchdog`.
 - **Yours:** free, open source (`GPL-3.0-only`), and local-first, with no telemetry, cloud accounts, or ads.
 
@@ -88,7 +88,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ---
 
-## Visual Showcase (v1.9.12)
+## Visual Showcase (v1.10.0)
 
 **Introduced in `v1.9.6`**
 
@@ -172,10 +172,13 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 
 ## Features & Keyboard Shortcuts
 
-**Flagship in `v1.9.12` (Optional Dock Clock Date Display):**
-- **Optional Dock Clock Date Display (thanks JPR):** Adds a **Clock Date** toggle (default `Off`) paired beside **Clock** in `Settings → Widgets` (`DOCK ELEMENTS`). When enabled, Bottom/Top docks show a stacked 2-line Time + localized Date (`Wed, Dec 30` / `12月30日 周三`) inside the existing `96px` clock slot (zero extra Dock width), and Left/Right vertical docks show compact `Dec 30` / `12/30` (`48px` slot), with automatic midnight redraw, instant EN/中文 switching, and safe disabled-state preservation while Clock is off.
+**Flagship in `v1.10.0` (Live Activities, Spotlight Files &amp; Open Windows, and Leaner Runtime Memory):**
+- **Live Activities (Windows Taskbar Progress):** Downloads, file copies, installers, and terminal jobs from apps that report standard Windows taskbar progress automatically appear as live brushed-platinum progress rings in the Dynamic Island (with completion celebration pop &amp; click-to-focus) and Liquid Glass progress fills on Dock icons — works across all 4 Dock edges and both Floating Pill &amp; Top Notch modes with zero idle overhead.
+- **Spotlight Files &amp; Open Windows:** Fast local file search (sub-millisecond measured warm-index queries) across your user folders and recent files (`Enter` to open, `Ctrl+Enter` / right-click / icon to reveal in Explorer) plus live Open Windows switching right inside `Alt+Space` Spotlight — lazy-indexed on fixed local drives with zero startup impact and 5-minute idle release.
+- **Leaner Runtime Memory:** Precompiled `alt_tab_3d.hlsl` shaders at build time (eliminating runtime `d3dcompiler_47.dll` residency) plus automatic GPU/CPU icon-cache pruning for closed unpinned apps and idle Start/Spotlight popups.
 
 **Earlier highlights:**
+- **Optional Dock Clock Date Display (`v1.9.12` — thanks JPR):** Adds a **Clock Date** toggle (default `Off`) paired beside **Clock** in `Settings → Widgets` (`DOCK ELEMENTS`), displaying stacked Time + localized Date (`Wed, Dec 30` / `12月30日 周三`) on Bottom/Top docks inside the existing `96px` slot and compact `Dec 30` / `12/30` on Left/Right docks (`48px` slot), with automatic midnight redraw and instant EN/中文 switching.
 - **Windows 11 Missing Tray Icons, Multi-Script Scoping &amp; External-Only Brightness/Volume Polish (`v1.9.11` — `#9`, `#10`, thanks `@windwingtech`):** Adds targeted `HWND_MESSAGE` `TaskbarCreated` discovery for message-only tray apps skipped by `HWND_BROADCAST`, expands `REG_EXPAND_SZ` / `%ENV%` / 8.3 short paths / NTFS junctions &amp; symlinks cleanly (skipping UNC/network and non-fixed drives to avoid UI stalls), hardens `Shell_NotifyIcon` wire parsing (`NIF_TIP` bounds &amp; zero-HWND protection), preserves multiple distinct tray icons sharing one executable (such as multiple AutoHotkey scripts) with strict per-PID open/wake/quit scoping, and adds `extract_icon` fallback if a registry `IconSnapshot` fails to decode; detects active internal panels via `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` so laptops in external-only mode route the Control Center brightness slider directly to active external DDC/CI monitor(s), auto-mutes speaker/mic endpoints at `0%`, and adds Windows system volume feedback sound (`PlaySoundW("SystemNotification")`) on output slider release and `180ms`-throttled output scroll-wheel steps.
 - **3D Alt+Tab Cinema Wall Redesign, GPU Tile-Glitch Fix &amp; Low-RAM Minimized Previews (`v1.9.10` — thanks Kayden):** Eliminates intermittent green/tiled GPU corruption flashes during `Alt+Tab` by rendering the D3D11 3D pass into an isolated offscreen texture (`SwapDeviceContextState` RAII guard, freed on close = `0 MB` idle) composited in one uninterrupted Direct2D pass (including pre-rendered Liquid Glass pill), removes duplicate per-tick renders, and adds soft ambient + contact shadows, top-lit hairline rims, non-overlapping floor reflections, opaque GPU-drawn minimized cards, cropped screenshot crossfades, crisp `190ms`/`160ms` springs respecting Windows animation settings, and a redesigned bottom info pill with icon well + tabular `N / Total` counter; plus a RAM-only minimized window preview cache (`<= 768 KiB` total, up to `16` WIC-JPEG thumbnails `<= 80 KiB` each, `0` disk / `0` GPU idle) with `(HWND, PID)` matching, `WDA_EXCLUDEFROMCAPTURE` / `WDA_MONITOR` exclusion &amp; revalidation, and immediate clear on disable, Windows session lock/sleep, or app exit.
 - **Maximized Window Restore, Chromium Blank-Screen Stability &amp; Tiny Spotlight Math (`v1.9.9` — `#6`, `#7`, `#8`):** Preserves maximized window restore across Dock, Preview, Exposé, Spotlight, System Tray, and Alt+Tab via non-blocking `ShowWindowAsync` + `WPF_RESTORETOMAXIMIZED` without dropping maximize or spawning duplicate launches (thanks `@StraySole`); skips destructive `PrintWindow(PW_RENDERFULLCONTENT)` on Chromium windows in 3D Alt+Tab, waits for WGC teardown before activation, releases DXGI Desktop Duplication while auto-hidden, stops `1.8s` `HWND_TOPMOST` Z-order pulses while hidden, and handles `WM_POWERBROADCAST` display sleep/resume cleanly (thanks `@bvaught-21` &amp; Kayden); formats tiny Spotlight calculator outputs (`< 0.0001`, e.g., `5 / 10000000` → `5e-7`) in compact scientific notation while keeping floating-point noise at `0` (thanks `@fwmu`).
@@ -184,7 +187,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 - **3-Tier Dynamic Island Bento Home Hub, Island Style &amp; Creator Pulse (`v1.9.6`):** Redesigned `318 DIP` smoked-glass Bento layout with dynamic reflow; live `Island Style` switching (`Dynamic Island` default | `Top Notch` flush bezel with `104×6` idle handle); and opt-in **Creator Pulse** with a 12-month GitHub heatmap plus clickable YouTube &amp; X counter cards.
 - **Simplified Chinese (`zh-CN`) Localization Polish (`v1.9.5` — Issue #4):** Refined opacity labels (`不透明度`), unified Dock terminology (`程序坞`), compact battery pill countdowns (`剩 {h}时{m}分` / `剩 {m} 分`), and half-width Keep Awake parenthesis formatting.
 - **Lossless Static Wallpaper Picker &amp; ChalzWall Bridge (`Settings → Surface`):** Non-blocking WIC image picker with EXIF auto-rotation (`WICBitmapCacheOnLoad`), `32bppPBGRA` alpha compositing, and atomic transcoding to a lossless 24-bpp BMP for Windows without running a background wallpaper renderer — applying `Fill` | `Fit` | `Center` via native `IDesktopWallpaper::SetPosition` (preserving solid-color, slideshow, and multi-monitor setups), instant Liquid Glass refresh, and 1-click **ChalzWall** live-video companion launch (with `chalzwall.vercel.app` fallback).
-- **Embedded UI Localization (i18n) &amp; Simplified Chinese (`v1.9.3`, `zh-CN` — Issue #4):** Compile-time embedded `en.json` and `zh-CN.json` catalogs (**1,059 keys**, exact key &amp; placeholder parity, zero runtime files or network reads, single standalone EXE preserved) with automatic Windows OS language detection (`GetUserDefaultUILanguage()`), instant live switching (**Auto | EN | 中文**) in `Settings → General → SYSTEM` with no restart, authentic `zh-cn` DirectWrite glyph shaping, CJK-aware Ticker width estimation, and full localization across Settings, Dock, App Menu, Start Menu, Spotlight, Dynamic Island (all 8 subviews), Control Center, System Monitor, Clock, Tray, Run, Stack, Exposé, Preview, Clipboard, and toasts.
+- **Embedded UI Localization (i18n) &amp; Simplified Chinese (`v1.9.3`, `zh-CN` — Issue #4):** Compile-time embedded `en.json` and `zh-CN.json` catalogs (**1,074 keys**, exact key &amp; placeholder parity, zero runtime files or network reads, single standalone EXE preserved) with automatic Windows OS language detection (`GetUserDefaultUILanguage()`), instant live switching (**Auto | EN | 中文**) in `Settings → General → SYSTEM` with no restart, authentic `zh-cn` DirectWrite glyph shaping, CJK-aware Ticker width estimation, and full localization across Settings, Dock, App Menu, Start Menu, Spotlight, Dynamic Island (all 8 subviews), Control Center, System Monitor, Clock, Tray, Run, Stack, Exposé, Preview, Clipboard, and toasts.
 - **Hide/Show Dock Elements:** Toggle `System Monitor`, `Clock`, `Start Button`, `Search`, `Control Center`, `System Tray`, and `Recycle Bin` in `Settings → Widgets → DOCK ELEMENTS` (plus right-click shortcut on Dock widgets jumping straight to Widgets), cleanly collapsing width/height across all 4 Dock edges with zero orphan dividers or icon overlap.
 - **Richer App Right-Click Menu (Dock, Start Menu &amp; Spotlight):** Added `Run as Administrator` (preserving `.lnk` arguments &amp; working directory), `Open File Location` (Explorer `/select`), and `Pin to ChalzDock Start` / `Unpin from ChalzDock Start` across Dock icons, Start Menu tiles, and Spotlight app rows — with cursor-anchored high-DPI clamping, target-scoped pin identity, and atomic config save/rollback.
 - **Customizable Dynamic Island Hub &amp; Auto-Reflow:** Per-module visibility toggles in `Settings → Widgets → ISLAND HUB MODULES` (`Stats`, `Screen Time`, `File Converter`, `Alerts`, `Web Search`, `Status Ticker`, `Battery Health`) plus honoring `LIVE WIDGETS` (`Off`/`Dock`) in Hub; auto-reflows into 1–3 compact rows, skips hidden modules on scroll, keeps Dock-only widget clicks working cleanly, and adds an empty-Hub recovery card.
@@ -205,7 +208,7 @@ Get-Process ChalzDock | Select-Object Id, @{N='PrivateMB';E={[math]::Round($_.Pr
 | **Dynamic Island Bento Hub** | Hover Pill / Scroll | 13 native modules + QR Drop, collapsed pill scroll cycling, clickable toast banners, independent visibility with browser-tab click-through |
 | **Control Center → Displays &amp; Devices** | Dock Control Center | Native Win32 DDC/CI per-monitor brightness/contrast/audio, projection modes, Bluetooth battery rings, and connected USB/2.4G peripherals |
 | **Follow Display Multi-Monitor Dock** | Cursor Edge | Cursor-edge dock follow across monitors at native per-monitor DPI on a single swapchain + Per-App Dock Notification Badges |
-| **Spotlight Unit Converter &amp; Commands** | `Alt+Space` | Offline unit, data, and CSS conversions, system actions, web search, and verified `kill <app>` |
+| **Spotlight Files, Open Windows &amp; Commands** | `Alt+Space` | Instant local file search, Open Windows switcher, offline unit/CSS conversions, system actions, web search, and verified `kill <app>` |
 | **3D Liquid Glass Alt-Tab Cinema Wall** | `Alt+Tab` | Hardware-accelerated curved D3D11 3D window switcher with live GPU thumbnails and custom tilt/scale/dim/reflections |
 | **Liquid Glass Clipboard Manager** | `Ctrl+Alt+V` | 40-item / 8-image in-memory history honoring Windows clipboard exclusion formats, live search, pin/delete, and auto-paste |
 | **Radial Window Manager** | `Ctrl+Alt+W` | 2-ring Liquid Glass snapping wheel at cursor (halves, quarters, thirds, center, prev/next monitor, undo, minimize) with live translucent desktop snap-zone preview |
@@ -251,7 +254,7 @@ The standalone release binary is written to `target\release\ChalzDock.exe`.
 <summary>Runtime &amp; worker architecture</summary>
 
 ```text
-ChalzDock.exe (~4.74 MiB · Single Native Rust EXE)
+ChalzDock.exe (~4.85 MiB · Single Native Rust EXE)
  ├── --watchdog mode     -> Early branch before UI/mutex · WaitForSingleObject(INFINITE) · Restores Shell_TrayWnd
  └── Main UI thread
       ├── Win32 Event Loop  (DwmFlush VSync -> 55ms Visualizers -> 150ms MsgWait idle sleep)
@@ -274,7 +277,7 @@ ChalzDock.exe (~4.74 MiB · Single Native Rust EXE)
 ## Privacy & License
 
 - **Local-first &amp; zero telemetry:** See [PRIVACY.md](PRIVACY.md). ChalzDock collects no analytics or crash dumps; network calls occur only for Weather, GitHub update checks (toggleable), AI Quota (when configured), Creator Pulse (opt-in, when configured), user-submitted Web Search, and local LAN QR Drop sessions you start.
-- **Release verification (`v1.9.12`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
-  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `4,971,008` bytes (`4.74 MiB`) · SHA-256: `0F1C8AE3EB8C9A54747F63F0BDC4B5247E3295D7AE60306385A327449BBA99B7` — cross-check against `SHA256SUMS.txt` on [GitHub Releases `v1.9.12`](https://github.com/chals1029/ChalzDock/releases/tag/v1.9.12).
+- **Release verification (`v1.10.0`):** Tagged releases (`v*`) are compiled on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+  - **Official CI Binary (`ChalzDock.exe` — Unsigned `GPL-3.0-only` CI Release):** `~4.85 MiB` — verify the SHA-256 checksum against `SHA256SUMS.txt` on [GitHub Releases `v1.10.0`](https://github.com/chals1029/ChalzDock/releases/tag/v1.10.0).
 - **License:** Free and open-source software licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 - **Third-Party Assets:** 3D Weather Icons (`assets/weather_icons/*.png`) are sourced/derived from [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji) under the MIT License — see [assets/weather_icons/LICENSE-MIT.txt](assets/weather_icons/LICENSE-MIT.txt).

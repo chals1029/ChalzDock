@@ -9,7 +9,9 @@ use crate::shell::taskbar::window_class_name;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use windows::core::{s, w, Interface, Result, PCSTR, PWSTR, VARIANT};
+#[cfg(any(test, not(has_precompiled_alt_tab_3d)))]
+use windows::core::{s, PCSTR};
+use windows::core::{w, Interface, Result, PWSTR, VARIANT};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -32,9 +34,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
+#[cfg(any(test, not(has_precompiled_alt_tab_3d)))]
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
+#[cfg(any(test, not(has_precompiled_alt_tab_3d)))]
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
+    D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
@@ -93,7 +98,14 @@ pub const MAX_ALT_TAB_CARDS: usize = 16;
 pub const FALLBACK_CARD_W: u32 = 640;
 pub const FALLBACK_CARD_H: u32 = 400;
 
+#[cfg(any(test, not(has_precompiled_alt_tab_3d)))]
 const ALT_TAB_3D_HLSL: &str = include_str!("../gfx/shaders/alt_tab_3d.hlsl");
+#[cfg(has_precompiled_alt_tab_3d)]
+const ALT_TAB_3D_VS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/alt_tab_3d_vs.cso"));
+#[cfg(has_precompiled_alt_tab_3d)]
+const ALT_TAB_3D_PS_CSO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/alt_tab_3d_ps.cso"));
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const MAX_CAPTURE_W: i32 = 1120;
 const MAX_CAPTURE_H: i32 = 700;
@@ -515,6 +527,7 @@ pub fn project_card_bounds(
 // D3D11 Shader Compilation & Window Capture
 // ============================================================================
 
+#[cfg(any(test, not(has_precompiled_alt_tab_3d)))]
 unsafe fn compile_shader(source: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     let mut code = None;
     let mut _errors = None;
@@ -2131,23 +2144,38 @@ impl AltTab3DView {
         let surface = CompositionSurface::new(gfx, hwnd, w, h, dpi)?;
 
         unsafe {
-            let vs_blob = compile_shader(ALT_TAB_3D_HLSL, s!("VSMain"), s!("vs_5_0"))?;
-            let ps_blob = compile_shader(ALT_TAB_3D_HLSL, s!("PSMain"), s!("ps_5_0"))?;
-            let vs_bytes = std::slice::from_raw_parts(
-                vs_blob.GetBufferPointer() as *const u8,
-                vs_blob.GetBufferSize(),
-            );
-            let ps_bytes = std::slice::from_raw_parts(
-                ps_blob.GetBufferPointer() as *const u8,
-                ps_blob.GetBufferSize(),
-            );
+            #[cfg(has_precompiled_alt_tab_3d)]
+            let (vs, ps) = {
+                let mut vs = None;
+                gfx.d3d_device
+                    .CreateVertexShader(ALT_TAB_3D_VS_CSO, None, Some(&mut vs))?;
+                let mut ps = None;
+                gfx.d3d_device
+                    .CreatePixelShader(ALT_TAB_3D_PS_CSO, None, Some(&mut ps))?;
+                (vs.unwrap(), ps.unwrap())
+            };
 
-            let mut vs = None;
-            gfx.d3d_device
-                .CreateVertexShader(vs_bytes, None, Some(&mut vs))?;
-            let mut ps = None;
-            gfx.d3d_device
-                .CreatePixelShader(ps_bytes, None, Some(&mut ps))?;
+            #[cfg(not(has_precompiled_alt_tab_3d))]
+            let (vs, ps) = {
+                let vs_blob = compile_shader(ALT_TAB_3D_HLSL, s!("VSMain"), s!("vs_5_0"))?;
+                let ps_blob = compile_shader(ALT_TAB_3D_HLSL, s!("PSMain"), s!("ps_5_0"))?;
+                let vs_bytes = std::slice::from_raw_parts(
+                    vs_blob.GetBufferPointer() as *const u8,
+                    vs_blob.GetBufferSize(),
+                );
+                let ps_bytes = std::slice::from_raw_parts(
+                    ps_blob.GetBufferPointer() as *const u8,
+                    ps_blob.GetBufferSize(),
+                );
+
+                let mut vs = None;
+                gfx.d3d_device
+                    .CreateVertexShader(vs_bytes, None, Some(&mut vs))?;
+                let mut ps = None;
+                gfx.d3d_device
+                    .CreatePixelShader(ps_bytes, None, Some(&mut ps))?;
+                (vs.unwrap(), ps.unwrap())
+            };
 
             let cbuf_desc = D3D11_BUFFER_DESC {
                 ByteWidth: std::mem::size_of::<CardCB>() as u32,
@@ -2229,8 +2257,8 @@ impl AltTab3DView {
 
             Ok(Self {
                 surface,
-                vs: vs.unwrap(),
-                ps: ps.unwrap(),
+                vs,
+                ps,
                 cbuf: cbuf.unwrap(),
                 sampler: sampler.unwrap(),
                 blend_state: blend_state.unwrap(),
@@ -3205,6 +3233,15 @@ mod tests {
             assert!(vs.GetBufferSize() > 0);
             assert!(ps.GetBufferSize() > 0);
         }
+    }
+
+    #[cfg(has_precompiled_alt_tab_3d)]
+    #[test]
+    fn precompiled_alt_tab_3d_bytecode_is_non_empty() {
+        assert!(!ALT_TAB_3D_VS_CSO.is_empty());
+        assert!(!ALT_TAB_3D_PS_CSO.is_empty());
+        assert_eq!(&ALT_TAB_3D_VS_CSO[..4], b"DXBC");
+        assert_eq!(&ALT_TAB_3D_PS_CSO[..4], b"DXBC");
     }
 
     #[test]

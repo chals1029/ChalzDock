@@ -58,7 +58,9 @@ use crate::overlays::settings_popup::{
     is_header_drag_point, ScanUiState, SettingsAction, SettingsWindowView, WidgetsScrollTarget,
     SETTINGS_H, SETTINGS_W,
 };
-use crate::overlays::spotlight::{SpotlightAction, SpotlightView, SPOTLIGHT_H, SPOTLIGHT_W};
+use crate::overlays::spotlight::{
+    SpotOpenWindow, SpotlightAction, SpotlightView, SPOTLIGHT_H, SPOTLIGHT_W,
+};
 use crate::overlays::stack_popup::{StackAction, StackPopup, MAX_STACK_HEIGHT, STACK_WIDTH};
 use crate::overlays::start_menu::{StartMenuAction, StartMenuView, START_H, START_W};
 use crate::overlays::stats_popup::{StatsAction, StatsPopupView, StatsTab, STATS_H, STATS_W};
@@ -69,6 +71,7 @@ use crate::shell::snap::{
     perform_radial_snap, snap_window_recorded, RadialSnapAction, SnapError, SnapUndoHistory,
     SnapZone,
 };
+use crate::shell::progress::live_progress_tracker;
 use crate::shell::scanner::{
     merge_scanned_into_pinned, pinned_identity_keys, replace_pinned_with_scanned, AppScannerService,
     ScannedApp, MAX_SCAN_RESULTS,
@@ -94,11 +97,13 @@ use crate::shell::windows::{
     reorder_pinned_in_memory, resolve_allow_foreground_pid, resolve_lnk_target_path,
     restore_and_activate_window, restore_show_cmd_for_placement, run_as_administrator,
     save_pinned_apps, try_save_pinned_apps, unpin_app_in_memory, CachedIcon, DockAppItem,
+    RunningWindow,
 };
 use crate::sys::audio::{AudioController, MicPrivacyMonitor};
 use crate::sys::awake::{AwakeController, AwakeMode};
 use crate::sys::brightness::{sleep_pc, BrightnessController};
 use crate::sys::converter::{is_convertible_file, validate_local_output_dir, FileConverter};
+use crate::sys::file_search::{open_file_or_folder, reveal_in_explorer, FileSearchService};
 use crate::sys::ocr::{extract_text_from_bgra, ocr_preview_summary};
 use crate::sys::run_dialog::{
     browse_for_executable, execute_run_command, load_run_mru, save_run_mru_entry,
@@ -313,7 +318,8 @@ enum UiEvent {
     SpotClick(f32, f32),
     SpotlightRightClick(f32, f32),
     SpotChar(char),
-    SpotKey(u16),
+    /// Virtual key and whether Ctrl was held.
+    SpotKey(u16, bool),
     SpotPaint,
     SpotDeactivate,
     ClipMouseMove(f32, f32),
@@ -1659,7 +1665,8 @@ unsafe extern "system" fn spot_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             return LRESULT(0);
         }
         WM_KEYDOWN => {
-            push_event(UiEvent::SpotKey(wp.0 as u16));
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            push_event(UiEvent::SpotKey(wp.0 as u16, ctrl));
             return LRESULT(0);
         }
         WM_PAINT => {
@@ -3856,6 +3863,9 @@ fn set_island_window_visible(island_hwnd: HWND, visible: bool, island_x: i32, is
         hide_overlay(island_hwnd);
     }
 }
+
+/// How long the Spotlight file index outlives the last time Spotlight was on screen.
+const FILE_SEARCH_IDLE: Duration = Duration::from_secs(300);
 
 /// Lazily allocates a popup's DirectComposition swapchain on first open and releases it
 /// after `IDLE_REAP_SECS` of being closed so idle steady-state RAM stays minimal.
@@ -6946,6 +6956,10 @@ fn main() {
     let mut dock_items: Vec<DockAppItem> = pinned_apps.clone();
     let mut last_dock_sig = dock_items_signature(&dock_items);
     let mut icon_cache: HashMap<String, CachedIcon> = HashMap::new();
+    // Holds no thread and no index until Spotlight first opens.
+    let file_search = FileSearchService::new();
+    let mut last_file_search_state = (file_search.index_version(), file_search.is_indexing());
+    let mut file_search_used_at = Instant::now();
     let mut audio = AudioController::new();
     let (mut audio_state, _) = audio.poll();
     let mic_mon = MicPrivacyMonitor::start();
@@ -7150,6 +7164,9 @@ fn main() {
     let mut running = true;
     let mut force_dock_render = true;
     let mut force_island_render = true;
+    let mut live_seen_version = 0u64;
+    let mut live_jobs_shown = false;
+    let mut last_live_poll = Instant::now() - Duration::from_secs(1);
     let mut last_dock_rgn = None;
     let mut last_island_rgn: Option<(i32, i32, i32, i32, i32)> = None;
 
@@ -7452,6 +7469,22 @@ fn main() {
                 }
             };
         }
+        macro_rules! clear_window_badge {
+            ($target:expr) => {{
+                let target = $target;
+                if let Some(item) = dock_items.iter().find(|it| it.hwnds.contains(&target)) {
+                    if dock_badges.clear_for_item(item)
+                        && sync_dock_badges(
+                            &mut dock_view,
+                            dock_badges.counts(),
+                            cfg.dock_badges_enabled,
+                        )
+                    {
+                        force_dock_render = true;
+                    }
+                }
+            }};
+        }
         macro_rules! screen_tool_ctx {
             () => {
                 ScreenToolCtx {
@@ -7656,7 +7689,8 @@ fn main() {
                                     &gfx,
                                     &cfg,
                                     &mut catalog,
-                                    collect_running_apps_for_spotlight(&dock_items),
+                                    &file_search,
+                                    &dock_items,
                                 );
                             }
                             DockAction::ToggleAudioPopup => {
@@ -8840,6 +8874,17 @@ fn main() {
                                 if !stats_pop.is_visible(|v| v.visible) {
                                     push_event(UiEvent::HotkeySystemMonitor);
                                 }
+                            }
+                            IslandAction::FocusLiveActivity { hwnd, pid } => {
+                                switch_to_window(
+                                    hwnd,
+                                    pid,
+                                    live_window_pid,
+                                    |target| clear_window_badge!(target),
+                                    |target| {
+                                        focus_window(target);
+                                    },
+                                );
                             }
                             IslandAction::SubmitConvertBatch(req) => {
                                 file_converter.submit_batch(req);
@@ -10390,7 +10435,7 @@ fn main() {
                         }
                         if let Some(sv) = spot_pop.as_mut() {
                             if sv.visible {
-                                sv.render(&gfx, &cfg, &mut catalog);
+                                sv.render(&gfx, &cfg, &mut catalog, &file_search);
                             }
                         }
                         if let Some(cv) = clip_pop.as_mut() {
@@ -10673,14 +10718,14 @@ fn main() {
                 UiEvent::SpotMouseMove(x, y) => {
                     if let Some(sv) = spot_pop.as_mut() {
                         if sv.set_mouse(Some((x, y))) && sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            sv.render(&gfx, &cfg, &mut catalog, &file_search);
                         }
                     }
                 }
                 UiEvent::SpotMouseLeave => {
                     if let Some(sv) = spot_pop.as_mut() {
                         if sv.set_mouse(None) && sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            sv.render(&gfx, &cfg, &mut catalog, &file_search);
                         }
                     }
                 }
@@ -10688,25 +10733,25 @@ fn main() {
                     if let Some(sv) = spot_pop.as_mut() {
                         sv.on_char(ch);
                         if sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            sv.render(&gfx, &cfg, &mut catalog, &file_search);
                         }
                     }
                 }
-                UiEvent::SpotKey(vk) => {
+                UiEvent::SpotKey(vk, ctrl) => {
                     if vk == VK_ESCAPE.0 {
                         spot_pop.close(spot_hwnd, |v| v.visible = false);
                     } else if vk == VK_UP.0 {
                         if let Some(sv) = spot_pop.as_mut() {
                             sv.move_selection(-1);
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            sv.render(&gfx, &cfg, &mut catalog, &file_search);
                         }
                     } else if vk == VK_DOWN.0 {
                         if let Some(sv) = spot_pop.as_mut() {
                             sv.move_selection(1);
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            sv.render(&gfx, &cfg, &mut catalog, &file_search);
                         }
                     } else if vk == VK_RETURN.0 {
-                        let act = spot_pop.as_mut().and_then(|sv| sv.activate_selected());
+                        let act = spot_pop.as_mut().and_then(|sv| sv.activate_selected(ctrl));
                         if let Some(act) = act {
                             requeue_interrupted_notification(
                                 matches!(
@@ -10724,6 +10769,7 @@ fn main() {
                                 spot_hwnd,
                                 &mut island_view,
                                 &sleep_fail_tx,
+                                |target| clear_window_badge!(target),
                             ) {
                                 dispatch_quick_tool_action(tool, true, &mut screen_tool_ctx!());
                             }
@@ -10750,6 +10796,7 @@ fn main() {
                             spot_hwnd,
                             &mut island_view,
                             &sleep_fail_tx,
+                            |target| clear_window_badge!(target),
                         ) {
                             dispatch_quick_tool_action(tool, true, &mut screen_tool_ctx!());
                         }
@@ -10757,6 +10804,22 @@ fn main() {
                     }
                 }
                 UiEvent::SpotlightRightClick(x, y) => {
+                    let reveal = spot_pop
+                        .view
+                        .as_ref()
+                        .and_then(|sv| sv.reveal_action_at(x, y));
+                    if let Some(act) = reveal {
+                        let _ = handle_spotlight_action(
+                            act,
+                            &mut catalog,
+                            &mut spot_pop,
+                            spot_hwnd,
+                            &mut island_view,
+                            &sleep_fail_tx,
+                            |_| {},
+                        );
+                        continue;
+                    }
                     let entry = spot_pop.view.as_ref().and_then(|sv| sv.app_entry_at(x, y));
                     if let Some((target, name)) = entry {
                         let spot_scale = HIT_STATE.with(|h| h.borrow().spot_scale);
@@ -10805,7 +10868,7 @@ fn main() {
                 UiEvent::SpotPaint => {
                     if let Some(sv) = spot_pop.as_mut() {
                         if sv.visible {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            sv.render(&gfx, &cfg, &mut catalog, &file_search);
                         }
                     }
                 }
@@ -12805,7 +12868,7 @@ fn main() {
                             );
                         }
                         if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
-                            sv.render(&gfx, &cfg, &mut catalog);
+                            sv.render(&gfx, &cfg, &mut catalog, &file_search);
                         }
                         if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
                             rv.render(&gfx, &cfg);
@@ -13065,7 +13128,8 @@ fn main() {
                         &gfx,
                         &cfg,
                         &mut catalog,
-                        collect_running_apps_for_spotlight(&dock_items),
+                        &file_search,
+                        &dock_items,
                     );
                 }
                 UiEvent::HotkeyClipboard => {
@@ -14093,7 +14157,7 @@ fn main() {
             if let Some(sv) = spot_pop.as_mut() {
                 sv.invalidate_catalog();
                 if sv.visible {
-                    sv.render(&gfx, &cfg, &mut catalog);
+                    sv.render(&gfx, &cfg, &mut catalog, &file_search);
                 }
             }
             if let Some(stv) = start_pop.as_mut() {
@@ -14367,7 +14431,7 @@ fn main() {
             last_catalog_entries_ver = cat_entries_ver;
             last_catalog_icons_ver = cat_icons_ver;
             if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
-                sv.render(&gfx, &cfg, &mut catalog);
+                sv.render(&gfx, &cfg, &mut catalog, &file_search);
             }
             if let Some(sv) = start_pop.as_mut().filter(|v| v.visible) {
                 let qc_snap = quick_controls.snapshot();
@@ -14378,6 +14442,19 @@ fn main() {
                     &mut catalog,
                     qc_snap.windows_update_pending,
                 );
+            }
+        }
+
+        let spotlight_visible = spot_pop.is_visible(|v| v.visible);
+        if spotlight_visible {
+            file_search_used_at = Instant::now();
+        }
+        // Show file results (and drop the indexing dot) the moment the background scan finishes
+        if file_search_changed(spotlight_visible, &mut last_file_search_state, || {
+            (file_search.index_version(), file_search.is_indexing())
+        }) {
+            if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
+                sv.render(&gfx, &cfg, &mut catalog, &file_search);
             }
         }
 
@@ -14791,6 +14868,20 @@ fn main() {
                 }
             }
             freed |= radial_snap.reap_if_idle(idle_limit);
+            // CPU icon buffers only serve the two launcher popups
+            if start_pop.view.is_none() && spot_pop.view.is_none() {
+                catalog.clear_icon_cache();
+            }
+            prune_dock_icon_cache(&mut icon_cache, &dock_items);
+            if dock_view.has_unused_icons(&dock_items) {
+                let live_ids = dock_items.iter().map(|item| item.id.clone()).collect();
+                dock_view.prune_unused_icons(&live_ids);
+                freed = true;
+            }
+            // The file index stays warm for quick reopens, then gives its memory back
+            if file_search_used_at.elapsed() >= FILE_SEARCH_IDLE {
+                file_search.release_idle();
+            }
             if freed {
                 gfx.trim_gpu_memory();
             }
@@ -15568,7 +15659,7 @@ fn main() {
                         );
                     }
                     if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
-                        sv.render(&gfx, &cfg, &mut catalog);
+                        sv.render(&gfx, &cfg, &mut catalog, &file_search);
                     }
                     if let Some(rv) = run_pop.as_mut().filter(|v| v.visible) {
                         rv.render(&gfx, &cfg);
@@ -15592,6 +15683,24 @@ fn main() {
             }
         } else if should_release_live_backdrop(live_glass_active) && gfx.release_live_backdrop() {
             gfx.trim_gpu_memory();
+        }
+        // Live Activities: one atomic load per pass while no app reports progress
+        let live_tracker = live_progress_tracker();
+        if live_progress_poll_due(
+            live_tracker.version() != live_seen_version,
+            live_jobs_shown,
+            last_live_poll.elapsed(),
+        ) {
+            last_live_poll = Instant::now();
+            let live_snap = live_tracker.snapshot_and_prune();
+            live_seen_version = live_snap.version;
+            live_jobs_shown = !live_snap.is_empty();
+            if island_view.set_live_activities(&live_snap.items) {
+                force_island_render = true;
+            }
+            if dock_view.set_live_progress(&live_snap, &dock_items) {
+                force_dock_render = true;
+            }
         }
         let dock_dragging = dock_view.is_dragging();
         let dock_anim = dock_view.tick(
@@ -15970,7 +16079,10 @@ fn main() {
             last_ai_surfaces = ai_surfaces;
         }
 
-        if dock_anim || force_dock_render {
+        let dock_shimmer = !display_off && dock_view.has_progress_shimmer();
+        let island_orbit =
+            !display_off && island_effectively_visible && island_view.has_live_orbit();
+        if dock_anim || dock_shimmer || force_dock_render {
             let (ai_provider, ai_label, ai_pct, ai_tooltip) = if cfg.widget_ai.on_dock() {
                 summarize_dock_ai_widget(&ai_mgr, |p| island_view.cached_active_slot_id(p))
             } else {
@@ -16030,7 +16142,11 @@ fn main() {
             force_dock_render = false;
         }
         if island_effectively_visible
-            && (island_spring || island_wave || island_timer_tick || force_island_render)
+            && (island_spring
+                || island_wave
+                || island_orbit
+                || island_timer_tick
+                || force_island_render)
         {
             island_view.render(
                 &gfx,
@@ -16187,7 +16303,7 @@ fn main() {
         };
         let spot_anim = if let Some(sv) = spot_pop.as_mut().filter(|v| v.visible) {
             if sv.tick(dt) {
-                sv.render(&gfx, &cfg, &mut catalog);
+                sv.render(&gfx, &cfg, &mut catalog, &file_search);
                 true
             } else {
                 false
@@ -16353,6 +16469,8 @@ fn main() {
             || app_menu_pending_deactivate
             || (island_effectively_visible && island_view.has_pending_hide_grace())
             || island_view.is_drag_active()
+            || dock_shimmer
+            || island_orbit
         {
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
@@ -17955,7 +18073,8 @@ fn toggle_spotlight(
     gfx: &GfxContext,
     cfg: &AppConfig,
     catalog: &mut AppCatalog,
-    running_apps: Vec<(u32, u64, String, String)>,
+    file_search: &FileSearchService,
+    dock_items: &[DockAppItem],
 ) {
     if spot_pop.is_visible(|v| v.visible) {
         spot_pop.close(spot_hwnd, |v| v.visible = false);
@@ -17965,10 +18084,12 @@ fn toggle_spotlight(
         if let Some(sv) = spot_pop.get_or_init(|| {
             SpotlightView::new(gfx, spot_hwnd, dpi_scale, cfg.acrylic_backdrop)
         }) {
-            sv.set_running_apps(running_apps);
+            file_search.ensure_warm();
+            sv.set_running_apps(collect_running_apps_for_spotlight(dock_items));
+            sv.set_open_windows(collect_open_windows_for_spotlight(dock_items));
             sv.reset_open();
             show_overlay(spot_hwnd, x, y, w, h, cfg);
-            sv.render(gfx, cfg, catalog);
+            sv.render(gfx, cfg, catalog, file_search);
         }
     }
 }
@@ -18236,6 +18357,191 @@ fn collect_running_apps_for_spotlight(
         }
     }
     out
+}
+
+fn collect_open_windows_for_spotlight(dock_items: &[DockAppItem]) -> Vec<SpotOpenWindow> {
+    enumerate_running_windows()
+        .iter()
+        .filter_map(|win| {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(win.hwnd, Some(&mut pid));
+            }
+            let is_minimized = unsafe { IsIconic(win.hwnd).as_bool() };
+            (pid != 0)
+                .then(|| spotlight_open_window(win, pid, is_minimized, dock_items))
+                .flatten()
+        })
+        .collect()
+}
+
+/// Names a window after its Dock app. The Dock list can lag behind (or pause while the Dock is
+/// hidden), so windows it does not know yet fall back to their executable name.
+fn spotlight_open_window(
+    win: &RunningWindow,
+    pid: u32,
+    is_minimized: bool,
+    dock_items: &[DockAppItem],
+) -> Option<SpotOpenWindow> {
+    let title = win.title.trim();
+    let exe = Path::new(&win.exe_path);
+    let file_name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if title.is_empty()
+        || [
+            "textinputhost.exe",
+            "searchhost.exe",
+            "startmenuexperiencehost.exe",
+            "shellexperiencehost.exe",
+        ]
+        .iter()
+        .any(|helper| file_name.eq_ignore_ascii_case(helper))
+    {
+        return None;
+    }
+    let is_frame_host = is_application_frame_host(&win.exe_path);
+    let item = dock_items
+        .iter()
+        .find(|it| it.hwnds.contains(&win.hwnd))
+        .or_else(|| {
+            // Packaged apps share host executables, so only plain desktop apps match by path.
+            dock_items.iter().find(|it| {
+                !is_frame_host
+                    && win.aumid.is_none()
+                    && !it.exe_path.is_empty()
+                    && it.exe_path.eq_ignore_ascii_case(&win.exe_path)
+            })
+        });
+    let app_name = match item {
+        Some(item) => item.name.clone(),
+        None if is_frame_host => title.to_string(),
+        None => {
+            let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or(title);
+            let mut chars = stem.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
+    };
+    let icon_target = item
+        .map(|it| it.launch_target.trim())
+        .filter(|target| !target.is_empty())
+        .unwrap_or(&win.exe_path)
+        .to_string();
+    Some(SpotOpenWindow {
+        hwnd: win.hwnd.0 as isize,
+        pid,
+        title: title.to_string(),
+        app_name,
+        icon_target,
+        is_minimized,
+    })
+}
+
+/// Whether Live Activities need a fresh snapshot: soon after a change, and at a slow cadence while
+/// jobs are shown, so completions expire and closed windows drop out. Never while idle.
+fn live_progress_poll_due(changed: bool, jobs_shown: bool, since_last: Duration) -> bool {
+    (changed && since_last >= Duration::from_millis(60))
+        || (jobs_shown && since_last >= Duration::from_millis(250))
+}
+
+/// Guards against the window closing (and its handle being reused) while a view offered it.
+fn valid_target_window(
+    raw_hwnd: isize,
+    pid: u32,
+    owner_pid: impl FnOnce(HWND) -> Option<u32>,
+) -> Option<HWND> {
+    if raw_hwnd == 0 {
+        return None;
+    }
+    let target = HWND(raw_hwnd as *mut std::ffi::c_void);
+    (owner_pid(target) == Some(pid)).then_some(target)
+}
+
+/// Reads the app's Dock badge and focuses its window, but only while the handle still belongs to
+/// `pid`. A closed or reused handle must not touch another app's badge.
+fn switch_to_window(
+    raw_hwnd: isize,
+    pid: u32,
+    owner_pid: impl FnOnce(HWND) -> Option<u32>,
+    read_badge: impl FnOnce(HWND),
+    focus: impl FnOnce(HWND),
+) {
+    if let Some(target) = valid_target_window(raw_hwnd, pid, owner_pid) {
+        read_badge(target);
+        focus(target);
+    }
+}
+
+/// Tells the user when Explorer could not even be asked to show a file.
+fn report_reveal_spawn<T>(
+    spawned: std::io::Result<T>,
+    fail_tx: &std::sync::mpsc::Sender<(&'static str, &'static str)>,
+) {
+    if spawned.is_err() {
+        let _ = fail_tx.send((
+            crate::i18n::tr("toast.file_open_failed.title"),
+            crate::i18n::tr("toast.file_open_failed.body"),
+        ));
+    }
+}
+
+/// Whether file results changed since `last`. `read` locks the index, so it only runs while
+/// Spotlight is on screen; opening Spotlight compares again.
+fn file_search_changed(
+    spotlight_visible: bool,
+    last: &mut (u64, bool),
+    read: impl FnOnce() -> (u64, bool),
+) -> bool {
+    if !spotlight_visible {
+        return false;
+    }
+    let now = read();
+    std::mem::replace(last, now) != now
+}
+
+fn live_window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0u32;
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    (pid != 0).then_some(pid)
+}
+
+/// Every `icon_cache` key the running, unpinned Dock items can still ask for. Mirrors the key
+/// scheme of `merge_dock_items_with_tray_state`; pinned items carry their own icon.
+fn dock_icon_cache_keys(items: &[DockAppItem]) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for item in items.iter().filter(|it| !it.is_pinned) {
+        if let Some(aumid) = item.id.strip_prefix("run:aumid:") {
+            keys.insert(format!("shell:AppsFolder\\{}", aumid.to_ascii_lowercase()));
+        }
+        if let Some(family) = item.package_family.as_deref().map(str::trim) {
+            keys.insert(format!("family:{}", family.to_ascii_lowercase()));
+        }
+        if is_application_frame_host(&item.exe_path) {
+            for (hwnd, title) in &item.window_titles {
+                keys.insert(format!("frame:{}", title.trim().to_ascii_lowercase()));
+                keys.insert(format!("frame-hwnd:{:x}", hwnd.0 as usize));
+            }
+        }
+        keys.insert(item.exe_path.to_ascii_lowercase());
+    }
+    keys
+}
+
+fn prune_dock_icon_cache(icon_cache: &mut HashMap<String, CachedIcon>, items: &[DockAppItem]) {
+    let running = items.iter().filter(|it| !it.is_pinned).count();
+    // Each unpinned item owns one entry, so a cache this small holds nothing stale worth a scan.
+    if icon_cache.len() <= running {
+        return;
+    }
+    let keys = dock_icon_cache_keys(items);
+    icon_cache.retain(|key, _| keys.contains(key));
+    icon_cache.shrink_to_fit();
 }
 
 fn resolve_dock_monitor_after_display_change(
@@ -19497,9 +19803,38 @@ fn handle_spotlight_action(
     spot_hwnd: HWND,
     island_view: &mut DynamicIslandView,
     sleep_fail_tx: &std::sync::mpsc::Sender<(&'static str, &'static str)>,
+    read_badge: impl FnOnce(HWND),
 ) -> Option<QuickToolAction> {
     spot_pop.close(spot_hwnd, |v| v.visible = false);
     match act {
+        SpotlightAction::FocusWindow { hwnd, pid } => {
+            switch_to_window(hwnd, pid, live_window_pid, read_badge, |target| {
+                focus_window(target);
+            });
+        }
+        SpotlightAction::OpenFile(path) => {
+            if !open_file_or_folder(&path) {
+                let _ = sleep_fail_tx.send((
+                    crate::i18n::tr("toast.file_open_failed.title"),
+                    crate::i18n::tr("toast.file_open_failed.body"),
+                ));
+            }
+        }
+        SpotlightAction::RevealFile(path) => {
+            // Explorer can take a moment to answer, so never wait for it on the UI thread.
+            let fail_tx = sleep_fail_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("spotlight-reveal".into())
+                .spawn(move || {
+                    if !reveal_in_explorer(&path) {
+                        let _ = fail_tx.send((
+                            crate::i18n::tr("toast.file_not_found.title"),
+                            crate::i18n::tr("toast.file_not_found.body"),
+                        ));
+                    }
+                });
+            report_reveal_spawn(spawned, sleep_fail_tx);
+        }
         SpotlightAction::Launch(target, name) => {
             if target == "action:lock" {
                 lock_pc();
@@ -19705,6 +20040,147 @@ fn handle_audio_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn running_window(hwnd: isize, title: &str, exe_path: &str) -> RunningWindow {
+        RunningWindow {
+            hwnd: HWND(hwnd as *mut std::ffi::c_void),
+            title: title.into(),
+            exe_path: exe_path.into(),
+            package_family: None,
+            aumid: None,
+            is_active: false,
+        }
+    }
+
+    #[test]
+    fn icon_cache_prune_keeps_only_icons_of_current_dock_items() {
+        let windows = [
+            running_window(1, "Editor", r"c:\chalz-test\editor.exe"),
+            running_window(2, "Frame App", r"c:\windows\applicationframehost.exe"),
+            RunningWindow {
+                package_family: Some("chalz.test_abc".into()),
+                ..running_window(3, "Packaged", r"c:\chalz-test\packaged.exe")
+            },
+            RunningWindow {
+                aumid: Some("Chalz.Test_abc!App".into()),
+                ..running_window(4, "Store App", r"c:\chalz-test\store.exe")
+            },
+        ];
+        let mut cache = HashMap::new();
+        let merge = |windows: &[RunningWindow], cache: &mut HashMap<String, CachedIcon>| {
+            merge_dock_items_with_tray_state(&[], windows, &[], &HashSet::new(), cache)
+        };
+        let items = merge(&windows, &mut cache);
+        assert_eq!(items.len(), 4);
+        let live: BTreeSet<String> = cache.keys().cloned().collect();
+        assert_eq!(live.len(), 4, "every identity kind uses its own key");
+
+        // Apps and window titles that are long gone
+        for stale in [r"c:\chalz-test\closed.exe", "frame:old title", "family:gone_abc"] {
+            cache.insert(stale.into(), CachedIcon::failed_at(Instant::now()));
+        }
+        prune_dock_icon_cache(&mut cache, &items);
+        assert_eq!(cache.keys().cloned().collect::<BTreeSet<_>>(), live);
+
+        let items = merge(&windows[..1], &mut cache);
+        prune_dock_icon_cache(&mut cache, &items);
+        assert_eq!(cache.keys().collect::<Vec<_>>(), [r"c:\chalz-test\editor.exe"]);
+
+        prune_dock_icon_cache(&mut cache, &[]);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn spotlight_windows_use_dock_names_and_skip_shell_helpers() {
+        let known = running_window(1, "main.rs - ChalzDock", r"c:\chalz-test\code.exe");
+        let mut items = merge_dock_items_with_tray_state(
+            &[],
+            std::slice::from_ref(&known),
+            &[],
+            &HashSet::new(),
+            &mut HashMap::new(),
+        );
+        items[0].name = "Visual Studio Code".into();
+
+        let win = spotlight_open_window(&known, 9, true, &items).unwrap();
+        assert_eq!((win.hwnd, win.pid, win.is_minimized), (1, 9, true));
+        assert_eq!(win.title, "main.rs - ChalzDock");
+        assert_eq!(win.app_name, "Visual Studio Code");
+
+        // A window opened after the last Dock poll still finds its app by path
+        let newer = running_window(2, "lib.rs", r"c:\chalz-test\code.exe");
+        let win = spotlight_open_window(&newer, 9, false, &items).unwrap();
+        assert_eq!(win.app_name, "Visual Studio Code");
+
+        let unknown = running_window(3, "Untitled", r"c:\chalz-test\paint.exe");
+        let win = spotlight_open_window(&unknown, 9, false, &items).unwrap();
+        assert_eq!(win.app_name, "Paint");
+        assert_eq!(win.icon_target, r"c:\chalz-test\paint.exe");
+
+        let helper = running_window(4, "Search", r"c:\windows\searchhost.exe");
+        assert!(spotlight_open_window(&helper, 9, false, &items).is_none());
+    }
+
+    #[test]
+    fn spotlight_never_focuses_a_closed_or_reused_window_handle() {
+        let hwnd = HWND(77 as *mut std::ffi::c_void);
+        assert_eq!(valid_target_window(77, 5, |_| Some(5)), Some(hwnd));
+        assert_eq!(valid_target_window(77, 5, |_| Some(6)), None, "handle reused");
+        assert_eq!(valid_target_window(77, 5, |_| None), None, "window closed");
+        assert_eq!(valid_target_window(0, 5, |_| Some(5)), None);
+    }
+
+    #[test]
+    fn spotlight_reads_the_badge_only_for_a_window_that_still_belongs_to_its_app() {
+        let switch = |owner: Option<u32>| {
+            let log = std::cell::RefCell::new(Vec::new());
+            switch_to_window(
+                77,
+                5,
+                |_| owner,
+                |target| log.borrow_mut().push(("badge", target.0 as isize)),
+                |target| log.borrow_mut().push(("focus", target.0 as isize)),
+            );
+            log.into_inner()
+        };
+        assert_eq!(switch(Some(5)), [("badge", 77), ("focus", 77)]);
+        assert!(switch(Some(6)).is_empty(), "handle reused by another app");
+        assert!(switch(None).is_empty(), "window closed");
+    }
+
+    #[test]
+    fn spotlight_reports_a_reveal_worker_that_could_not_start() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        report_reveal_spawn(Ok(()), &tx);
+        assert!(rx.try_recv().is_err());
+        report_reveal_spawn::<()>(Err(std::io::ErrorKind::OutOfMemory.into()), &tx);
+        assert_eq!(
+            rx.try_recv(),
+            Ok((
+                crate::i18n::tr("toast.file_open_failed.title"),
+                crate::i18n::tr("toast.file_open_failed.body"),
+            ))
+        );
+    }
+
+    #[test]
+    fn spotlight_file_index_is_not_read_while_spotlight_is_hidden() {
+        let mut last = (1, true);
+        assert!(!file_search_changed(false, &mut last, || unreachable!("locks the index")));
+        assert_eq!(last, (1, true));
+        assert!(file_search_changed(true, &mut last, || (2, false)), "catches up on open");
+        assert!(!file_search_changed(true, &mut last, || (2, false)));
+    }
+
+    #[test]
+    fn live_progress_polls_on_change_or_while_jobs_show_and_never_when_idle() {
+        let ms = Duration::from_millis;
+        assert!(!live_progress_poll_due(false, false, ms(60_000)), "idle costs nothing");
+        assert!(live_progress_poll_due(true, false, ms(150)));
+        assert!(!live_progress_poll_due(true, true, ms(16)), "bursts are merged");
+        assert!(!live_progress_poll_due(false, true, ms(200)));
+        assert!(live_progress_poll_due(false, true, ms(250)));
+    }
 
     #[test]
     fn clock_deactivation_keeps_reactivated_popup_open() {
