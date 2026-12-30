@@ -1705,6 +1705,14 @@ fn lookup_unit(name: &str) -> Option<Unit> {
     })
 }
 
+/// Scientific notation for values that fixed decimals would round to zero, e.g. `5e-7`.
+fn format_tiny(value: f64) -> Option<String> {
+    let formatted = format!("{value:.4e}");
+    let (mantissa, exponent) = formatted.split_once('e')?;
+    let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+    Some(format!("{mantissa}e{exponent}"))
+}
+
 pub fn evaluate_unit_conversion(query: &str) -> Option<UnitConversion> {
     let query = query.trim();
     let lower = query.to_ascii_lowercase();
@@ -1735,10 +1743,7 @@ pub fn evaluate_unit_conversion(query: &str) -> Option<UnitConversion> {
     let result = if converted == 0.0 {
         "0".to_owned()
     } else if converted.abs() < 0.0001 {
-        let formatted = format!("{converted:.4e}");
-        let (mantissa, exponent) = formatted.split_once('e')?;
-        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
-        format!("{mantissa}e{exponent}")
+        format_tiny(converted)?
     } else {
         format!("{converted:.4}")
             .trim_end_matches('0')
@@ -1922,6 +1927,8 @@ pub fn evaluate_math(expr: &str) -> Option<String> {
     }
     if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
         Some(format!("{}", val.round() as i64))
+    } else if val.abs() < 0.0001 {
+        format_tiny(val)
     } else {
         let s = format!("{:.6}", val);
         Some(s.trim_end_matches('0').trim_end_matches('.').to_string())
@@ -2416,6 +2423,9 @@ mod tests {
         assert_eq!(evaluate_math("2 + 2"), Some("4".into()));
         assert_eq!(evaluate_math("(1366 * 2) + 48 / 4"), Some("2744".into()));
         assert_eq!(evaluate_math("10 / 4"), Some("2.5".into()));
+        assert_eq!(evaluate_math("5 / 10000000"), Some("5e-7".into()));
+        assert_eq!(evaluate_math("0 - 1 / 3000000"), Some("-3.3333e-7".into()));
+        assert_eq!(evaluate_math("0.1 + 0.2 - 0.3"), Some("0".into()));
         assert_eq!(evaluate_math("10 / 0"), None);
         assert_eq!(evaluate_math("spotify"), None);
     }
